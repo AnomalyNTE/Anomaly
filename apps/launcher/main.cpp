@@ -2057,6 +2057,20 @@ ImVec2 Scale(float x, float y) noexcept {
     return ImVec2(Scale(x), Scale(y));
 }
 
+void AdjustLauncherStartupPosition(
+    HWND window, const anomaly::PlatformUiPalette palette) noexcept {
+    // Naiwa uses the transparent band for its sticker. Other palettes centre the
+    // visible canvas, while keeping the same window size and drawing coordinates.
+    if (palette == anomaly::PlatformUiPalette::Naiwa) return;
+    RECT bounds{};
+    if (!GetWindowRect(window, &bounds)) return;
+    const int band_top = static_cast<int>(Scale(kLauncherBandTop));
+    const int canvas_height = bounds.bottom - bounds.top - band_top;
+    const int window_y = (GetSystemMetrics(SM_CYSCREEN) - canvas_height) / 2 - band_top;
+    static_cast<void>(SetWindowPos(window, nullptr, bounds.left, window_y, 0, 0,
+        SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER));
+}
+
 float ButtonHeight(float logical_height) noexcept {
     return (std::max)(Scale(logical_height), ImGui::GetFrameHeight());
 }
@@ -8703,6 +8717,11 @@ int DrawLauncher(
     const auto frame_translator = g_translator.load();
     const anomaly::Translator& translator = *frame_translator;
     ApplyLauncherTheme(snapshot.theme, snapshot.custom_colors);
+    // Reuse the first asynchronously loaded theme before presenting it. Later
+    // theme changes must not move a window the user may already have positioned.
+    if (graphics.theme_version == 0 && snapshot.theme != nullptr) {
+        AdjustLauncherStartupPosition(window, snapshot.theme->palette);
+    }
     UploadLauncherTheme(graphics, snapshot.theme);
     const ImGuiIO& io = ImGui::GetIO();
     // The root window is the shell canvas, pushed down by the transparent band above it: the band is
