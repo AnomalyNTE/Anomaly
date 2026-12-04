@@ -15,10 +15,10 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
     const auto button = [&](std::string_view label,bool enabled = true,float width = 0,float height = 0) {
         return ui.button_enabled(ui.user,StringView(label),width,height,enabled) != 0;
     };
-    const auto selected_button = [&](std::string_view label,bool selected,float width = -1.0f) {
+    const auto selected_button = [&](std::string_view label,bool selected,float width = -1.0f,bool enabled = true) {
         if (ui.struct_size >= offsetof(AnomalyUiServiceV1,button_selected)+sizeof(ui.button_selected) && ui.button_selected)
-            return ui.button_selected(ui.user,StringView(label),width,0,selected,1) != 0;
-        return button(label,true,width);
+            return ui.button_selected(ui.user,StringView(label),width,0,selected,enabled) != 0;
+        return button(label,enabled,width);
     };
     const auto line = [&] { ui.same_line(ui.user,0,-1); };
     const auto check = [&](std::string_view label,bool& value) {
@@ -37,16 +37,21 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
         ScaleUniformly(scale,percent/(scale[0]*100));
         return true;
     };
-    const auto send = [&](Action action,std::uint64_t id = 0) { Request(c,{action,view->world,s,id,r.pose,r.collision}); };
+    const auto send = [&](Action action,std::uint64_t id = 0) {
+        Command command{action,view->world,s,id,r.pose,r.collision};
+        if (action == Action::select_item && (r.input.modifiers&ANOMALY_INPUT_MODIFIER_V1_CONTROL)) command.selection_mode = SelectionMode::toggle;
+        Request(c,std::move(command));
+    };
     const auto choose = [&](const Asset& asset) {
         s.asset = asset.path; std::fill(std::begin(r.asset),std::end(r.asset),'\0'); std::copy(asset.path.begin(),asset.path.end(),r.asset);
     };
     bool changed{};
-    const auto select_item = [&](const LiveItem& item) { r.selected = item.id; r.pose = item.item.pose; r.collision = item.item.collision; c.highlight = item.id; };
+    const auto select_item = [&](const LiveItem& item) { r.selected = item.id; r.pose = item.item.pose; r.collision = item.item.collision; };
     if (view->focus != r.last_focus || (!r.drag.Active() && view->edit_revision != r.last_edit_revision)) {
         r.selected = view->focus;
         r.last_focus = view->focus; r.last_edit_revision = view->edit_revision;
         for (const auto& item : view->items) if (item.id == r.selected) select_item(item);
+        if (view->selected_ids.size() > 1) r.pose = view->selection_pose;
     }
     Tabs tabs{&ui,ui.begin_tab_bar(ui.user,StringView("creative-mode-tabs"),0) != 0};
     if (!tabs.open) return;
@@ -238,25 +243,57 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
         const auto label = TextLocalized("tab.edit","Edit placements");
         Tab tab{&ui,ui.begin_tab_item(ui.user,StringView(label),nullptr,0,1) != 0};
         if (tab.open) {
-            if (button(TextLocalized("action.pick","Select placed object at view center"),view->ready)) send(Action::select_aim);
+            wrapped(TextLocalized("selection.help","Ctrl+click: multi-select · Drag empty space: box select · Ctrl+A/C/V/D: select all/copy/paste/duplicate"));
+            if (button(TextLocalized("action.pick","Select placed object at view center"),view->ready && !view->history_busy)) send(Action::select_aim);
+            line(); if (button(TextLocalized("selection.all","Select all"),view->ready && !view->history_busy && !view->items.empty() && !view->has_preview)) send(Action::select_all);
+            line(); if (button(TextLocalized("selection.paste","Paste"),view->ready && view->clipboard_count && !view->restoring)) send(Action::paste);
+            line(); if (button(TextLocalized("history.undo","Undo"),view->ready && view->can_undo && !view->history_busy)) send(Action::undo);
+            line(); if (button(TextLocalized("history.redo","Redo"),view->ready && view->can_redo && !view->history_busy)) send(Action::redo);
+            if (!view->edit_feedback.empty()) wrapped(view->edit_feedback);
             const LiveItem* selected{};
             for (const auto& item : view->items) if (item.id == r.selected) selected = &item;
             {
-                ChildPanel list{ui,"placed-objects",290,440};
+                ChildPanel list{ui,"placed-objects",290,-60};
+                std::array<std::size_t,MaximumGroups+1> group_counts{}; std::array<bool,MaximumGroups+1> listed{};
+                for (const auto& item : view->items) ++group_counts[item.item.group];
                 if (list.visible) for (const auto& item : view->items) {
+                    if (item.item.group && std::exchange(listed[item.item.group],true)) continue;
                     const auto name = c.names->Name(item.item.asset).label, id = std::to_string(item.id);
                     const std::array args{std::string_view(id),std::string_view(name)};
-                    if (selected_button(c.localizer.Format("text.item","#{0} {1}",args),r.selected == item.id,260)) { select_item(item); send(Action::select_item,item.id); selected = &item; }
+                    const auto object_label = item.item.group ? GroupLabel(c.localizer,item.item.group,group_counts[item.item.group],view->group_names)+"###placed-group-"+std::to_string(item.item.group) : c.localizer.Format("text.item","#{0} {1}",args);
+                    if (selected_button(object_label,Contains(view->selected_ids,item.id) || (view->selected_ids.empty() && r.selected == item.id),260,!view->history_busy)) { select_item(item); send(Action::select_item,item.id); selected = &item; }
                 }
             }
             line();
             {
-                ChildPanel properties{ui,"placement-properties",0,440};
+                ChildPanel properties{ui,"placement-properties",0,-60};
                 if (properties.visible && selected) {
-                    text(c.names->Name(selected->item.asset).label);
-                    if (button(TextLocalized("action.duplicate","Duplicate along X"),view->ready && view->items.size() < MaximumItems && Valid(s))) send(Action::duplicate,r.selected);
+                    const auto count = std::max(std::size_t{1},view->selected_ids.size());
+                    const std::array fallback{selected->id};
+                    const auto info = InspectSelection(view->items,view->selected_ids.empty() ? std::span<const std::uint64_t>(fallback) : std::span<const std::uint64_t>(view->selected_ids));
+                    wrapped(SelectionLabel(c.localizer,info,view->group_names));
+                    if (info.single_group) {
+                        if (r.naming_group != info.single_group || r.naming_revision != view->edit_revision) {
+                            r.naming_group = info.single_group; r.naming_revision = view->edit_revision;
+                            std::fill(std::begin(r.group_name),std::end(r.group_name),'\0');
+                            if (const auto name = view->group_names.find(info.single_group); name != view->group_names.end()) std::copy(name->second.begin(),name->second.end(),r.group_name);
+                        }
+                        text(TextLocalized("selection.group_name","Group name"));
+                        if (set_width) set_width(ui.user,-120);
+                        ui.input_text(ui.user,StringView("##group-name"),r.group_name,sizeof(r.group_name),0); line();
+                        if (button(TextLocalized("selection.rename","Rename"),view->ready && !view->restoring && r.group_name[0])) { Command rename{Action::rename_group,view->world,s}; rename.group_name = r.group_name; Request(c,std::move(rename)); }
+                    }
+                    if (count == 1) text(c.names->Name(selected->item.asset).label);
+                    if (!view->selection_ready) wrapped(TextLocalized("selection.preparing","Preparing selection"));
+                    if (button(TextLocalized("selection.copy","Copy"),view->ready && !view->has_preview && !view->restoring)) send(Action::copy);
                     line();
-                    if (button(TextLocalized("action.remove","Delete selected"),view->ready)) send(Action::remove,r.selected);
+                    if (button(TextLocalized("action.duplicate","Duplicate along X"),view->ready && !view->has_preview && !view->restoring && view->items.size()+count <= MaximumItems && Valid(s))) send(Action::duplicate,r.selected);
+                    line();
+                    if (button(TextLocalized("action.remove","Delete selected"),view->ready && !view->has_preview && !view->restoring)) send(Action::remove,r.selected);
+                    if (count > 1) {
+                        if (button(TextLocalized("selection.group","Group"),view->ready && !view->has_preview && !view->restoring && !info.single_group)) send(Action::group);
+                        line(); if (button(TextLocalized("selection.ungroup","Ungroup"),view->ready && !view->has_preview && !view->restoring && info.groups)) send(Action::ungroup);
+                    } else if (selected->item.group && button(TextLocalized("selection.ungroup","Ungroup"),view->ready && !view->restoring)) send(Action::ungroup);
                     changed |= check(TextLocalized("browser.details","Details and fine adjustment"),s.fine_tune);
                     if (s.fine_tune) {
                         number(TextLocalized("label.x","X (cm)"),r.pose.position[0],s.move_step);
@@ -266,19 +303,103 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                         number(TextLocalized("label.yaw","Yaw (degrees)"),r.pose.rotation[1],s.angle_step);
                         number(TextLocalized("label.roll","Roll (degrees)"),r.pose.rotation[2],s.angle_step);
                         uniform_scale(r.pose.scale);
-                        number(TextLocalized("label.scale_x","Scale X"),r.pose.scale[0],0.1);
-                        number(TextLocalized("label.scale_y","Scale Y"),r.pose.scale[1],0.1);
-                        number(TextLocalized("label.scale_z","Scale Z"),r.pose.scale[2],0.1);
-                        check(TextLocalized("label.collision","Enable collision"),r.collision);
-                        if (button(TextLocalized("action.apply","Apply transform"),view->ready && r.pose.Valid())) send(Action::move,r.selected);
+                        if (count == 1) {
+                            number(TextLocalized("label.scale_x","Scale X"),r.pose.scale[0],0.1);
+                            number(TextLocalized("label.scale_y","Scale Y"),r.pose.scale[1],0.1);
+                            number(TextLocalized("label.scale_z","Scale Z"),r.pose.scale[2],0.1);
+                            check(TextLocalized("label.collision","Enable collision"),r.collision);
+                        }
+                        if (button(TextLocalized("action.apply","Apply transform"),view->ready && !view->restoring && view->selection_ready && r.pose.Valid())) send(Action::move,r.selected);
                         line();
-                        if (button(TextLocalized("action.snap","Snap to grid"),view->ready && r.pose.Valid() && Valid(s))) { Snap(r.pose,s.grid,s.angle_step); send(Action::move,r.selected); }
-                        wrapped(selected->item.asset);
+                        if (button(TextLocalized("action.snap","Snap to grid"),view->ready && !view->restoring && view->selection_ready && r.pose.Valid() && Valid(s))) { Snap(r.pose,s.grid,s.angle_step); send(Action::move,r.selected); }
+                        if (count == 1) wrapped(selected->item.asset);
                     }
-                    if (selected->item.collision && !selected->has_collision_data) wrapped(TextLocalized("hint.missing_collision","This mesh has no collision body or physics asset; enabling collision cannot make it solid"));
-                } else if (properties.visible) wrapped(TextLocalized("hint.select","Select one of your placed objects to edit it"));
+                    if (count == 1 && selected->item.collision && !selected->has_collision_data) wrapped(TextLocalized("hint.missing_collision","This mesh has no collision body or physics asset; enabling collision cannot make it solid"));
+                } else if (properties.visible && !view->history_busy) wrapped(TextLocalized("hint.select","Select one of your placed objects to edit it"));
             }
-            if (button(TextLocalized("action.clear","Remove all placed objects"),view->ready && (!view->items.empty() || view->has_preview))) send(Action::clear);
+            if (button(TextLocalized("action.clear","Remove all placed objects"),view->ready && !view->history_busy && (!view->items.empty() || view->has_preview))) send(Action::clear);
+        }
+    }
+    {
+        const auto label = TextLocalized("blueprint.tab","Blueprints");
+        Tab tab{&ui,ui.begin_tab_item(ui.user,StringView(label),nullptr,0,1) != 0};
+        if (tab.open) {
+            ChildPanel body{ui,"blueprints-content",0,-20};
+            if (body.visible) {
+                const auto file = c.blueprint_files.State();
+                text(TextLocalized("blueprint.path","Filename or full path (.anobp)"));
+                if (set_width) set_width(ui.user,-1);
+                if (ui.input_text(ui.user,StringView("##blueprint-file"),r.blueprint_file,sizeof(r.blueprint_file),0)) {
+                    s.blueprint_file = r.blueprint_file; changed = true;
+                }
+                const bool picking = c.blueprint_picker.Busy();
+                const auto pick = [&](BlueprintPicker::Kind kind,const char* key,const char* fallback) {
+                    const auto label = TextLocalized(key,fallback);
+                    if (button(label,!file->busy && !picking)) {
+                        r.blueprint_picker_error.clear();
+                        c.blueprint_picker.Open(kind,s.blueprint_file,label,TextLocalized("blueprint.file_type","CreativeMode blueprint (*.anobp)"));
+                    }
+                };
+                pick(BlueprintPicker::Kind::file,"blueprint.choose_file","Choose file"); line();
+                pick(BlueprintPicker::Kind::folder,"blueprint.choose_folder","Choose folder");
+                if (!r.blueprint_picker_error.empty()) wrapped(r.blueprint_picker_error);
+                if (button(TextLocalized("blueprint.import","Import"),!file->busy && !picking && !s.blueprint_file.empty())) c.blueprint_files.Import(s.blueprint_file);
+                line();
+                if (button(TextLocalized("blueprint.export","Export placed objects"),!file->busy && !picking && !s.blueprint_file.empty() && !view->items.empty() && !view->restoring && !view->blueprint_placing))
+                    c.blueprint_files.Export(s.blueprint_file,view->items,view->world_path,view->group_names);
+                const auto mode = [&](const char* key,const char* fallback,bool relative) {
+                    if (selected_button(TextLocalized(key,fallback),s.blueprint_relative == relative,0,!view->blueprint_placing)) {
+                        s.blueprint_relative = relative; if (!relative) s.follow_player = false; changed = true;
+                        if (view->blueprint_preview) send(Action::blueprint_mode);
+                    }
+                };
+                mode("blueprint.absolute","Restore original position",false); line(); mode("blueprint.relative","Place in front of player",true);
+                if (file->busy) text(TextLocalized("blueprint.working","Processing file"));
+                else if (!file->message.empty()) wrapped(file->message);
+                if (file->blueprint) {
+                    if (file->path != s.blueprint_file) wrapped(file->path);
+                    const auto count = std::to_string(file->blueprint->items.size()),size = std::to_string(file->file_size);
+                    const std::array args{std::string_view(count),std::string_view(size)};
+                    text(c.localizer.Format("blueprint.summary","{0} objects · {1} bytes",args));
+                    const bool fits = view->items.size()+file->blueprint->items.size() <= MaximumItems;
+                    const bool coordinates = file->blueprint->world_coordinates;
+                    const bool same_world = file->blueprint->world == view->world_path;
+                    const bool location = s.blueprint_relative ? view->camera_valid : (coordinates && same_world);
+                    if (!s.blueprint_relative && !coordinates) wrapped(TextLocalized("blueprint.error_legacy","This blueprint has no saved positions; choose Place in front of player or export it again"));
+                    else if (!s.blueprint_relative && !same_world) wrapped(TextLocalized("blueprint.error_world","Return to the blueprint's original world to restore its saved positions"));
+                    if (button(TextLocalized("blueprint.preview","Preview blueprint"),!file->busy && !picking && view->ready && location && !view->restoring && !view->blueprint_placing && fits && Valid(s))) {
+                        if (!s.blueprint_relative && s.follow_player) { s.follow_player = false; changed = true; }
+                        Command command{Action::preview_blueprint,view->world,s}; command.blueprint = file->blueprint; Request(c,std::move(command));
+                    }
+                    line();
+                    if (button(TextLocalized("editor.show_tools","Controls"))) ShowEditorToolbar(c);
+                    if (!fits) wrapped(TextLocalized("error.limit","The limit is 512 placed objects"));
+                }
+                if (!view->blueprint_error.empty()) wrapped(view->blueprint_error);
+                if (view->blueprint_preview) {
+                    const auto count = std::to_string(view->blueprint_ready),total = std::to_string(view->blueprint_total);
+                    const std::array args{std::string_view(count),std::string_view(total)};
+                    if (view->blueprint_placing) text(c.localizer.Format("blueprint.placing","Placing {0} / {1}",args));
+                    else if (view->blueprint_ready != view->blueprint_total) text(c.localizer.Format("blueprint.loading","Preparing {0} / {1}",args));
+                    if (button(TextLocalized("action.place","Place here"),view->ready && !view->blueprint_placing && view->blueprint_ready == view->blueprint_total)) send(Action::place);
+                    line(); if (button(TextLocalized("action.cancel","Cancel preview"),view->ready)) send(Action::cancel);
+                    changed |= check(TextLocalized("browser.details","Details and fine adjustment"),s.fine_tune);
+                    if (s.fine_tune && !view->blueprint_placing) {
+                        auto pose = view->blueprint_pose; bool edited{};
+                        edited |= number(TextLocalized("label.x","X (cm)"),pose.position[0],s.move_step);
+                        edited |= number(TextLocalized("label.y","Y (cm)"),pose.position[1],s.move_step);
+                        edited |= number(TextLocalized("label.z","Z (cm)"),pose.position[2],s.move_step);
+                        edited |= number(TextLocalized("label.pitch","Pitch (degrees)"),pose.rotation[0],s.angle_step);
+                        edited |= number(TextLocalized("label.yaw","Yaw (degrees)"),pose.rotation[1],s.angle_step);
+                        edited |= number(TextLocalized("label.roll","Roll (degrees)"),pose.rotation[2],s.angle_step);
+                        edited |= uniform_scale(pose.scale);
+                        if (edited && pose.Valid()) {
+                            s.follow_player = false; changed = true;
+                            c.drag_intent.store(std::make_shared<const editor::TransformIntent>(editor::TransformIntent{view->world,view->blueprint_id,true,pose}));
+                        }
+                    }
+                }
+            }
         }
     }
     {
@@ -291,10 +412,10 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
             changed |= number(TextLocalized("label.grid","Grid size (cm)"),s.grid,10);
             changed |= number(TextLocalized("label.move_step","Move step (cm)"),s.move_step,10);
             changed |= number(TextLocalized("label.angle_step","Angle step (degrees)"),s.angle_step,5);
-            if (button(TextLocalized("action.save","Save current layout"),view->ready && !view->restoring)) send(Action::save);
+            if (button(TextLocalized("action.save","Save current layout"),view->ready && !view->restoring && !view->blueprint_placing)) send(Action::save);
             line();
             if (button(TextLocalized("action.restore","Restore saved layout"),view->ready && view->items.empty() && !view->has_preview && !view->restoring && view->saved.world == view->world_path && !view->saved.items.empty())) send(Action::restore);
-            if (view->restoring && button(TextLocalized("action.stop_restore","Stop restoring"))) send(Action::stop_restore);
+            if (view->restoring && !view->history_busy && button(TextLocalized("action.stop_restore","Stop restoring"))) send(Action::stop_restore);
             const auto placed = std::to_string(view->items.size()),saved = std::to_string(view->saved.items.size());
             const std::array args{std::string_view(placed),std::string_view(saved)};
             text(c.localizer.Format("text.counts","Placed: {0} / 512; saved: {1}",args));

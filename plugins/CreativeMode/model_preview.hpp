@@ -14,12 +14,14 @@ struct BrowserRequests {
     std::uint64_t frame{},milliseconds{};
     std::vector<PreviewRequest> images;
     bool interacting{};
+    std::string viewer_key;
 };
 struct GpuCapture {
     PreviewRequest request;
     Handle world{},target{};
     std::uint64_t ready_after_frame{},deadline{};
     std::string error;
+    unsigned stage{};
 };
 // Game owns only UE objects and capture submission. Each tick performs one
 // preparation stage. Pixel readback and waits for Render/GPU are absent.
@@ -27,6 +29,11 @@ class ModelPreview {
 public:
     std::shared_ptr<const GpuCapture> Tick(Engine& engine,const BrowserRequests& wanted,
                                          Handle world,std::uint64_t acknowledged,const anomaly::sdk::Localizer& l10n) {
+        // A published capture may still be opening on Render. Keep its producer
+        // alive until the host has duplicated the shared handle, even if the
+        // player changes page or closes the browser in the meantime.
+        if (pending_ && output_ && output_->target.id && acknowledged != pending_->ticket &&
+            (!wanted.active || std::none_of(wanted.images.begin(),wanted.images.end(),[&](const auto& r) { return r.ticket == pending_->ticket; }))) return output_;
         if (!wanted.active) { Clear(engine); return {}; }
         for (auto it = completed_.begin(); it != completed_.end();) {
             if (std::none_of(wanted.images.begin(),wanted.images.end(),[&](const auto& r) { return r.ticket == *it; })) it = completed_.erase(it);
@@ -34,8 +41,10 @@ public:
         }
         if (pending_ && (acknowledged == pending_->ticket ||
             std::none_of(wanted.images.begin(),wanted.images.end(),[&](const auto& r) { return r.ticket == pending_->ticket; }))) {
+            if (pending_->key != wanted.viewer_key) ReleaseTarget(engine);
             completed_.insert(pending_->ticket); pending_.reset(); output_.reset(); phase_ = 0; loading_asset_.clear();
         }
+        if (!pending_ && target_.id && last_key_ != wanted.viewer_key) ReleaseTarget(engine);
         if (output_) return output_;
         if (!pending_) {
             const auto next = std::find_if(wanted.images.begin(),wanted.images.end(),[&](const auto& r) { return !completed_.contains(r.ticket); });
@@ -66,7 +75,8 @@ public:
                     const auto component = engine.Resolve(component_);
                     engine.Call("/Script/Engine.SceneCaptureComponent:ClearShowOnlyComponents",component);
                     if (model_.actor.id) engine.Destroy(model_);
-                    model_ = engine.Spawn({pending_->asset,stage,false},0,true); asset_ = pending_->asset;
+                    const auto pose = engine.PreviewMeshPose(pending_->asset,stage);
+                    model_ = engine.Spawn({pending_->asset,pose,false},0,true); asset_ = pending_->asset;
                     engine.PreviewOnly(model_);
                     engine.Call("/Script/Engine.SceneCaptureComponent:ShowOnlyActorComponents",component,[&](Parameters& p) {
                         p.Put("InActor",engine.Resolve(model_.actor)); p.Put("bIncludeFromChildActors",false);
@@ -87,7 +97,7 @@ public:
                 break;
             }
         } catch (const std::exception& error) {
-            output_ = std::make_shared<const GpuCapture>(GpuCapture{*pending_,world,{},0,deadline_,error.what()});
+            output_ = std::make_shared<const GpuCapture>(GpuCapture{*pending_,world,{},0,deadline_,error.what(),phase_});
         }
         return output_ ? output_ : std::make_shared<const GpuCapture>(GpuCapture{*pending_,world,{},0,deadline_});
     }
@@ -99,10 +109,15 @@ public:
         pending_.reset(); output_.reset(); completed_.clear(); asset_.clear(); last_key_.clear(); loading_asset_.clear(); bindings_ = false; phase_ = 0;
     }
     void Clear(Engine& engine) {
+        ReleaseTarget(engine);
         for (const auto* item : {&capture_,&model_}) if (item->actor.id) engine.Destroy(*item);
         ResetWorld();
     }
 private:
+    void ReleaseTarget(Engine& engine) {
+        if (!target_.id) return;
+        engine.ReleaseSharedTarget(component_,target_); target_ = {}; last_key_.clear();
+    }
     bool EnsureMesh(Engine& engine,std::string_view asset) {
         if (engine.MeshLoaded(asset)) { loading_asset_.clear(); return true; }
         if (loading_asset_ != asset) { engine.RequestMesh(asset,capture_.actor,++load_uuid_); loading_asset_ = asset; }
@@ -232,6 +247,7 @@ private:
             entry.requested = false; entry.active = false; entry.error.clear(); entry.started = now_;
         }
         entry.used = frame_;
+        if (entry.request.key.ends_with("|detail")) requests_.viewer_key = entry.request.key;
         if (Available() && !entry.requested && entry.error.empty()) {
             if (entry.request.key.ends_with("|detail")) requests_.images.insert(requests_.images.begin(),entry.request);
             else requests_.images.push_back(entry.request);

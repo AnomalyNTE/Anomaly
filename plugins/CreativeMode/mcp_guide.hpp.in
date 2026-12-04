@@ -1,0 +1,2 @@
+// Generated from assets/mcp-guide.md, the single source of the agent guide.
+inline constexpr char McpGuideText[] = R"ANO_MCP_GUIDE(@ANOMALY_CREATIVE_MCP_GUIDE@)ANO_MCP_GUIDE";

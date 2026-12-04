@@ -8,11 +8,14 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#include <map>
 #include <nlohmann/json.hpp>
 
 namespace creative_mode {
 using Vector = std::array<double, 3>;
 inline constexpr std::size_t MaximumItems = 512;
+inline constexpr std::size_t MaximumGroups = MaximumItems*2;
+using GroupNames = std::map<std::uint32_t,std::string>;
 inline constexpr float LeaseSeconds = 5.0f;
 inline bool Finite(const Vector& v) {
     return std::all_of(v.begin(), v.end(), [](double n) { return std::isfinite(n); });
@@ -48,6 +51,15 @@ struct Transform {
     Vector scale{1, 1, 1};
     double padding2{};
 };
+struct MeshBounds { Vector origin{},extent{}; double radius{}; };
+static_assert(sizeof(MeshBounds) == 56);
+inline Pose ModelPreviewPose(const MeshBounds& bounds,Pose stage) {
+    const auto radius = std::hypot(bounds.extent[0],bounds.extent[1],bounds.extent[2]);
+    const auto scale = radius > 1000 ? std::max(0.01,1000/radius) : 1.0;
+    stage.scale.fill(scale);
+    for (std::size_t axis = 0; axis < 3; ++axis) stage.position[axis] -= bounds.origin[axis]*scale;
+    return stage;
+}
 static_assert(sizeof(Transform) == 96);
 inline Transform NativeTransform(const Pose& pose) {
     const auto half = std::numbers::pi / 360.0;
@@ -74,9 +86,13 @@ struct Item {
     std::string asset;
     Pose pose;
     bool collision{true};
+    std::uint32_t group{};
+    std::vector<std::uint32_t> subgroups;
 };
 struct Settings {
     std::string filter, asset{"/Engine/BasicShapes/Cube.Cube"}, folder;
+    std::string blueprint_file{"blueprint.anobp"};
+    bool blueprint_relative{};
     double distance{500}, height{}, move_step{50}, angle_step{15}, grid{50};
     bool snap{true}, collision{true}, follow_player{};
     Vector rotation{}, scale{1, 1, 1};
@@ -87,14 +103,14 @@ struct Settings {
 };
 inline bool Valid(const Settings& s) {
     const auto range = [](double n, double low, double high) { return std::isfinite(n) && n >= low && n <= high; };
-    return s.filter.size() <= 128 && AssetPath(s.asset) && range(s.distance, 10, 100000) &&
+    return s.filter.size() <= 128 && s.blueprint_file.size() <= 4096 && AssetPath(s.asset) && range(s.distance, 10, 100000) &&
         range(s.height, -100000, 100000) && range(s.move_step, 0.1, 10000) &&
         range(s.angle_step, 0.1, 180) && range(s.grid, 0.1, 10000) &&
         Pose{{}, s.rotation, s.scale}.Valid() && s.category <= 7 && s.folder.size() <= 512 &&
         (s.folder.empty() || s.folder.starts_with("/Game/") || s.folder.starts_with("/Engine/")) &&
         std::isfinite(s.preview_yaw) && range(s.preview_elevation,-85,85) && range(s.preview_zoom,0.25,4);
 }
-struct SavedLayout { std::string world; std::vector<Item> items; };
+struct SavedLayout { std::string world; std::vector<Item> items; GroupNames group_names; };
 struct Document { Settings settings; SavedLayout saved; };
 inline void to_json(nlohmann::json& j, const Pose& p) {
     j = {{"position", p.position}, {"rotation", p.rotation}, {"scale", p.scale}};
@@ -105,10 +121,15 @@ inline void from_json(const nlohmann::json& j, Pose& p) {
 }
 inline void to_json(nlohmann::json& j, const Item& i) {
     j = {{"asset", i.asset}, {"pose", i.pose}, {"collision", i.collision}};
+    if (i.group) j["group"] = i.group;
+    if (!i.subgroups.empty()) j["subgroups"] = i.subgroups;
 }
 inline void from_json(const nlohmann::json& j, Item& i) {
     j.at("asset").get_to(i.asset); j.at("pose").get_to(i.pose); j.at("collision").get_to(i.collision);
-    if (!AssetPath(i.asset)) throw std::runtime_error("Invalid placement asset path");
+    i.group = j.value("group",0u);
+    i.subgroups = j.value("subgroups",std::vector<std::uint32_t>{});
+    if (!AssetPath(i.asset) || i.group > MaximumGroups || i.subgroups.size() > MaximumItems ||
+        std::any_of(i.subgroups.begin(),i.subgroups.end(),[](auto id) { return !id || id > MaximumGroups; })) throw std::runtime_error("Invalid placement asset path or group");
 }
 inline nlohmann::json Encode(const Document& d) {
     const auto& s = d.settings;
@@ -117,8 +138,8 @@ inline nlohmann::json Encode(const Document& d) {
         {"grid", s.grid}, {"snap", s.snap}, {"collision", s.collision}, {"rotation", s.rotation}, {"scale", s.scale},
         {"editorEnabled",s.editor_enabled},{"fineTune",s.fine_tune},{"category",s.category},{"followPlayer",s.follow_player},
         {"moveHandles",s.move_handles},{"rotateHandles",s.rotate_handles},{"scaleHandles",s.scale_handles},
-        {"folder",s.folder},{"previewYaw",s.preview_yaw},{"previewElevation",s.preview_elevation},{"previewZoom",s.preview_zoom}}},
-        {"saved", {{"world", d.saved.world}, {"items", d.saved.items}}}};
+        {"folder",s.folder},{"blueprintFile",s.blueprint_file},{"blueprintRelative",s.blueprint_relative},{"previewYaw",s.preview_yaw},{"previewElevation",s.preview_elevation},{"previewZoom",s.preview_zoom}}},
+        {"saved", {{"world", d.saved.world}, {"items", d.saved.items},{"groupNames",d.saved.group_names}}}};
 }
 inline Document Decode(const nlohmann::json& j) {
     Document d;
@@ -135,9 +156,13 @@ inline Document Decode(const nlohmann::json& j) {
     d.settings.scale_handles = s.value("scaleHandles",true);
     d.settings.fine_tune = s.value("fineTune",false); d.settings.category = s.value("category",0u);
     d.settings.folder = s.value("folder",std::string{}); d.settings.preview_yaw = s.value("previewYaw",35.0);
+    d.settings.blueprint_file = s.value("blueprintFile",std::string{"blueprint.anobp"});
+    d.settings.blueprint_relative = s.value("blueprintRelative",false);
     d.settings.preview_elevation = s.value("previewElevation",20.0); d.settings.preview_zoom = s.value("previewZoom",1.0);
     const auto& saved = j.at("saved");
     saved.at("world").get_to(d.saved.world); saved.at("items").get_to(d.saved.items);
+    d.saved.group_names = saved.value("groupNames",GroupNames{});
+    for (const auto& [id,name] : d.saved.group_names) if (!id || id > MaximumGroups || name.empty() || name.size() > 128) throw std::runtime_error("Invalid group name");
     if (!Valid(d.settings) || d.saved.world.size() > 1024 ||
         d.saved.items.size() > MaximumItems || (!d.saved.items.empty() && d.saved.world.empty()))
         throw std::runtime_error("Invalid CreativeMode settings");

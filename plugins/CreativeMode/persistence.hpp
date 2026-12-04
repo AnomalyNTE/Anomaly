@@ -23,6 +23,8 @@ class Persistence {
               "category":{"type":"integer","minimum":0,"maximum":7},
               "editorEnabled":{"type":"boolean"},"fineTune":{"type":"boolean"},"followPlayer":{"type":"boolean"},
               "folder":{"type":"string","maxLength":512},
+              "blueprintFile":{"type":"string","maxLength":4096},
+              "blueprintRelative":{"type":"boolean"},
               "previewYaw":{"type":"number"},"previewElevation":{"type":"number","minimum":-85,"maximum":85},
               "previewZoom":{"type":"number","minimum":0.25,"maximum":4},
               "previewLit":{"type":"boolean"},
@@ -31,9 +33,12 @@ class Persistence {
               "scale":{"type":"array","minItems":3,"maxItems":3,"items":{"type":"number","minimum":0.01,"maximum":1000}}}},
           "saved":{"type":"object","additionalProperties":false,"required":["world","items"],
             "properties":{"world":{"type":"string","maxLength":1024},
+              "groupNames":{"type":"array","maxItems":1024,"items":{"type":"array","minItems":2,"maxItems":2,"items":[{"type":"integer","minimum":1,"maximum":1024},{"type":"string","minLength":1,"maxLength":128}]}},
               "items":{"type":"array","maxItems":512,"items":{"type":"object","additionalProperties":false,
                 "required":["asset","pose","collision"],"properties":{
                   "asset":{"type":"string","maxLength":512},"collision":{"type":"boolean"},
+                  "group":{"type":"integer","minimum":0,"maximum":1024},
+                  "subgroups":{"type":"array","maxItems":512,"items":{"type":"integer","minimum":1,"maximum":1024}},
                   "pose":{"type":"object","additionalProperties":false,"required":["position","rotation","scale"],
                     "properties":{
                       "position":{"type":"array","minItems":3,"maxItems":3,"items":{"type":"number"}},
@@ -57,7 +62,7 @@ public:
         const auto status = config_->read(config_->user, anomaly::sdk::StringView(Id), &version, {}, &size);
         if (status.code == ANOMALY_STATUS_V1_NOT_FOUND) { writable_ = true; return; }
         if ((status.code != ANOMALY_STATUS_V1_OK && status.code != ANOMALY_STATUS_V1_BUFFER_TOO_SMALL) ||
-            !size || size > 1024 * 1024 || version != 1) {
+            !size || size > 2 * 1024 * 1024 || version != 1) {
             failed_ = true; return;
         }
         std::vector<std::uint8_t> bytes(size);

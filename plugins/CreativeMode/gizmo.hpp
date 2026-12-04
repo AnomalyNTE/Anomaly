@@ -129,7 +129,7 @@ struct Frame {
     AnomalyGenerationHandleV1 world{};
     std::uint64_t id{};
     Pose pose;
-    bool preview{}, selected{};
+    bool preview{}, selected{},uniform_scale_only{};
     std::uint32_t width{}, height{};
     Box selected_box, preview_box;
     std::array<Gizmo,3> gizmos;
@@ -149,7 +149,7 @@ inline PickedHandle PickHandle(const Frame& frame,Point mouse) {
             if (box.visible[i] && std::hypot(mouse[0]-box.points[i][0],mouse[1]-box.points[i][1]) < 8)
                 return {Mode::Scale,3};
         if (std::hypot(mouse[0]-scale.origin[0],mouse[1]-scale.origin[1]) < 8) return {Mode::Scale,3};
-        for (int axis = 0; axis < 3; ++axis) {
+        for (int axis = 0; !frame.uniform_scale_only && axis < 3; ++axis) {
             const auto& arrow = scale.arrows[axis];
             if (arrow.visible && std::hypot(arrow.tip[0]-arrow.base[0],arrow.tip[1]-arrow.base[1]) >= 12 &&
                 std::hypot(mouse[0]-arrow.tip[0],mouse[1]-arrow.tip[1]) < 9) return {Mode::Scale,axis};
@@ -169,6 +169,8 @@ struct TransformIntent {
     std::uint64_t id{};
     bool preview{};
     Pose pose;
+    std::uint64_t gesture{};
+    bool complete{};
 };
 struct Drag {
     std::shared_ptr<const Frame> start;
@@ -176,6 +178,8 @@ struct Drag {
     int axis{-1};
     Mode mode{};
     geometry::Drag ring;
+    Pose last_pose;
+    std::uint64_t gesture{};
     bool Active() const { return start != nullptr; }
     void Clear() { start.reset(); axis = -1; }
     bool Begin(std::shared_ptr<const Frame> frame, Point mouse) {
@@ -196,9 +200,9 @@ struct Drag {
             ring.openness = geometry::Openness(ring.axis,g.toward);
             geometry::BeginDrag(ring,mouse,circle.points[best],circle.points[best+1]);
         }
-        cursor = mouse; start = std::move(frame); return true;
+        cursor = mouse; start = std::move(frame); last_pose = start->pose; return true;
     }
-    TransformIntent Intent(const Pose& pose) const { return {start->world,start->id,start->preview,pose}; }
+    TransformIntent Intent(const Pose& pose,bool complete = false) const { return {start->world,start->id,start->preview,pose,gesture,complete}; }
     TransformIntent Move(Point mouse, bool fine, bool snap, const Settings& settings) {
         auto pose = start->pose;
         const auto& g = start->gizmos[static_cast<std::size_t>(mode)];
@@ -227,7 +231,7 @@ struct Drag {
             }
             pose = RotatedPose(pose,g.axes[axis],angle);
         }
-        return Intent(pose);
+        last_pose = pose; return Intent(pose);
     }
 };
 }
