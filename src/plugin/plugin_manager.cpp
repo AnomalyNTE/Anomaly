@@ -1377,6 +1377,29 @@ int ANOMALY_CALL ProxyDrawScreenPrimitives(
         : 0;
 }
 
+int ANOMALY_CALL ProxyGetLayoutMetrics(void* user, AnomalyUiLayoutMetricsV1* metrics) {
+    const auto* context = UiProxyContext(user);
+    auto callback = AcquireUiCallback(context);
+    if (context != nullptr && context->scope != nullptr && !callback) return 0;
+    return context != nullptr && context->service != nullptr &&
+            HasUiField<decltype(AnomalyUiServiceV1::get_layout_metrics)>(
+                context->service, offsetof(AnomalyUiServiceV1, get_layout_metrics)) &&
+            context->service->get_layout_metrics != nullptr
+        ? context->service->get_layout_metrics(context->service->user, metrics) : 0;
+}
+
+void ANOMALY_CALL ProxyDrawScreenText(void* user, float x, float y, AnomalyStringViewV1 text,
+    std::uint32_t color, float font_size) {
+    const auto* context = UiProxyContext(user);
+    auto callback = AcquireUiCallback(context);
+    if (context != nullptr && context->scope != nullptr && !callback) return;
+    if (context != nullptr && context->service != nullptr &&
+        HasUiField<decltype(AnomalyUiServiceV1::draw_screen_text)>(
+            context->service, offsetof(AnomalyUiServiceV1, draw_screen_text)) &&
+        context->service->draw_screen_text != nullptr)
+        context->service->draw_screen_text(context->service->user, x, y, text, color, font_size);
+}
+
 AnomalyUiServiceV1 MakeUiProxy(PluginUiProxyContext* context) noexcept {
     AnomalyUiServiceV1 proxy{
         sizeof(AnomalyUiServiceV1), ANOMALY_UI_SERVICE_V1_VERSION,
@@ -1484,6 +1507,16 @@ AnomalyUiServiceV1 MakeUiProxy(PluginUiProxyContext* context) noexcept {
             context->service, offsetof(AnomalyUiServiceV1, button_selected)) &&
         context->service->button_selected != nullptr) {
         proxy.button_selected = ProxyButtonSelected;
+    }
+    if (HasUiField<decltype(AnomalyUiServiceV1::get_layout_metrics)>(
+            context->service, offsetof(AnomalyUiServiceV1, get_layout_metrics)) &&
+        context->service->get_layout_metrics != nullptr) {
+        proxy.get_layout_metrics = ProxyGetLayoutMetrics;
+    }
+    if (HasUiField<decltype(AnomalyUiServiceV1::draw_screen_text)>(
+            context->service, offsetof(AnomalyUiServiceV1, draw_screen_text)) &&
+        context->service->draw_screen_text != nullptr) {
+        proxy.draw_screen_text = ProxyDrawScreenText;
     }
     proxy.struct_size = static_cast<std::uint32_t>(advertised_size);
     return proxy;

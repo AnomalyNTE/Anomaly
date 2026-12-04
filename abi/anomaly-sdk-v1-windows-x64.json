@@ -1122,8 +1122,27 @@
         "refraction_scale": 28
       }
     },
+    "AnomalyUiLayoutMetricsV1": {
+      "size": 52,
+      "alignment": 4,
+      "offsets": {
+        "struct_size": 0,
+        "reserved": 4,
+        "available_width": 8,
+        "available_height": 12,
+        "cursor_x": 16,
+        "font_size": 20,
+        "frame_height": 24,
+        "item_spacing_x": 28,
+        "item_spacing_y": 32,
+        "frame_padding_x": 36,
+        "cell_padding_x": 40,
+        "cell_padding_y": 44,
+        "tab_bar_trailing_height": 48
+      }
+    },
     "AnomalyUiServiceV1": {
-      "size": 464,
+      "size": 480,
       "alignment": 8,
       "offsets": {
         "struct_size": 0,
@@ -1184,7 +1203,9 @@
         "overlay_glass_ring_sector": 432,
         "draw_screen_primitives": 440,
         "checkbox_square": 448,
-        "button_selected": 456
+        "button_selected": 456,
+        "get_layout_metrics": 464,
+        "draw_screen_text": 472
       }
     },
     "AnomalyWindowSpecV1": {
@@ -1342,13 +1363,14 @@
       }
     },
     "AnomalyGpuTextureServiceV1": {
-      "size": 24,
+      "size": 32,
       "alignment": 8,
       "offsets": {
         "struct_size": 0,
         "service_version": 4,
         "user": 8,
-        "request_shared_d3d12": 16
+        "request_shared_d3d12": 16,
+        "read_rgba8": 24
       }
     },
     "AnomalyInputServiceV1": {

@@ -1931,10 +1931,12 @@ bool BeginTabBar(const char* id, const ImGuiTabBarFlags flags) noexcept {
     return true;
 }
 
+float TabBarTrailingHeight() noexcept { return 3.0f * CurrentScale(); }
+
 void EndTabBar() noexcept {
     ImGui::EndTabBar();
     PopTabBarStyle();
-    ImGui::Dummy(ImVec2(0.0f, 3.0f * CurrentScale()));
+    ImGui::Dummy(ImVec2(0.0f, TabBarTrailingHeight()));
 }
 
 ImVec2 GlyphInkCenter(ImFont* font, const float size, const char* glyph) noexcept {

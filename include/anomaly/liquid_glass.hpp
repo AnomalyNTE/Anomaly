@@ -215,6 +215,7 @@ bool Combo(const char* label, int* current, const char* const items[], int count
 // Call EndTabBar only when BeginTabBar returned true.
 bool BeginTabBar(const char* id, ImGuiTabBarFlags flags) noexcept;
 void EndTabBar() noexcept;
+[[nodiscard]] float TabBarTrailingHeight() noexcept;
 [[nodiscard]] float SegmentedControlWidth(
     std::span<const char* const> labels, const SegmentedOptions& options) noexcept;
 

@@ -75,6 +75,23 @@ typedef enum AnomalyUiFrameStateV1 {
     ANOMALY_UI_FRAME_V1_WANT_TEXT_INPUT = 1u << 5u
 } AnomalyUiFrameStateV1;
 
+// Current child/table content area and scaled widget geometry, valid during on_draw.
+typedef struct AnomalyUiLayoutMetricsV1 {
+    uint32_t struct_size;
+    uint32_t reserved;
+    float available_width;
+    float available_height;
+    float cursor_x;
+    float font_size;
+    float frame_height;
+    float item_spacing_x;
+    float item_spacing_y;
+    float frame_padding_x;
+    float cell_padding_x;
+    float cell_padding_y;
+    float tab_bar_trailing_height;
+} AnomalyUiLayoutMetricsV1;
+
 typedef enum AnomalyUiTextInputFlagsV1 {
     ANOMALY_UI_TEXT_INPUT_V1_NONE = 0,
     ANOMALY_UI_TEXT_INPUT_V1_DIGITS = 1u << 0u,
@@ -294,6 +311,12 @@ typedef struct AnomalyUiServiceV1 {
     int (ANOMALY_CALL *button_selected)(
         void* user, AnomalyStringViewV1 label, float width, float height,
         int selected, int enabled);
+    // Optional append-only. Returns zero for an undersized output structure.
+    int (ANOMALY_CALL *get_layout_metrics)(void* user, AnomalyUiLayoutMetricsV1* metrics);
+    // Text on the same background layer as draw_screen_primitives, below plugin windows.
+    void (ANOMALY_CALL *draw_screen_text)(
+        void* user, float x, float y, AnomalyStringViewV1 text,
+        uint32_t color_rgba, float font_size);
 } AnomalyUiServiceV1;
 
 #ifdef __cplusplus

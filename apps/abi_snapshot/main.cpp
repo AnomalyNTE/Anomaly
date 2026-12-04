@@ -1397,6 +1397,25 @@ std::string BuildSnapshot() {
         false);
     AppendStruct(
         output,
+        "AnomalyUiLayoutMetricsV1",
+        sizeof(AnomalyUiLayoutMetricsV1),
+        alignof(AnomalyUiLayoutMetricsV1),
+        {{"struct_size", offsetof(AnomalyUiLayoutMetricsV1, struct_size)},
+         {"reserved", offsetof(AnomalyUiLayoutMetricsV1, reserved)},
+         {"available_width", offsetof(AnomalyUiLayoutMetricsV1, available_width)},
+         {"available_height", offsetof(AnomalyUiLayoutMetricsV1, available_height)},
+         {"cursor_x", offsetof(AnomalyUiLayoutMetricsV1, cursor_x)},
+         {"font_size", offsetof(AnomalyUiLayoutMetricsV1, font_size)},
+         {"frame_height", offsetof(AnomalyUiLayoutMetricsV1, frame_height)},
+         {"item_spacing_x", offsetof(AnomalyUiLayoutMetricsV1, item_spacing_x)},
+         {"item_spacing_y", offsetof(AnomalyUiLayoutMetricsV1, item_spacing_y)},
+         {"frame_padding_x", offsetof(AnomalyUiLayoutMetricsV1, frame_padding_x)},
+         {"cell_padding_x", offsetof(AnomalyUiLayoutMetricsV1, cell_padding_x)},
+         {"cell_padding_y", offsetof(AnomalyUiLayoutMetricsV1, cell_padding_y)},
+         {"tab_bar_trailing_height", offsetof(AnomalyUiLayoutMetricsV1, tab_bar_trailing_height)}},
+        false);
+    AppendStruct(
+        output,
         "AnomalyUiServiceV1",
         sizeof(AnomalyUiServiceV1),
         alignof(AnomalyUiServiceV1),
@@ -1459,7 +1478,9 @@ std::string BuildSnapshot() {
          {"overlay_glass_ring_sector", offsetof(AnomalyUiServiceV1, overlay_glass_ring_sector)},
          {"draw_screen_primitives", offsetof(AnomalyUiServiceV1, draw_screen_primitives)},
          {"checkbox_square", offsetof(AnomalyUiServiceV1, checkbox_square)},
-         {"button_selected", offsetof(AnomalyUiServiceV1, button_selected)}},
+         {"button_selected", offsetof(AnomalyUiServiceV1, button_selected)},
+         {"get_layout_metrics", offsetof(AnomalyUiServiceV1, get_layout_metrics)},
+         {"draw_screen_text", offsetof(AnomalyUiServiceV1, draw_screen_text)}},
         false);
     AppendStruct(
         output,
@@ -1623,7 +1644,8 @@ std::string BuildSnapshot() {
         {{"struct_size", offsetof(AnomalyGpuTextureServiceV1, struct_size)},
          {"service_version", offsetof(AnomalyGpuTextureServiceV1, service_version)},
          {"user", offsetof(AnomalyGpuTextureServiceV1, user)},
-         {"request_shared_d3d12", offsetof(AnomalyGpuTextureServiceV1, request_shared_d3d12)}},
+         {"request_shared_d3d12", offsetof(AnomalyGpuTextureServiceV1, request_shared_d3d12)},
+         {"read_rgba8", offsetof(AnomalyGpuTextureServiceV1, read_rgba8)}},
         false);
     AppendStruct(
         output,

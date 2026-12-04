@@ -1473,6 +1473,25 @@ int ANOMALY_CALL DrawScreenPrimitives(
     return 1;
 }
 
+int ANOMALY_CALL GetLayoutMetrics(void*, AnomalyUiLayoutMetricsV1* metrics) {
+    if (metrics == nullptr || metrics->struct_size < sizeof(*metrics)) return 0;
+    const auto available = ImGui::GetContentRegionAvail();
+    const auto& style = ImGui::GetStyle();
+    *metrics = {sizeof(*metrics), 0, available.x, available.y, ImGui::GetCursorPosX(),
+        ImGui::GetFontSize(), ImGui::GetFrameHeight(), style.ItemSpacing.x,
+        style.ItemSpacing.y, style.FramePadding.x, style.CellPadding.x, style.CellPadding.y,
+        glass::TabBarTrailingHeight()};
+    return 1;
+}
+
+void ANOMALY_CALL DrawScreenText(void*, float x, float y, AnomalyStringViewV1 text,
+    std::uint32_t color, float font_size) {
+    if (text.data == nullptr || text.size == 0) return;
+    ImGui::GetBackgroundDrawList()->AddText(ImGui::GetFont(),
+        font_size > 0.0F ? font_size : ImGui::GetFontSize(), OverlayPoint(x, y), color,
+        text.data, text.data + text.size);
+}
+
 const AnomalyUiServiceV1 kUiService{
     sizeof(AnomalyUiServiceV1), ANOMALY_UI_SERVICE_V1_VERSION, nullptr,
     SetNextWindowSize, BeginWindow, EndWindow, Text, Button, DrawEntityBbox,
@@ -1486,7 +1505,7 @@ const AnomalyUiServiceV1 kUiService{
     TextWrapped, BeginChildAutoFitY, SliderFloatEnabled, SetNextItemWidth,
     OverlayViewportSize, OverlayGlass, OverlayRectFilled, OverlayLine, OverlayCircle,
     OverlayRingSector, OverlayMeasureText, OverlayText, OverlayGlassRingSector,
-    DrawScreenPrimitives, CheckboxSquare, ButtonSelected};
+    DrawScreenPrimitives, CheckboxSquare, ButtonSelected, GetLayoutMetrics, DrawScreenText};
 
 }  // namespace
 
