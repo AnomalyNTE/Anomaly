@@ -1,9 +1,13 @@
 #pragma once
 #include "catalog.hpp"
+#include "follow.hpp"
 
 namespace character_studio {
-inline constexpr float LeaseSeconds = 5.0f;
-inline constexpr double RenewSeconds = 1.0;
+inline constexpr double RefreshSeconds = 1.0;
+class ModelMoveRejected : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
 
 struct Model {
     std::uint64_t id{};
@@ -13,6 +17,12 @@ struct Model {
     double yaw{};
     std::string animation;
     std::string appearance;
+    bool can_follow{};
+    std::string follow_error;
+};
+struct Clip {
+    Address asset{}; // Appearance loading only; never kept across Game callbacks.
+    float duration{};
 };
 struct Part {
     Address mesh{};
@@ -24,6 +34,7 @@ struct Appearance {
     std::vector<Part> parts;
     Address idle{};
     float duration{};
+    Clip walk{}, run{};
     // Stable marker ("pose" / "loop"): the panel localizes it, records never hold text.
     std::string animation{"pose"};
 };
@@ -33,17 +44,40 @@ class Studio {
 public:
     explicit Studio(Engine& engine, const anomaly::sdk::Localizer& l10n)
         : ue_(engine), localizer(l10n) {}
+    // One synchronous Game update, after spawn/destroy/refresh commands. The
+    // controlled transform/pose calls neither destroy these actors nor fire
+    // gameplay notifies, so Follow and Animate share the same validated actors.
+    class Frame {
+        friend class Studio;
+        explicit Frame(Studio& studio) : objects(studio.ue_) {
+            if (studio.models_.empty()) return;
+            move = studio.ue_.Prepare("/Script/Engine.Actor.K2_SetActorLocationAndRotation");
+            pose = studio.ue_.Prepare("/Script/Engine.SkeletalMeshComponent.SetPosition");
+            actors.reserve(studio.models_.size());
+            for (const auto& model : studio.models_) actors.push_back(objects.Resolve(model.actor));
+        }
+        Engine::ObjectBatch objects;
+        Engine::PreparedCall move, pose;
+        std::vector<Engine::ObjectRef> actors;
+    public:
+        Frame(Frame&&) = default;
+        Frame(const Frame&) = delete;
+    };
+    Frame BeginFrame() { return Frame(*this); }
     const std::vector<Character>& characters() const { return characters_; }
     const std::vector<Model>& models() const { return models_; }
     Handle world() const { return world_; }
     void World(Handle current) {
         if (Same(world_, current)) return;
-        // Old-world actors are engine-owned and expire through their native lease.
-        // Never replay an old identity against a new World, including at the same address.
+        // Release live actors through their old validated identities before the
+        // new World becomes current. Never replay them against the new World.
+        DestroyAll();
         world_ = current;
         characters_.clear();
         models_.clear();
         playback_.clear();
+        trail_.Clear();
+        formation_slots_.clear();
         character_table_ = default_table_ = appearance_table_ = {};
         ue_.Reset();
     }
@@ -173,9 +207,9 @@ public:
             if (!record.actor.id)
                 throw std::runtime_error(localizer.Text("error.new_model_handle_invalid",
                     "The new model failed identity validation"));
-            // Engine-owned expiry is safe even after Host freezes Game callbacks for stop.
-            // There is no plugin function pointer, timer delegate, or detour on the actor.
-            ue_.Set(actor, "Actor.SetLifeSpan", "InLifespan", LeaseSeconds);
+            // Active models must survive skipped plugin callbacks. The host's
+            // scoped Game cleanup destroys them before this generation unloads.
+            ue_.Set(actor, "Actor.SetLifeSpan", "InLifespan", 0.0f);
             ue_.Set(actor, "Actor.SetReplicates", "bInReplicates", false);
             ue_.Set(actor, "Actor.SetReplicateMovement", "bInReplicateMovement", false);
             ue_.Set(actor, "Actor.SetActorEnableCollision", "bNewActorEnableCollision", false);
@@ -189,11 +223,24 @@ public:
             if (finish.Get<Address>("ReturnValue") != actor)
                 throw std::runtime_error(localizer.Text("error.spawn_incomplete",
                     "Model construction did not complete"));
-            const auto body = ue_.ObjectField(actor, "SkeletalMeshComponent");
+            const auto body_field = ue_.Expect(ue_.Class(actor), "SkeletalMeshComponent",
+                "ObjectProperty", sizeof(Address));
+            const auto body = ue_.Read<Address>(actor + body_field.offset);
             Configure(body, appearance.parts.front().mesh);
-            Playback playback{ue_.Pin(body), 0, appearance.duration};
+            Playback playback;
+            playback.body_offset = body_field.offset;
+            playback.idle.duration = appearance.duration;
+            record.can_follow = appearance.idle && appearance.walk.asset && appearance.run.asset;
+            if (record.can_follow) {
+                // Object identity handles do not retain assets for UE GC. Give each
+                // clip an engine-owned, meshless component that expires with this actor.
+                playback.idle = KeepAnimation(actor, body, {appearance.idle, appearance.duration});
+                playback.walk = KeepAnimation(actor, body, appearance.walk);
+                playback.run = KeepAnimation(actor, body, appearance.run);
+            }
             if (appearance.idle) {
                 StartIdle(body, appearance.idle);
+                playback.time = std::fmod(record.id * 0.38196601125, appearance.duration);
                 record.animation = "loop";
             } else {
                 record.animation = appearance.animation;
@@ -272,7 +319,6 @@ public:
         }
         // K2_DestroyActor is latent. Once accepted, retire the UI record and
         // animation immediately instead of waiting for destruction flags or GC.
-        // Stop renewing the existing native lifespan as well.
         playback_.erase(id);
         models_.erase(found);
         return true;
@@ -290,59 +336,218 @@ public:
         if (found == models_.end() || !Same(found->world, world_))
             throw std::runtime_error(localizer.Text("error.model_missing",
                 "The model does not exist or the world changed"));
-        const auto actor = ue_.Resolve(found->actor);
+        auto move = ue_.Prepare("/Script/Engine.Actor.K2_SetActorLocationAndRotation");
+        MoveModel(*found, position, yaw, ue_.ResolveObject(found->actor), move, true);
+    }
+private:
+    void MoveModel(Model& model, Vector position, double yaw, Engine::ObjectRef receiver,
+                   const Engine::PreparedCall& move, bool verify) {
+        const auto actor = receiver.get();
         if (!actor)
             throw std::runtime_error(
                 localizer.Text("error.model_destroyed", "The model was already destroyed"));
-        const auto moved = ue_.Call(
-            "/Script/Engine.Actor.K2_SetActorLocationAndRotation", actor,
+        const auto moved = move(receiver,
             [&](Engine::Parameters& p) {
                 p.Put("NewLocation", position);
                 p.Put("NewRotation", Vector{0, yaw, 0});
                 p.Put("bSweep", false);
                 p.Put("bTeleport", true);
             }).Get<bool>("ReturnValue");
-        if (!moved)
-            throw std::runtime_error(
-                localizer.Text("error.move_rejected", "The engine rejected moving the model"));
-        VerifyLocation(actor, position);
-        found->position = position;
-        found->yaw = yaw;
-    }
-    void Renew() {
-        std::erase_if(models_, [&](const Model& model) {
-            if (!Same(model.world, world_)) return true;
-            const auto actor = ue_.Resolve(model.actor);
-            return !actor || ue_.Call("/Script/Engine.Actor.IsActorBeingDestroyed", actor)
-                                 .Get<bool>("ReturnValue");
-        });
-        for (const auto& model : models_) {
-            if (const auto actor = ue_.Resolve(model.actor))
-                ue_.Set(actor, "Actor.SetLifeSpan", "InLifespan", LeaseSeconds);
+        // Explicit editor moves promise a readback. Steady following trusts a
+        // successful native result; read back only a rejection/no-op to classify it.
+        if (verify || !moved) {
+            const auto actual = ue_.Call("/Script/Engine.Actor.K2_GetActorLocation", actor)
+                .Get<Vector>("ReturnValue");
+            const bool at_destination = actual.finite() && Distance(actual, position) <= 0.05;
+            if (!at_destination) {
+                if (!moved) throw ModelMoveRejected(
+                    localizer.Text("error.move_rejected", "The engine rejected moving the model"));
+                throw std::runtime_error(localizer.Text("error.location_mismatch",
+                    "The model position does not match after reading it back"));
+            }
         }
-        std::erase_if(playback_, [&](const auto& item) {
-            return std::none_of(models_.begin(), models_.end(),
-                [&](const Model& model) { return model.id == item.first; });
-        });
+        if (!moved) {
+            const auto body = ue_.ObjectField(actor, "SkeletalMeshComponent");
+            const auto facing = ue_.Call("/Script/Engine.SceneComponent.K2_GetComponentRotation", body)
+                .Get<Vector>("ReturnValue").y;
+            if (!std::isfinite(facing) || std::abs(std::remainder(facing - yaw, 360.0)) > 0.05)
+                throw ModelMoveRejected(localizer.Text("error.move_rejected",
+                    "The engine rejected moving the model"));
+        }
+        model.position = position;
+        model.yaw = yaw;
     }
-    void Animate(double delta) {
+public:
+    std::size_t RefreshModels() {
+        const auto previous_size = models_.size();
+        std::erase_if(models_, [&](const Model& model) {
+            const auto actor = ue_.Resolve(model.actor);
+            const bool removed = !Same(model.world, world_) || !actor ||
+                ue_.Call("/Script/Engine.Actor.IsActorBeingDestroyed", actor).Get<bool>("ReturnValue");
+            if (removed) playback_.erase(model.id);
+            return removed;
+        });
+        return previous_size - models_.size();
+    }
+    void RetryFollow() {
+        for (auto& model : models_) if (!model.follow_error.empty()) {
+            model.follow_error.clear();
+            model.can_follow = true;
+        }
+    }
+    void Animate(double delta, Frame& frame) {
         if (!std::isfinite(delta) || delta <= 0) return;
-        for (auto& [id, playback] : playback_) {
-            static_cast<void>(id);
-            const auto body = ue_.Resolve(playback.component);
-            if (!body) continue;
+        for (std::size_t i = 0; i < models_.size(); ++i) {
+            const auto& model = models_[i];
+            const auto found = playback_.find(model.id);
+            if (found == playback_.end()) continue;
+            auto& playback = found->second;
+            const auto actor = frame.actors[i].get();
+            if (!actor) continue;
+            // The reflected member was validated against this actor's immutable
+            // class at construction. Read its current strong pointer, not a cached
+            // weak handle or a fresh reflection lookup on every pose sample.
+            const auto body = ue_.Read<Address>(actor + playback.body_offset);
             // SingleNode evaluates the sampled pose in its normal component tick.
             // Explicit time advancement loops without dispatching game AnimNotifies.
-            playback.time = std::fmod(playback.time + delta, playback.duration);
-            Position(body, static_cast<float>(playback.time));
+            const auto& clip = playback.gait == 2 ? playback.run :
+                playback.gait == 1 ? playback.walk : playback.idle;
+            playback.time = std::fmod(playback.time + delta * playback.rate, clip.duration);
+            frame.pose(frame.objects.Pin(body), [&](Engine::Parameters& p) {
+                p.Put("InPos", static_cast<float>(playback.time));
+                p.Put("bFireNotifies", false);
+            });
+        }
+    }
+    void Follow(const FollowSettings& settings, const LeaderPose* leader, double delta, Frame& frame) {
+        if (!settings.enabled || !leader) {
+            trail_.Clear();
+            for (std::size_t i = 0; i < models_.size(); ++i) {
+                auto& model = models_[i];
+                if (!frame.actors[i]) continue;
+                if (const auto playback = playback_.find(model.id); playback != playback_.end()) {
+                    playback->second.animation_speed = playback->second.quiet_time = 0;
+                    if (playback->second.gait) Gait(model, playback->second, 0, 0);
+                }
+            }
+            return;
+        }
+        if (!std::isfinite(delta) || delta <= 0) return;
+        const auto count = std::count_if(models_.begin(), models_.end(),
+            [](const Model& model) { return model.can_follow; });
+        if (!count) { trail_.Clear(); return; }
+        if (formation_slots_.size() != static_cast<std::size_t>(count) ||
+            formation_ != settings.formation || formation_distance_ != settings.distance ||
+            formation_spacing_ != settings.spacing) {
+            formation_slots_ = FormationSlots(settings.formation, count, settings.distance, settings.spacing);
+            formation_ = settings.formation;
+            formation_distance_ = settings.distance;
+            formation_spacing_ = settings.spacing;
+        }
+        double reach = settings.distance;
+        if (UsesTrail(settings.formation))
+            for (const auto& slot : formation_slots_) reach = std::max(reach, -slot.x);
+        const bool reset = trail_.Update(*leader, reach, delta);
+        std::size_t slot{};
+        for (std::size_t i = 0; i < models_.size(); ++i) {
+            auto& model = models_[i];
+            if (!model.can_follow) continue;
+            auto& playback = playback_.at(model.id);
+            const auto offset = formation_slots_[slot++];
+            if (!frame.actors[i]) continue;
+            const auto heading = trail_.heading();
+            const auto center = trail_.Target(0);
+            auto target = UsesTrail(settings.formation) ? trail_.Target(-offset.x)
+                : Vector{center.x + heading.x * offset.x - heading.y * offset.y,
+                         center.y + heading.y * offset.x + heading.x * offset.y, center.z};
+            if (UsesTrail(settings.formation)) {
+                const auto direction = trail_.Direction(-offset.x);
+                playback.route_direction = reset ? direction :
+                    TurnDirection(playback.route_direction, direction, 180 * delta);
+                target.x -= playback.route_direction.y * offset.y;
+                target.y += playback.route_direction.x * offset.y;
+            }
+            const auto distance = Distance(model.position, target);
+            if (reset) playback.moving = false;
+            else if (playback.moving) {
+                if (distance < 20 && trail_.speed() < 30) playback.moving = false;
+            } else if (distance > 70 || (trail_.speed() >= 30 && distance > 10)) playback.moving = true;
+            const auto mesh_offset = std::remainder(leader->mesh_yaw - leader->yaw, 360.0);
+            auto step = reset || playback.moving
+                ? StepFollower(model.position, model.yaw, target, trail_.speed(), mesh_offset, delta, reset)
+                : FollowStep{model.position, model.yaw, 0};
+            if (!playback.moving && playback.gait == 0 && settings.look_at_player &&
+                std::hypot(center.x - step.position.x, center.y - step.position.y) > 30) {
+                const auto facing = std::atan2(center.y - step.position.y, center.x - step.position.x) *
+                    180 / 3.14159265358979323846 + mesh_offset;
+                step.yaw += std::clamp(std::remainder(facing - step.yaw, 360.0), -180 * delta, 180 * delta);
+            }
+            try {
+                if (Distance(model.position, step.position) > 0.001 ||
+                    std::abs(std::remainder(step.yaw - model.yaw, 360.0)) > 0.001)
+                    MoveModel(model, step.position, step.yaw, frame.actors[i], frame.move, false);
+            } catch (const ModelMoveRejected& error) {
+                model.follow_error = error.what();
+                model.can_follow = false;
+                playback.moving = false;
+                Gait(model, playback, 0, 0);
+                continue; // A rejected transform belongs to this actor, not the group.
+            }
+            if (reset) playback.animation_speed = playback.quiet_time = 0;
+            else {
+                playback.animation_speed += (step.speed - playback.animation_speed) *
+                    (1 - std::exp(-delta / 0.12));
+                playback.quiet_time = step.speed > 10 ? 0 : playback.quiet_time + delta;
+            }
+            int gait = playback.gait;
+            if (reset || (playback.quiet_time >= 0.2 && playback.animation_speed < 35)) gait = 0;
+            else if (playback.animation_speed >= 40) gait =
+                (playback.gait == 2 ? playback.animation_speed >= 280 : playback.animation_speed > 350) ? 2 : 1;
+            Gait(model, playback, gait, playback.animation_speed);
         }
     }
 private:
     struct Playback {
-        Handle component{};
+        struct Animation {
+            Name keeper{};
+            float duration{};
+        };
         double time{};
-        float duration{};
+        std::int32_t body_offset{};
+        Animation idle{}, walk{}, run{};
+        int gait{};
+        double rate{1};
+        bool moving{};
+        double animation_speed{}, quiet_time{};
+        Vector route_direction{1, 0, 0};
     };
+    void Gait(Model& model, Playback& playback, int gait, double speed) {
+        if (gait != playback.gait) {
+            const auto& clip = gait == 2 ? playback.run : gait == 1 ? playback.walk : playback.idle;
+            const auto actor = ue_.Resolve(model.actor);
+            const auto component = actor ? ue_.ObjectField(actor, "SkeletalMeshComponent") : 0;
+            if (!ue_.IsA(component, "SkeletalMeshComponent"))
+                throw std::runtime_error(localizer.Text("error.follow_component_stale",
+                    "The model body component is no longer available; respawn the model"));
+            // Reacquire through the live actor's strong references. A cached slot
+            // serial can change when UE first creates a weak reference to a live clip.
+            const auto keeper = AnimationKeeper(component, clip.keeper);
+            const auto sequence = keeper ? SavedAnimation(keeper) : 0;
+            if (!ue_.IsA(sequence, "AnimSequence"))
+                throw std::runtime_error(localizer.Text("error.follow_animation_stale",
+                    "A follow animation is no longer available; respawn the model"));
+            const auto previous_duration = playback.gait == 2 ? playback.run.duration :
+                playback.gait == 1 ? playback.walk.duration : playback.idle.duration;
+            const auto phase = playback.time / previous_duration;
+            const auto next_time = phase * clip.duration;
+            SelectAnimation(component, sequence, static_cast<float>(next_time));
+            playback.gait = gait;
+            playback.time = next_time;
+            model.animation = gait == 2 ? "run" : gait == 1 ? "walk" : "loop";
+        }
+        // Policy reference speeds, in cm/s; only pose time advances, never game notifies.
+        playback.rate = gait ? std::clamp(speed / (gait == 2 ? 450.0 : 180.0), 0.15, 2.0) : 1;
+    }
     static Transform At(Vector position, double yaw) {
         Transform transform;
         const auto half = yaw * 3.14159265358979323846 / 360.0;
@@ -354,6 +559,9 @@ private:
     void Preflight() {
         for (const auto& [path, unused] : ue_.contracts()) {
             static_cast<void>(unused);
+            // The new follow-only query must not gate the existing spawn path.
+            if (path == "/Script/Engine.SceneComponent.K2_GetComponentLocation" ||
+                path == "/Script/Engine.ActorComponent.SetComponentTickEnabled") continue;
             ue_.Bind(path);
         }
     }
@@ -444,6 +652,7 @@ private:
                 "The character's main mesh is missing, so no empty model was created"));
         recipe.parts.push_back(body);
         ReadIdle(appearance + mesh_data.offset, mesh_data, body.mesh, recipe);
+        ReadLocomotion(appearance + mesh_data.offset, mesh_data, body.mesh, recipe);
         const auto& layout = ue_.data_layout();
         const auto attached = ue_.Expect(type, "ArrayFashionAttachedMeshData", "ArrayProperty", layout.array_size);
         const auto inner = ue_.Layout<Address>(attached.field, "farrayProperty.inner");
@@ -584,12 +793,108 @@ private:
             IdleCandidate(ue_.Read<Address>(defaults + assets.offset + idle.offset), mesh, recipe);
         }
     }
+    void ReadLocomotion(Address mesh_data, const Property& type, Address mesh, Appearance& recipe) {
+        // Optional authored resources: a missing/mismatched contract disables following
+        // for this model, while its established appearance/idle route stays available.
+        try {
+            const auto anim = ue_.ExpectMember(type, "AnimInstance", "ClassProperty", sizeof(Address));
+            const auto defaults = ClassDefault(ue_.Read<Address>(mesh_data + anim.offset),
+                                                "HTPlayerAnimInstance");
+            if (!defaults) return;
+            const auto assets = ue_.ExpectStruct(ue_.Class(defaults), "PlayerAnims", "HTPlayerAnim");
+            const auto read = [&](std::string_view name) -> Clip {
+                const auto member = ue_.ExpectMember(assets, name, "ObjectProperty", sizeof(Address));
+                Appearance candidate;
+                if (!IdleCandidate(ue_.Read<Address>(defaults + assets.offset + member.offset),
+                                   mesh, candidate)) return {};
+                return {candidate.idle, candidate.duration};
+            };
+            recipe.walk = read("base_walk");
+            recipe.run = read("base_run");
+        } catch (const std::exception&) {
+            recipe.walk = recipe.run = {};
+        }
+    }
+    Address SavedAnimation(Address component) {
+        const auto data = ue_.ExpectStruct(ue_.Class(component), "AnimationData", "SingleAnimationPlayData");
+        const auto asset = ue_.ExpectMember(data, "AnimToPlay", "ObjectProperty", sizeof(Address));
+        return ue_.Read<Address>(component + data.offset + asset.offset);
+    }
+    Address AnimationKeeper(Address body, Name name) {
+        const auto& layout = ue_.data_layout();
+        const auto components = ue_.Expect(ue_.Class(body), "AttachChildren", "ArrayProperty", layout.array_size);
+        const auto inner = ue_.Layout<Address>(components.field, "farrayProperty.inner");
+        const auto kind = ue_.Layout<Address>(inner, "ffield.class");
+        const auto array = body + components.offset;
+        const auto count = ue_.Read<std::int32_t>(array + layout.array_count);
+        const auto capacity = ue_.Read<std::int32_t>(array + layout.array_capacity);
+        const auto data = ue_.Read<Address>(array + layout.array_data);
+        if (ue_.Spelling(ue_.Layout<Name>(kind, "ffieldClass.name")) != "ObjectProperty" ||
+            ue_.Layout<std::int32_t>(inner, "fproperty.elementSize") != sizeof(Address) ||
+            count < 0 || count > 8192 || capacity < count || (count && !data))
+            throw std::runtime_error(localizer.Text("error.follow_retention_failed",
+                "The model could not retain its follow animations"));
+        for (std::int32_t i = 0; i < count; ++i) {
+            const auto component = ue_.Read<Address>(data + std::size_t(i) * sizeof(Address));
+            if (component && ue_.Layout<Name>(component, "object.nameOffset") == name &&
+                ue_.IsA(component, "SkeletalMeshComponent")) return component;
+        }
+        return 0;
+    }
+    Playback::Animation KeepAnimation(Address actor, Address body, Clip clip) {
+        const auto component = ue_.Call("/Script/Engine.Actor.AddComponentByClass", actor,
+            [&](Engine::Parameters& p) {
+                p.Put("Class", ue_.Find("/Script/Engine.SkeletalMeshComponent"));
+                p.Put("bManualAttachment", true);
+                p.Put("RelativeTransform", Transform{});
+                p.Put("bDeferredFinish", false);
+            }).Get<Address>("ReturnValue");
+        if (!ue_.IsA(component, "SkeletalMeshComponent"))
+            throw std::runtime_error(localizer.Text("error.follow_retention_failed",
+                "The model could not retain its follow animations"));
+        ue_.Set(component, "ActorComponent.SetComponentTickEnabled", "bEnabled", false);
+        const auto attached = ue_.Call("/Script/Engine.SceneComponent.K2_AttachToComponent", component,
+            [&](Engine::Parameters& p) {
+                p.Put("Parent", body);
+                p.Put("SocketName", Name{});
+                p.Put("LocationRule", std::uint8_t{0});
+                p.Put("RotationRule", std::uint8_t{0});
+                p.Put("ScaleRule", std::uint8_t{0});
+                p.Put("bWeldSimulatedBodies", false);
+            }).Get<bool>("ReturnValue");
+        if (!attached)
+            throw std::runtime_error(localizer.Text("error.follow_retention_failed",
+                "The model could not retain its follow animations"));
+        // AnimationData.AnimToPlay is a reflected TObjectPtr. No mesh, animation
+        // instance, ticking, gameplay notifies, DLL callback, or AddToRoot is needed.
+        ue_.Call("/Script/Engine.SkeletalMeshComponent.OverrideAnimationData", component,
+            [&](Engine::Parameters& p) {
+                p.Put("InAnimToPlay", clip.asset);
+                p.Put("bIsLooping", true);
+                p.Put("bIsPlaying", false);
+                p.Put("position", 0.0f);
+                p.Put("PlayRate", 1.0f);
+            });
+        const auto name = ue_.Layout<Name>(component, "object.nameOffset");
+        if (!name.index || AnimationKeeper(body, name) != component || SavedAnimation(component) != clip.asset)
+            throw std::runtime_error(localizer.Text("error.follow_retention_failed",
+                "The model could not retain its follow animations"));
+        return {name, clip.duration};
+    }
     void StartIdle(Address component, Address sequence) {
         ue_.Call("/Script/Engine.SkeletalMeshComponent.SetAnimationMode", component,
             [](Engine::Parameters& p) {
                 p.Put("InAnimationMode", std::uint8_t{1}); // AnimationSingleNode.
                 p.Put("bForceInitAnimScriptInstance", true);
             });
+        SelectAnimation(component, sequence, 0);
+    }
+    void SelectAnimation(Address component, Address sequence, float time) {
+        const auto instance = ue_.Call("/Script/Engine.SkeletalMeshComponent.GetAnimInstance",
+                                       component).Get<Address>("ReturnValue");
+        if (!ue_.IsA(instance, "AnimSingleNodeInstance"))
+            throw std::runtime_error(localizer.Text("error.idle_instance_missing",
+                "Idle initialization failed: no valid SingleNode instance"));
         ue_.Call("/Script/Engine.SkeletalMeshComponent.OverrideAnimationData", component,
             [&](Engine::Parameters& p) {
                 p.Put("InAnimToPlay", sequence);
@@ -597,17 +902,17 @@ private:
                 // Our Game callback advances time with bFireNotifies=false.
                 // Native auto-playing would run gameplay notifies on this model.
                 p.Put("bIsPlaying", false);
-                p.Put("position", 0.0f);
+                p.Put("position", time);
                 p.Put("PlayRate", 1.0f);
             });
-        // OverrideAnimationData writes the saved component data; initialize the
-        // live SingleNode asset explicitly as well, without native auto-play.
-        ue_.Set(component, "SkeletalMeshComponent.SetAnimation", "NewAnimToPlay", sequence);
-        const auto instance = ue_.Call("/Script/Engine.SkeletalMeshComponent.GetAnimInstance",
-                                       component).Get<Address>("ReturnValue");
-        if (!ue_.IsA(instance, "AnimSingleNodeInstance"))
-            throw std::runtime_error(localizer.Text("error.idle_instance_missing",
-                "Idle initialization failed: no valid SingleNode instance"));
+        // Preserve the live instance and phase across gait changes. Reinitializing
+        // SingleNode or sampling frame zero here visibly snaps a stop/start cycle.
+        ue_.Call("/Script/Engine.AnimSingleNodeInstance.SetAnimationAsset", instance,
+            [&](Engine::Parameters& p) {
+                p.Put("NewAsset", sequence);
+                p.Put("bIsLooping", true);
+                p.Put("InPlayRate", 1.0f);
+            });
         ue_.Set(instance, "AnimSingleNodeInstance.SetPlaying", "bIsPlaying", false);
         ue_.Set(instance, "AnimSingleNodeInstance.SetLooping", "bIsLooping", true);
         ue_.Set(instance, "AnimSingleNodeInstance.SetPlayRate", "InPlayRate", 1.0f);
@@ -615,7 +920,7 @@ private:
                 .Get<Address>("ReturnValue") != sequence)
             throw std::runtime_error(localizer.Text("error.idle_rejected",
                 "Idle initialization failed: the instance did not accept this character's animation"));
-        Position(component, 0);
+        Position(component, time);
     }
     void Position(Address component, float time) {
         ue_.Call("/Script/Engine.SkeletalMeshComponent.SetPosition", component,
@@ -645,6 +950,10 @@ private:
     std::vector<Character> characters_;
     std::vector<Model> models_;
     std::map<std::uint64_t, Playback> playback_;
+    FollowTrail trail_;
+    std::vector<Vector> formation_slots_;
+    Formation formation_{};
+    double formation_distance_{}, formation_spacing_{};
     std::uint64_t next_id_{1};
     const anomaly::sdk::Localizer& localizer;
 };

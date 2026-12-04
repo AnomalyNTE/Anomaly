@@ -8,6 +8,17 @@ struct FunctionContract { std::uint32_t size{}; std::vector<FieldContract> field
 using FunctionContracts = std::map<std::string,FunctionContract,std::less<>>;
 inline FunctionContracts LoadFunctionContracts(const anomaly::sdk::ProfileValues& layout) {
     FunctionContracts result;
+    result.emplace("/Script/Engine.AnimSingleNodeInstance.SetAnimationAsset", FunctionContract{layout.at("function.SetAnimationAsset.size"), {
+        {"NewAsset","ObjectProperty",layout.at("function.SetAnimationAsset.NewAsset.offset"),layout.at("function.SetAnimationAsset.NewAsset.size")},
+        {"bIsLooping","BoolProperty",layout.at("function.SetAnimationAsset.bIsLooping.offset"),layout.at("function.SetAnimationAsset.bIsLooping.size")},
+        {"InPlayRate","FloatProperty",layout.at("function.SetAnimationAsset.InPlayRate.offset"),layout.at("function.SetAnimationAsset.InPlayRate.size")},
+    }});
+    result.emplace("/Script/Engine.ActorComponent.SetComponentTickEnabled", FunctionContract{layout.at("function.SetComponentTickEnabled.size"), {
+        {"bEnabled","BoolProperty",layout.at("function.SetComponentTickEnabled.bEnabled.offset"),layout.at("function.SetComponentTickEnabled.bEnabled.size")},
+    }});
+    result.emplace("/Script/Engine.SceneComponent.K2_GetComponentLocation", FunctionContract{layout.at("function.K2_GetComponentLocation.size"), {
+        {"ReturnValue","StructProperty",layout.at("function.K2_GetComponentLocation.ReturnValue.offset"),layout.at("function.K2_GetComponentLocation.ReturnValue.size")},
+    }});
     result.emplace("/Script/Engine.SkeletalMeshComponent.SetAnimation", FunctionContract{layout.at("function.SetAnimation.size"), {
         {"NewAnimToPlay","ObjectProperty",layout.at("function.SetAnimation.NewAnimToPlay.offset"),layout.at("function.SetAnimation.NewAnimToPlay.size")},
     }});

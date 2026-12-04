@@ -1,4 +1,5 @@
 #include "studio.hpp"
+#include "follow_config.hpp"
 #include <Windows.h>
 #include <array>
 #include <atomic>
@@ -174,6 +175,7 @@ struct View {
     std::string status;
 };
 struct RenderState {
+    FollowSettings follow;
     Handle world{};
     char filter[128]{};
     std::uint32_t count{1};
@@ -196,6 +198,13 @@ struct Context {
     const AnomalyNtePlayerServiceV1* player{};
     std::unique_ptr<Engine> engine;
     std::unique_ptr<Studio> studio;
+    FollowConfig config;
+    const AnomalyGameLifecycleServiceV1* lifecycle{};
+    Handle cleanup{};
+    std::atomic<std::shared_ptr<const FollowSettings>> follow{
+        std::make_shared<const FollowSettings>()};
+    std::shared_ptr<const FollowSettings> applied_follow;
+    bool follow_failed{};
     Address world_slot{};
     Handle session_world{};
     std::atomic<std::shared_ptr<const View>> view{std::make_shared<const View>()};
@@ -206,7 +215,7 @@ struct Context {
         std::make_shared<const std::vector<Character>>();
     std::string status;
     bool status_failed{};
-    double until_renew{};
+    double until_refresh{};
     bool needs_catalog{true}, active{}, player_ready{};
     RenderState render;
 };
@@ -224,7 +233,7 @@ void Publish(Context& c, bool ready) {
     c.view.store(std::move(view));
 }
 void Status(Context& c, std::string text, bool warning = false) {
-    if (c.status == text) return;
+    if (c.status == text && c.status_failed == warning) return;
     c.status = std::move(text);
     c.status_failed = warning;
     if (c.process.core && c.process.core->log)
@@ -346,21 +355,75 @@ AnomalyStatusV1 ANOMALY_CALL Load(const AnomalyHostApiV1* host, void** output) n
                        "check the layout resource and the log")};
     }
 }
+AnomalyStatusV1 ANOMALY_CALL CleanupGame(void* context) noexcept {
+    if (!context) return {ANOMALY_STATUS_V1_INVALID_ARGUMENT, 0, {}};
+    try {
+        auto& c = *static_cast<Context*>(context);
+        if (c.studio) c.studio->DestroyAll();
+        c.batches.clear();
+        return anomaly::sdk::Ok();
+    } catch (...) { return {ANOMALY_STATUS_V1_FAILED, 0, {}}; }
+}
 AnomalyStatusV1 ANOMALY_CALL Start(void* context) noexcept {
     if (!context) return {ANOMALY_STATUS_V1_INVALID_ARGUMENT, 0, {}};
-    static_cast<Context*>(context)->active = true;
-    return anomaly::sdk::Ok();
+    try {
+        auto& c = *static_cast<Context*>(context);
+        if (!c.config.Load(c.host, c.render.follow))
+            return {ANOMALY_STATUS_V1_UNAVAILABLE, 0, {}};
+        c.lifecycle = Query<AnomalyGameLifecycleServiceV1>(c.host, ANOMALY_GAME_LIFECYCLE_SERVICE_V1_ID);
+        if (!c.lifecycle || !c.lifecycle->register_stop_cleanup || !c.lifecycle->unregister_stop_cleanup)
+            return {ANOMALY_STATUS_V1_UNAVAILABLE, 0, {}};
+        const auto registered = c.lifecycle->register_stop_cleanup(
+            c.lifecycle->user, CleanupGame, &c, &c.cleanup);
+        if (!anomaly::sdk::Succeeded(registered)) return registered;
+        c.follow.store(std::make_shared<const FollowSettings>(c.render.follow));
+        c.active = true;
+        return anomaly::sdk::Ok();
+    } catch (...) { return {ANOMALY_STATUS_V1_FAILED, 0, {}}; }
 }
 AnomalyStatusV1 ANOMALY_CALL Stop(void* context, std::uint32_t) noexcept {
     if (!context) return {ANOMALY_STATUS_V1_INVALID_ARGUMENT, 0, {}};
-    // Host has already frozen/revoked Game callbacks. Calling UE or scheduling a
-    // callback here is invalid. Native actor lifespan removes the remaining models
-    // within LeaseSeconds of unpaused game time, with no code in this DLL involved.
+    // The host has drained ordinary callbacks and run CleanupGame on Game before
+    // entering Stop. Never call UE or schedule new game work on Lifecycle here.
     auto& c = *static_cast<Context*>(context);
     c.active = false;
-    return anomaly::sdk::Ok();
+    if (c.studio && !c.studio->models().empty()) return {ANOMALY_STATUS_V1_FAILED, 0, {}};
+    return c.config.Flush() ? anomaly::sdk::Ok() : AnomalyStatusV1{ANOMALY_STATUS_V1_FAILED, 0, {}};
 }
-void ANOMALY_CALL Unload(void* context) noexcept { delete static_cast<Context*>(context); }
+void ANOMALY_CALL Unload(void* context) noexcept {
+    auto* c = static_cast<Context*>(context);
+    if (!c) return;
+    if (c->cleanup.id) static_cast<void>(c->lifecycle->unregister_stop_cleanup(c->lifecycle->user, c->cleanup));
+    delete c;
+}
+
+LeaderPose FollowLeader(Context& c, Address world) {
+    auto& ue = *c.engine;
+    const auto pawn = ue.Call("/Script/Engine.GameplayStatics.GetPlayerPawn",
+        ue.Find("/Script/Engine.Default__GameplayStatics"), [&](Engine::Parameters& p) {
+            p.Put("WorldContextObject", world);
+            p.Put("PlayerIndex", std::int32_t{0});
+        }).Get<Address>("ReturnValue");
+    if (!ue.IsA(pawn, "Character")) return {}; // No walking target while possessing a vehicle.
+    const auto mesh = ue.ObjectField(pawn, "Mesh");
+    const auto root = ue.ObjectField(pawn, "RootComponent");
+    if (!ue.IsA(mesh, "SkeletalMeshComponent") || !ue.IsA(root, "SceneComponent")) return {};
+    LeaderPose pose;
+    pose.actor = ue.Pin(pawn);
+    pose.position = ue.Call("/Script/Engine.SceneComponent.K2_GetComponentLocation", mesh)
+        .Get<Vector>("ReturnValue");
+    pose.mesh_yaw = ue.Call("/Script/Engine.SceneComponent.K2_GetComponentRotation", mesh)
+        .Get<Vector>("ReturnValue").y;
+    pose.yaw = ue.Call("/Script/Engine.SceneComponent.K2_GetComponentRotation", root)
+        .Get<Vector>("ReturnValue").y;
+    const auto movement = ue.ObjectField(pawn, "CharacterMovement");
+    if (!ue.IsA(movement, "CharacterMovementComponent")) return {};
+    const auto mode = ue.Value<std::uint8_t>(movement, ue.Class(movement),
+        "MovementMode", "ByteProperty|EnumProperty");
+    pose.grounded = mode == 1 || mode == 2; // UE MOVE_Walking / MOVE_NavWalking.
+    return pose.position.finite() && std::isfinite(pose.yaw) && std::isfinite(pose.mesh_yaw)
+        ? pose : LeaderPose{};
+}
 
 void ANOMALY_CALL Update(void* context, double delta) noexcept {
     if (!context) return;
@@ -368,6 +431,13 @@ void ANOMALY_CALL Update(void* context, double delta) noexcept {
     if (!c.active || !c.studio || !c.process.framework->is_game_thread ||
         !c.process.framework->is_game_thread(c.process.framework->user)) return;
     try {
+        const auto follow = c.follow.load();
+        if (follow != c.applied_follow) {
+            c.applied_follow = follow;
+            c.follow_failed = false;
+            c.status_failed = false;
+            c.studio->RetryFollow();
+        }
         AnomalyNteSessionSnapshotV1 session{sizeof(session)};
         AnomalyNtePlayerSnapshotV1 player{sizeof(player)};
         const bool ready = c.session->snapshot(c.session->user, &session).code == 0 &&
@@ -390,8 +460,9 @@ void ANOMALY_CALL Update(void* context, double delta) noexcept {
             c.catalog = std::make_shared<const std::vector<Character>>();
             c.batches.clear();
             c.needs_catalog = true;
-            c.until_renew = 0;
+            c.until_refresh = 0;
             c.player_ready = false;
+            c.follow_failed = false;
             Status(c, ready ? c.localizer.Text("status.reading_catalog",
                                 "Reading the complete character catalog")
                             : c.localizer.Text("status.waiting_world",
@@ -422,6 +493,7 @@ void ANOMALY_CALL Update(void* context, double delta) noexcept {
         if (!Same(object_world, c.studio->world())) {
             c.studio->World(object_world);
             c.needs_catalog = true;
+            c.follow_failed = false;
         }
         for (const auto& cmd : commands)
             if (cmd.action == Action::refresh && Same(cmd.world, world)) c.needs_catalog = true;
@@ -562,13 +634,45 @@ void ANOMALY_CALL Update(void* context, double delta) noexcept {
                     "Spawning finished: {0} models present", arguments));
             }
         }
-        c.studio->Animate(delta);
-        if (std::isfinite(delta) && delta > 0) c.until_renew -= delta;
-        if (c.until_renew <= 0) {
-            c.studio->Renew();
-            c.until_renew = RenewSeconds;
+        if (std::isfinite(delta) && delta > 0) c.until_refresh -= delta;
+        if (c.until_refresh <= 0) {
+            const auto removed = c.studio->RefreshModels();
+            if (removed) {
+                const auto count = std::to_string(removed);
+                const std::array arguments{std::string_view(count)};
+                Status(c, c.localizer.Format("status.models_unavailable",
+                    "The engine no longer exposes {0} models; their entries were removed", arguments), true);
+            }
+            c.until_refresh = RefreshSeconds;
             changed = true;
         }
+        auto frame = c.studio->BeginFrame();
+        if (!c.follow_failed) {
+            try {
+                const auto leader = follow->enabled && player_ready && !c.studio->models().empty()
+                    ? FollowLeader(c, native_world) : LeaderPose{};
+                c.studio->Follow(*follow, leader.actor.id ? &leader : nullptr, delta, frame);
+                for (const auto& model : c.studio->models()) if (!model.follow_error.empty()) {
+                    const auto id = std::to_string(model.id);
+                    const std::array arguments{std::string_view(id), std::string_view(model.follow_error)};
+                    Status(c, c.localizer.Format("status.follow_model_failed",
+                        "Model #{0} stopped following: {1}; other models continue, toggle following to retry",
+                        arguments), true);
+                    break;
+                }
+                changed = changed || follow->enabled;
+            } catch (const std::exception& error) {
+                c.follow_failed = true;
+                // A mismatched optional follow binding is tried once per world/settings change.
+                try { c.studio->Follow({}, nullptr, delta, frame); } catch (...) {}
+                const std::string detail = error.what();
+                const std::array arguments{std::string_view(detail)};
+                Status(c, c.localizer.Format("status.follow_failed",
+                    "Following stopped: {0}; toggle following to retry", arguments), true);
+                changed = true;
+            }
+        }
+        c.studio->Animate(delta, frame);
         if (changed) Publish(c, !c.catalog->empty());
     } catch (const std::exception& error) {
         c.batches.clear();
@@ -632,6 +736,34 @@ struct TabItemScope {
     bool open;
     ~TabItemScope() { if (open) ui->end_tab_item(ui->user); }
 };
+std::string FormationLabel(const anomaly::sdk::Localizer& localizer, Formation formation) {
+    switch (formation) {
+    case Formation::back: return localizer.Text("formation.back", "Staggered behind");
+    case Formation::around: return localizer.Text("formation.around", "Circle around");
+    case Formation::diamond: return localizer.Text("formation.diamond", "Diamond");
+    case Formation::front: return localizer.Text("formation.front", "In front");
+    case Formation::line: return localizer.Text("formation.line", "Single file");
+    case Formation::columns: return localizer.Text("formation.columns", "Two columns");
+    case Formation::wall: return localizer.Text("formation.wall", "Rows behind");
+    case Formation::vee: return localizer.Text("formation.vee", "V formation");
+    case Formation::wedge: return localizer.Text("formation.wedge", "Triangle behind");
+    case Formation::scatter: return localizer.Text("formation.scatter", "Scattered behind");
+    case Formation::abreast: return localizer.Text("formation.abreast", "Side by side");
+    case Formation::arrow: return localizer.Text("formation.arrow", "Arrowhead");
+    case Formation::escort: return localizer.Text("formation.escort", "Flanking escort");
+    case Formation::left: return localizer.Text("formation.left", "On the left");
+    case Formation::right: return localizer.Text("formation.right", "On the right");
+    case Formation::halfback: return localizer.Text("formation.halfback", "Semicircle behind");
+    case Formation::halffront: return localizer.Text("formation.halffront", "Semicircle in front");
+    case Formation::square: return localizer.Text("formation.square", "Square");
+    case Formation::cross: return localizer.Text("formation.cross", "Cross");
+    case Formation::star: return localizer.Text("formation.star", "Star");
+    case Formation::spiral: return localizer.Text("formation.spiral", "Spiral");
+    case Formation::heart: return localizer.Text("formation.heart", "Heart");
+    case Formation::count: break;
+    }
+    return {};
+}
 void ANOMALY_CALL Draw(void* context, const AnomalyUiServiceV1* ui) noexcept {
     if (!context || !ui || ui->struct_size < offsetof(AnomalyUiServiceV1, end_tab_bar) +
             sizeof(ui->end_tab_bar) ||
@@ -808,18 +940,30 @@ void ANOMALY_CALL Draw(void* context, const AnomalyUiServiceV1* ui) noexcept {
                         StringView("model-editor"), 0, 0, ANOMALY_UI_CHILD_V1_AUTO_RESIZE_Y) != 0};
                     if (editor.open && selected) {
                         const std::string model_id = std::to_string(selected->id);
-                        const std::string pose = selected->animation.starts_with("loop")
+                        const std::string pose = selected->animation == "run"
+                            ? c.localizer.Text("label.running", " · Running")
+                            : selected->animation == "walk"
+                            ? c.localizer.Text("label.walking", " · Walking")
+                            : selected->animation.starts_with("loop")
                             ? c.localizer.Text("label.idle", " · Idle")
                             : c.localizer.Text("label.reference_pose", " · Reference pose");
                         const std::array arguments{std::string_view(model_id),
                                                    std::string_view(pose)};
                         Text(ui, c.localizer.Format("text.editing", "Edit #{0}{1}", arguments));
+                        if (!selected->follow_error.empty()) Text(ui, selected->follow_error);
+                        if (!selected->can_follow)
+                            Text(ui, c.localizer.Text("hint.follow_unavailable",
+                                "Following unavailable: matching idle, walk or run animations are missing"));
+                        if (r.follow.enabled && selected->can_follow)
+                            Text(ui, c.localizer.Text("hint.follow_edit",
+                                "Open Follow to stop following before editing this model's position"));
                         ModelCoordinate(ui, "X", r.position.x, 10, 100);
                         ModelCoordinate(ui, "Y", r.position.y, 10, 100);
                         ModelCoordinate(ui, "Z", r.position.z, 10, 100);
                         ModelCoordinate(ui, c.localizer.Text("label.facing", "Facing").c_str(),
                                         r.model_yaw, 5, 45);
-                        if (Button(ui, c.localizer.Text("action.apply", "Apply")))
+                        if (enabled_button(c.localizer.Text("action.apply", "Apply"),
+                                !r.follow.enabled || !selected->can_follow))
                             Request(c, {Action::move, view->world, {}, r.selected, 1, r.position, r.model_yaw});
                         same_line();
                         if (Button(ui, c.localizer.Text("action.destroy_selected", "Destroy selected")))
@@ -829,6 +973,62 @@ void ANOMALY_CALL Draw(void* context, const AnomalyUiServiceV1* ui) noexcept {
                             "Select a model on the left to edit it"));
                     }
                 }
+            }
+        }
+        {
+            TabItemScope tab{ui, ui->begin_tab_item(ui->user,
+                                                   StringView(c.localizer.Text("tab.follow", "Follow")),
+                                                   nullptr, 0, 1) != 0};
+            if (tab.open) {
+                Text(ui, c.localizer.Text("section.follow", "Player following"));
+                int following = r.follow.enabled;
+                bool follow_changed = ui->checkbox(ui->user,
+                    StringView(c.localizer.Text("settings.follow_enabled", "Follow the player")), &following) != 0;
+                r.follow.enabled = following != 0;
+                const auto available = std::to_string(std::count_if(view->models.begin(), view->models.end(),
+                    [](const Model& model) { return model.can_follow; }));
+                const auto total = std::to_string(view->models.size());
+                const std::array count_arguments{std::string_view(available), std::string_view(total)};
+                Text(ui, c.localizer.Format("text.follow_available", "Available: {0}/{1} models", count_arguments));
+                Text(ui, c.localizer.Text("section.follow_formation", "Formation"));
+                {
+                    GridScope grid{ui, ui->begin_table && ui->end_table && ui->table_next_row &&
+                        ui->table_next_column && ui->begin_table(ui->user, StringView("follow-formations"),
+                            4, ANOMALY_UI_TABLE_V1_SIZING_STRETCH_PROP, 0, 0) != 0};
+                    for (std::uint32_t i = 0; i < static_cast<std::uint32_t>(Formation::count); ++i) {
+                        if (grid.open) {
+                            if (i % 4 == 0) ui->table_next_row(ui->user);
+                            ui->table_next_column(ui->user);
+                        } else if (i % 4) same_line();
+                        const auto formation = static_cast<Formation>(i);
+                        int selected = r.follow.formation == formation;
+                        if (ui->checkbox(ui->user, StringView(FormationLabel(c.localizer, formation)), &selected) && selected) {
+                            r.follow.formation = formation;
+                            follow_changed = true;
+                        }
+                    }
+                }
+                follow_changed = (ui->input_double(ui->user,
+                    StringView(c.localizer.Text("settings.follow_distance", "Follow distance (cm)")),
+                    &r.follow.distance, 10, 100) != 0) || follow_changed;
+                follow_changed = (ui->input_double(ui->user,
+                    StringView(c.localizer.Text("settings.follow_spacing", "Follower spacing (cm)")),
+                    &r.follow.spacing, 10, 100) != 0) || follow_changed;
+                int look = r.follow.look_at_player;
+                follow_changed = (ui->checkbox(ui->user,
+                    StringView(c.localizer.Text("settings.follow_look", "Face the player when stopped")), &look) != 0) || follow_changed;
+                r.follow.look_at_player = look != 0;
+                if (follow_changed) {
+                    const auto previous = c.follow.load();
+                    r.follow.distance = std::isfinite(r.follow.distance)
+                        ? std::clamp(r.follow.distance, 50.0, 2000.0) : previous->distance;
+                    r.follow.spacing = std::isfinite(r.follow.spacing)
+                        ? std::clamp(r.follow.spacing, 50.0, 1000.0) : previous->spacing;
+                    c.follow.store(std::make_shared<const FollowSettings>(r.follow));
+                    c.config.Save(r.follow);
+                }
+                Text(ui, c.localizer.Text("hint.follow",
+                    "Each companion moves and animates independently; rear formations follow the route, other formations surround the player"));
             }
         }
         {
