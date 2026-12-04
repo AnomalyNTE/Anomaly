@@ -543,7 +543,7 @@ public:
             Set(actor,"Actor:SetReplicateMovement","bInReplicateMovement",false);
             Set(actor,"Actor:SetActorEnableCollision","bNewActorEnableCollision",false);
             Set(ObjectField(actor,"RootComponent"),"SceneComponent:SetMobility","NewMobility",std::uint8_t{2});
-            Set(actor,"Actor:SetLifeSpan","InLifespan",LeaseSeconds);
+            Set(actor,"Actor:SetLifeSpan","InLifespan",lease_seconds_);
             return {0,Item{{},pose,false},Pin(actor)};
         } catch (...) { try { Call("/Script/Engine.Actor:K2_DestroyActor",actor); } catch (...) {} throw; }
     }
@@ -749,7 +749,7 @@ public:
         try {
             // Engine-owned expiry survives plugin stop. No delegate or callback
             // into this DLL is ever installed on a generated actor.
-            Set(actor, "Actor:SetLifeSpan", "InLifespan", LeaseSeconds);
+            Set(actor, "Actor:SetLifeSpan", "InLifespan", lease_seconds_);
             Set(actor, "Actor:SetReplicates", "bInReplicates", false);
             Set(actor, "Actor:SetReplicateMovement", "bInReplicateMovement", false);
             const auto body = ObjectField(actor, skeletal ? "SkeletalMeshComponent" : "StaticMeshComponent");
@@ -770,7 +770,7 @@ public:
             LiveItem record{id, item, Pin(actor)};
             if (!record.actor.id) LocalizedStatus("error.spawn", "The engine could not create this object");
             record.has_collision_data = has_collision_data;
-            Set(actor, "Actor:SetLifeSpan", "InLifespan", LeaseSeconds);
+            Set(actor, "Actor:SetLifeSpan", "InLifespan", lease_seconds_);
             Move(record, item.pose);
             Collision(actor, body, item.collision && !preview);
             return record;
@@ -787,8 +787,9 @@ public:
         if (const auto actor = Resolve(item.actor); actor && Alive(item)) Call("/Script/Engine.Actor:K2_DestroyActor", actor);
     }
     void Renew(const LiveItem& item) {
-        Set(Resolve(item.actor), "Actor:SetLifeSpan", "InLifespan", LeaseSeconds);
+        Set(Resolve(item.actor), "Actor:SetLifeSpan", "InLifespan", lease_seconds_);
     }
+    void SetSceneSize(std::size_t count) { lease_seconds_ = std::max(LeaseSeconds,static_cast<float>(count)/1000); }
     void Move(LiveItem& item, const Pose& pose,bool update_bounds = true) {
         if (!pose.Valid()) LocalizedStatus("error.pose", "Position, angles and positive scale must be valid numbers");
         const auto actor = Resolve(item.actor);
@@ -902,6 +903,7 @@ private:
     const anomaly::sdk::Localizer& l10n_;
     const CatalogNames& catalog_names_;
     anomaly::sdk::ProfileSnapshot profile_;
+    float lease_seconds_{LeaseSeconds};
     Address registry_{}, entry_{}, level_{};
     Field level_world_{};
     Handle active_world_{};

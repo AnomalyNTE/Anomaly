@@ -1,13 +1,17 @@
 #pragma once
+#include <cstdio>
 // Included in plugin.cpp: AHUD supplies current-frame projection; ImGui draws
 // the resulting primitives. Render only sends typed intents to the Game owner.
 void ANOMALY_CALL DrawAhud(void* raw, const AnomalyUe5AhudFrameV1* native) noexcept {
     if (!raw || !native || native->struct_size < sizeof(*native) || !native->project || !native->viewport_width || !native->viewport_height) return;
     auto& c = *static_cast<Context*>(raw);
     try {
-        if (!c.active || !c.ready) { c.editor_frame.store({}); return; }
+        if (!c.active || !c.ready || !c.editor_interactive.load()) { c.editor_frame.store({}); return; }
         const auto controls = c.editor_settings.load();
         if (!controls || !controls->editor_enabled) { c.editor_frame.store({}); return; }
+        AnomalyInputSnapshotV1 current_input{sizeof(current_input)};
+        if (!c.input || !c.input->snapshot || c.input->snapshot(c.input->user,&current_input).code != 0 ||
+            !(current_input.capture_flags&ANOMALY_INPUT_CAPTURE_V1_MOUSE)) { c.editor_frame.store({}); return; }
         if (c.pending_pick) {
             const auto mouse = *c.pending_pick; c.pending_pick.reset();
             const auto end = c.pending_rect_end; c.pending_rect_end.reset();
@@ -15,7 +19,7 @@ void ANOMALY_CALL DrawAhud(void* raw, const AnomalyUe5AhudFrameV1* native) noexc
             double closest = std::numeric_limits<double>::max(); std::uint64_t chosen{};
             std::vector<std::uint64_t> hits;
             // Project full geometry only on a click, rather than projecting all
-            // 512 possible objects on every frame. Original world props are excluded.
+            // placed objects on every frame. Original world props are excluded.
             for (const auto& item : c.items) {
                 const auto box = editor::ProjectBox(*native,item.corners);
                 if (end) { if (RectHits(box,mouse,*end)) hits.push_back(item.id); }
@@ -27,7 +31,8 @@ void ANOMALY_CALL DrawAhud(void* raw, const AnomalyUe5AhudFrameV1* native) noexc
         auto frame = std::make_shared<editor::Frame>(); frame->world = c.world;
         frame->width = native->viewport_width; frame->height = native->viewport_height;
         const LiveItem* selected{};
-        for (const auto& item : c.items) if (item.id == c.highlight.load()) {
+        const auto highlighted = c.highlight.load();
+        if (highlighted) for (const auto& item : c.items) if (item.id == highlighted) {
             selected = &item; frame->selected_box = editor::ProjectBox(*native,item.corners); break;
         }
         if (c.selected_ids.size() > 1) {
@@ -43,16 +48,41 @@ void ANOMALY_CALL DrawAhud(void* raw, const AnomalyUe5AhudFrameV1* native) noexc
         }
         if (selected) {
             frame->id = selected->id; frame->pose = selected->item.pose; frame->selected = true;
+            frame->handle_visibility = {controls->move_handles,controls->rotate_handles,controls->scale_handles};
+            frame->snap_guides = controls->move_handles && c.snap_grid_requested.load(); frame->grid_step = controls->grid;
+            const auto previous = c.editor_frame.load();
+            const auto same_box = [](const editor::Box& a,const editor::Box& b) {
+                return a.points == b.points && a.visible == b.visible && a.depth == b.depth && a.complete == b.complete;
+            };
+            // Use current native projections as the cache key. No UE callback or
+            // pointer escapes its AHUD frame, and moving the camera invalidates it.
+            if (previous && Same(previous->world,frame->world) && previous->id == frame->id &&
+                previous->width == frame->width && previous->height == frame->height && SamePose(previous->pose,frame->pose) &&
+                previous->preview == frame->preview && previous->uniform_scale_only == frame->uniform_scale_only &&
+                previous->handle_visibility == frame->handle_visibility && previous->snap_guides == frame->snap_guides && previous->grid_step == frame->grid_step &&
+                same_box(previous->selected_box,frame->selected_box) && same_box(previous->preview_box,frame->preview_box)) return;
             editor::BuildHandles(*frame,*native,*controls);
+            if (frame->snap_guides) {
+                const auto step = controls->grid;
+                auto center = selected->item.pose.position;
+                for (std::size_t a = 0; a < 2; ++a) center[a] = std::round(center[a]/step)*step;
+                for (std::size_t axis = 0; axis < 2; ++axis) for (int n = -6; n <= 6; ++n) {
+                    auto a = center,b = center;
+                    a[axis] += n*step; b[axis] += n*step;
+                    a[1-axis] -= 6*step; b[1-axis] += 6*step;
+                    editor::Point screen_a{},screen_b{};
+                    if (editor::Project(*native,a,screen_a) && editor::Project(*native,b,screen_b)) frame->snap_grid.emplace_back(screen_a,screen_b);
+                }
+            }
         }
         c.editor_frame.store(std::move(frame));
     } catch (...) { c.editor_frame.store({}); }
 }
 bool SceneInput(Context& c, const AnomalyUiServiceV1& ui) {
-    if (!c.input || !c.input->snapshot) return false;
+    if (!c.input || !c.input->snapshot) { c.snap_input = false; c.snap_grid_requested = false; return false; }
     auto& r = c.render;
     AnomalyInputSnapshotV1 input{sizeof(input)};
-    if (c.input->snapshot(c.input->user,&input).code != 0) return false;
+    if (c.input->snapshot(c.input->user,&input).code != 0) { c.snap_input = false; c.snap_grid_requested = false; return false; }
     struct Remember { RenderState& r; const AnomalyInputSnapshotV1& input; ~Remember() { r.previous_input = input; } } remember{r,input};
     const bool pressed = (input.mouse_buttons&1) && !(r.previous_input.mouse_buttons&1);
     const bool right = (input.mouse_buttons&2) && !(r.previous_input.mouse_buttons&2);
@@ -65,6 +95,9 @@ bool SceneInput(Context& c, const AnomalyUiServiceV1& ui) {
     const bool over_ui = (flags&ANOMALY_UI_FRAME_V1_WANT_CAPTURE_MOUSE) != 0;
     const bool captured = (input.capture_flags&ANOMALY_INPUT_CAPTURE_V1_MOUSE) != 0;
     const bool control = (input.modifiers&ANOMALY_INPUT_MODIFIER_V1_CONTROL) != 0;
+    const bool fine_input = (input.modifiers&ANOMALY_INPUT_MODIFIER_V1_SHIFT) != 0;
+    c.snap_input = r.settings.snap && control && !fine_input && captured;
+    c.snap_grid_requested = c.snap_input && ((frame && frame->preview) || (r.drag.Active() && r.drag.mode == editor::Mode::Move));
     if (control && !typing && view->ready && (input.capture_flags&(ANOMALY_INPUT_CAPTURE_V1_MOUSE|ANOMALY_INPUT_CAPTURE_V1_KEYBOARD)) && (edge('Z') || edge('Y'))) {
         if (r.drag.Active()) { c.drag_intent.store(std::make_shared<const editor::TransformIntent>(r.drag.Intent(r.drag.last_pose,true))); r.drag.Clear(); }
         r.selecting = false; Request(c,{edge('Z') ? Action::undo : Action::redo,view->world,r.settings}); return false;
@@ -109,9 +142,9 @@ bool SceneInput(Context& c, const AnomalyUiServiceV1& ui) {
         if (!(input.mouse_buttons&1)) {
             c.drag_intent.store(std::make_shared<const editor::TransformIntent>(r.drag.Intent(r.drag.last_pose,true))); r.drag.Clear(); return false;
         }
-        const auto intent = r.drag.Move({input.mouse_x,input.mouse_y},
-            (input.modifiers&ANOMALY_INPUT_MODIFIER_V1_SHIFT) != 0,
-            (input.modifiers&ANOMALY_INPUT_MODIFIER_V1_CONTROL) != 0,r.settings);
+        const bool fine = (input.modifiers&ANOMALY_INPUT_MODIFIER_V1_SHIFT) != 0;
+        const bool snap = !fine && control && r.settings.snap;
+        const auto intent = r.drag.Move({input.mouse_x,input.mouse_y},fine,snap,r.settings);
         // The newest gesture wins; a fast Render loop cannot build a lagging
         // queue of old transforms behind the Game dispatcher.
         c.drag_intent.store(std::make_shared<const editor::TransformIntent>(intent));
@@ -170,6 +203,10 @@ void DrawSceneEditor(Context& c, const AnomalyUiServiceV1& ui) {
     const auto box = [&](const editor::Box& b, std::uint32_t color) {
         for (const auto& edge : editor::Edges) if (b.visible[edge[0]] && b.visible[edge[1]]) segment(b.points[edge[0]],b.points[edge[1]],color,1.6f);
     };
+    const bool fine = (c.render.input.modifiers&ANOMALY_INPUT_MODIFIER_V1_SHIFT) != 0;
+    const bool control = (c.render.input.modifiers&ANOMALY_INPUT_MODIFIER_V1_CONTROL) != 0;
+    if (!fine && control && c.render.settings.snap && (frame->preview || (c.render.drag.Active() && c.render.drag.mode == editor::Mode::Move)))
+        for (const auto& edge : frame->snap_grid) segment(edge.first,edge.second,ANOMALY_RGBA_V1(95,190,235,115),1);
     box(frame->selected_box,ANOMALY_RGBA_V1(70,220,255,255));
     if (c.render.selecting && std::hypot(c.render.selection_end[0]-c.render.selection_start[0],c.render.selection_end[1]-c.render.selection_start[1]) > 4) {
         const auto a = c.render.selection_start,b = c.render.selection_end;
@@ -216,10 +253,10 @@ void DrawSceneEditor(Context& c, const AnomalyUiServiceV1& ui) {
     }
     if (!lines.empty()) ui.draw_screen_primitives(ui.user,lines.data(),lines.size());
     const auto& move = frame->gizmos[static_cast<std::size_t>(editor::Mode::Move)];
-    if (move.visible && ui.struct_size >= offsetof(AnomalyUiServiceV1,overlay_text)+sizeof(ui.overlay_text) && ui.overlay_text) {
+    if (move.visible && ui.struct_size >= offsetof(AnomalyUiServiceV1,draw_screen_text)+sizeof(ui.draw_screen_text) && ui.draw_screen_text) {
         const std::array labels{c.localizer.Text("editor.axis_x","X"),c.localizer.Text("editor.axis_y","Y"),c.localizer.Text("editor.axis_z","Z")};
         for (std::size_t i = 0; i < 3; ++i) if (move.arrows[i].visible)
-            ui.overlay_text(ui.user,move.arrows[i].tip[0]+7,move.arrows[i].tip[1]-8,StringView(labels[i]),colors[i],15);
+            ui.draw_screen_text(ui.user,move.arrows[i].tip[0]+7,move.arrows[i].tip[1]-8,StringView(labels[i]),colors[i],15);
     }
 }
 bool DrawEditorToolbar(Context& c, const AnomalyUiServiceV1& ui) {
@@ -233,16 +270,25 @@ bool DrawEditorToolbar(Context& c, const AnomalyUiServiceV1& ui) {
     if (!visible) return false;
     auto& s = c.render.settings; bool changed{};
     const auto toggle = [&](const char* key,const char* fallback,bool& value) {
+        const auto label = c.localizer.Text(key,fallback);
+        const bool styled = ui.struct_size >= offsetof(AnomalyUiServiceV1,button_selected)+sizeof(ui.button_selected) && ui.button_selected;
         int checked = value;
-        if (!ui.checkbox(ui.user,StringView(c.localizer.Text(key,fallback)),&checked)) return false;
-        value = checked != 0; changed = true; return true;
+        const bool pressed = styled ? ui.button_selected(ui.user,StringView(label),-1,Layout(ui).frame_height,value,1) != 0 : ui.checkbox(ui.user,StringView(label),&checked) != 0;
+        if (!pressed) return false;
+        value = styled ? !value : checked != 0; changed = true; return true;
     };
-    toggle("editor.move","Move",s.move_handles); ui.same_line(ui.user,0,-1);
-    toggle("editor.rotate","Rotate",s.rotate_handles); ui.same_line(ui.user,0,-1);
-    toggle("editor.scale","Scale",s.scale_handles); ui.same_line(ui.user,0,-1);
-    if (toggle("editor.follow_player","Follow player",s.follow_player)) Request(c,{Action::follow_preview,v->world,s});
+    const auto controls_width = std::min(760.0f,Layout(ui).available_width);
+    if (TablePanel table{ui,"editor-switches",5,0,controls_width}; table.visible) {
+        ui.table_next_row(ui.user); ui.table_next_column(ui.user); toggle("editor.move","Move",s.move_handles);
+        ui.table_next_column(ui.user); toggle("editor.rotate","Rotate",s.rotate_handles);
+        ui.table_next_column(ui.user); toggle("editor.scale","Scale",s.scale_handles);
+        ui.table_next_column(ui.user);
+        if (toggle("editor.follow_player","Follow",s.follow_player)) Request(c,{Action::follow_preview,v->world,s});
+        ui.table_next_column(ui.user); toggle("editor.snap","Snap",s.snap);
+    }
     if (v->has_preview) {
-        const bool complete = !v->blueprint_preview || (!v->blueprint_placing && v->blueprint_ready == v->blueprint_total);
+        const bool complete = (!v->blueprint_preview || (!v->blueprint_placing && v->blueprint_ready == v->blueprint_total)) &&
+            v->items.size()+(v->blueprint_preview ? v->blueprint_total : 1) <= s.object_limit;
         if (ui.button_enabled(ui.user,StringView(c.localizer.Text("action.place","Place here")),0,0,v->ready && complete))
             Request(c,{Action::place,v->world,s});
         ui.same_line(ui.user,0,-1);
@@ -252,14 +298,28 @@ bool DrawEditorToolbar(Context& c, const AnomalyUiServiceV1& ui) {
     if (ui.button_enabled(ui.user,StringView(c.localizer.Text("history.undo","Undo")),0,0,v->ready && v->can_undo && !v->history_busy)) Request(c,{Action::undo,v->world,s});
     ui.same_line(ui.user,0,-1);
     if (ui.button_enabled(ui.user,StringView(c.localizer.Text("history.redo","Redo")),0,0,v->ready && v->can_redo && !v->history_busy)) Request(c,{Action::redo,v->world,s});
-    if (!v->has_preview) {
-        const auto label = !v->edit_feedback.empty() ? v->edit_feedback : v->selected_ids.empty() ? std::string{} : SelectionLabel(c.localizer,InspectSelection(v->items,v->selected_ids),v->group_names);
-        if (!label.empty()) { ui.same_line(ui.user,0,-1); ui.text(ui.user,StringView(label)); }
-    }
+    const auto help = c.localizer.Text("editor.help","Help");
+    ui.same_line(ui.user,0,-1);
+    if (ui.button(ui.user,StringView(help),0,0)) ui.open_popup(ui.user,StringView(help));
     const auto hint = [&](std::string_view text) {
         if (ui.text_wrapped) ui.text_wrapped(ui.user,StringView(text)); else ui.text(ui.user,StringView(text));
     };
-    hint(c.localizer.Text("editor.gestures","Drag arrows: move · Rings: rotate · Corners: uniform scale"));
-    hint(c.localizer.Text("editor.shortcuts","W/E/R: show/hide · Shift: fine · Ctrl: snap · Esc: deselect · Right click: cancel drag"));
+    const auto remaining = Layout(ui);
+    if (remaining.available_height >= remaining.font_size+remaining.item_spacing_y)
+        hint(c.localizer.Text("editor.gestures","Drag arrows: move · Rings: rotate · Corners: uniform scale"));
+    ui.set_next_window_size(ui.user,std::clamp(remaining.font_size*28,420.0f,640.0f),0,0);
+    if (ui.begin_popup_modal(ui.user,StringView(help),nullptr,0)) {
+        hint(c.localizer.Text("editor.gestures","Drag arrows: move · Rings: rotate · Corners: uniform scale"));
+        hint(c.localizer.Text("editor.shortcuts","W/E/R: show/hide · Shift: fine · Hold Ctrl: snap · Esc: deselect · Right click: cancel drag"));
+        hint(c.localizer.Text("editor.follow_help","Follow moves the placement preview with the player"));
+        if (s.snap) {
+            char grid[32]{},angle[32]{};
+            std::snprintf(grid,sizeof(grid),"%.6g",s.grid); std::snprintf(angle,sizeof(angle),"%.6g",s.angle_step);
+            const std::array args{std::string_view(grid),std::string_view(angle)};
+            hint(c.localizer.Format("editor.snap_steps","Grid {0} cm · Angle {1}°",args));
+        }
+        if (ui.button(ui.user,StringView(c.localizer.Text("editor.close_help","Close")),0,0)) ui.close_current_popup(ui.user);
+        ui.end_popup(ui.user);
+    }
     return changed;
 }

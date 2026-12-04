@@ -67,6 +67,7 @@ private:
         std::shared_ptr<const Blueprint> blueprint;
         if (exporting) {
             blueprint = std::make_shared<const Blueprint>(CaptureBlueprint(job.items,std::move(job.world),job.names)); bytes = blueprint_file::Encode(*blueprint);
+            if (local && bytes.size() > Limits::StorageEntryBytes) { Fail(localizer_->Text("blueprint.export_folder","Choose a folder to export this blueprint")); return; }
             if (local) {
                 if (!storage_ || !storage_->write_atomic || storage_->write_atomic(storage_->user,anomaly::sdk::StringView(relative),{bytes.data(),bytes.size()}).code != 0)
                     throw std::runtime_error("Blueprint storage write failed");

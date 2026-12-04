@@ -226,7 +226,11 @@ public:
     BrowserRequests FinishFrame() {
         if (requests_.interacting) std::erase_if(requests_.images,[](const auto& request) { return !request.key.ends_with("|detail"); });
         while (entries_.size() > 64) {
-            const auto it = std::min_element(entries_.begin(),entries_.end(),[](const auto& a,const auto& b) { return a.second.used < b.second.used; });
+            auto it = entries_.end();
+            for (auto candidate = entries_.begin(); candidate != entries_.end(); ++candidate)
+                if (candidate->second.used != frame_ && (it == entries_.end() || candidate->second.used < it->second.used)) it = candidate;
+            // The visible page is the working set; only older pages are cached.
+            if (it == entries_.end()) break;
             Release(it->second); entries_.erase(it);
         }
         return std::move(requests_);

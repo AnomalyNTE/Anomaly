@@ -1,85 +1,187 @@
 #pragma once
 #include "model.hpp"
+#include "layout_storage.hpp"
 #include <anomaly/sdk/cpp.hpp>
 #include <atomic>
 #include <mutex>
 
 namespace creative_mode {
 class Persistence {
-    static constexpr std::string_view Id = "creative-mode";
-    static constexpr std::string_view Schema = R"({
-        "type":"object","additionalProperties":false,"required":["settings","saved"],
-        "properties":{
-          "settings":{"type":"object","additionalProperties":false,
-            "required":["filter","asset","distance","height","moveStep","angleStep","grid","snap","collision","rotation","scale"],
-            "properties":{"filter":{"type":"string","maxLength":128},"asset":{"type":"string","maxLength":512},
-              "distance":{"type":"number","minimum":10,"maximum":100000},
-              "height":{"type":"number","minimum":-100000,"maximum":100000},
-              "moveStep":{"type":"number","minimum":0.1,"maximum":10000},
-              "angleStep":{"type":"number","minimum":0.1,"maximum":180},
-              "grid":{"type":"number","minimum":0.1,"maximum":10000},
-              "editorMode":{"type":"integer","minimum":0,"maximum":2},
-              "moveHandles":{"type":"boolean"},"rotateHandles":{"type":"boolean"},"scaleHandles":{"type":"boolean"},
-              "category":{"type":"integer","minimum":0,"maximum":7},
-              "editorEnabled":{"type":"boolean"},"fineTune":{"type":"boolean"},"followPlayer":{"type":"boolean"},
-              "folder":{"type":"string","maxLength":512},
-              "blueprintFile":{"type":"string","maxLength":4096},
-              "blueprintRelative":{"type":"boolean"},
-              "previewYaw":{"type":"number"},"previewElevation":{"type":"number","minimum":-85,"maximum":85},
-              "previewZoom":{"type":"number","minimum":0.25,"maximum":4},
-              "previewLit":{"type":"boolean"},
-              "snap":{"type":"boolean"},"collision":{"type":"boolean"},
-              "rotation":{"type":"array","minItems":3,"maxItems":3,"items":{"type":"number"}},
-              "scale":{"type":"array","minItems":3,"maxItems":3,"items":{"type":"number","minimum":0.01,"maximum":1000}}}},
-          "saved":{"type":"object","additionalProperties":false,"required":["world","items"],
-            "properties":{"world":{"type":"string","maxLength":1024},
-              "groupNames":{"type":"array","maxItems":1024,"items":{"type":"array","minItems":2,"maxItems":2,"items":[{"type":"integer","minimum":1,"maximum":1024},{"type":"string","minLength":1,"maxLength":128}]}},
-              "items":{"type":"array","maxItems":512,"items":{"type":"object","additionalProperties":false,
-                "required":["asset","pose","collision"],"properties":{
-                  "asset":{"type":"string","maxLength":512},"collision":{"type":"boolean"},
-                  "group":{"type":"integer","minimum":0,"maximum":1024},
-                  "subgroups":{"type":"array","maxItems":512,"items":{"type":"integer","minimum":1,"maximum":1024}},
-                  "pose":{"type":"object","additionalProperties":false,"required":["position","rotation","scale"],
-                    "properties":{
-                      "position":{"type":"array","minItems":3,"maxItems":3,"items":{"type":"number"}},
-                      "rotation":{"type":"array","minItems":3,"maxItems":3,"items":{"type":"number"}},
-                      "scale":{"type":"array","minItems":3,"maxItems":3,"items":{"type":"number","minimum":0.01,"maximum":1000}}
-                    }}}}}}}
-    }}
-    )";
+    static constexpr std::string_view Id = "creative-mode-editor";
+    static std::string Schema() {
+        auto settings = nlohmann::json::parse(R"({
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "filter",
+    "asset",
+    "distance",
+    "height",
+    "moveStep",
+    "angleStep",
+    "grid",
+    "snap",
+    "collision",
+    "rotation",
+    "scale"
+  ],
+  "properties": {
+    "filter": {
+      "type": "string",
+      "maxLength": 128
+    },
+    "sceneFilter": {
+      "type": "string",
+      "maxLength": 128
+    },
+    "asset": {
+      "type": "string",
+      "maxLength": 512
+    },
+    "distance": {
+      "type": "number",
+      "minimum": 10,
+      "maximum": 100000
+    },
+    "height": {
+      "type": "number",
+      "minimum": -100000,
+      "maximum": 100000
+    },
+    "moveStep": {
+      "type": "number",
+      "minimum": 0.1,
+      "maximum": 10000
+    },
+    "angleStep": {
+      "type": "number",
+      "minimum": 0.1,
+      "maximum": 180
+    },
+    "grid": {
+      "type": "number",
+      "minimum": 0.1,
+      "maximum": 10000
+    },
+    "moveHandles": {
+      "type": "boolean"
+    },
+    "rotateHandles": {
+      "type": "boolean"
+    },
+    "scaleHandles": {
+      "type": "boolean"
+    },
+    "category": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 7
+    },
+    "editorEnabled": {
+      "type": "boolean"
+    },
+    "fineTune": {
+      "type": "boolean"
+    },
+    "followPlayer": {
+      "type": "boolean"
+    },
+    "folder": {
+      "type": "string",
+      "maxLength": 512
+    },
+    "blueprintFile": {
+      "type": "string",
+      "maxLength": 4096
+    },
+    "blueprintRelative": {
+      "type": "boolean"
+    },
+    "previewYaw": {
+      "type": "number"
+    },
+    "previewElevation": {
+      "type": "number",
+      "minimum": -85,
+      "maximum": 85
+    },
+    "previewZoom": {
+      "type": "number",
+      "minimum": 0.25,
+      "maximum": 4
+    },
+    "snap": {
+      "type": "boolean"
+    },
+    "collision": {
+      "type": "boolean"
+    },
+    "rotation": {
+      "type": "array",
+      "minItems": 3,
+      "maxItems": 3,
+      "items": {
+        "type": "number"
+      }
+    },
+    "scale": {
+      "type": "array",
+      "minItems": 3,
+      "maxItems": 3,
+      "items": {
+        "type": "number",
+        "minimum": 0.01,
+        "maximum": 1000
+      }
+    }
+  }
+})");
+        settings["properties"]["objectLimit"] = {{"type","integer"},{"minimum",1},{"maximum",Limits::MaximumSceneItems},{"default",Limits::DefaultSceneItems}};
+        const nlohmann::json layout = {{"type","object"},{"additionalProperties",false},{"required",{"generation","parts","bytes"}},
+            {"properties",{{"generation",{{"type","integer"},{"minimum",1}}},
+                {"parts",{{"type","integer"},{"minimum",1},{"maximum",(Limits::LayoutBytes+blueprint_file::HeaderSize+LayoutStorage::ChunkBytes-1)/LayoutStorage::ChunkBytes}}},
+                {"bytes",{{"type","integer"},{"minimum",blueprint_file::HeaderSize},{"maximum",Limits::LayoutBytes+blueprint_file::HeaderSize}}}}}};
+        return nlohmann::json{{"type","object"},{"additionalProperties",false},{"required",{"settings"}},
+            {"properties",{{"settings",settings},{"layoutStorage",layout}}}}.dump();
+    }
 public:
     void Initialize(const AnomalyHostApiV1* host) {
         const anomaly::sdk::Host api(host);
         config_ = api.Query<AnomalyConfigServiceV1>(ANOMALY_CONFIG_SERVICE_V1_ID).get();
         scheduler_ = api.Query<AnomalySchedulerServiceV1>(ANOMALY_SCHEDULER_SERVICE_V1_ID).get();
+        storage_ = api.Query<AnomalyStorageServiceV1>(ANOMALY_STORAGE_SERVICE_V1_ID).get();
+        const auto schema = Schema();
         if (!config_ || config_->struct_size < offsetof(AnomalyConfigServiceV1, write_atomic) + sizeof(config_->write_atomic) ||
             !config_->register_schema || !config_->read || !config_->write_atomic ||
             !scheduler_ || scheduler_->struct_size < sizeof(*scheduler_) || !scheduler_->schedule ||
-            config_->register_schema(config_->user, anomaly::sdk::StringView(Id), 1, Bytes(Schema), &schema_).code != 0) {
+            config_->register_schema(config_->user, anomaly::sdk::StringView(Id), 1, Bytes(schema), &schema_).code != 0) {
             failed_ = true; return;
         }
         std::uint32_t version{}; std::size_t size{};
         const auto status = config_->read(config_->user, anomaly::sdk::StringView(Id), &version, {}, &size);
         if (status.code == ANOMALY_STATUS_V1_NOT_FOUND) { writable_ = true; return; }
         if ((status.code != ANOMALY_STATUS_V1_OK && status.code != ANOMALY_STATUS_V1_BUFFER_TOO_SMALL) ||
-            !size || size > 2 * 1024 * 1024 || version != 1) {
+            !size || size > Limits::ConfigBytes || version != 1) {
             failed_ = true; return;
         }
         std::vector<std::uint8_t> bytes(size);
         if (config_->read(config_->user, anomaly::sdk::StringView(Id), &version, {bytes.data(), bytes.size()}, &size).code != 0 ||
             version != 1 || size > bytes.size()) { failed_ = true; return; }
         try {
-            document_ = Decode(nlohmann::json::parse(bytes.begin(), bytes.begin() + size));
+            const auto json = nlohmann::json::parse(bytes.begin(),bytes.begin()+size);
+            settings_ = DecodeSettings(json.at("settings"));
+            layout_record_ = json.value("layoutStorage",nlohmann::json(nullptr));
+            if (layout_record_.is_object()) saved_ = std::make_shared<const SavedLayout>(LayoutStorage(storage_).Read(layout_record_));
             writable_ = true;
         } catch (...) { failed_ = true; }
     }
-    Document Snapshot() const { std::scoped_lock lock(mutex_); return document_; }
+    Document Snapshot() const { std::scoped_lock lock(mutex_); return {settings_,*saved_}; }
     void SettingsChanged(const Settings& settings) {
-        { std::scoped_lock lock(mutex_); document_.settings = settings; ++revision_; dirty_ = true; }
+        { std::scoped_lock lock(mutex_); settings_ = settings; ++revision_; dirty_ = true; }
         Schedule();
     }
     void LayoutChanged(SavedLayout layout) {
-        { std::scoped_lock lock(mutex_); document_.saved = std::move(layout); ++revision_; dirty_ = true; }
+        { std::scoped_lock lock(mutex_); saved_ = std::make_shared<const SavedLayout>(std::move(layout)); ++revision_; dirty_ = layout_dirty_ = true; }
         Schedule();
     }
     bool Failed() const { return failed_.load(); }
@@ -88,17 +190,27 @@ public:
         // takes this I/O lock and the document lock is released before writing.
         std::scoped_lock writer(write_mutex_);
         try {
-            Document copy; std::uint64_t revision{};
+            Settings settings; std::shared_ptr<const SavedLayout> saved;
+            nlohmann::json previous; std::uint64_t revision{}; bool layout_dirty{};
             {
                 std::scoped_lock lock(mutex_); scheduled_ = false;
                 if (!dirty_ || !writable_) return;
-                copy = document_; revision = revision_;
+                settings = settings_; saved = saved_; previous = layout_record_; revision = revision_; layout_dirty = layout_dirty_;
             }
-            const auto json = Encode(copy).dump();
-            if (config_->write_atomic(config_->user, anomaly::sdk::StringView(Id), 1, Bytes(json)).code != 0) {
+            const LayoutStorage layouts(storage_);
+            const auto record = layout_dirty ? layouts.Write(*saved,previous) : previous;
+            nlohmann::json json = {{"settings",EncodeSettings(settings)}};
+            if (record.is_object()) json["layoutStorage"] = record;
+            const auto serialized = json.dump();
+            if (config_->write_atomic(config_->user, anomaly::sdk::StringView(Id), 1, Bytes(serialized)).code != 0) {
                 failed_ = true; return;
             }
-            { std::scoped_lock lock(mutex_); if (revision_ == revision) dirty_ = false; }
+            {
+                std::scoped_lock lock(mutex_); layout_record_ = record;
+                if (saved_ == saved) layout_dirty_ = false;
+                if (revision_ == revision) dirty_ = false;
+            }
+            if (layout_dirty && record != previous) layouts.Remove(previous);
             failed_ = false;
         } catch (...) { failed_ = true; }
     }
@@ -123,12 +235,15 @@ private:
     }
     const AnomalyConfigServiceV1* config_{};
     const AnomalySchedulerServiceV1* scheduler_{};
+    const AnomalyStorageServiceV1* storage_{};
     AnomalyGenerationHandleV1 schema_{};
     mutable std::mutex mutex_;
     std::mutex write_mutex_;
-    Document document_;
+    Settings settings_;
+    std::shared_ptr<const SavedLayout> saved_{std::make_shared<const SavedLayout>()};
+    nlohmann::json layout_record_ = nullptr;
     std::uint64_t revision_{};
-    bool writable_{}, dirty_{}, scheduled_{};
+    bool writable_{}, dirty_{}, layout_dirty_{}, scheduled_{};
     std::atomic<bool> failed_{};
 };
 }

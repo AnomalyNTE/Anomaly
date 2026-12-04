@@ -178,7 +178,11 @@ not call a scene accepted while the latest images still show a known defect.
 
 ## Operational constraints
 
-- Maximum owned item count is 512
+- The owned item limit is configurable in Layout and settings, defaulting to 100,000
+- Read the current `status.limit` before adding objects; lowering it preserves existing objects
+- Spawn requests are limited to 1,024 items per batch
+- Blueprints use the current section-based ANOBP format with 32-bit counts and IDs; older formats are unsupported
+- Scene capacity, per-call spawn batches and UI pages have separate budgets
 - Scene lists and catalog searches are paginated; read the schema limits
 - Async job terminal states include `completed`, `partial`, `failed`, `cancelled`
 - Check job ID and operation; an old completed job does not validate a new action

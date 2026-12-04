@@ -3,6 +3,7 @@
 #include "blueprint.hpp"
 #include <numeric>
 #include <span>
+#include <unordered_set>
 
 namespace creative_mode {
 inline Blueprint CaptureBlueprint(std::span<const LiveItem> items,std::string world,const GroupNames& names = {}) {
@@ -17,9 +18,9 @@ inline Blueprint CaptureBlueprint(std::span<const LiveItem> items,std::string wo
     for (const auto& live : items) {
         result.items.push_back(live.item);
     }
-    std::array<bool,MaximumGroups+1> referenced{};
-    for (const auto& item : result.items) { referenced[item.group] = true; for (const auto id : item.subgroups) referenced[id] = true; }
-    std::erase_if(result.group_names,[&](const auto& entry) { return !referenced[entry.first]; });
+    std::unordered_set<std::uint32_t> referenced;
+    for (const auto& item : result.items) { referenced.insert(item.group); for (const auto id : item.subgroups) referenced.insert(id); }
+    std::erase_if(result.group_names,[&](const auto& entry) { return !referenced.contains(entry.first); });
     return result;
 }
 inline Pose BlueprintItemPose(const Pose& root,const Pose& local) {
@@ -36,6 +37,7 @@ struct BlueprintPreview {
     std::vector<std::array<Vector,8>> local_corners;
     Vector minimum{},maximum{};
     std::size_t committed{},renewal_cursor{};
+    double renewal_credit{};
     bool placing{};
     bool keep_root{};
     std::vector<std::uint32_t> placement_groups;
@@ -44,7 +46,7 @@ struct BlueprintPreview {
     std::vector<std::uint64_t> placed_ids;
     Pose ItemPose(std::size_t index) const {
         const auto& pose = root.item.pose;
-        if (blueprint->world_coordinates && pose.position == blueprint->origin && pose.rotation == Vector{} && pose.scale == Vector{1,1,1}) return blueprint->items[index].pose;
+        if (pose.position == blueprint->origin && pose.rotation == Vector{} && pose.scale == Vector{1,1,1}) return blueprint->items[index].pose;
         return BlueprintItemPose(pose,blueprint->LocalPose(index));
     }
     void ClampScale(Pose& pose) const {

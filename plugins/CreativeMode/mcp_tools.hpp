@@ -49,7 +49,7 @@ public:
         constexpr auto read = ANOMALY_MCP_TOOL_V1_READ_ONLY,write = ANOMALY_MCP_TOOL_V1_NONE,remove = ANOMALY_MCP_TOOL_V1_DESTRUCTIVE;
         const auto array = Json{{"type","array"},{"minItems",3},{"maxItems",3},{"items",{{"type","number"}}}};
         const auto pose = Json{{"type","object"},{"additionalProperties",false},{"properties",{{"position",array},{"rotation",array},{"scale",array}}}};
-        const auto ids = Json{{"type","array"},{"maxItems",MaximumItems},{"items",{{"type","integer"},{"minimum",1}}}};
+        const auto ids = Json{{"type","array"},{"maxItems",Limits::MaximumSceneItems},{"items",{{"type","integer"},{"minimum",1}}}};
         const auto page = Json{{"offset",{{"type","integer"},{"minimum",0}}},{"limit",{{"type","integer"},{"minimum",1},{"maximum",128}}}};
         const auto object = Json{{"type","object"},{"additionalProperties",false},{"required",Json::array({"asset"})},{"properties",{
             {"asset",{{"type","string"},{"maxLength",512}}},{"pose",pose},{"collision",{{"type","boolean"}}}}}};
@@ -75,7 +75,7 @@ public:
             auto search = page; search["query"] = {{"type","string"},{"maxLength",256}}; search["category"] = {{"type","integer"},{"minimum",0},{"maximum",7}};
             add("catalog.search","mcp.catalog","Find model assets","Search the immutable version-cached model catalog; no live process or package scan",search,Json::array(),read);
             add("selection.set","mcp.select","Select objects","Select stable object IDs; complete outer groups are selected together",{{"ids",ids},{"mode",{{"type","string"},{"enum",Json::array({"replace","add","toggle"})}}}},Json::array({"ids"}),write);
-            add("objects.spawn","mcp.spawn","Place objects","Place up to 512 objects at exact world coordinates, asynchronously in one undo step; poll status until the job completes",{{"items",{{"type","array"},{"minItems",1},{"maxItems",MaximumItems},{"items",object}}}},Json::array({"items"}),write);
+            add("objects.spawn","mcp.spawn","Place objects","Place objects at exact world coordinates in bounded batches, asynchronously in one undo step; poll status until the job completes",{{"items",{{"type","array"},{"minItems",1},{"maxItems",Limits::SpawnBatch},{"items",object}}}},Json::array({"items"}),write);
             add("selection.transform","mcp.transform","Transform selection","Move, rotate or uniformly scale the selection around its combined center; ids optionally replaces selection, delta adds position/angles and multiplies scale",{{"ids",ids},{"pose",pose},{"delta",{{"type","boolean"}}}},Json::array({"pose"}),write);
             add("objects.delete","mcp.delete","Delete objects","Delete selected objects or supplied IDs, including complete selected groups; undo is supported",{{"ids",ids}},Json::array(),remove);
             add("selection.copy","mcp.copy","Copy selection","Copy selected objects with their nested groups and custom group names",Json::object(),Json::array(),write);
@@ -321,7 +321,7 @@ private:
     Json StatusInfo() const {
         Json camera = nullptr;
         if (c_.camera_valid) camera = {{"position",Vector{c_.camera.position[0],c_.camera.position[1],c_.camera.position[2]}},{"rotation",Vector{c_.camera.rotation[0],c_.camera.rotation[1],c_.camera.rotation[2]}}};
-        return {{"ready",c_.ready},{"busy",Busy()},{"world",c_.world_path},{"revision",c_.edit_revision},{"count",c_.items.size()},{"limit",MaximumItems},
+        return {{"ready",c_.ready},{"busy",Busy()},{"world",c_.world_path},{"revision",c_.edit_revision},{"count",c_.items.size()},{"limit",SceneLimit(c_)},
             {"selected_ids",c_.selected_ids},{"selection_pose",SelectionPose(c_)},{"selection_ready",SelectionReady(c_)},{"clipboard_count",c_.clipboard ? c_.clipboard->items.size() : 0},{"can_undo",c_.history.UndoCount() != 0 || c_.history.Current() != nullptr},
             {"can_redo",c_.history.RedoCount() != 0},{"history_busy",c_.history_replay.has_value()},{"job",JobInfo()},{"camera",std::move(camera)},
             {"units",{{"position","centimeters"},{"rotation","pitch_yaw_roll_degrees"},{"scale","multipliers"}}},{"game_screenshot_available",ImagesAvailable()}};
@@ -348,7 +348,7 @@ private:
     std::vector<std::uint64_t> Ids(const Json& args,bool required = false) const {
         if (!args.contains("ids")) { Check(!required,"mcp.error_ids","Object IDs are required"); return c_.selected_ids; }
         auto ids = args.at("ids").get<std::vector<std::uint64_t>>();
-        Check(ids.size() <= MaximumItems,"mcp.error_ids","Invalid or missing object IDs");
+        Check(ids.size() <= Limits::MaximumSceneItems,"mcp.error_ids","Invalid or missing object IDs");
         for (const auto id : ids) Check(std::any_of(c_.items.begin(),c_.items.end(),[&](const auto& item) { return item.id == id; }),"mcp.error_ids","Invalid or missing object IDs");
         return ids;
     }
@@ -369,7 +369,7 @@ private:
             auto path = item.item.subgroups; path.push_back(item.item.group);
             for (std::size_t i = 0; i < path.size(); ++i) parents[path[i]] = i+1 < path.size() ? path[i+1] : 0;
         }
-        Json groups = Json::array(); for (const auto& [id,parent] : parents) { const auto name = view->group_names.find(id); groups.push_back({{"id",id},{"parent",parent},{"name",name == view->group_names.end() ? std::string{} : name->second}}); }
+        Json groups = Json::array(); for (const auto& [id,parent] : parents) { const auto name = view->group_names->find(id); groups.push_back({{"id",id},{"parent",parent},{"name",name == view->group_names->end() ? std::string{} : name->second}}); }
         return {{"world",view->world_path},{"revision",view->edit_revision},{"total",objects.size()},{"offset",offset},{"items",std::move(items)},{"groups",std::move(groups)},{"selected_ids",view->selected_ids}};
     }
     Json Catalog(const Json& args) const {
@@ -406,7 +406,8 @@ private:
         Check(!Busy(),"mcp.error_busy","Another scene operation is still running; poll status before editing again");
         if (name == "selection.set") { SelectIds(args,true); return StatusInfo(); }
         if (name == "objects.spawn") {
-            const auto& source = args.at("items"); Check(source.is_array() && !source.empty() && c_.items.size()+source.size() <= MaximumItems,"error.limit","The limit is 512 placed objects");
+            const auto& source = args.at("items"); Check(source.is_array() && !source.empty() && source.size() <= Limits::SpawnBatch,"mcp.error_arguments","Invalid tool arguments");
+            Check(c_.items.size()+source.size() <= SceneLimit(c_),"error.limit","The scene object limit has been reached");
             std::vector<Item> items; items.reserve(source.size());
             for (const auto& value : source) { Item item; item.asset = value.at("asset").get<std::string>(); item.pose = Patch({},value.value("pose",Json::object()),false); item.collision = value.value("collision",true); Check(AssetPath(item.asset),"error.mesh","The engine did not accept this mesh"); items.push_back(std::move(item)); }
             Begin("spawn",Phase::queue,items.size()); BeginEdit(c_,EditKind::place); c_.restore_queue.assign(items.begin(),items.end()); c_.spawn_selection.clear(); c_.select_spawned = true;
@@ -432,7 +433,7 @@ private:
             return {{"accepted",true},{"job",JobInfo()}};
         }
         if (name == "groups.rename") {
-            const auto id = args.at("group_id").get<std::uint32_t>();
+            const auto id = args.at("group_id").get<std::uint64_t>();
             Check(id && id <= MaximumGroups && std::any_of(c_.items.begin(),c_.items.end(),[&](const auto& item) { return item.item.group == id || std::find(item.item.subgroups.begin(),item.item.subgroups.end(),id) != item.item.subgroups.end(); }),"mcp.error_group","Select a group to rename it");
             Command command{Action::rename_group,c_.world,SettingsNow(),id}; command.group_name = args.at("name").get<std::string>(); Check(!command.group_name.empty() && command.group_name.size() <= 128,"mcp.error_arguments","Invalid tool arguments"); Execute(c_,command); return StatusInfo();
         }

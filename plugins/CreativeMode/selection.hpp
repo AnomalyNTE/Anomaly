@@ -24,11 +24,11 @@ inline bool Contains(std::span<const std::uint64_t> ids,std::uint64_t id) { retu
 inline std::vector<std::uint64_t> SelectItems(std::span<const LiveItem> items,std::span<const std::uint64_t> current,
                                              std::span<const std::uint64_t> hits,SelectionMode mode) {
     const std::unordered_set<std::uint64_t> hit_ids(hits.begin(),hits.end()),selected_ids(current.begin(),current.end());
-    std::array<bool,MaximumGroups+1> groups{};
-    for (const auto& item : items) if (hit_ids.contains(item.id) && item.item.group) groups[item.item.group] = true;
+    std::unordered_set<std::uint32_t> groups;
+    for (const auto& item : items) if (hit_ids.contains(item.id) && item.item.group) groups.insert(item.item.group);
     std::unordered_set<std::uint64_t> expanded;
     for (const auto& item : items) {
-        if (hit_ids.contains(item.id) || (item.item.group && groups[item.item.group])) expanded.insert(item.id);
+        if (hit_ids.contains(item.id) || (item.item.group && groups.contains(item.item.group))) expanded.insert(item.id);
     }
     const bool remove = mode == SelectionMode::toggle && !expanded.empty() &&
         std::all_of(expanded.begin(),expanded.end(),[&](auto id) { return selected_ids.contains(id); });
@@ -40,20 +40,20 @@ inline std::vector<std::uint64_t> SelectItems(std::span<const LiveItem> items,st
     return result;
 }
 inline std::uint32_t FreeGroup(std::span<const LiveItem> items,std::span<const std::uint32_t> reserved = {}) {
-    std::array<bool,MaximumGroups+1> used{};
-    for (const auto& item : items) { used[item.item.group] = true; for (const auto id : item.item.subgroups) used[id] = true; }
-    for (const auto id : reserved) used[id] = true;
-    for (std::uint32_t id = 1; id < used.size(); ++id) if (!used[id]) return id;
+    std::unordered_set<std::uint32_t> used;
+    for (const auto& item : items) { used.insert(item.item.group); for (const auto id : item.item.subgroups) used.insert(id); }
+    for (const auto id : reserved) used.insert(id);
+    for (std::uint32_t id = 1; id; ++id) if (!used.contains(id)) return id;
     return 0;
 }
 struct GroupPlacement { std::vector<std::uint32_t> ids; std::vector<std::vector<std::uint32_t>> subgroups; GroupNames names; };
 struct GroupLimit {};
 inline GroupPlacement PlacementGroups(std::span<const LiveItem> existing,std::span<const Item> source,bool combine,const GroupNames& names = {}) {
     GroupPlacement result; result.ids.reserve(source.size()); result.subgroups.reserve(source.size());
-    std::array<bool,MaximumGroups+1> used{};
-    for (const auto& item : existing) { used[item.item.group] = true; for (const auto id : item.item.subgroups) used[id] = true; }
+    std::unordered_set<std::uint32_t> used;
+    for (const auto& item : existing) { used.insert(item.item.group); for (const auto id : item.item.subgroups) used.insert(id); }
     std::uint32_t next = 1; std::unordered_map<std::uint32_t,std::uint32_t> remapped;
-    const auto allocate = [&] { while (next <= MaximumGroups && used[next]) ++next; if (next > MaximumGroups) throw GroupLimit{}; return next++; };
+    const auto allocate = [&] { while (next && used.contains(next)) ++next; if (!next) throw GroupLimit{}; return next++; };
     const auto remap = [&](std::uint32_t id) {
         if (!id) return 0u;
         auto [found,inserted] = remapped.try_emplace(id);
@@ -71,17 +71,19 @@ inline GroupPlacement PlacementGroups(std::span<const LiveItem> existing,std::sp
     return result;
 }
 inline void CombineItems(std::span<LiveItem> items,std::span<const std::uint64_t> ids,std::uint32_t group) {
-    for (auto& item : items) if (Contains(ids,item.id)) { if (item.item.group) item.item.subgroups.push_back(item.item.group); item.item.group = group; }
+    const std::unordered_set<std::uint64_t> selected(ids.begin(),ids.end());
+    for (auto& item : items) if (selected.contains(item.id)) { if (item.item.group) item.item.subgroups.push_back(item.item.group); item.item.group = group; }
 }
 inline void UngroupItems(std::span<LiveItem> items,std::span<const std::uint64_t> ids) {
-    for (auto& item : items) if (Contains(ids,item.id) && item.item.group) {
+    const std::unordered_set<std::uint64_t> selected(ids.begin(),ids.end());
+    for (auto& item : items) if (selected.contains(item.id) && item.item.group) {
         auto& path = item.item.subgroups; item.item.group = path.empty() ? 0 : path.back(); if (!path.empty()) path.pop_back();
     }
 }
 inline void PruneGroupNames(GroupNames& names,std::span<const LiveItem> items) {
-    std::array<bool,MaximumGroups+1> used{};
-    for (const auto& item : items) { used[item.item.group] = true; for (const auto id : item.item.subgroups) used[id] = true; }
-    std::erase_if(names,[&](const auto& entry) { return !used[entry.first]; });
+    std::unordered_set<std::uint32_t> used;
+    for (const auto& item : items) { used.insert(item.item.group); for (const auto id : item.item.subgroups) used.insert(id); }
+    std::erase_if(names,[&](const auto& entry) { return !used.contains(entry.first); });
 }
 inline std::array<Vector,8> ItemBounds(std::span<const LiveItem> items,std::span<const std::uint64_t> ids) {
     Vector minimum{},maximum{}; bool first = true;

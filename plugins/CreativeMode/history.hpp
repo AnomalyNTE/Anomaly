@@ -66,7 +66,7 @@ inline HistoryState HistoryEndpoint(const HistoryEntry& entry,bool after) {
 }
 class EditHistory {
 public:
-    static constexpr std::size_t MaximumSteps = 64,MaximumBytes = 8*1024*1024;
+    static constexpr std::size_t MaximumSteps = 64,MaximumBytes = 64*1024*1024;
     struct Pending { EditKind kind; HistoryState before; std::uint64_t gesture{}; };
     const Pending* Current() const { return pending_ ? &*pending_ : nullptr; }
     void Begin(EditKind kind,HistoryState state,std::uint64_t gesture = 0) { pending_ = Pending{kind,std::move(state),gesture}; }
@@ -103,7 +103,7 @@ public:
 private:
     void Push(std::deque<HistoryEntry>& stack,HistoryEntry entry) {
         bytes_ += entry.Bytes(); stack.push_back(std::move(entry));
-        while (undo_.size()+redo_.size() > MaximumSteps || bytes_ > MaximumBytes) {
+        while (undo_.size()+redo_.size() > MaximumSteps || (bytes_ > MaximumBytes && undo_.size()+redo_.size() > 1)) {
             auto& oldest = undo_.empty() ? redo_ : undo_;
             bytes_ -= oldest.front().Bytes(); oldest.pop_front();
         }

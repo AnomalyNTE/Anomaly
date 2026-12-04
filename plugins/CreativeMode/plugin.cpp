@@ -8,6 +8,7 @@
 #include "selection.hpp"
 #include "history.hpp"
 #include "capture_image.hpp"
+#include "ui_layout.hpp"
 #include <Windows.h>
 #include <d3d12.h>
 #include <atomic>
@@ -133,9 +134,10 @@ struct View {
     std::uint32_t scan_index{}, scan_count{};
     std::uint64_t focus{};
     std::shared_ptr<const std::vector<Asset>> catalog = std::make_shared<const std::vector<Asset>>();
-    std::vector<LiveItem> items;
+    std::shared_ptr<const std::vector<LiveItem>> scene;
+    std::span<const LiveItem> items;
     std::optional<LiveItem> preview;
-    SavedLayout saved;
+    struct { std::string world; std::size_t count{}; } saved;
     std::uint64_t edit_revision{};
     bool preview_follow{};
     bool blueprint_preview{},blueprint_placing{};
@@ -149,21 +151,37 @@ struct View {
     std::size_t clipboard_count{};
     bool can_undo{},can_redo{},history_busy{};
     std::string edit_feedback;
-    GroupNames group_names;
+    std::shared_ptr<const GroupNames> group_names{std::make_shared<const GroupNames>()};
+    SelectionInfo selection_info;
+};
+struct SceneRow {
+    std::size_t index{},count{};
+    std::string label;
+    bool matches{};
 };
 struct RenderState {
     Settings settings;
     char filter[129]{}, asset[513]{};
+    char scene_filter[129]{};
+    std::shared_ptr<const std::vector<LiveItem>> scene_snapshot;
+    std::string scene_query;
+    std::vector<SceneRow> scene_rows;
+    std::vector<std::size_t> scene_matches;
+    std::uint64_t scene_focus{};
+    bool scene_properties{};
+    std::shared_ptr<const std::vector<Asset>> folder_catalog;
+    std::string folder_query;
+    std::vector<std::string> child_folders;
     char blueprint_file[4097]{};
     std::string blueprint_picker_error;
     Pose pose;
     bool collision{true};
     std::uint64_t selected{}, last_focus{};
-    std::size_t catalog_page{}, item_page{};
+    std::size_t catalog_page{}, catalog_page_size{}, item_page{}, item_page_size{};
     std::uint64_t last_edit_revision{};
     std::uint64_t next_gesture{};
-    Handle reserved_z;
-    bool reserve_z_requested{};
+    std::array<Handle,4> reserved_keys{};
+    bool reserve_keys_requested{};
     std::uint32_t naming_group{};
     std::uint64_t naming_revision{};
     char group_name[129]{};
@@ -210,6 +228,7 @@ struct Context {
     std::atomic<std::uint64_t> highlight{};
     std::atomic<std::shared_ptr<const editor::Frame>> editor_frame;
     std::atomic<std::shared_ptr<const Settings>> editor_settings;
+    std::atomic<bool> snap_input{},snap_grid_requested{},editor_interactive{};
     std::atomic<std::shared_ptr<const editor::TransformIntent>> drag_intent;
     std::atomic<std::shared_ptr<const BrowserRequests>> browser_requests;
     std::atomic<std::shared_ptr<const GpuCapture>> gpu_capture;
@@ -223,6 +242,12 @@ struct Context {
     SavedLayout saved;
     std::shared_ptr<const std::vector<Asset>> catalog = std::make_shared<const std::vector<Asset>>();
     std::vector<LiveItem> items;
+    std::shared_ptr<const std::vector<LiveItem>> published_items;
+    std::shared_ptr<const GroupNames> published_names;
+    std::uint64_t published_revision{UINT64_MAX};
+    ULONGLONG published_at{};
+    std::size_t renewal_cursor{};
+    double renewal_credit{};
     std::optional<LiveItem> preview;
     std::optional<BlueprintPreview> blueprint_preview;
     std::vector<std::uint64_t> selected_ids,spawn_selection;
@@ -246,10 +271,14 @@ struct Context {
     std::int32_t load_uuid{};
     Settings preview_settings;
     AnomalyNteCameraSnapshotV1 camera{sizeof(camera)};
-    std::uint64_t next_id{1}, focus{}, edit_revision{};
+    std::uint64_t next_id{1}, focus{}, edit_revision{}, scene_revision{};
     double renew_in{};
     bool active{}, prepared{}, bindings_valid{}, scanning{}, ready{}, camera_valid{}, preview_follow{};
 };
+std::size_t SceneLimit(const Context& c) {
+    const auto settings = c.editor_settings.load();
+    return settings ? settings->object_limit : Limits::DefaultSceneItems;
+}
 void Status(Context& c, std::string message, bool failed = false) {
     if (c.status == message) return;
     c.status = std::move(message);
@@ -277,6 +306,7 @@ bool SelectionReady(const Context& c) {
     return c.selected_ids.size() <= 1 ? !c.selection_assembly : (c.selection_assembly && c.selection_assembly->Ready());
 }
 Pose SelectionPose(const Context& c) {
+    if (c.selected_ids.empty()) return {};
     if (c.selection_assembly && !c.selection_assembly->retiring) return c.selection_assembly->root.item.pose;
     for (const auto& item : c.items) if (c.selected_ids.size() == 1 && item.id == c.selected_ids.front()) return item.item.pose;
     const auto bounds = ItemBounds(c.items,c.selected_ids); Pose pose;
@@ -295,13 +325,15 @@ void Select(Context& c,std::span<const std::uint64_t> hits,SelectionMode mode,st
 }
 std::vector<LiveItem> SelectedItems(const Context& c) {
     std::vector<LiveItem> result;
-    for (const auto& item : c.items) if (Contains(c.selected_ids,item.id)) result.push_back(item);
+    const std::unordered_set<std::uint64_t> selected(c.selected_ids.begin(),c.selected_ids.end());
+    for (const auto& item : c.items) if (selected.contains(item.id)) result.push_back(item);
     return result;
 }
 void AdoptSelection(Context& c,LiveItem root,std::vector<std::uint64_t> ids) {
     SetSelection(c,std::move(ids));
     SelectionAssembly assembly; assembly.root = std::move(root); assembly.members.reserve(c.selected_ids.size());
-    for (const auto& item : c.items) if (Contains(c.selected_ids,item.id)) assembly.Include(item);
+    const std::unordered_set<std::uint64_t> selected(c.selected_ids.begin(),c.selected_ids.end());
+    for (const auto& item : c.items) if (selected.contains(item.id)) assembly.Include(item);
     assembly.attached = assembly.members.size(); c.selection_assembly = std::move(assembly);
 }
 void TickSelection(Context& c) {
@@ -319,7 +351,8 @@ void TickSelection(Context& c) {
                 SelectionAssembly assembly; const auto pose = SelectionPose(c);
                 assembly.members.reserve(c.selected_ids.size());
                 assembly.root = c.engine->SpawnAuxiliary("/Script/Engine.StaticMeshActor",pose); assembly.root.id = c.next_id++;
-                for (const auto& item : c.items) if (Contains(c.selected_ids,item.id)) assembly.Include(item);
+                const std::unordered_set<std::uint64_t> selected(c.selected_ids.begin(),c.selected_ids.end());
+                for (const auto& item : c.items) if (selected.contains(item.id)) assembly.Include(item);
                 c.selection_assembly = std::move(assembly);
             } catch (...) { SetSelection(c,{}); throw; }
         } else if (c.selection_assembly && !c.selection_assembly->Ready()) {
@@ -345,7 +378,7 @@ void MoveSelection(Context& c,Pose pose) {
         const auto item = std::find_if(c.items.begin(),c.items.end(),[&](const auto& i) { return i.id == c.selected_ids.front(); });
         if (item != c.items.end()) c.engine->Move(*item,pose);
     }
-    ++c.edit_revision;
+    ++c.edit_revision; ++c.scene_revision;
 }
 HistoryState HistorySnapshot(const Context& c) {
     HistoryRoot root;
@@ -354,7 +387,7 @@ HistoryState HistorySnapshot(const Context& c) {
 }
 bool HistoryBatch(const Context& c) { return !c.restore_queue.empty() || (c.blueprint_preview && c.blueprint_preview->placing); }
 void BeginEdit(Context& c,EditKind kind,std::uint64_t gesture = 0) { c.history.Begin(kind,HistorySnapshot(c),gesture); }
-void FinishEdit(Context& c) { if (c.history.Current()) { PruneGroupNames(c.group_names,c.items); c.history.Commit(HistorySnapshot(c)); } }
+void FinishEdit(Context& c) { if (c.history.Current()) { PruneGroupNames(c.group_names,c.items); if (c.history.Commit(HistorySnapshot(c))) ++c.scene_revision; } }
 void EditFeedback(Context& c,std::string text) { c.edit_feedback = std::move(text); c.feedback_until = GetTickCount64()+3500; }
 std::string EditName(const anomaly::sdk::Localizer& localizer,EditKind kind) {
     switch (kind) {
@@ -389,15 +422,24 @@ std::string SelectionLabel(const anomaly::sdk::Localizer& localizer,const Select
     return localizer.Format("selection.mixed","{0} groups · {1} individual objects",args);
 }
 void Publish(Context& c) {
+    const auto previous = c.view.load();
     auto v = std::make_shared<View>();
     v->world = c.world; v->world_path = c.world_path; v->status = c.status; v->ready = c.ready;
-    v->catalog = c.catalog; v->items = c.items; v->preview = c.preview; v->has_preview = c.preview.has_value() || c.blueprint_preview.has_value();
-    v->scanning = c.scanning; v->restoring = !c.restore_queue.empty() || c.history_replay.has_value(); v->focus = c.focus; v->saved = c.saved;
+    if (!c.published_items || (c.published_revision != c.scene_revision &&
+        ((!HistoryBatch(c) && !c.history_replay) || GetTickCount64()-c.published_at >= 100))) {
+        c.published_items = std::make_shared<const std::vector<LiveItem>>(c.items);
+        c.published_names = std::make_shared<const GroupNames>(c.group_names); c.published_revision = c.scene_revision; c.published_at = GetTickCount64();
+    }
+    v->scene = c.published_items; v->items = *v->scene;
+    v->catalog = c.catalog; v->preview = c.preview; v->has_preview = c.preview.has_value() || c.blueprint_preview.has_value();
+    v->scanning = c.scanning; v->restoring = !c.restore_queue.empty() || c.history_replay.has_value(); v->focus = c.focus;
+    v->saved = {c.saved.world,c.saved.items.size()};
     v->camera_valid = c.camera_valid;
     v->edit_revision = c.edit_revision; v->preview_follow = c.preview_follow;
     v->selected_ids = c.selected_ids; v->selection_pose = SelectionPose(c); v->selection_ready = SelectionReady(c);
     v->clipboard_count = c.clipboard ? c.clipboard->items.size() : 0;
-    v->group_names = c.group_names;
+    v->group_names = c.published_names;
+    v->selection_info = previous->edit_revision == c.edit_revision ? previous->selection_info : InspectSelection(c.items,c.selected_ids);
     v->history_busy = c.history_replay.has_value(); v->can_undo = c.history.UndoCount() || c.history.Current(); v->can_redo = c.history.RedoCount() != 0;
     if (c.history_replay) {
         const auto name = EditName(c.localizer,c.history_replay->entry.kind); const std::array args{std::string_view(name)};
@@ -426,14 +468,17 @@ Pose Placement(Context& c, const Settings& settings) {
 }
 std::optional<Pose> PreviewFollowPose(Context& c) {
     if ((!c.preview && !c.blueprint_preview) || !c.camera_valid || !c.preview_follow || (c.blueprint_preview && c.blueprint_preview->placing)) return {};
-    auto pose = Placement(c,c.preview_settings);
+    auto settings = c.preview_settings;
+    AnomalyInputSnapshotV1 input{sizeof(input)}; const auto controls = c.editor_settings.load();
+    settings.snap = controls && controls->snap && c.input && c.input->snapshot && c.input->snapshot(c.input->user,&input).code == 0 &&
+        (input.capture_flags&ANOMALY_INPUT_CAPTURE_V1_MOUSE) && (input.modifiers&ANOMALY_INPUT_MODIFIER_V1_CONTROL) && !(input.modifiers&ANOMALY_INPUT_MODIFIER_V1_SHIFT);
+    auto pose = Placement(c,settings);
     const auto& current = c.blueprint_preview ? c.blueprint_preview->root.item.pose : c.preview->item.pose;
     pose.rotation = current.rotation; pose.scale = current.scale;
     return pose;
 }
 Pose BlueprintPlacement(Context& c,const Blueprint& blueprint,const Settings& settings) {
     if (settings.blueprint_relative) { auto pose = Placement(c,settings); pose.scale.fill(1); return pose; }
-    if (!blueprint.world_coordinates) throw std::runtime_error(c.localizer.Text("blueprint.error_legacy","This blueprint has no saved positions; choose Place in front of player or export it again"));
     if (blueprint.world != c.world_path) throw std::runtime_error(c.localizer.Text("blueprint.error_world","Return to the blueprint's original world to restore its saved positions"));
     Pose pose; pose.position = blueprint.origin; return pose;
 }
@@ -497,12 +542,13 @@ void CancelPreview(Context& c) {
     }
 }
 std::uint64_t Add(Context& c, const Item& item) {
-    if (c.items.size() >= MaximumItems)
-        throw std::runtime_error(c.localizer.Text("error.limit", "The limit is 512 placed objects"));
+    const auto limit = SceneLimit(c);
+    if (c.items.size() >= limit)
+        throw std::runtime_error(c.localizer.Text("error.limit", "The scene object limit has been reached"));
     // Reserve first so a vector allocation cannot lose an engine-owned actor.
-    if (c.items.size() == c.items.capacity()) c.items.reserve(std::min(MaximumItems, std::max(std::size_t{16}, c.items.size() * 2)));
+    if (c.items.size() == c.items.capacity()) c.items.reserve(std::min(limit, std::max(std::size_t{16}, c.items.size() * 2)));
     c.items.push_back(c.engine->Spawn(item, c.next_id++, false));
-    const auto id = c.items.back().id;
+    const auto id = c.items.back().id; ++c.edit_revision; ++c.scene_revision;
     if (c.restore_queue.empty()) { const std::array hits{id}; Select(c,hits,SelectionMode::replace,id); }
     return id;
 }
@@ -552,11 +598,11 @@ void TickHistory(Context& c) {
                 found->item.group = target->group;
                 found->item.subgroups = target->subgroups;
             }
-            ++replay.cursor;
+            ++replay.cursor; ++c.scene_revision;
             if (!replay.metadata_only && (count == 3 || std::chrono::steady_clock::now() >= deadline)) break;
         }
         if (replay.cursor == replay.entry.changes.size()) {
-            if (const auto& names = replay.redo ? replay.entry.names_after : replay.entry.names_before) c.group_names = *names;
+            if (const auto& names = replay.redo ? replay.entry.names_after : replay.entry.names_before) { c.group_names = *names; ++c.scene_revision; }
             const auto& wanted = replay.redo ? replay.entry.selection_after : replay.entry.selection_before;
             std::vector<std::uint64_t> ids; for (const auto id : wanted) if (std::any_of(c.items.begin(),c.items.end(),[&](const auto& item) { return item.id == id; })) ids.push_back(id);
             SetSelection(c,std::move(ids)); HistoryFeedback(c,replay.entry.kind,replay.redo);
@@ -584,8 +630,8 @@ void ExecuteAction(Context& c, const Command& command) {
         Pose pose;
         try { pose = BlueprintPlacement(c,*command.blueprint,command.settings); }
         catch (const std::exception& error) { c.blueprint_error = error.what(); break; }
-        if (command.blueprint->items.empty() || c.items.size()+command.blueprint->items.size() > MaximumItems)
-            throw std::runtime_error(c.localizer.Text("error.limit","The limit is 512 placed objects"));
+        if (command.blueprint->items.empty() || c.items.size()+command.blueprint->items.size() > SceneLimit(c))
+            throw std::runtime_error(c.localizer.Text("error.limit","The scene object limit has been reached"));
         CancelPreview(c); c.waiting_command.reset(); c.blueprint_error.clear();
         BlueprintPreview group; group.blueprint = command.blueprint;
         auto placement = PlacementGroups(c.items,group.blueprint->items,command.combine,group.blueprint->group_names);
@@ -610,15 +656,15 @@ void ExecuteAction(Context& c, const Command& command) {
         if (c.blueprint_preview) {
             auto& group = *c.blueprint_preview;
             if (group.items.size() != group.blueprint->items.size() || group.placing) break;
-            if (c.items.size()+group.items.size() > MaximumItems)
-                throw std::runtime_error(c.localizer.Text("error.limit","The limit is 512 placed objects"));
+            if (c.items.size()+group.items.size() > SceneLimit(c))
+                throw std::runtime_error(c.localizer.Text("error.limit","The scene object limit has been reached"));
             c.items.reserve(c.items.size()+group.items.size()); group.placing = true; SetPreviewFollow(c,false);
             group.keep_root = !c.selection_assembly && c.selected_ids.empty();
             group.placed_ids.reserve(group.items.size());
             break;
         } else if (c.preview) {
-            if (c.items.size() >= MaximumItems)
-                throw std::runtime_error(c.localizer.Text("error.limit", "The limit is 512 placed objects"));
+            if (c.items.size() >= SceneLimit(c))
+                throw std::runtime_error(c.localizer.Text("error.limit", "The scene object limit has been reached"));
             c.items.reserve(c.items.size() + 1);
             c.engine->SetCollision(*c.preview, c.preview_settings.collision);
             c.preview->id = c.next_id++;
@@ -644,7 +690,7 @@ void ExecuteAction(Context& c, const Command& command) {
     case Action::duplicate: {
         if (!c.restore_queue.empty() || c.preview || c.blueprint_preview) break;
         auto copies = SelectedItems(c); if (copies.empty()) break;
-        if (c.items.size()+copies.size() > MaximumItems) throw std::runtime_error(c.localizer.Text("error.limit","The limit is 512 placed objects"));
+        if (c.items.size()+copies.size() > SceneLimit(c)) throw std::runtime_error(c.localizer.Text("error.limit","The scene object limit has been reached"));
         std::vector<Item> source; for (const auto& item : copies) source.push_back(item.item);
         const auto groups = PlacementGroups(c.items,source,false,c.group_names);
         c.group_names.insert(groups.names.begin(),groups.names.end());
@@ -657,14 +703,16 @@ void ExecuteAction(Context& c, const Command& command) {
         c.spawn_selection.clear(); c.select_spawned = true;
         break;
     }
-    case Action::remove:
+    case Action::remove: {
+        const std::unordered_set<std::uint64_t> removing(c.selected_ids.begin(),c.selected_ids.end());
         std::erase_if(c.items,[&](const LiveItem& item) {
-            if (!Contains(c.selected_ids,item.id)) return false;
+            if (!removing.contains(item.id)) return false;
             c.discarded_previews.push_back(item); return true;
         });
         ClearSelection(c);
         PruneGroupNames(c.group_names,c.items);
         break;
+    }
     case Action::clear:
         c.restore_queue.clear(); c.spawn_selection.clear(); c.select_spawned = false; CancelPreview(c);
         for (const auto& item : c.items) c.discarded_previews.push_back(item);
@@ -683,6 +731,7 @@ void ExecuteAction(Context& c, const Command& command) {
     case Action::restore:
         if (!c.items.empty() || c.preview || c.blueprint_preview || !c.restore_queue.empty() || c.saved.world != c.world_path)
             throw std::runtime_error(c.localizer.Text("error.restore", "Clear placed objects and return to the saved world before restoring"));
+        if (c.saved.items.size() > SceneLimit(c)) throw std::runtime_error(c.localizer.Text("error.limit","The scene object limit has been reached"));
         c.restore_queue.assign(c.saved.items.begin(), c.saved.items.end()); c.spawn_selection.clear(); c.select_spawned = false;
         c.group_names = c.saved.group_names;
         break;
@@ -753,7 +802,7 @@ void ExecuteAction(Context& c, const Command& command) {
         SetPreviewFollow(c,command.settings.follow_player);
         break;
     case Action::drop_asset: {
-        if (c.items.size() >= MaximumItems) throw std::runtime_error(c.localizer.Text("error.limit","The limit is 512 placed objects"));
+        if (c.items.size() >= SceneLimit(c)) throw std::runtime_error(c.localizer.Text("error.limit","The scene object limit has been reached"));
         CancelPreview(c);
         const auto [point,normal] = DropSurface(c,command);
         Pose pose; pose.position = point; pose.rotation = command.settings.rotation; pose.scale = command.settings.scale;
@@ -807,11 +856,11 @@ bool AdvanceBlueprint(Context& c) {
     try {
         if (group.placing) {
             auto& item = group.items[group.committed];
-            if (c.items.size() >= MaximumItems) throw std::runtime_error(c.localizer.Text("error.limit","The limit is 512 placed objects"));
+            if (c.items.size() >= SceneLimit(c)) throw std::runtime_error(c.localizer.Text("error.limit","The scene object limit has been reached"));
             if (!group.keep_root) c.engine->Detach(item);
             c.engine->SetCollision(item,group.blueprint->items[group.committed].collision);
             item.id = c.next_id++; item.item.group = group.placement_groups[group.committed]; item.item.subgroups = group.placement_subgroups[group.committed]; group.placed_ids.push_back(item.id);
-            c.items.push_back(std::move(item)); ++group.committed;
+            c.items.push_back(std::move(item)); ++group.committed; ++c.edit_revision; ++c.scene_revision;
             if (group.committed == group.items.size()) {
                 if (group.keep_root && group.placed_ids.size() > 1) AdoptSelection(c,std::move(group.root),std::move(group.placed_ids));
                 else {
@@ -842,27 +891,33 @@ void ShowEditorToolbar(Context& c) {
     if (c.toolbar_handle.id) static_cast<void>(c.window->set_open(c.window->user,c.toolbar_handle,1));
 }
 void Request(Context& c, Command command) {
+    command.settings.snap = command.settings.snap && c.snap_input.load();
     if (command.action == Action::preview || command.action == Action::preview_blueprint || command.action == Action::paste || command.action == Action::select_item || command.action == Action::select_all) ShowEditorToolbar(c);
     std::scoped_lock lock(c.requests_mutex); c.requests.push_back(std::move(command));
 }
 void ANOMALY_CALL DrawAhud(void* raw, const AnomalyUe5AhudFrameV1* frame) noexcept;
 void ANOMALY_CALL ReservedEditorKey(void*,Handle,const AnomalyInputSnapshotV1*) noexcept {}
 void UpdateReservedEditorKey(Context& c) {
-    if (!c.input || !c.input->register_hotkey || !c.input->release_hotkey || !c.window || !c.window->state) return;
+    if (!c.input || !c.input->register_hotkey || !c.input->release_hotkey || !c.window || !c.window->state) { c.editor_interactive = false; return; }
     bool open{};
     for (const auto handle : {c.window_handle,c.toolbar_handle}) if (handle.id) {
         AnomalyWindowStateV1 state{sizeof(state)};
         if (c.window->state(c.window->user,handle,&state).code == 0 && state.open) open = true;
     }
     open = open && (c.render.input.capture_flags&ANOMALY_INPUT_CAPTURE_V1_MOUSE) != 0;
-    if (open == c.render.reserve_z_requested) return;
-    c.render.reserve_z_requested = open;
-    if (c.render.reserved_z.id) { c.input->release_hotkey(c.input->user,c.render.reserved_z); c.render.reserved_z = {}; }
+    c.editor_interactive = open;
+    if (open == c.render.reserve_keys_requested) return;
+    c.render.reserve_keys_requested = open;
+    for (auto& handle : c.render.reserved_keys) if (handle.id) { c.input->release_hotkey(c.input->user,handle); handle = {}; }
     if (open) {
-        AnomalyHotkeySpecV1 spec{sizeof(spec)}; spec.id = StringView("creative-mode-reserve-z"); spec.virtual_key = 'Z';
-        spec.flags = ANOMALY_HOTKEY_V1_ALLOW_EXTRA_MODIFIERS | ANOMALY_HOTKEY_V1_ALLOW_WHILE_UI_CAPTURED | ANOMALY_HOTKEY_V1_CONSUME_GAME_INPUT;
-        if (c.input->register_hotkey(c.input->user,&spec,ReservedEditorKey,nullptr,&c.render.reserved_z).code != 0 && c.core && c.core->log)
-            c.core->log(c.core->user,ANOMALY_CORE_LOG_LEVEL_V1_WARNING,StringView(c.localizer.Text("error.key_reservation","Restart the game to load the host update required to reserve Z")));
+        constexpr std::array<std::uint32_t,4> keys{'Z',VK_CONTROL,VK_LCONTROL,VK_RCONTROL};
+        for (std::size_t i = 0; i < keys.size(); ++i) {
+            const auto id = "creative-mode-reserve-"+std::to_string(keys[i]);
+            AnomalyHotkeySpecV1 spec{sizeof(spec)}; spec.id = StringView(id); spec.virtual_key = keys[i];
+            spec.flags = ANOMALY_HOTKEY_V1_ALLOW_EXTRA_MODIFIERS | ANOMALY_HOTKEY_V1_ALLOW_WHILE_UI_CAPTURED | ANOMALY_HOTKEY_V1_CONSUME_GAME_INPUT;
+            if (c.input->register_hotkey(c.input->user,&spec,ReservedEditorKey,nullptr,&c.render.reserved_keys[i]).code != 0 && c.core && c.core->log)
+                c.core->log(c.core->user,ANOMALY_CORE_LOG_LEVEL_V1_WARNING,StringView(c.localizer.Text("error.key_reservation","The host could not reserve editor shortcut keys")));
+        }
     }
 }
 AnomalyStatusV1 ANOMALY_CALL Load(const AnomalyHostApiV1* host, void** output) noexcept {
@@ -911,6 +966,7 @@ AnomalyStatusV1 ANOMALY_CALL Start(void* raw) noexcept {
         const auto document = c.persistence.Snapshot(); c.saved = document.saved; c.render.settings = document.settings;
         c.editor_settings.store(std::make_shared<const Settings>(document.settings));
         std::copy(document.settings.filter.begin(), document.settings.filter.end(), c.render.filter);
+        std::copy(document.settings.scene_filter.begin(),document.settings.scene_filter.end(),c.render.scene_filter);
         std::copy(document.settings.asset.begin(), document.settings.asset.end(), c.render.asset);
         std::copy(document.settings.blueprint_file.begin(),document.settings.blueprint_file.end(),c.render.blueprint_file);
         c.window = Query<AnomalyWindowServiceV1>(c.host, ANOMALY_WINDOW_SERVICE_V1_ID);
@@ -918,12 +974,12 @@ AnomalyStatusV1 ANOMALY_CALL Start(void* raw) noexcept {
             AnomalyWindowSpecV1 spec{sizeof(spec)};
             const auto title = c.localizer.Text("window.title", "CreativeMode");
             spec.id = StringView("creative-mode"); spec.title = StringView(title);
-            spec.initial_width = 1180; spec.initial_height = 780; spec.minimum_width = 950; spec.minimum_height = 520;
+            spec.initial_width = 1180; spec.initial_height = 780; spec.minimum_width = 700; spec.minimum_height = 450;
             spec.default_open = 1;
             static_cast<void>(c.window->register_window(c.window->user, &spec, &c.window_handle));
             const auto tools_title = c.localizer.Text("editor.title","CreativeMode · Object controls");
             spec.id = StringView("creative-mode-tools"); spec.title = StringView(tools_title);
-            spec.initial_width = 540; spec.initial_height = 240; spec.minimum_width = 350; spec.minimum_height = 100;
+            spec.initial_width = 760; spec.initial_height = 220; spec.minimum_width = 620; spec.minimum_height = 190;
             spec.default_open = 0;
             static_cast<void>(c.window->register_window(c.window->user,&spec,&c.toolbar_handle));
         }
@@ -937,7 +993,7 @@ AnomalyStatusV1 ANOMALY_CALL Stop(void* raw, std::uint32_t) noexcept {
     if (!raw) return {ANOMALY_STATUS_V1_INVALID_ARGUMENT, 0, {}};
     auto& c = *static_cast<Context*>(raw); c.active = false;
     if (c.mcp) c.mcp->Stop();
-    if (c.render.reserved_z.id && c.input && c.input->release_hotkey) { c.input->release_hotkey(c.input->user,c.render.reserved_z); c.render.reserved_z = {}; }
+    if (c.input && c.input->release_hotkey) for (auto& handle : c.render.reserved_keys) if (handle.id) { c.input->release_hotkey(c.input->user,handle); handle = {}; }
     c.blueprint_picker.Stop();
     if (c.ahud && c.ahud_subscription.id) {
         static_cast<void>(c.ahud->unsubscribe(c.ahud->user,c.ahud_subscription)); c.ahud_subscription = {};
@@ -946,7 +1002,7 @@ AnomalyStatusV1 ANOMALY_CALL Stop(void* raw, std::uint32_t) noexcept {
     c.gpu_capture.store({});
     c.assets.Stop();
     // Game/Render and scope-owned Worker callbacks have already drained.
-    // Engine lifespans remove generated objects within five unpaused seconds.
+    // Engine lifespans remove generated objects after their current lease.
     c.persistence.Flush(); return anomaly::sdk::Ok();
 }
 void ANOMALY_CALL Unload(void* raw) noexcept { try { delete static_cast<Context*>(raw); } catch (...) {} }
@@ -975,7 +1031,7 @@ void ANOMALY_CALL Update(void* raw, double delta) noexcept {
             c.group_names.clear();
             c.load_anchor = {}; c.loading_path.clear(); c.world = world; c.world_path.clear();
             c.focus = 0; c.highlight = 0; c.scanning = false; c.prepared = false; c.bindings_valid = false;
-            c.pending_pick.reset(); c.pending_rect_end.reset(); c.editor_frame.store({}); c.drag_intent.store({}); ++c.edit_revision;
+            c.pending_pick.reset(); c.pending_rect_end.reset(); c.editor_frame.store({}); c.drag_intent.store({}); ++c.edit_revision; ++c.scene_revision;
             c.model_preview.ResetWorld(); c.gpu_capture.store({}); c.gpu_ack = 0;
             std::scoped_lock lock(c.requests_mutex); c.requests.clear();
         }
@@ -997,6 +1053,7 @@ void ANOMALY_CALL Update(void* raw, double delta) noexcept {
             (c.camera.flags & ANOMALY_NTE_SNAPSHOT_V1_VALID) && !(c.camera.flags & ANOMALY_NTE_SNAPSHOT_V1_STALE) &&
             Finite({c.camera.position[0], c.camera.position[1], c.camera.position[2]}) &&
             Finite({c.camera.rotation[0], c.camera.rotation[1], c.camera.rotation[2]});
+        c.engine->SetSceneSize(c.items.size()+c.restore_queue.size()+(c.blueprint_preview ? c.blueprint_preview->items.size()-c.blueprint_preview->committed : 0));
         if (c.mcp) c.mcp->Tick();
         if (c.assets.State()->phase == AssetCatalog::Phase::Prepare) c.assets.Prepare(*c.engine);
         const auto asset_state = c.assets.State();
@@ -1008,15 +1065,25 @@ void ANOMALY_CALL Update(void* raw, double delta) noexcept {
         }
         c.catalog = asset_state->assets;
         c.scanning = asset_state->phase != AssetCatalog::Phase::Ready && asset_state->phase != AssetCatalog::Phase::Failed;
+        if (std::isfinite(delta) && delta > 0 && !c.items.empty()) {
+            const auto renewals = RenewalsDue(c.renewal_credit,c.items.size(),delta,512);
+            const auto deadline = std::chrono::steady_clock::now()+std::chrono::milliseconds(2);
+            for (std::size_t i = 0; i < renewals && !c.items.empty(); ++i) {
+                c.renewal_credit -= 1;
+                if (c.renewal_cursor >= c.items.size()) c.renewal_cursor = 0;
+                const auto& item = c.items[c.renewal_cursor];
+                if (c.engine->Alive(item)) { c.engine->Renew(item); ++c.renewal_cursor; }
+                else {
+                    const auto id = item.id;
+                    if (c.renewal_cursor+1 != c.items.size()) c.items[c.renewal_cursor] = std::move(c.items.back());
+                    c.items.pop_back(); ++c.edit_revision; ++c.scene_revision;
+                    if (Contains(c.selected_ids,id)) { auto ids = c.selected_ids; std::erase(ids,id); SetSelection(c,std::move(ids)); }
+                }
+                if (std::chrono::steady_clock::now() >= deadline) break;
+            }
+        }
         if (std::isfinite(delta) && delta > 0) c.renew_in -= delta;
         if (c.renew_in <= 0) {
-            std::erase_if(c.items, [&](const LiveItem& item) {
-                if (!c.engine->Alive(item)) return true;
-                c.engine->Renew(item); return false;
-            });
-            auto ids = c.selected_ids;
-            std::erase_if(ids,[&](auto id) { return std::none_of(c.items.begin(),c.items.end(),[&](const auto& item) { return item.id == id; }); });
-            if (ids != c.selected_ids) SetSelection(c,std::move(ids));
             if (c.selection_assembly) {
                 if (c.engine->Alive(c.selection_assembly->root)) c.engine->Renew(c.selection_assembly->root);
                 else c.selection_assembly->retiring = true;
@@ -1038,10 +1105,13 @@ void ANOMALY_CALL Update(void* raw, double delta) noexcept {
             auto& group = *c.blueprint_preview; const auto remaining = group.items.size()-group.committed;
             // Spread preview leases over approximately one second, rather than
             // renewing hundreds of attached actors in a single Game callback.
-            const auto count = static_cast<std::size_t>(std::ceil(remaining*std::min(delta,1.0)));
+            const auto count = RenewalsDue(group.renewal_credit,remaining,delta,256);
+            const auto deadline = std::chrono::steady_clock::now()+std::chrono::milliseconds(1);
             for (std::size_t i = 0; i < count; ++i) {
+                group.renewal_credit -= 1;
                 if (group.renewal_cursor < group.committed || group.renewal_cursor >= group.items.size()) group.renewal_cursor = group.committed;
                 c.engine->Renew(group.items[group.renewal_cursor++]);
+                if (std::chrono::steady_clock::now() >= deadline) break;
             }
         }
         if (const auto edit = c.drag_intent.exchange({})) ApplyTransformIntent(c,*edit);
@@ -1086,7 +1156,7 @@ void ANOMALY_CALL Update(void* raw, double delta) noexcept {
         TickSelection(c);
         TickHistory(c);
         const auto cleanup_deadline = std::chrono::steady_clock::now()+std::chrono::milliseconds(2);
-        for (unsigned count = 0; count < 4 && !c.discarded_previews.empty(); ++count) {
+        for (unsigned count = 0; count < 256 && !c.discarded_previews.empty(); ++count) {
             auto item = std::move(c.discarded_previews.front()); c.discarded_previews.pop_front(); c.engine->Destroy(item);
             if (std::chrono::steady_clock::now() >= cleanup_deadline) break;
         }
@@ -1137,6 +1207,11 @@ void ANOMALY_CALL Draw(void* raw, const AnomalyUiServiceV1* ui) noexcept {
         !ui->table_next_row || !ui->table_next_column) return;
     auto& c = *static_cast<Context*>(raw);
     try {
+        if (ui->struct_size < offsetof(AnomalyUiServiceV1,draw_screen_text)+sizeof(ui->draw_screen_text) ||
+            !ui->get_layout_metrics || !ui->draw_screen_text) {
+            ui->text(ui->user,StringView(c.localizer.Text("error.ui_host","Restart the game to load the updated UI host")));
+            return;
+        }
         c.render.textures.BeginFrame(GetTickCount64());
         if (c.mcp) c.mcp->RenderCapture();
         struct PublishBrowser {
@@ -1192,6 +1267,6 @@ void ANOMALY_CALL Draw(void* raw, const AnomalyUiServiceV1* ui) noexcept {
 ANOMALY_SDK_EXPORT AnomalyStatusV1 ANOMALY_CALL AnomalyPluginEntryV1(AnomalyPluginDescriptorV1* output) {
     if (!output || output->struct_size < sizeof(*output)) return {ANOMALY_STATUS_V1_INVALID_ARGUMENT, 0, {}};
     *output = {sizeof(*output), 1, 0, StringView("anomaly.creative-mode"), StringView("CreativeMode"),
-        StringView("Anomaly"), StringView("1.5.2"), Load, Start, Stop, Unload, Update, Draw, nullptr};
+        StringView("Anomaly"), StringView("1.6.3"), Load, Start, Stop, Unload, Update, Draw, nullptr};
     return anomaly::sdk::Ok();
 }
