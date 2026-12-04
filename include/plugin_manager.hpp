@@ -234,6 +234,7 @@ public:
     void PublishInputFrame(
         const anomaly::InputFrameState& frame, anomaly::InputUiCaptureState capture = {});
     void PublishUiCapture(anomaly::InputUiCaptureState capture);
+    [[nodiscard]] bool ConsumesGameKey(anomaly::InputKey key,anomaly::InputModifierMask modifiers,anomaly::InputUiCaptureState capture) const noexcept;
     void ResetInput(anomaly::InputResetReason reason) noexcept;
     void OnUiDeviceLost() noexcept;
     [[nodiscard]] bool OnUiDeviceRebuilt() noexcept;

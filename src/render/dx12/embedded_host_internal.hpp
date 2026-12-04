@@ -383,6 +383,7 @@ struct EmbeddedState {
     // renders in that case, so the reason has to survive for diagnostics.
     unsigned long input_install_error{};
     bool input_installed{};
+    std::array<bool,anomaly::kInputKeyCount> consumed_game_keys{};
     // Evidence about the command-queue handover, which only a D3D12 title
     // performs. The overlay submits onto the game's own direct queue so its
     // draws stay ordered against the game's frame, which means a missing queue

@@ -330,7 +330,7 @@ LRESULT CALLBACK EmbeddedWindowProc(HWND window, UINT message, WPARAM wparam, LP
         // and the ImGui context are released.
         if (state->ime.Message() != 0 && message == state->ime.Message())
             return state->ime.Apply(anomaly::HostUiMenusCaptureMouse()) ? TRUE : FALSE;
-        if (IsFocusLossMessage(message, wparam)) state->ime.Reset(false);
+        if (IsFocusLossMessage(message, wparam)) { state->ime.Reset(false); state->consumed_game_keys.fill(false); }
         else if (message == WM_SETFOCUS) state->ime.RequestApply();
     }
     if (state != nullptr && state->renderer.load() == RendererLifecycle::Ready) {
@@ -356,6 +356,21 @@ LRESULT CALLBACK EmbeddedWindowProc(HWND window, UINT message, WPARAM wparam, LP
         const bool text_message = IsTextMessage(message);
         const bool clipboard_message = IsClipboardMessage(message);
         const bool focus_message = IsFocusMessage(message);
+        bool consume_game_key{};
+        if (keyboard_message && wparam > 0 && wparam < anomaly::kInputKeyCount) {
+            const auto key = static_cast<anomaly::InputKey>(wparam);
+            consume_game_key = state->consumed_game_keys[key];
+            if (!IsKeyboardReleaseMessage(message) && (lparam&(LPARAM{1}<<30)) == 0 && menus_expanded && state->plugins) {
+                anomaly::InputModifierMask modifiers{};
+                { std::scoped_lock lock(state->input_mailbox.mutex); modifiers = state->input_mailbox.frame.modifiers; }
+                anomaly::InputUiCaptureState capture;
+                if (capture_mouse) capture.flags |= anomaly::ToFlags(anomaly::InputCaptureFlag::Mouse);
+                if (capture_keyboard) capture.flags |= anomaly::ToFlags(anomaly::InputCaptureFlag::Keyboard);
+                if (capture_text) capture.flags |= anomaly::ToFlags(anomaly::InputCaptureFlag::Text);
+                consume_game_key = consume_game_key || state->plugins->ConsumesGameKey(key,modifiers,capture);
+            }
+            state->consumed_game_keys[key] = consume_game_key && !IsKeyboardReleaseMessage(message);
+        }
 
         if (ShouldForwardCollapsedClientCursorToGame(
                 capture_mouse, message,
@@ -379,7 +394,7 @@ LRESULT CALLBACK EmbeddedWindowProc(HWND window, UINT message, WPARAM wparam, LP
         // Keep ImGui's key state coherent across a menu transition. Release
         // messages are forwarded without ever being consumed by the game.
         const bool forward_keyboard = keyboard_message &&
-            ((menus_expanded && capture_keyboard) || IsKeyboardReleaseMessage(message));
+            (consume_game_key || (menus_expanded && capture_keyboard) || IsKeyboardReleaseMessage(message));
         const bool forward_text = text_message && capture_text;
         const bool forward_clipboard = clipboard_message && capture_text;
         if (forward_keyboard || forward_text || forward_clipboard ||
@@ -394,7 +409,7 @@ LRESULT CALLBACK EmbeddedWindowProc(HWND window, UINT message, WPARAM wparam, LP
 
         LRESULT ime_result{};
         if (state->ime.HandleMessage(message, wparam, lparam, ime_result)) return ime_result;
-        if (capture_keyboard && keyboard_message) return TRUE;
+        if ((capture_keyboard || consume_game_key) && keyboard_message) return TRUE;
         if (capture_text && (text_message || clipboard_message)) {
             return TRUE;
         }

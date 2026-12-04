@@ -3332,7 +3332,7 @@ AnomalyStatusV1 ANOMALY_CALL RegisterHotkeyV1(
     *handle = {};
     constexpr std::uint32_t known_flags = ANOMALY_HOTKEY_V1_ALLOW_EXTRA_MODIFIERS |
         ANOMALY_HOTKEY_V1_ALLOW_WHILE_UI_CAPTURED |
-        ANOMALY_HOTKEY_V1_ONLY_WHILE_UI_CAPTURED;
+        ANOMALY_HOTKEY_V1_ONLY_WHILE_UI_CAPTURED | ANOMALY_HOTKEY_V1_CONSUME_GAME_INPUT;
     if (spec == nullptr || spec->struct_size < sizeof(*spec) || callback == nullptr ||
         spec->virtual_key == 0 || spec->virtual_key >= anomaly::kInputKeyCount ||
         (spec->modifiers & ~static_cast<std::uint32_t>(anomaly::ToMask(anomaly::InputModifier::Shift) |
@@ -3351,6 +3351,7 @@ AnomalyStatusV1 ANOMALY_CALL RegisterHotkeyV1(
         request.trigger = anomaly::InputControl::ForKey(static_cast<anomaly::InputKey>(spec->virtual_key));
         request.modifiers = spec->modifiers;
         request.exact_modifiers = (spec->flags & ANOMALY_HOTKEY_V1_ALLOW_EXTRA_MODIFIERS) == 0;
+        request.consume_game_input = (spec->flags & ANOMALY_HOTKEY_V1_CONSUME_GAME_INPUT) != 0;
         request.capture_policy = (spec->flags & ANOMALY_HOTKEY_V1_ALLOW_WHILE_UI_CAPTURED) != 0
             ? anomaly::HotkeyCapturePolicy::AllowWhileUiCaptured
             : (spec->flags & ANOMALY_HOTKEY_V1_ONLY_WHILE_UI_CAPTURED) != 0
@@ -6332,6 +6333,9 @@ void PluginManager::PublishInputFrame(
 
 void PluginManager::PublishUiCapture(const anomaly::InputUiCaptureState capture) {
     static_cast<void>(input_service_.RecordUiCapture(capture));
+}
+bool PluginManager::ConsumesGameKey(anomaly::InputKey key,anomaly::InputModifierMask modifiers,anomaly::InputUiCaptureState capture) const noexcept {
+    try { return input_service_.ConsumesGameKey(key,modifiers,capture); } catch (...) { return false; }
 }
 
 void PluginManager::ResetInput(const anomaly::InputResetReason reason) noexcept {

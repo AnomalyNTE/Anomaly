@@ -364,6 +364,17 @@ public:
         return count;
     }
 
+    [[nodiscard]] bool ConsumesGameKey(InputKey key,InputModifierMask modifiers,InputUiCaptureState capture) const {
+        std::scoped_lock lock(mutex_);
+        const auto control = InputControl::ForKey(key);
+        for (const auto& [unused,entry] : hotkeys_) {
+            if (entry->spec.consume_game_input && entry->active.load(std::memory_order_acquire) &&
+                entry->registered.load(std::memory_order_acquire) && entry->spec.trigger == control &&
+                MatchesModifiers(entry->spec.modifiers,entry->spec.exact_modifiers,modifiers) &&
+                AllowsCapture(entry->spec.capture_policy,capture,control)) return true;
+        }
+        return false;
+    }
     void DeactivateAll() noexcept {
         std::unordered_map<std::uint64_t, std::shared_ptr<Entry>> entries;
         {
@@ -544,6 +555,9 @@ bool InputService::ReleaseHotkey(
 
 std::size_t InputService::HotkeyCount() const {
     return impl_->HotkeyCount();
+}
+bool InputService::ConsumesGameKey(InputKey key,InputModifierMask modifiers,InputUiCaptureState capture) const {
+    return impl_->ConsumesGameKey(key,modifiers,capture);
 }
 
 }  // namespace anomaly

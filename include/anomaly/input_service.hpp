@@ -213,6 +213,7 @@ struct HotkeySpec final {
     InputModifierMask modifiers{};
     bool exact_modifiers{true};
     HotkeyCapturePolicy capture_policy{HotkeyCapturePolicy::RespectUiCapture};
+    bool consume_game_input{};
 };
 
 struct HotkeyEvent final {
@@ -300,6 +301,7 @@ public:
     [[nodiscard]] bool ReleaseHotkey(
         const std::shared_ptr<PluginScope>& scope, HotkeyHandle handle);
     [[nodiscard]] std::size_t HotkeyCount() const;
+    [[nodiscard]] bool ConsumesGameKey(InputKey key,InputModifierMask modifiers,InputUiCaptureState capture) const;
 
 private:
     class Impl;

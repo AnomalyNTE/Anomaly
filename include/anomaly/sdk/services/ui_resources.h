@@ -163,7 +163,9 @@ typedef enum AnomalyHotkeyFlagsV1 {
     // By default modifiers match exactly. This permits additional modifiers.
     ANOMALY_HOTKEY_V1_ALLOW_EXTRA_MODIFIERS = 1u << 0u,
     ANOMALY_HOTKEY_V1_ALLOW_WHILE_UI_CAPTURED = 1u << 1u,
-    ANOMALY_HOTKEY_V1_ONLY_WHILE_UI_CAPTURED = 1u << 2u
+    ANOMALY_HOTKEY_V1_ONLY_WHILE_UI_CAPTURED = 1u << 2u,
+    // While the host UI is open, reserve matching key messages instead of forwarding them to the game.
+    ANOMALY_HOTKEY_V1_CONSUME_GAME_INPUT = 1u << 3u
 } AnomalyHotkeyFlagsV1;
 
 typedef void (ANOMALY_CALL *AnomalyHotkeyCallbackV1)(
