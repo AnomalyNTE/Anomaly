@@ -256,6 +256,11 @@ public:
         void* callback_user{};
     };
 
+    struct GameStopCleanupState final : ResourceState {
+        AnomalyGameStopCleanupV1 callback{};
+        void* callback_user{};
+    };
+
     struct CommandState final : ResourceState {
         std::string name;
         std::string description;
@@ -416,6 +421,7 @@ public:
     std::unordered_map<std::uint64_t, std::shared_ptr<ConfigState>> configs_;
     std::unordered_map<std::uint64_t, std::shared_ptr<SelfTestState>> self_tests_;
     std::unordered_map<std::uint64_t, std::shared_ptr<TaskState>> tasks_;
+    std::unordered_map<std::uint64_t, std::shared_ptr<GameStopCleanupState>> game_stop_cleanups_;
     std::unordered_map<std::uint64_t, std::shared_ptr<CommandState>> commands_;
     std::unordered_map<std::uint64_t, std::shared_ptr<NotificationState>> notifications_;
     std::unordered_map<std::uint64_t, std::shared_ptr<HookState>> hooks_by_token_;
@@ -1137,6 +1143,65 @@ AnomalyStatusV1 ScopedPlatformServices::CancelTask(
     return owner.scope->Release(handle.id)
         ? Status(ANOMALY_STATUS_V1_CANCELLED)
         : Status(ANOMALY_STATUS_V1_NOT_FOUND, "task handle is stale");
+}
+
+AnomalyStatusV1 ScopedPlatformServices::RegisterGameStopCleanup(
+    const ScopedPluginServiceOwner& owner, AnomalyGameStopCleanupV1 callback,
+    void* callback_user, AnomalyGenerationHandleV1* handle) noexcept {
+    if (!owner.scope || !callback || !handle) return InvalidArgument();
+    std::shared_ptr<Impl::GameStopCleanupState> state;
+    try {
+        state = std::make_shared<Impl::GameStopCleanupState>();
+        state->owner = owner;
+        state->callback = callback;
+        state->callback_user = callback_user;
+        {
+            std::scoped_lock lock(impl_->mutex_);
+            state->token = owner.scope->Register(PluginResourceKind::GameStopCleanup,
+                "game.stop-cleanup", [this, state] {
+                    std::scoped_lock lock(impl_->mutex_);
+                    RemoveState(impl_->game_stop_cleanups_, state);
+                });
+            if (!state->token) return Status(ANOMALY_STATUS_V1_UNAVAILABLE, "plugin scope is stopping");
+            impl_->game_stop_cleanups_.emplace(state->token, state);
+        }
+        *handle = {state->token, owner.scope->Generation()};
+        return Status(ANOMALY_STATUS_V1_OK);
+    } catch (...) {
+        if (state && state->token) static_cast<void>(owner.scope->Release(state->token));
+        return Status(ANOMALY_STATUS_V1_FAILED, "game cleanup registration failed");
+    }
+}
+
+AnomalyStatusV1 ScopedPlatformServices::UnregisterGameStopCleanup(
+    const ScopedPluginServiceOwner& owner, AnomalyGenerationHandleV1 handle) noexcept {
+    std::shared_ptr<Impl::GameStopCleanupState> state;
+    {
+        std::scoped_lock lock(impl_->mutex_);
+        const auto found = impl_->game_stop_cleanups_.find(handle.id);
+        if (found != impl_->game_stop_cleanups_.end()) state = found->second;
+    }
+    if (!Owns(state, owner, handle)) return Status(ANOMALY_STATUS_V1_NOT_FOUND, "game cleanup handle is stale");
+    return owner.scope->Release(handle.id)
+        ? Status(ANOMALY_STATUS_V1_OK) : Status(ANOMALY_STATUS_V1_NOT_FOUND);
+}
+
+std::vector<ScopedGameStopCleanup> ScopedPlatformServices::GameStopCleanups(
+    const ScopedPluginServiceOwner& owner) const {
+    std::vector<std::pair<std::uint64_t, ScopedGameStopCleanup>> ordered;
+    {
+        std::scoped_lock lock(impl_->mutex_);
+        for (const auto& [token, state] : impl_->game_stop_cleanups_) {
+            if (state->active.load(std::memory_order_acquire) && SameOwner(state->owner, owner))
+                ordered.emplace_back(token, ScopedGameStopCleanup{
+                    state->owner.scope, state->callback, state->callback_user});
+        }
+    }
+    std::sort(ordered.begin(), ordered.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    std::vector<ScopedGameStopCleanup> result;
+    result.reserve(ordered.size());
+    for (auto& entry : ordered) result.push_back(std::move(entry.second));
+    return result;
 }
 
 AnomalyStatusV1 ScopedPlatformServices::RegisterCommand(

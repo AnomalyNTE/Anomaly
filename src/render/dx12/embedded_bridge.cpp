@@ -1,3 +1,4 @@
+#include "anomaly/game_update_gate.hpp"
 #include "embedded_host_internal.hpp"
 #include "embedded_d3d12_interop.hpp"
 #include "embedded_present_scope.hpp"
@@ -1141,7 +1142,7 @@ void RunEmbeddedPlatform(
             if (game_pump) static_cast<void>(game_pump());
             const auto lock_started = sampled ? std::chrono::steady_clock::now()
                                               : std::chrono::steady_clock::time_point{};
-            std::unique_lock plugin_lock(*plugin_mutex);
+            anomaly::TryGameUpdate(*plugin_mutex, [&] {
             const auto update_started = sampled ? std::chrono::steady_clock::now()
                                                 : std::chrono::steady_clock::time_point{};
             if (tick_enabled->load(std::memory_order_relaxed)) {
@@ -1167,6 +1168,7 @@ void RunEmbeddedPlatform(
                         EmbeddedPerformanceStage::GameTotal, completed - total_started);
                 }
             }
+            });
         });
     }
     EmbeddedState* expected_state{};
@@ -1204,8 +1206,7 @@ void RunEmbeddedPlatform(
                                                  : std::chrono::steady_clock::time_point{};
         const auto plugin_lock_started = sampled ? std::chrono::steady_clock::now()
                                                  : std::chrono::steady_clock::time_point{};
-        {
-            std::unique_lock plugin_lock(*state.plugin_mutex);
+        if (state.plugins != nullptr) state.plugins->RunLifecycleOperation(*state.plugin_mutex, [&] {
             const auto maintenance_work_started = sampled ? std::chrono::steady_clock::now()
                 : std::chrono::steady_clock::time_point{};
             if (sampled) {
@@ -1213,10 +1214,7 @@ void RunEmbeddedPlatform(
                     EmbeddedPerformanceStage::WorkerPluginLockWait,
                     maintenance_work_started - plugin_lock_started);
             }
-            PluginMaintenanceTiming timing;
-            if (state.plugins != nullptr && !state.plugins->PluginLoadStepInProgress()) {
-                timing = state.plugins->MaintenancePluginState();
-            }
+            const auto timing = state.plugins->MaintenancePluginState();
             if (sampled) {
                 state.performance.Record(
                     EmbeddedPerformanceStage::WorkerRetryServices,
@@ -1228,7 +1226,7 @@ void RunEmbeddedPlatform(
                     EmbeddedPerformanceStage::WorkerPluginMaintenance,
                     std::chrono::steady_clock::now() - maintenance_work_started);
             }
-        }
+        });
         // A game tick hook that failed during runtime startup is retried here, off the game
         // thread and off the plugin lock. The profile runtime republishes the framework
         // services when it succeeds, which wakes every plugin waiting for them. Once the retry

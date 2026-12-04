@@ -172,6 +172,8 @@ std::string BuildSnapshot() {
     AppendUnsigned(output, ANOMALY_DIAGNOSTICS_SERVICE_V1_VERSION);
     output.append(",\n    \"ANOMALY_SCHEDULER_SERVICE_V1_VERSION\": ");
     AppendUnsigned(output, ANOMALY_SCHEDULER_SERVICE_V1_VERSION);
+    output.append(",\n    \"ANOMALY_GAME_LIFECYCLE_SERVICE_V1_VERSION\": ");
+    AppendUnsigned(output, ANOMALY_GAME_LIFECYCLE_SERVICE_V1_VERSION);
     output.append(",\n    \"ANOMALY_IPC_SERVICE_V1_VERSION\": ");
     AppendUnsigned(output, ANOMALY_IPC_SERVICE_V1_VERSION);
     output.append(",\n    \"ANOMALY_WEBSOCKET_SERVICE_V1_VERSION\": ");
@@ -1061,6 +1063,17 @@ std::string BuildSnapshot() {
          {"unregister_self_test", offsetof(AnomalyDiagnosticsServiceV1, unregister_self_test)},
          {"run_self_test", offsetof(AnomalyDiagnosticsServiceV1, run_self_test)},
          {"snapshot_json", offsetof(AnomalyDiagnosticsServiceV1, snapshot_json)}},
+        false);
+    AppendStruct(
+        output,
+        "AnomalyGameLifecycleServiceV1",
+        sizeof(AnomalyGameLifecycleServiceV1),
+        alignof(AnomalyGameLifecycleServiceV1),
+        {{"struct_size", offsetof(AnomalyGameLifecycleServiceV1, struct_size)},
+         {"service_version", offsetof(AnomalyGameLifecycleServiceV1, service_version)},
+         {"user", offsetof(AnomalyGameLifecycleServiceV1, user)},
+         {"register_stop_cleanup", offsetof(AnomalyGameLifecycleServiceV1, register_stop_cleanup)},
+         {"unregister_stop_cleanup", offsetof(AnomalyGameLifecycleServiceV1, unregister_stop_cleanup)}},
         false);
     AppendStruct(
         output,
@@ -2580,6 +2593,8 @@ std::string BuildSnapshot() {
         ANOMALY_RUNTIME_INFO_SERVICE_V1_VERSION, "AnomalyRuntimeInfoServiceV1", false);
     AppendService(output, ANOMALY_DIAGNOSTICS_SERVICE_V1_ID,
         ANOMALY_DIAGNOSTICS_SERVICE_V1_VERSION, "AnomalyDiagnosticsServiceV1", false);
+    AppendService(output, ANOMALY_GAME_LIFECYCLE_SERVICE_V1_ID,
+        ANOMALY_GAME_LIFECYCLE_SERVICE_V1_VERSION, "AnomalyGameLifecycleServiceV1", false);
     AppendService(output, ANOMALY_SCHEDULER_SERVICE_V1_ID,
         ANOMALY_SCHEDULER_SERVICE_V1_VERSION, "AnomalySchedulerServiceV1", false);
     AppendService(output, ANOMALY_IPC_SERVICE_V1_ID,

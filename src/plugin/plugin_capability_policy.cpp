@@ -63,7 +63,7 @@ constexpr std::array<std::string_view, 49> kKnownCapabilities{
     "web",
 };
 
-constexpr std::array<ServiceCapabilityMapping, 50> kServiceCapabilities{{
+constexpr std::array<ServiceCapabilityMapping, 51> kServiceCapabilities{{
     {"anomaly.mods", "mods"},
     {"anomaly.plugin-state", "configuration"},
     {"anomaly.config", "configuration"},
@@ -71,6 +71,7 @@ constexpr std::array<ServiceCapabilityMapping, 50> kServiceCapabilities{{
     {"anomaly.runtime-info", "runtime-info"},
     {"anomaly.diagnostics", "diagnostics"},
     {"anomaly.scheduler", "scheduler"},
+    {"anomaly.game-lifecycle", "game-events"},
     {"anomaly.ipc", "ipc"},
     {"anomaly.websocket", "websocket"},
     {"anomaly.web", "web"},

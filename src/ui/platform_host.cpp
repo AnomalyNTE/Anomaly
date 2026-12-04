@@ -1,3 +1,4 @@
+#include "anomaly/game_update_gate.hpp"
 #include "platform_host.hpp"
 
 #include "anomaly/host_ui_service.hpp"
@@ -9352,8 +9353,7 @@ void RunPlatform(
         const auto game_pump = diagnostics.game_pump;
         adapter->SetTickCallback([plugin_mutex, &plugins, game_pump](double delta_seconds) {
             if (game_pump) static_cast<void>(game_pump());
-            std::scoped_lock lock(*plugin_mutex);
-            plugins.GameUpdate(delta_seconds);
+            anomaly::TryGameUpdate(*plugin_mutex, [&] { plugins.GameUpdate(delta_seconds); });
         });
     }
     ui_initialized = InitializePlatformUi(plugins, std::move(diagnostics), plugin_owner);
@@ -9432,13 +9432,10 @@ void RunPlatform(
         const auto now = std::chrono::steady_clock::now();
         const double delta = std::chrono::duration<double>(now - previous).count();
         previous = now;
-        {
-            std::scoped_lock lock(*plugin_mutex);
-            if (!plugins.PluginLoadStepInProgress()) {
-                static_cast<void>(plugins.MaintenancePluginState());
-                if (adapter == nullptr) plugins.GameUpdate(delta);
-            }
-        }
+        plugins.RunLifecycleOperation(*plugin_mutex, [&] {
+            static_cast<void>(plugins.MaintenancePluginState());
+            if (adapter == nullptr) plugins.GameUpdate(delta);
+        });
         plugins.PersistUiWindowState();
         if (host.attached && !IsWindow(host.target)) running = false;
         if (host.visible && host.attached && !IsIconic(host.target)) PlaceAttachedWindow(host);

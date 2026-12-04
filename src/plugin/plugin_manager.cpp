@@ -1624,6 +1624,7 @@ struct PluginServiceContext {
     AnomalyLocalizationServiceV1 localization{};
     AnomalyDiagnosticsServiceV1 diagnostics{};
     AnomalySchedulerServiceV1 scheduler{};
+    AnomalyGameLifecycleServiceV1 game_lifecycle{};
     AnomalyModsServiceV1 mods{};
     AnomalyIpcServiceV1 ipc_service{};
     AnomalyCommandsServiceV1 commands{};
@@ -2633,6 +2634,22 @@ AnomalyStatusV1 ANOMALY_CALL WebUrlV1(
         auto* provider = QueryWebProvider();
         return provider == nullptr ? StatusV1(ANOMALY_STATUS_V1_UNAVAILABLE)
             : provider->Url(context.scope, application, destination, inout_size);
+    });
+}
+
+AnomalyStatusV1 ANOMALY_CALL RegisterGameStopCleanupV1(
+    void* user, AnomalyGameStopCleanupV1 callback, void* callback_user,
+    AnomalyGenerationHandleV1* handle) {
+    return InvokeScopedPlatform(user, [&](PluginServiceContext& context) {
+        return context.platform->RegisterGameStopCleanup(
+            ScopedPlatformOwner(context), callback, callback_user, handle);
+    });
+}
+
+AnomalyStatusV1 ANOMALY_CALL UnregisterGameStopCleanupV1(
+    void* user, AnomalyGenerationHandleV1 handle) {
+    return InvokeScopedPlatform(user, [&](PluginServiceContext& context) {
+        return context.platform->UnregisterGameStopCleanup(ScopedPlatformOwner(context), handle);
     });
 }
 
@@ -3778,6 +3795,11 @@ AnomalyStatusV1 ANOMALY_CALL QueryServiceV1(
         *service = &context->scheduler;
         return StatusV1(ANOMALY_STATUS_V1_OK);
     }
+    if (id == ANOMALY_GAME_LIFECYCLE_SERVICE_V1_ID &&
+        minimum_version <= context->game_lifecycle.service_version) {
+        *service = &context->game_lifecycle;
+        return StatusV1(ANOMALY_STATUS_V1_OK);
+    }
     if (id == ANOMALY_IPC_SERVICE_V1_ID &&
         minimum_version <= context->ipc_service.service_version) {
         *service = &context->ipc_service;
@@ -4602,6 +4624,11 @@ anomaly::PluginScope::CallbackLease PluginManager::AcquireCallback(
     return (*found)->scope->AcquireCallback(generation);
 }
 
+void PluginManager::SetGameStopInvoker(
+    std::function<std::uint32_t(std::function<void()>, std::chrono::milliseconds)> invoker) {
+    game_stop_invoker_ = std::move(invoker);
+}
+
 void PluginManager::SetQueuedCallbackCanceller(
     std::function<void(std::string_view, std::uint64_t)> canceller) {
     queued_callback_canceller_ = std::move(canceller);
@@ -4747,6 +4774,9 @@ bool PluginManager::Activate(LoadedPlugin& plugin) {
     plugin.service_context.scheduler = {
         sizeof(AnomalySchedulerServiceV1), ANOMALY_SCHEDULER_SERVICE_V1_VERSION,
         &plugin.service_context, ScheduleV1, CancelTaskV1};
+    plugin.service_context.game_lifecycle = {
+        sizeof(AnomalyGameLifecycleServiceV1), ANOMALY_GAME_LIFECYCLE_SERVICE_V1_VERSION,
+        &plugin.service_context, RegisterGameStopCleanupV1, UnregisterGameStopCleanupV1};
     plugin.service_context.ipc_service = {
         sizeof(AnomalyIpcServiceV1), ANOMALY_IPC_SERVICE_V1_VERSION,
         &plugin.service_context, RegisterIpcEndpointV1, UnregisterIpcEndpointV1,
@@ -4917,6 +4947,42 @@ bool PluginManager::Activate(LoadedPlugin& plugin) {
     }
     Log(ANOMALY_CORE_LOG_LEVEL_V1_INFO, "ABI v1 plugin started: " + plugin.view.id);
     return true;
+}
+
+AnomalyStatusV1 PluginManager::RunGameStopCleanups(
+    LoadedPlugin& plugin, const std::chrono::steady_clock::time_point deadline) {
+    if (!platform_services_) return StatusV1(ANOMALY_STATUS_V1_OK);
+    auto cleanups = platform_services_->GameStopCleanups(ScopedPlatformOwner(plugin.service_context));
+    if (cleanups.empty()) return StatusV1(ANOMALY_STATUS_V1_OK);
+    if (!game_stop_invoker_) return StatusV1(ANOMALY_STATUS_V1_UNAVAILABLE, "game cleanup dispatcher is unavailable");
+    auto result = std::make_shared<AnomalyStatusV1>(StatusV1(ANOMALY_STATUS_V1_FAILED));
+    auto operation = [cleanups = std::move(cleanups), result, deadline] {
+        ScopedLogThreadDomain game_domain(anomaly::LogThreadDomain::Game);
+        for (const auto& cleanup : cleanups) {
+            if (StopRemaining(deadline) == std::chrono::milliseconds::zero()) {
+                *result = StatusV1(ANOMALY_STATUS_V1_TIMEOUT, "game cleanup deadline exceeded");
+                return;
+            }
+            auto lease = cleanup.scope->AcquireLifecycleLease(cleanup.scope->Generation());
+            if (!lease) {
+                *result = StatusV1(ANOMALY_STATUS_V1_UNAVAILABLE, "game cleanup lifecycle lease is unavailable");
+                return;
+            }
+            ScopedPluginCallback callback_scope(cleanup.scope, cleanup.scope->Generation(), true);
+            try { *result = cleanup.callback(cleanup.callback_user); }
+            catch (...) { *result = StatusV1(ANOMALY_STATUS_V1_FAILED, "game cleanup raised an exception"); }
+            if (result->code != ANOMALY_STATUS_V1_OK) return;
+        }
+    };
+    std::uint32_t invoked{ERROR_UNHANDLED_EXCEPTION};
+    // Game ingress borrows the same execution gate; release it for the bounded
+    // invocation while lifecycle admission remains closed to competing mutation.
+    RunPluginLoadStep([&] {
+        invoked = game_stop_invoker_(std::move(operation), StopRemaining(deadline));
+    });
+    if (invoked == ERROR_TIMEOUT) return StatusV1(ANOMALY_STATUS_V1_TIMEOUT, "game cleanup timed out");
+    if (invoked != ERROR_SUCCESS) return StatusV1(ANOMALY_STATUS_V1_UNAVAILABLE, "game cleanup dispatcher refused invocation");
+    return *result;
 }
 
 bool PluginManager::LoadBinary(
@@ -5528,6 +5594,15 @@ bool PluginManager::UnloadIndicesWithDeadline(
             }
         }
 
+        if (!quarantine && scope != nullptr) {
+            const auto cleanup = RunGameStopCleanups(plugin, deadline);
+            if (cleanup.code != ANOMALY_STATUS_V1_OK) {
+                quarantine = true;
+                timed_out = cleanup.code == ANOMALY_STATUS_V1_TIMEOUT;
+                quarantine_reason = timed_out ? "game stop cleanup timed out" : "game stop cleanup failed";
+            }
+        }
+
         if (!quarantine && plugin.started &&
             plugin.descriptor_v1.on_stop != nullptr) {
             auto stop_lease = scope == nullptr
@@ -5887,6 +5962,7 @@ std::unordered_set<std::string> PluginManager::FavoritePlugins() const {
 }
 
 void PluginManager::GameUpdate(double delta_seconds) {
+    if (PluginLoadStepInProgress()) return;
     const ScopedLogThreadDomain log_domain(anomaly::LogThreadDomain::Game);
     for (const auto& plugin : plugins_) {
         if (plugin->faulted) continue;
@@ -6120,6 +6196,7 @@ void PluginManager::ApplyQueuedEnablementReload() {
 }
 
 void PluginManager::Draw(void* imgui_context) {
+    if (PluginLoadStepInProgress()) return;
     (void)imgui_context;
     const ScopedLogThreadDomain log_domain(anomaly::LogThreadDomain::Render);
     const auto invoke_render_callback = [&](LoadedPlugin& plugin,
@@ -6750,6 +6827,8 @@ PluginRuntimeDiagnosticsSnapshot PluginManager::DiagnosticsSnapshot() const {
                     plugin.service_context.diagnostics.service_version, true},
                 ServiceCandidate{ANOMALY_SCHEDULER_SERVICE_V1_ID,
                     plugin.service_context.scheduler.service_version, true},
+                ServiceCandidate{ANOMALY_GAME_LIFECYCLE_SERVICE_V1_ID,
+                    plugin.service_context.game_lifecycle.service_version, true},
                 ServiceCandidate{ANOMALY_IPC_SERVICE_V1_ID,
                     plugin.service_context.ipc_service.service_version, true},
                 ServiceCandidate{ANOMALY_COMMANDS_SERVICE_V1_ID,

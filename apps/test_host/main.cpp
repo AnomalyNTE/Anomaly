@@ -698,6 +698,13 @@ int wmain(int argc, wchar_t** argv) {
         ue5mem::PluginManager manager(
             root, root, {}, {}, {}, inline_dispatch, inline_dispatch);
         manager.SetUiService(&kUi);
+        // This host drives Game callbacks synchronously on the same thread.
+        // Give scoped stop cleanups the same dispatcher before loading plugins.
+        manager.SetGameStopInvoker([](
+            std::function<void()> operation, std::chrono::milliseconds) -> std::uint32_t {
+            operation();
+            return ERROR_SUCCESS;
+        });
         manager.LoadAll();
         for (const auto& plugin : manager.Plugins()) {
             if (plugin.state == "disabled" && !manager.SetEnabled(plugin.id, true)) {

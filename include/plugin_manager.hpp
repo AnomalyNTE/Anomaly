@@ -191,6 +191,10 @@ public:
     bool StopForRuntime(std::chrono::milliseconds timeout = std::chrono::milliseconds(1000));
     void SetQueuedCallbackCanceller(
         std::function<void(std::string_view, std::uint64_t)> canceller);
+    // Invokes a bounded host-owned restoration callback on the validated Game
+    // dispatcher. A timeout may leave it running; quarantine retains its owner.
+    void SetGameStopInvoker(
+        std::function<std::uint32_t(std::function<void()>, std::chrono::milliseconds)> invoker);
     void SetCallbackEvidenceObserver(
         std::function<void(const PluginCallbackEvidence&)> observer);
     // Set before LoadAll. Coalesces successful starts and active plugins (including
@@ -312,6 +316,7 @@ private:
         std::string message,
         std::string plugin_id,
         std::uint64_t generation);
+    AnomalyStatusV1 RunGameStopCleanups(LoadedPlugin& plugin, std::chrono::steady_clock::time_point deadline);
     bool LoadBinary(
         const std::filesystem::path& source,
         const std::filesystem::path& binary,
@@ -391,6 +396,7 @@ private:
     mutable std::mutex ui_resource_backend_mutex_;
     std::shared_ptr<anomaly::UiResourceRenderBackend> ui_resource_render_backend_;
     std::function<void(std::string_view, std::uint64_t)> queued_callback_canceller_;
+    std::function<std::uint32_t(std::function<void()>, std::chrono::milliseconds)> game_stop_invoker_;
     std::function<void(const PluginCallbackEvidence&)> callback_evidence_observer_;
     std::function<void(std::vector<PluginUsageObservation>)> usage_observer_;
     std::unordered_map<std::string, std::chrono::system_clock::time_point> pending_usage_;

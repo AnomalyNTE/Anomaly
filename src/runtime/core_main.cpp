@@ -1216,6 +1216,15 @@ DWORD PreparePluginHost(
                         owner, generation));
                 }
             });
+        plugins->SetGameStopInvoker(
+            [session](std::function<void()> operation, std::chrono::milliseconds timeout) -> std::uint32_t {
+                const auto runtime = session.lock();
+                if (!runtime) return ERROR_NOT_READY;
+                return runtime->Dispatchers().Invoke(anomaly::ExecutionDomain::Game,
+                    std::move(operation), timeout);
+            });
+        RuntimeLog(context, anomaly::LogLevel::Info, "plugin.game-cleanup.ready",
+            "Game cleanup dispatcher configured with yielding maintenance gate");
         const auto esc_menu_logo = LoadNteEscMenuLogoBytes();
         if (!plugins->InstallDefaultNteEscMenuButton(esc_menu_logo)) {
             // The logo is a resource inside this image, and a core that was mapped without a loader -- the
