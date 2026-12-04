@@ -19,8 +19,9 @@ struct Ue5CookedPropertyMigration;
 struct Ue5ContainerCodecs {
     std::function<bool(const std::array<std::uint8_t, 16>&, std::array<std::uint8_t, 32>&)> key;
     std::function<bool(std::string_view, std::span<const std::uint8_t>, std::span<std::uint8_t>)> decompress;
-    // Lazily copied once from native metadata on Worker; never used by engine callbacks.
-    std::function<std::shared_ptr<const Ue5CookedPropertyMigration>()> property_migration;
+    // Select by the cooked class's native base before reading native metadata on Worker.
+    // Return null for unaffected bases; never used by engine callbacks.
+    std::function<std::shared_ptr<const Ue5CookedPropertyMigration>(std::string_view)> property_migration;
 };
 
 struct Ue5ModCompatibilityPlan {

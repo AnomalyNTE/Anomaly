@@ -915,32 +915,38 @@ Ue5ModCompatibilityPlan Ue5ModCompatibility::Impl::Run(const std::filesystem::pa
     std::set<std::string> checked_defaults;
     std::set<std::uint64_t> checked_packages;
     std::set<std::uint64_t> migrated;
-    const auto migration = codecs.property_migration ? codecs.property_migration() : nullptr;
-    if (migration) for (const auto& [id, package] : classes) {
+    if (codecs.property_migration) for (const auto& [id, package] : classes) {
         std::map<std::size_t, Bytes> replacements;
         std::vector<std::string> checked;
         bool failed{};
         for (const auto& [index, kind] : package->Definitions(scripts)) {
             if (kind != DefinitionKind::Struct) continue;
             try {
-                std::vector<Field> fields;
+                std::vector<std::pair<const Package*, std::size_t>> declarations;
                 std::set<std::string> ancestry;
                 auto* owner = package.get(); auto declaration = index;
-                bool vehicle{};
+                std::shared_ptr<const Ue5CookedPropertyMigration> migration;
                 for (unsigned depth{}; depth < 32; ++depth) {
                     if (!ancestry.insert(owner->Identity(declaration)).second) throw Invalid("cyclic cooked class inheritance");
-                    const auto schema = ReadSchema(*owner, declaration);
-                    fields.insert(fields.end(), schema.fields.begin(), schema.fields.end());
-                    if (!schema.parent.package_id) {
-                        vehicle = ScriptName(schema.parent, scripts) == migration->native_path;
+                    declarations.emplace_back(owner, declaration);
+                    const auto base_type = owner->Reference(owner->exports[declaration].super);
+                    if (!base_type.package_id) {
+                        migration = codecs.property_migration(ScriptName(base_type, scripts));
                         break;
                     }
-                    owner = mod.packages.contains(schema.parent.package_id) ? &mod_package(schema.parent.package_id) : &base_package(schema.parent.package_id);
-                    const auto parent = owner->FindExport(schema.parent);
+                    owner = mod.packages.contains(base_type.package_id) ? &mod_package(base_type.package_id) : &base_package(base_type.package_id);
+                    const auto parent = owner->FindExport(base_type);
                     if (!parent) throw Invalid("cooked class parent unavailable");
                     declaration = *parent;
                 }
-                if (!vehicle) continue;
+                // Unrelated Blueprint mods must not depend on a migration's native
+                // reflection readiness or its more restrictive default-value parser.
+                if (!migration) continue;
+                std::vector<Field> fields;
+                for (const auto& [type_package, type_index] : declarations) {
+                    const auto schema = ReadSchema(*type_package, type_index);
+                    fields.insert(fields.end(), schema.fields.begin(), schema.fields.end());
+                }
                 if (!(Reader{package->bytes}.At<std::uint32_t>(16) & 0x2000u))
                     throw Invalid("vehicle index migration requires unversioned properties");
                 std::vector<Ue5CookedProperty> prefix;

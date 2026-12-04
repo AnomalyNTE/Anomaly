@@ -894,7 +894,8 @@ DWORD PreparePakMods(
             std::shared_ptr<const anomaly::Ue5CookedPropertyMigration>>>();
         const auto weak_session = context->session;
         const auto property_migration = [weak_profile, weak_session, memory_services, migration_cache,
-            log = options.log]() -> std::shared_ptr<const anomaly::Ue5CookedPropertyMigration> {
+            log = options.log](std::string_view native_path) -> std::shared_ptr<const anomaly::Ue5CookedPropertyMigration> {
+            if (native_path != anomaly::kNteVehicleCookedNativePath) return {};
             if (migration_cache->first) return migration_cache->second;
             const auto runtime = weak_profile.lock();
             const auto session = weak_session.lock();
