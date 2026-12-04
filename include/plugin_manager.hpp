@@ -244,6 +244,9 @@ public:
     void SetUiResourceRenderBackend(
         std::shared_ptr<anomaly::UiResourceRenderBackend> backend) noexcept;
     void PrepareUiResources() noexcept;
+    [[nodiscard]] bool ReadUiTexture(
+        const std::shared_ptr<anomaly::PluginScope>& scope,
+        anomaly::UiResourceHandle handle, std::span<std::uint8_t> destination) noexcept;
     // Prepares a host-owned texture whose scope is not part of a loaded
     // plugin generation.
     void PrepareUiTexture(

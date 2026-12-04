@@ -3179,7 +3179,7 @@ AnomalyStatusV1 ANOMALY_CALL RequestSharedGpuTextureV1(
     if (shared_nt_handle == 0 || shared_nt_handle == UINT64_MAX || width == 0 || height == 0 ||
         width > anomaly::kDefaultUiResourceImageDimensionLimit ||
         height > anomaly::kDefaultUiResourceImageDimensionLimit ||
-        (flags & ~ANOMALY_GPU_TEXTURE_V1_FORCE_OPAQUE) != 0 ||
+        (flags & ~(ANOMALY_GPU_TEXTURE_V1_FORCE_OPAQUE|ANOMALY_GPU_TEXTURE_V1_ALL_SHADER_STAGES)) != 0 ||
         static_cast<std::uint64_t>(width) * height * 4U > anomaly::kDefaultUiResourceDecodedByteLimit) {
         return StatusV1(ANOMALY_STATUS_V1_INVALID_ARGUMENT, "shared GPU texture request is invalid");
     }
@@ -3202,6 +3202,27 @@ AnomalyStatusV1 ANOMALY_CALL RequestSharedGpuTextureV1(
         if (!resource) return StatusV1(ANOMALY_STATUS_V1_UNAVAILABLE, "shared GPU texture request was rejected");
         *handle = GenerationHandle(context,resource);
         return StatusV1(ANOMALY_STATUS_V1_OK);
+    });
+}
+
+AnomalyStatusV1 ANOMALY_CALL ReadGpuTextureV1(void* user,
+    AnomalyGenerationHandleV1 handle,AnomalyMutableByteSpanV1 destination,
+    std::uint32_t* width,std::uint32_t* height) {
+    if (!width || !height) return StatusV1(ANOMALY_STATUS_V1_INVALID_ARGUMENT);
+    *width = *height = 0;
+    return InvokeUiResourceService(user,[&](PluginServiceContext& context) {
+        auto domain = g_log_thread_domain.Get();
+        if (domain == anomaly::LogThreadDomain::Unknown && context.platform->IsWorkerThread()) domain = anomaly::LogThreadDomain::Worker;
+        if (domain != anomaly::LogThreadDomain::Worker) return StatusV1(ANOMALY_STATUS_V1_UNAVAILABLE,"texture readback requires Worker");
+        if (!ValidGenerationHandle(context,handle)) return StatusV1(ANOMALY_STATUS_V1_NOT_FOUND);
+        const auto texture = context.ui_resources->ResourceState(context.scope,UiHandle(handle));
+        if (!texture || texture->kind != anomaly::UiResourceKind::Texture || !texture->texture_width || !texture->texture_height ||
+            texture->texture_width > 2048 || texture->texture_height > 2048) return StatusV1(ANOMALY_STATUS_V1_INVALID_ARGUMENT);
+        *width = texture->texture_width; *height = texture->texture_height;
+        const auto size = static_cast<std::size_t>(*width)* *height*4;
+        if (!destination.data || destination.size < size) return StatusV1(ANOMALY_STATUS_V1_BUFFER_TOO_SMALL);
+        return context.manager->ReadUiTexture(context.scope,UiHandle(handle),{destination.data,size}) ?
+            StatusV1(ANOMALY_STATUS_V1_OK) : StatusV1(ANOMALY_STATUS_V1_UNAVAILABLE,"texture readback failed or was cancelled");
     });
 }
 
@@ -4869,7 +4890,7 @@ bool PluginManager::Activate(LoadedPlugin& plugin) {
         DrawTextureOverlayV1};
     plugin.service_context.gpu_texture = {
         sizeof(AnomalyGpuTextureServiceV1), ANOMALY_GPU_TEXTURE_SERVICE_V1_VERSION,
-        &plugin.service_context, RequestSharedGpuTextureV1};
+        &plugin.service_context, RequestSharedGpuTextureV1, ReadGpuTextureV1};
     plugin.service_context.input_service = {
         sizeof(AnomalyInputServiceV1), ANOMALY_INPUT_SERVICE_V1_VERSION,
         &plugin.service_context,
@@ -6423,6 +6444,15 @@ void PluginManager::SetUiResourceRenderBackend(
         ui_resource_render_backend_ = std::move(backend);
     } catch (...) {
     }
+}
+
+bool PluginManager::ReadUiTexture(const std::shared_ptr<anomaly::PluginScope>& scope,
+    anomaly::UiResourceHandle handle,std::span<std::uint8_t> destination) noexcept {
+    try {
+        std::shared_ptr<anomaly::UiResourceRenderBackend> backend;
+        { std::scoped_lock lock(ui_resource_backend_mutex_); backend = ui_resource_render_backend_; }
+        return backend && backend->ReadTexture(*ui_resources_,scope,handle,destination);
+    } catch (...) { return false; }
 }
 
 void PluginManager::PrepareUiResources() noexcept {
