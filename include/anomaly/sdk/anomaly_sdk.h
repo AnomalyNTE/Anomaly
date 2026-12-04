@@ -8,6 +8,7 @@
 #include "anomaly/sdk/services/localization.h"
 #include "anomaly/sdk/services/interop.h"
 #include "anomaly/sdk/services/ipc.h"
+#include "anomaly/sdk/services/mcp.h"
 #include "anomaly/sdk/services/websocket.h"
 #include "anomaly/sdk/services/web.h"
 #include "anomaly/sdk/services/ui.h"

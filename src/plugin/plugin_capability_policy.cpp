@@ -11,7 +11,8 @@ struct ServiceCapabilityMapping {
     std::string_view capability;
 };
 
-constexpr std::array<std::string_view, 49> kKnownCapabilities{
+constexpr std::array<std::string_view, 50> kKnownCapabilities{
+    "mcp",
     "mods",
     "commands",
     "configuration",
@@ -63,7 +64,8 @@ constexpr std::array<std::string_view, 49> kKnownCapabilities{
     "web",
 };
 
-constexpr std::array<ServiceCapabilityMapping, 51> kServiceCapabilities{{
+constexpr std::array<ServiceCapabilityMapping, 52> kServiceCapabilities{{
+    {"anomaly.mcp", "mcp"},
     {"anomaly.mods", "mods"},
     {"anomaly.plugin-state", "configuration"},
     {"anomaly.config", "configuration"},

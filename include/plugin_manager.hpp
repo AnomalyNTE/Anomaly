@@ -7,6 +7,7 @@
 #include "anomaly/plugin_enablement.hpp"
 #include "anomaly/input_service.hpp"
 #include "anomaly/ipc_registry.hpp"
+#include "anomaly/mcp_service.hpp"
 #include "anomaly/nte_esc_menu_button.hpp"
 #include "anomaly/plugin_scope.hpp"
 #include "anomaly/plugin_shadow_store.hpp"
@@ -356,6 +357,7 @@ private:
     std::shared_ptr<anomaly::ResourceLedger> lifecycle_ledger_ =
         std::make_shared<anomaly::ResourceLedger>();
     std::unique_ptr<anomaly::ScopedPlatformServices> platform_services_;
+    std::unique_ptr<anomaly::McpService> mcp_service_;
     std::unique_ptr<anomaly::IpcRegistry> ipc_registry_;
     std::shared_ptr<NteEscMenuButtonRegistry> nte_esc_menu_buttons_;
     std::shared_ptr<anomaly::PluginScope> host_nte_esc_menu_scope_;

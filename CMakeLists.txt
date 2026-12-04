@@ -964,6 +964,12 @@ target_compile_definitions(
     anomaly_plugin_runtime PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(anomaly_plugin_runtime PRIVATE /W4 /permissive- /EHsc)
 
+add_library(anomaly_mcp_service STATIC src/services/mcp_service.cpp)
+target_include_directories(anomaly_mcp_service PUBLIC include)
+target_compile_definitions(anomaly_mcp_service PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(anomaly_mcp_service PRIVATE /W4 /permissive- /EHsc)
+target_link_libraries(anomaly_mcp_service PUBLIC anomaly_plugin_runtime nlohmann_json::nlohmann_json advapi32)
+
 add_library(anomaly_ui_resources STATIC
     src/ui/input_service.cpp
     src/ui/ui_resource_decoder.cpp
@@ -1106,6 +1112,7 @@ set(ANOMALY_MANUAL_MAP_TLS_FREE_TARGETS
     anomaly_repository_policy
     anomaly_service_graph
     anomaly_web_server
+    anomaly_mcp_service
     nlohmann_json_schema_validator)
 foreach(target IN LISTS ANOMALY_MANUAL_MAP_TLS_FREE_TARGETS)
     target_compile_options(${target} PRIVATE /Zc:threadSafeInit-)
@@ -1127,7 +1134,7 @@ target_link_libraries(
     anomaly_web_server
     anomaly_repository_coordinator
     anomaly_crash_reporter
-    anomaly_structured_logger anomaly_ui_resources anomaly_i18n anomaly_plugin_profile
+    anomaly_structured_logger anomaly_ui_resources anomaly_i18n anomaly_plugin_profile anomaly_mcp_service
     nlohmann_json::nlohmann_json)
 add_dependencies(anomaly_core anomaly_stage_nte_profiles)
 add_custom_command(TARGET anomaly_core POST_BUILD
@@ -1225,7 +1232,7 @@ target_compile_options(anomaly_test_host PRIVATE /W4 /permissive- /EHsc)
 target_link_libraries(anomaly_test_host PRIVATE
     ue5mem_core anomaly_plugin_shadow anomaly_plugin_dependency_resolver anomaly_plugin_enablement
     anomaly_adapter_services anomaly_plugin_runtime
-    anomaly_structured_logger anomaly_scoped_platform anomaly_ui_resources
+    anomaly_structured_logger anomaly_scoped_platform anomaly_ui_resources anomaly_mcp_service
     anomaly_i18n anomaly_plugin_profile nlohmann_json::nlohmann_json Psapi)
 
 if(ANOMALY_BUILD_TEST_FIXTURES)
@@ -1369,7 +1376,7 @@ if(ANOMALY_BUILD_TEST_FIXTURES)
         anomaly_platform_ui_model anomaly_plugin_enablement anomaly_adapter_services
         anomaly_platform_settings anomaly_platform_ui_layout anomaly_platform_notice
         anomaly_plugin_runtime
-        anomaly_structured_logger anomaly_scoped_platform anomaly_ui_resources
+        anomaly_structured_logger anomaly_scoped_platform anomaly_ui_resources anomaly_mcp_service
         anomaly_i18n anomaly_plugin_profile nlohmann_json::nlohmann_json ole32 shell32 comdlg32)
     add_dependencies(anomaly-platform-preview anomaly_stage_nte_profiles)
 endif()
@@ -2126,7 +2133,7 @@ if(ANOMALY_BUILD_BUILTIN_PLUGINS)
         target_link_libraries(anomaly_ui_overlay_fixture PRIVATE
             ue5mem_core anomaly_plugin_shadow anomaly_plugin_dependency_resolver anomaly_plugin_enablement
             anomaly_adapter_services anomaly_plugin_runtime
-            anomaly_structured_logger anomaly_scoped_platform anomaly_ui_resources
+            anomaly_structured_logger anomaly_scoped_platform anomaly_ui_resources anomaly_mcp_service
             anomaly_i18n anomaly_plugin_profile nlohmann_json::nlohmann_json)
         add_dependencies(anomaly_ui_overlay_fixture anomaly_builtin_status_bar)
         add_test(NAME status_bar_real_host_overlay

@@ -1645,6 +1645,8 @@ struct PluginServiceContext {
     AnomalyGpuTextureServiceV1 gpu_texture{};
     std::atomic<std::uint64_t> next_gpu_texture_identity{1};
     AnomalyInputServiceV1 input_service{};
+    anomaly::McpService* mcp{};
+    AnomalyMcpServiceV1 mcp_service{};
     std::shared_ptr<AhudProxyState> ahud_state;
     AnomalyUe5AhudServiceV1 ahud{};
     std::mutex json_mutex;
@@ -3325,6 +3327,34 @@ AnomalyStatusV1 ANOMALY_CALL WasPressedV1(
     });
 }
 
+template<class Callback> AnomalyStatusV1 InvokeMcpService(void* user,Callback&& callback) noexcept {
+    auto* context = static_cast<PluginServiceContext*>(user);
+    if (!ValidServiceContext(context)) return StatusV1(ANOMALY_STATUS_V1_INVALID_ARGUMENT,"plugin MCP context is invalid");
+    auto lease = AcquireServiceCallback(context);
+    if (!lease) return StatusV1(ANOMALY_STATUS_V1_UNAVAILABLE,"plugin scope is stopping");
+    try { return callback(*context); } catch (...) { return StatusV1(ANOMALY_STATUS_V1_FAILED,"MCP service failed"); }
+}
+AnomalyStatusV1 ANOMALY_CALL RegisterMcpToolV1(void* user,const AnomalyMcpToolSpecV1* spec,AnomalyMcpToolCallbackV1 callback,void* callback_user,AnomalyGenerationHandleV1* handle) {
+    if (!spec || !callback || !handle) return StatusV1(ANOMALY_STATUS_V1_INVALID_ARGUMENT,"MCP tool arguments are invalid");
+    return InvokeMcpService(user,[&](PluginServiceContext& context) {
+        if (!context.mcp) return StatusV1(ANOMALY_STATUS_V1_UNAVAILABLE,"MCP is unavailable");
+        const auto scope = context.scope; const auto generation = context.generation;
+        return context.mcp->Register(scope,*spec,[scope,generation,callback,callback_user](AnomalyGenerationHandleV1 request,std::string_view args) {
+            ScopedPluginCallback activation(scope,generation,false); callback(callback_user,request,{args.data(),args.size()});
+        },handle);
+    });
+}
+AnomalyStatusV1 ANOMALY_CALL ReleaseMcpToolV1(void* user,AnomalyGenerationHandleV1 handle) {
+    return InvokeMcpService(user,[&](PluginServiceContext& context) { return context.mcp ? context.mcp->Release(context.scope,handle) : StatusV1(ANOMALY_STATUS_V1_UNAVAILABLE,"MCP is unavailable"); });
+}
+AnomalyStatusV1 ANOMALY_CALL CompleteMcpToolV1(void* user,AnomalyGenerationHandleV1 request,AnomalyStringViewV1 result) {
+    return InvokeMcpService(user,[&](PluginServiceContext& context) { return context.mcp ? context.mcp->Complete(context.scope,request,ServiceString(result)) : StatusV1(ANOMALY_STATUS_V1_UNAVAILABLE,"MCP is unavailable"); });
+}
+AnomalyStatusV1 ANOMALY_CALL McpRequestActiveV1(void* user,AnomalyGenerationHandleV1 request,std::int32_t* active) {
+    if (!active) return StatusV1(ANOMALY_STATUS_V1_INVALID_ARGUMENT,"MCP request state output is null");
+    *active = 0;
+    return InvokeMcpService(user,[&](PluginServiceContext& context) { return context.mcp ? context.mcp->RequestActive(context.scope,request,active) : StatusV1(ANOMALY_STATUS_V1_UNAVAILABLE,"MCP is unavailable"); });
+}
 AnomalyStatusV1 ANOMALY_CALL RegisterHotkeyV1(
     void* user, const AnomalyHotkeySpecV1* spec, AnomalyHotkeyCallbackV1 callback,
     void* callback_user, AnomalyGenerationHandleV1* handle) {
@@ -3869,6 +3899,9 @@ AnomalyStatusV1 ANOMALY_CALL QueryServiceV1(
         *service = &context->gpu_texture;
         return StatusV1(ANOMALY_STATUS_V1_OK);
     }
+    if (id == ANOMALY_MCP_SERVICE_V1_ID && minimum_version <= context->mcp_service.service_version) {
+        *service = &context->mcp_service; return StatusV1(ANOMALY_STATUS_V1_OK);
+    }
     if (id == ANOMALY_INPUT_SERVICE_V1_ID &&
         minimum_version <= context->input_service.service_version) {
         *service = &context->input_service;
@@ -4230,6 +4263,11 @@ PluginManager::PluginManager(
        lifecycle_ledger_(std::make_shared<anomaly::ResourceLedger>()),
       platform_services_(CreatePlatformServices(
           memory_services_, lifecycle_ledger_, std::move(hook_backend))),
+      mcp_service_(std::make_unique<anomaly::McpService>([post = ipc_post](const std::shared_ptr<anomaly::PluginScope>& scope,std::uint32_t domain,std::function<void()> work) {
+          if (!post || !scope) return false;
+          const auto affinity = domain == ANOMALY_MCP_DOMAIN_V1_GAME ? ANOMALY_IPC_AFFINITY_V1_GAME : domain == ANOMALY_MCP_DOMAIN_V1_WORKER ? ANOMALY_IPC_AFFINITY_V1_WORKER : ANOMALY_IPC_AFFINITY_V1_LIFECYCLE;
+          return post(affinity,scope->Owner(),scope->Generation(),std::move(work));
+      })),
       ipc_registry_(std::make_unique<anomaly::IpcRegistry>(std::move(ipc_post))),
       nte_esc_menu_buttons_(std::make_shared<NteEscMenuButtonRegistry>()) {
     if (g_manager != nullptr || g_process_quarantined) {
@@ -4237,6 +4275,7 @@ PluginManager::PluginManager(
     }
     cache_owner_ = AcquirePluginCacheOwner(plugin_directory_ / L".cache", cache_directory_);
     g_manager = this;
+    static_cast<void>(mcp_service_->Start());
     LoadPersistentUiWindowState();
     std::string state_error;
     if (!enablement_store_.Load(&state_error)) {
@@ -4245,6 +4284,7 @@ PluginManager::PluginManager(
 }
 
 PluginManager::~PluginManager() {
+    mcp_service_->Stop();
     file_watcher_.Stop();
     enablement_file_watcher_.Stop();
     SavePersistentUiWindowState(true);
@@ -4697,6 +4737,7 @@ bool PluginManager::Activate(LoadedPlugin& plugin) {
     }
     plugin.service_context.ui_resources = ui_resources_.get();
     plugin.service_context.input = &input_service_;
+    plugin.service_context.mcp = mcp_service_.get();
     plugin.service_context.open_windows.clear();
     plugin.service_context.pushed_fonts.clear();
     plugin.service_context.capabilities =
@@ -4833,6 +4874,7 @@ bool PluginManager::Activate(LoadedPlugin& plugin) {
         sizeof(AnomalyInputServiceV1), ANOMALY_INPUT_SERVICE_V1_VERSION,
         &plugin.service_context,
         InputSnapshotV1, WasPressedV1, RegisterHotkeyV1, ReleaseHotkeyV1, InputCaptureStateV1};
+    plugin.service_context.mcp_service = {sizeof(AnomalyMcpServiceV1),ANOMALY_MCP_SERVICE_V1_VERSION,&plugin.service_context,RegisterMcpToolV1,ReleaseMcpToolV1,CompleteMcpToolV1,McpRequestActiveV1};
     if (plugin.service_context.ahud_state == nullptr) {
         plugin.service_context.ahud_state = std::make_shared<AhudProxyState>();
     }
@@ -6862,6 +6904,7 @@ PluginRuntimeDiagnosticsSnapshot PluginManager::DiagnosticsSnapshot() const {
                     plugin.service_context.gpu_texture.service_version, true},
                 ServiceCandidate{ANOMALY_INPUT_SERVICE_V1_ID,
                     plugin.service_context.input_service.service_version, true},
+                ServiceCandidate{ANOMALY_MCP_SERVICE_V1_ID,plugin.service_context.mcp_service.service_version,true},
             };
             for (const ServiceCandidate candidate : platform_services) add_service(candidate);
             for (const auto& service : anomaly::ProcessAdapterServices().Snapshot()) {
