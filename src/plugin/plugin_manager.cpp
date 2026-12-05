@@ -6293,7 +6293,9 @@ void PluginManager::ApplyQueuedEnablementReload() {
 }
 
 void PluginManager::Draw(void* imgui_context) {
-    if (PluginLoadStepInProgress()) return;
+    // Yielded lifecycle steps leave the loaded list stable. Keep unrelated
+    // windows in every frame; startup state and generation leases below exclude
+    // plugins that are still activating or already stopping.
     (void)imgui_context;
     const ScopedLogThreadDomain log_domain(anomaly::LogThreadDomain::Render);
     const auto invoke_render_callback = [&](LoadedPlugin& plugin,
