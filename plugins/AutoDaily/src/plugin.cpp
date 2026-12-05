@@ -729,7 +729,7 @@ ANOMALY_SDK_EXPORT AnomalyStatusV1 ANOMALY_CALL AnomalyPluginEntryV1(
                    Str(daily::kPluginId),
                    Str("Auto Daily"),
                    Str("YU-1021"),
-                   Str("2.0.0"),
+                   Str("2.0.1"),
                    daily::Load,
                    daily::Start,
                    daily::Stop,

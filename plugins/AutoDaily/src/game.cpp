@@ -99,8 +99,11 @@ constexpr RewardStep kDailyRewardSteps[] = {
     // 领完活跃度奖励会弹「获得奖励」确认框：和一咖舍一样点同一个「确定」按钮，
     // 不点掉的话后面的关窗和下一条链路都会被这个弹窗挡着。
     {10, "Button_Sure", 30, "confirm-activity-reward", false, nullptr, true},
-    // 关窗是一步「验证式收尾」：弹窗和面板都从屏幕上消失才算完，关不掉就停在这里，
-    // 绝不带着开着的面板进下一条链路（面板会把 HUD 上的入口按钮挡成不可点击）。
+    // 活跃任务的领奖按钮是 ButtonDeactivate（每条活跃度奖励一个，所以要逐个点完）。
+    // 点完奖励窗口仍留在屏幕上，必须靠下一步的 W_BoundActionButton_Close 退出去，
+    // 否则环期任务的页签会一直被它挡成不可点击。
+    {1, "ButtonDeactivate", 45, "claim-award-popup", false, nullptr, true},
+    // 关窗是一步「验证式收尾」：动过的窗口（面板 + 奖励窗口）都关掉才算完。
     {7, "", 30, "close-reward-ui", true, nullptr, false},
 };
 
@@ -766,6 +769,36 @@ bool HudReady() {
     return false;
 }
 
+// 记下「这个控件所在的窗口」：收尾要等这些窗口全部关掉才算真的退出去了。
+// 用控件自己的 window 字段，而不是按面板名字猜——奖励窗口和探索指南面板是两个不同的窗口。
+void NoteRewardWindow(const char* window) {
+    if (window == nullptr || window[0] == '\0') return;
+    State& state = S();
+    for (const std::string& known : state.reward_windows) {
+        if (known == window) return;
+    }
+    if (state.reward_windows.size() < 4) state.reward_windows.emplace_back(window);
+}
+
+// 页签行所在窗口就是探索指南面板：面板已经开着、这一步不点任何东西时也要登记，
+// 否则收尾步骤会以为「没有动过的窗口」而直接放过，把面板留在屏幕上。
+void NotePanelTabWindow() {
+    const AnomalyNteUiButtonsServiceV1* service = Buttons();
+    if (service == nullptr || service->status == nullptr || service->button_at == nullptr) return;
+    AnomalyNteUiButtonsStatusV1 status{sizeof(status)};
+    if (service->status(service->user, &status).code != ANOMALY_STATUS_V1_OK) return;
+    for (std::uint32_t i = 0; i < status.button_count; ++i) {
+        AnomalyNteUiButtonSnapshotV1 button{sizeof(button)};
+        if (service->button_at(service->user, status.catalog_sequence, i, &button).code !=
+            ANOMALY_STATUS_V1_OK) {
+            continue;
+        }
+        if (std::strcmp(button.name, kPanelTabName) != 0) continue;
+        NoteRewardWindow(button.window);
+        return;
+    }
+}
+
 // 目录扫描 + 只点可点击：弹窗按钮常带实例号，按 MatchWidget 匹配（名字或 path 末段）。
 bool TryClickWidget(const char* target, char* clicked_name = nullptr,
                     const std::size_t clicked_size = 0, const char* scope_label = nullptr) {
@@ -784,6 +817,7 @@ bool TryClickWidget(const char* target, char* clicked_name = nullptr,
             continue;
         }
         if (!MatchWidget(button, target) || !ButtonClickable(button)) continue;
+        NoteRewardWindow(button.window);
         AnomalyNteUiButtonClickRequestV1 click{sizeof(click)};
         click.button = button.button;
         click.flags = 0u;
@@ -923,6 +957,14 @@ bool WindowOpen(const char* window_name) {
     return false;
 }
 
+// 这条链路动过的窗口（探索指南面板 + 奖励窗口）是不是都关干净了。
+bool RewardWindowsClosed() {
+    for (const std::string& window : S().reward_windows) {
+        if (WindowOpen(window.c_str())) return false;
+    }
+    return true;
+}
+
 // 探索指南面板还开在屏幕上吗。
 //
 // 已知面板窗口名时直接问宿主窗口列表；还不知道（第一次跑）才退回 tab 行判据：
@@ -948,8 +990,9 @@ bool RewardPanelVisible() {
     return false;
 }
 
-// 奖励弹窗还盖着吗：只认**可点击**的确定/关闭控件——弹窗开着时它们必然可点，
-// 关掉之后目录里会残留成 HIDDEN/BLOCKED，那都不算弹窗还在。
+// 奖励弹窗还盖着吗：只认**可点击**的「确定」。
+// 不能把 ButtonDeactivate 算进来——它在活跃任务列表里就是领取按钮，点完还常年可点，
+// 算进来会让收尾步骤一直判定「弹窗还在」而空转。
 bool RewardPopupVisible() {
     const AnomalyNteUiButtonsServiceV1* service = Buttons();
     if (service == nullptr || service->status == nullptr || service->button_at == nullptr) {
@@ -964,15 +1007,13 @@ bool RewardPopupVisible() {
             continue;
         }
         if (!ButtonClickable(button)) continue;
-        if (MatchWidget(button, kAwardSureName) || MatchWidget(button, kAwardCloseName) ||
-            MatchWidget(button, kAwardExitName)) {
-            return true;
-        }
+        if (MatchWidget(button, kAwardSureName)) return true;
     }
     return false;
 }
 
-bool RewardDismissPending() { return RewardPanelVisible() || RewardPopupVisible(); }
+// 收尾判据：动过的窗口（面板 + 奖励窗口）都关掉了，且没有待确认的弹窗，才算过关。
+bool RewardDismissPending() { return !RewardWindowsClosed() || RewardPopupVisible(); }
 
 // 按名字前缀点一个可点击的控件（窗口关闭键带实例号后缀）。只点宿主报 CLICKABLE 的。
 // clicked_name 不为空时回填实际点中的控件名，供日志说明「到底点了什么」。
@@ -994,6 +1035,7 @@ bool TryClickWidgetPrefix(const char* prefix, char* clicked_name = nullptr,
             continue;
         }
         if (std::strncmp(button.name, prefix, length) != 0 || !ButtonClickable(button)) continue;
+        NoteRewardWindow(button.window);
         if (clicked_name != nullptr && clicked_size != 0) {
             std::snprintf(clicked_name, clicked_size, "%s", button.name);
         }
@@ -1054,8 +1096,9 @@ bool PanelTabReady() {
     return false;
 }
 
-// 关面板：HUD 上也有一个同名的 W_BoundActionButton_Close，全局前缀匹配点到它只会空转，
-// 所以按作用域分三轮找：先找领取按钮所在的窗口，再找 tab 行所在的窗口，最后才退回全局。
+// 关窗口：HUD 上也有一个同名的 W_BoundActionButton_Close，全局前缀匹配点到它只会空转，
+// 所以按作用域找：先关「这条链路动过、现在还开着」的窗口——后记录的窗口盖在上面，先关它；
+// 再按领取控件的 path 前缀找，最后才退回全局。
 bool ClickPanelClose(char* clicked_name, const std::size_t clicked_size, const char** used_scope) {
     const AnomalyNteUiButtonsServiceV1* service = Buttons();
     if (service == nullptr || service->status == nullptr || service->button_at == nullptr ||
@@ -1065,6 +1108,56 @@ bool ClickPanelClose(char* clicked_name, const std::size_t clicked_size, const c
     AnomalyNteUiButtonsStatusV1 status{sizeof(status)};
     if (service->status(service->user, &status).code != ANOMALY_STATUS_V1_OK) return false;
     State& state = S();
+    const std::vector<std::string> windows = state.reward_windows;
+
+    // 在满足条件的控件里点第一个关闭键；条件为空谓词时等于「任何位置」。
+    const auto click_close = [&](const auto& match, const char* label) -> bool {
+        for (std::uint32_t i = 0; i < status.button_count; ++i) {
+            AnomalyNteUiButtonSnapshotV1 button{sizeof(button)};
+            if (service->button_at(service->user, status.catalog_sequence, i, &button).code !=
+                ANOMALY_STATUS_V1_OK) {
+                continue;
+            }
+            if (!ButtonClickable(button)) continue;
+            const bool close_like =
+                std::strncmp(button.name, kPanelClosePrefix, std::strlen(kPanelClosePrefix)) == 0 ||
+                ContainsIgnoreCase(button.name, "Close");
+            if (!close_like || !match(button)) continue;
+            NoteRewardWindow(button.window);
+            if (clicked_name != nullptr && clicked_size != 0) {
+                std::snprintf(clicked_name, clicked_size, "%s", button.name);
+            }
+            if (used_scope != nullptr) *used_scope = label;
+            AnomalyNteUiButtonClickRequestV1 click{sizeof(click)};
+            click.button = button.button;
+            click.flags = 0u;
+            CancelPendingRequest();
+            return service->request_click(service->user, &click, &state.pending_request).code ==
+                   ANOMALY_STATUS_V1_OK;
+        }
+        return false;
+    };
+
+    for (auto window = windows.rbegin(); window != windows.rend(); ++window) {
+        const std::string name = *window;
+        if (!WindowOpen(name.c_str())) continue;
+        if (click_close(
+                [&name](const AnomalyNteUiButtonSnapshotV1& button) {
+                    return std::strcmp(button.window, name.c_str()) == 0;
+                },
+                "tracked-window")) {
+            return true;
+        }
+    }
+    const std::string claim_scope = state.reward_window_scope;
+    if (!claim_scope.empty() &&
+        click_close(
+            [&claim_scope](const AnomalyNteUiButtonSnapshotV1& button) {
+                return std::strncmp(button.path, claim_scope.c_str(), claim_scope.size()) == 0;
+            },
+            "claim-window-path")) {
+        return true;
+    }
     std::string tab_scope;
     for (std::uint32_t i = 0; i < status.button_count; ++i) {
         AnomalyNteUiButtonSnapshotV1 button{sizeof(button)};
@@ -1076,51 +1169,16 @@ bool ClickPanelClose(char* clicked_name, const std::size_t clicked_size, const c
         tab_scope = WindowScopeOf(button.path);
         break;
     }
-    const std::string claim_scope = state.reward_window_scope;
-    const std::string window_name = state.reward_window_name;
-    for (int pass = 0; pass < 4; ++pass) {
-        // 0: 面板窗口内（window 精确匹配）1: 领取窗口 path 前缀 2: tab 窗口 path 前缀 3: 全局
-        if (pass == 0 && window_name.empty()) continue;
-        const std::string* scope = pass == 0 ? nullptr : pass == 1 ? &claim_scope
-                                  : pass == 2       ? &tab_scope
-                                                    : nullptr;
-        if (pass != 0 && scope != nullptr && scope->empty()) continue;
-        for (std::uint32_t i = 0; i < status.button_count; ++i) {
-            AnomalyNteUiButtonSnapshotV1 button{sizeof(button)};
-            if (service->button_at(service->user, status.catalog_sequence, i, &button).code !=
-                ANOMALY_STATUS_V1_OK) {
-                continue;
-            }
-            if (!ButtonClickable(button)) continue;
-            const bool close_like =
-                std::strncmp(button.name, kPanelClosePrefix, std::strlen(kPanelClosePrefix)) == 0 ||
-                ContainsIgnoreCase(button.name, "Close");
-            if (!close_like) continue;
-            if (pass == 0 && std::strcmp(button.window, window_name.c_str()) != 0) continue;
-            if (scope != nullptr &&
-                std::strncmp(button.path, scope->c_str(), scope->size()) != 0) {
-                continue;
-            }
-            if (clicked_name != nullptr && clicked_size != 0) {
-                std::snprintf(clicked_name, clicked_size, "%s", button.name);
-            }
-            if (used_scope != nullptr) {
-                *used_scope = pass == 0   ? "window-name"
-                              : pass == 1 ? "claim-window-path"
-                              : pass == 2 ? "tab-window-path"
-                                          : "anywhere";
-            }
-            AnomalyNteUiButtonClickRequestV1 click{sizeof(click)};
-            click.button = button.button;
-            click.flags = 0u;
-            CancelPendingRequest();
-            return service->request_click(service->user, &click, &state.pending_request).code ==
-                   ANOMALY_STATUS_V1_OK;
-        }
+    if (!tab_scope.empty() &&
+        click_close(
+            [&tab_scope](const AnomalyNteUiButtonSnapshotV1& button) {
+                return std::strncmp(button.path, tab_scope.c_str(), tab_scope.size()) == 0;
+            },
+            "tab-window-path")) {
+        return true;
     }
-    return false;
+    return click_close([](const AnomalyNteUiButtonSnapshotV1&) { return true; }, "anywhere");
 }
-
 // 收尾排障：只打「判定依据 + 相关控件 + 真正开着的窗口」，最多十来行。
 // 完整目录（几十上百个残留窗口）对定位没帮助，只会把日志刷满。
 void LogRewardWindowState(const char* reason) {
@@ -1176,6 +1234,7 @@ StepOutcome RewardClickStep(const RewardStep& step) {
     if (step.mode == 8) {
         // 面板已经开在屏幕上：这一步就已经完成，不用再点 HUD 入口。
         if (PanelTabReady()) {
+            NotePanelTabWindow();
             outcome.clicked = 1;
             return outcome;
         }
@@ -1188,19 +1247,22 @@ StepOutcome RewardClickStep(const RewardStep& step) {
         return outcome;
     }
     if (step.mode == 7) {
-        // 验证式关窗：依次试「确定 → 弹窗关闭 → 最外层关闭 → 关闭键（前缀）」，
-        // 一次只点一个，点完等目录刷新再看窗口是不是真的消失了。
+        // 验证式关窗：一次只点一个，点完等目录刷新，再看动过的窗口是不是真的都关了。
         State& state = S();
         if (state.reward_close_clicks == 0) LogRewardWindowState("close step begin");
         char clicked_name[128]{};
         const char* scope_used = "-";
-        // 面板是点 HUD 上的入口按钮打开的，同一个按钮通常就是开关：先试它，再试面板里的关闭键。
-        const bool hit = TryClickWidget(kAwardSureName) || TryClickWidget(kAwardCloseName) ||
-                         TryClickWidget(kAwardExitName) ||
-                         (step.target != nullptr && step.target[0] != '\0' &&
-                          TryClickWidget(step.target, clicked_name, sizeof(clicked_name),
-                                         "opener-toggle")) ||
-                         ClickPanelClose(clicked_name, sizeof(clicked_name), &scope_used);
+        // 顺序有讲究：先点弹窗的「确定」，再点窗口标题栏的关闭键 W_BoundActionButton_Close，
+        // 最后才轮到 ButtonDeactivate / WB_CommonDeactivate 兜底。
+        // ButtonDeactivate 在活跃任务列表里是可重复点的领取按钮，排在关闭键前面会一直点它，
+        // 窗口永远退不出去，下一条环期任务链路就被挡死。
+        const bool hit =
+            TryClickWidget(kAwardSureName, clicked_name, sizeof(clicked_name), "confirm") ||
+            ClickPanelClose(clicked_name, sizeof(clicked_name), &scope_used) ||
+            (step.target != nullptr && step.target[0] != '\0' &&
+             TryClickWidget(step.target, clicked_name, sizeof(clicked_name), "opener-toggle")) ||
+            TryClickWidget(kAwardCloseName, clicked_name, sizeof(clicked_name), "deactivate") ||
+            TryClickWidget(kAwardExitName, clicked_name, sizeof(clicked_name), "common-exit");
         if (hit) {
             outcome.clicked = 1;
             ++state.reward_close_clicks;
@@ -1258,6 +1320,7 @@ StepOutcome RewardClickStep(const RewardStep& step) {
         AnomalyNteUiButtonClickRequestV1 click{sizeof(click)};
         click.button = button.button;
         click.flags = 0u;
+        NoteRewardWindow(button.window);
         if (service->request_click(service->user, &click, &state.pending_request).code !=
             ANOMALY_STATUS_V1_OK) {
             break;
@@ -1428,6 +1491,7 @@ void StartRewardChain(const RewardGroup group) {
     state.reward_close_clicks = 0;
     state.reward_window_name.clear();
     state.reward_window_scope.clear();
+    state.reward_windows.clear();
     state.reward_tab_rounds = 0;
     state.reward_caption_logs = 0;
     state.reward_blocked_step = -1;
@@ -1488,7 +1552,7 @@ void TickRewardChain() {
         return;
     }
     if (step.mode == 7) {
-        // 弹窗和面板都已经不在屏幕上：这一步才算过。
+        // 动过的窗口（面板 + 奖励窗口）都关掉、也没有待确认的弹窗：这一步才算过。
         if (!RewardDismissPending()) {
             WinLogf("reward step done: %s", step.label);
             AdvanceRewardStep(1u, false);

@@ -24,6 +24,7 @@
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <vector>
 
 #include "native_layout.hpp"
 #include "settings_model.hpp"
@@ -185,6 +186,9 @@ struct State {
     // 领取按钮所属窗口的名字（宿主窗口列表里的 window）：判「面板还开着吗」用它，
     // 比目录里的残留 tab 行可靠得多。
     std::string reward_window_name{};
+    // 这条链路里动过的窗口名：收尾时这些窗口必须全部关掉，才允许进下一条链路。
+    // 只认控件所在的那个窗口（host 窗口列表里同名的），比按面板名字猜更可靠。
+    std::vector<std::string> reward_windows{};
 
     // ui-buttons 请求（同一时刻只保留一个在飞请求）
     AnomalyGenerationHandleV1 pending_request{};
