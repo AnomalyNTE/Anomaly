@@ -1179,6 +1179,54 @@ bool ClickPanelClose(char* clicked_name, const std::size_t clicked_size, const c
     }
     return click_close([](const AnomalyNteUiButtonSnapshotV1&) { return true; }, "anywhere");
 }
+// 兜底：正常点击被宿主拒绝时用 FORCE 再点一次。
+//
+// 奖励弹窗会盖住探索指南面板，于是面板的 W_BoundActionButton_Close 在目录里是 BLOCKED；
+// 弹窗自己的 ButtonDeactivate 又是透明全屏 dismiss 按钮，宿主按 TRANSPARENT 判不可点。
+// 这两种情况正常点击必然 CONFLICT，只有 FORCE 能真正把窗口退掉。宿主仍会拒绝过期句柄。
+bool ForceClickClose(char* clicked_name, const std::size_t clicked_size) {
+    const AnomalyNteUiButtonsServiceV1* service = Buttons();
+    if (service == nullptr || service->status == nullptr || service->button_at == nullptr ||
+        service->request_click == nullptr) {
+        return false;
+    }
+    AnomalyNteUiButtonsStatusV1 status{sizeof(status)};
+    if (service->status(service->user, &status).code != ANOMALY_STATUS_V1_OK) return false;
+    State& state = S();
+    const std::vector<std::string> windows = state.reward_windows;
+    // 先在这些窗口里找关闭键（后记录的窗口盖在上面，先处理它），再退化到弹窗的 dismiss 按钮。
+    for (int pass = 0; pass < 2; ++pass) {
+        for (auto window = windows.rbegin(); window != windows.rend(); ++window) {
+            if (!WindowOpen(window->c_str())) continue;
+            for (std::uint32_t i = 0; i < status.button_count; ++i) {
+                AnomalyNteUiButtonSnapshotV1 button{sizeof(button)};
+                if (service->button_at(service->user, status.catalog_sequence, i, &button).code !=
+                    ANOMALY_STATUS_V1_OK) {
+                    continue;
+                }
+                if (std::strcmp(button.window, window->c_str()) != 0) continue;
+                const bool close_like =
+                    std::strncmp(button.name, kPanelClosePrefix,
+                                 std::strlen(kPanelClosePrefix)) == 0 ||
+                    ContainsIgnoreCase(button.name, "Close");
+                const bool dismiss_like = std::strcmp(button.name, kAwardCloseName) == 0;
+                if (pass == 0 ? !close_like : !dismiss_like) continue;
+                NoteRewardWindow(button.window);
+                if (clicked_name != nullptr && clicked_size != 0) {
+                    std::snprintf(clicked_name, clicked_size, "%s", button.name);
+                }
+                AnomalyNteUiButtonClickRequestV1 click{sizeof(click)};
+                click.button = button.button;
+                click.flags = ANOMALY_NTE_UI_BUTTON_CLICK_V1_FORCE;
+                CancelPendingRequest();
+                return service->request_click(service->user, &click, &state.pending_request).code ==
+                       ANOMALY_STATUS_V1_OK;
+            }
+        }
+    }
+    return false;
+}
+
 // 收尾排障：只打「判定依据 + 相关控件 + 真正开着的窗口」，最多十来行。
 // 完整目录（几十上百个残留窗口）对定位没帮助，只会把日志刷满。
 void LogRewardWindowState(const char* reason) {
@@ -1252,6 +1300,18 @@ StepOutcome RewardClickStep(const RewardStep& step) {
         if (state.reward_close_clicks == 0) LogRewardWindowState("close step begin");
         char clicked_name[128]{};
         const char* scope_used = "-";
+        if (state.reward_click_refused) {
+            // 上一次点击被宿主拒绝（CONFLICT，例如被上层弹窗盖住或透明的全屏按钮）：
+            // 正常点击永远走不通，改用 FORCE 点真正能退出窗口的那个键。
+            state.reward_click_refused = false;
+            if (ForceClickClose(clicked_name, sizeof(clicked_name))) {
+                outcome.clicked = 1;
+                ++state.reward_close_clicks;
+                WinLogf("reward step %s: forced click on %s (attempt %u/%d)", step.label,
+                        clicked_name, state.reward_close_clicks, kRewardCloseRetries);
+                return outcome;
+            }
+        }
         // 顺序有讲究：先点弹窗的「确定」，再点窗口标题栏的关闭键 W_BoundActionButton_Close，
         // 最后才轮到 ButtonDeactivate / WB_CommonDeactivate 兜底。
         // ButtonDeactivate 在活跃任务列表里是可重复点的领取按钮，排在关闭键前面会一直点它，
@@ -1492,6 +1552,7 @@ void StartRewardChain(const RewardGroup group) {
     state.reward_window_name.clear();
     state.reward_window_scope.clear();
     state.reward_windows.clear();
+    state.reward_click_refused = false;
     state.reward_tab_rounds = 0;
     state.reward_caption_logs = 0;
     state.reward_blocked_step = -1;
@@ -1515,6 +1576,7 @@ void TickRewardChain() {
         done.request.id != 0 && state.reward_logged_click != state.reward_close_clicks) {
         // 宿主到底有没有真的执行这次点击：被拒绝会带 reasons，被接受则是 CLICK_ACCEPTED。
         state.reward_logged_click = state.reward_close_clicks;
+        state.reward_click_refused = done.status != ANOMALY_STATUS_V1_OK;
         WinLogf("reward close click result: status=%u outcome=0x%x reasons=0x%x detail=%s",
                 done.status, done.outcome, done.reasons,
                 done.detail[0] != '\0' ? done.detail : "-");

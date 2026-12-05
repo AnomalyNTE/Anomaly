@@ -5,7 +5,7 @@
   "description": "Runs the daily routine in one pass: manages the Clone Enter plugin for the dungeon run, withdraws the one-shop income, then claims daily rewards. Configure once, then let it run after each start.",
   "author": "YU-1021",
   "license": "AGPL-3.0-only",
-  "version": "2.0.1",
+  "version": "2.0.2",
   "entry": "plugin.dll",
   "api": {
     "major": 1,
