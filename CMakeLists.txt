@@ -31,13 +31,20 @@ endif()
 
 enable_language(ASM_MASM)
 
+option(ANOMALY_ENABLE_MSVC_MP
+    "Enable MSVC /MP multi-processor compilation (disable when using sccache/ccache)" ON)
+option(ANOMALY_ENABLE_PLUGIN_PCH
+    "Enable shared precompiled headers for builtin plugins (disable when using sccache/ccache)" ON)
+
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 if(MSVC)
     # Enable intra-project multi-processor compilation across all C/C++ targets
     # and let MSBuild schedule cl.exe across projects within the global core budget.
-    add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:/MP>)
+    if(ANOMALY_ENABLE_MSVC_MP)
+        add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:/MP>)
+    endif()
     set(CMAKE_VS_GLOBALS "UseMultiToolTask=true;EnforceProcessCountAcrossBuilds=true")
     # Embed object debug info (/Z7) instead of sharing vc14x.pdb (/Zi) so parallel
     # compiles never contend on mspdbsrv.exe; link.exe /DEBUG still emits standalone PDBs.
@@ -1156,7 +1163,7 @@ set(ANOMALY_MANUAL_MAP_TLS_FREE_TARGETS
     anomaly_mcp_service
     nlohmann_json_schema_validator)
 foreach(target IN LISTS ANOMALY_MANUAL_MAP_TLS_FREE_TARGETS)
-    target_compile_options(${target} PRIVATE /Zc:threadSafeInit-)
+    target_compile_options(${target} PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/Zc:threadSafeInit->)
 endforeach()
 target_link_libraries(
     anomaly_core PRIVATE
@@ -2339,7 +2346,7 @@ if(ANOMALY_BUILD_BUILTIN_PLUGINS)
             target_compile_options(${builtin_target} PRIVATE /utf-8)
         endif()
     endforeach()
-    if(MSVC)
+    if(MSVC AND ANOMALY_ENABLE_PLUGIN_PCH)
         # Shared precompiled headers for in-tree builtin plugins (omitting <windows.h>
         # so plugins that include <winsock2.h> first never hit header ordering conflicts).
         set(ANOMALY_PLUGIN_PCH_STUB "${GENERATED_DIR}/anomaly_plugin_pch_stub.cpp")

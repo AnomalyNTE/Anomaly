@@ -29,14 +29,34 @@ jobs:
     permissions:
       contents: read
     runs-on: windows-2022
+    env:
+      SCCACHE_DIR: ${{ github.workspace }}/.build/sccache
+      SCCACHE_CACHE_SIZE: 2G
+      SCCACHE_IDLE_TIMEOUT: 0
     steps:
       - uses: actions/checkout@v4
+      - name: Set up MSVC x64 toolchain
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Set up sccache
+        uses: mozilla-actions/sccache-action@v0.0.11
       - name: Restore dependency sources
         id: dependency-sources
         uses: actions/cache/restore@v4
         with:
           path: .build/windows-vs2022/_deps/*-src
           key: windows-2022-dependency-sources-v1-${{ hashFiles('CMakeLists.txt', 'cmake/**/*.cmake', 'CMakePresets.json', '.github/workflows/windows.yml') }}
+      - name: Restore sccache
+        id: sccache-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .build/sccache
+          key: windows-2022-sccache-v1-${{ github.ref_name }}-${{ github.sha }}
+          restore-keys: |
+            windows-2022-sccache-v1-${{ github.ref_name }}-
+            windows-2022-sccache-v1-main-
+            windows-2022-sccache-v1-
       - name: Configure
         shell: pwsh
         env:
@@ -47,7 +67,17 @@ jobs:
           ANOMALY_DEPENDENCIES_CACHED: ${{ steps.dependency-sources.outputs.cache-hit == 'true' && 'ON' || 'OFF' }}
         run: |
           $arguments = @(
-            '--preset', 'windows-vs2022',
+            '-S', '.',
+            '-B', '.build/windows-vs2022',
+            '-G', 'Ninja Multi-Config',
+            '-DCMAKE_CONFIGURATION_TYPES=RelWithDebInfo',
+            '-DCMAKE_DEFAULT_BUILD_TYPE=RelWithDebInfo',
+            '-DCMAKE_C_COMPILER=cl',
+            '-DCMAKE_CXX_COMPILER=cl',
+            '-DCMAKE_C_COMPILER_LAUNCHER=sccache',
+            '-DCMAKE_CXX_COMPILER_LAUNCHER=sccache',
+            '-DANOMALY_ENABLE_MSVC_MP=OFF',
+            '-DANOMALY_ENABLE_PLUGIN_PCH=OFF',
             "-DANOMALY_BUILD_TEST_FIXTURES=$env:ANOMALY_BUILD_OPTIONAL",
             "-DANOMALY_BUILD_TEST_PLUGINS=$env:ANOMALY_BUILD_OPTIONAL",
             "-DFETCHCONTENT_FULLY_DISCONNECTED=$env:ANOMALY_DEPENDENCIES_CACHED"
@@ -56,6 +86,7 @@ jobs:
             $arguments += "-DANOMALY_RELEASE_VERSION=$env:GITHUB_REF_NAME"
           }
           cmake @arguments
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Save dependency sources
         if: steps.dependency-sources.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
@@ -63,7 +94,19 @@ jobs:
           path: .build/windows-vs2022/_deps/*-src
           key: ${{ steps.dependency-sources.outputs.cache-primary-key }}
       - name: Build
-        run: cmake --build --preset windows-relwithdebinfo --parallel
+        shell: pwsh
+        run: |
+          cmake --build .build/windows-vs2022 --config RelWithDebInfo --parallel
+          $buildExit = $LASTEXITCODE
+          sccache --show-stats
+          sccache --stop-server | Out-Null
+          exit $buildExit
+      - name: Save sccache
+        if: steps.sccache-cache.outputs.cache-hit != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        uses: actions/cache/save@v4
+        with:
+          path: .build/sccache
+          key: ${{ steps.sccache-cache.outputs.cache-primary-key }}
       - name: Stage CI runtime and tools
         if: github.ref_type != 'tag'
         shell: pwsh
