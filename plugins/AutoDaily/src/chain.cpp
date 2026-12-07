@@ -380,9 +380,13 @@ void ChainTick(const double delta_seconds) {
                 WinLog("entered the game (hud ready)");
             }
             // 静置计时从「真的在游戏里」开始算。
+            //
+            // 手动点「一键日常」时人已经在游戏里操作了，世界和 HUD 都早已稳定，这段静置
+            // 没有任何东西要等；只有「启动游戏自动跑」时才需要它兜住刚进世界的加载期。
             state.world_ready_timer += delta_seconds;
-            if (state.world_ready_timer <
-                static_cast<double>(state.settings.world_settle_seconds)) {
+            if (state.chain_automatic &&
+                state.world_ready_timer <
+                    static_cast<double>(state.settings.world_settle_seconds)) {
                 return;
             }
             if (state.single_target != Stage::Idle) {
