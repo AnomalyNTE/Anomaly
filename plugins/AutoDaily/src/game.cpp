@@ -42,6 +42,10 @@ constexpr const char* kIngameMarkers[] = {
 };
 // 弹窗有打开动画，每一步最多重扫这么多次再放弃。
 constexpr int kFonsDialogTries = 20;
+// 第 2 步的 ButtonDeactivate 已经把领奖弹窗连同外层窗口一起关掉了，所以第 3 步要找的
+// WB_CommonDeactivate 通常并不存在。日志里三次运行都等满 20 次重扫才跳过（27–33 秒），
+// 这里只留两次探测：动画还没播完时仍能等到，窗口已经关掉时立刻结束。
+constexpr int kFonsExitTries = 2;
 
 struct ClaimTarget {
     const char* base;
@@ -1700,8 +1704,8 @@ void TickFonsChain() {
         state.fons_retries = 0;
         state.fons_wait = 30;
     };
-    const auto wait_or_skip = [&state](int next, const char* what) {
-        if (state.fons_retries < kFonsDialogTries) {
+    const auto wait_or_skip = [&state](int next, const char* what, int tries = kFonsDialogTries) {
+        if (state.fons_retries < tries) {
             ++state.fons_retries;
             if (SubmitScan()) state.fons_wait = 30;
             return false;
@@ -1735,7 +1739,7 @@ void TickFonsChain() {
                 WinLog("fons: common awards window closed");
                 advance(4);
             } else {
-                static_cast<void>(wait_or_skip(4, "the common awards window"));
+                static_cast<void>(wait_or_skip(4, "the common awards window", kFonsExitTries));
             }
             break;
         case 4:
