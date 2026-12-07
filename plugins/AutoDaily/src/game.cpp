@@ -145,6 +145,9 @@ constexpr int kRewardTablePeriodic = 1;
 constexpr int kRewardTabRounds = 2;
 // 单个步骤的重试次数：领过的控件会立刻跳过，这里只给「页面正在切」留点余量。
 constexpr int kRewardRetries = 5;
+// 奖励确认框的探测次数。奖励已领完时游戏不弹「获得奖励」，这一步每次都重试满 5 次才放弃，
+// 日志里三次运行都是这样白等 9–10 秒。确认框在同一次点击后很快就出现，两次探测足够。
+constexpr int kRewardConfirmTries = 2;
 // 关窗步骤的耐心要大一点：点完关闭键后窗口有收起动画，目录也要重新扫一次才看得到结果。
 constexpr int kRewardCloseRetries = 12;
 
@@ -607,6 +610,7 @@ void CancelPendingRequest() {
     }
     state.pending_request = {};
 }
+
 
 std::uint32_t ButtonCount() {
     const AnomalyNteUiButtonsServiceV1* service = Buttons();
@@ -1231,6 +1235,7 @@ bool ForceClickClose(char* clicked_name, const std::size_t clicked_size) {
     return false;
 }
 
+
 // 收尾排障：只打「判定依据 + 相关控件 + 真正开着的窗口」，最多十来行。
 // 完整目录（几十上百个残留窗口）对定位没帮助，只会把日志刷满。
 void LogRewardWindowState(const char* reason) {
@@ -1422,13 +1427,17 @@ StepOutcome RewardClickStep(const RewardStep& step) {
     return outcome;
 }
 
-// 进入新步骤时给对应的重试预算：关窗步骤要更大的耐心（等窗口收起 + 目录重扫）。
+// 进入新步骤时给对应的重试预算：关窗步骤要更大的耐心（等窗口收起 + 目录重扫），
+// 确认框步骤只给两次探测（奖励已领完时它不会出现，重试满只会白等）。
 void BeginRetryBudget() {
     State& state = S();
     const RewardTableDef& table = RewardTable();
     const bool closing = state.reward_step >= 0 && state.reward_step < table.count &&
                          table.steps[state.reward_step].mode == 7;
-    state.reward_retries = closing ? kRewardCloseRetries : kRewardRetries;
+    const bool confirming = state.reward_step >= 0 && state.reward_step < table.count &&
+                            table.steps[state.reward_step].mode == 10;
+    state.reward_retries = closing ? kRewardCloseRetries
+                                   : confirming ? kRewardConfirmTries : kRewardRetries;
     if (closing) state.reward_close_clicks = 0;
 }
 
@@ -1584,6 +1593,7 @@ void TickRewardChain() {
         WinLogf("reward close click result: status=%u outcome=0x%x reasons=0x%x detail=%s",
                 done.status, done.outcome, done.reasons,
                 done.detail[0] != '\0' ? done.detail : "-");
+
     }
     if (step.mode == 3) {
         AdvanceRewardStep(ButtonPresent(step.target) ? 1u : 0u, false);
