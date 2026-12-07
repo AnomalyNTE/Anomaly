@@ -12,6 +12,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <span>
 #include <stop_token>
 #include <string>
 #include <string_view>
@@ -39,6 +40,18 @@ public:
         std::string_view section,
         std::string_view pattern,
         std::size_t limit) const = 0;
+    [[nodiscard]] virtual std::vector<std::vector<std::uintptr_t>> ScanBatch(
+        const ue5mem::ModuleInfo& module,
+        std::string_view section,
+        std::span<const std::string_view> patterns,
+        std::size_t limit) const {
+        std::vector<std::vector<std::uintptr_t>> results;
+        results.reserve(patterns.size());
+        for (const auto pattern : patterns) {
+            results.push_back(Scan(module, section, pattern, limit));
+        }
+        return results;
+    }
     [[nodiscard]] virtual bool Read(
         std::uintptr_t address,
         void* destination,
@@ -67,6 +80,11 @@ public:
         const ue5mem::ModuleInfo& module,
         std::string_view section,
         std::string_view pattern,
+        std::size_t limit) const override;
+    [[nodiscard]] std::vector<std::vector<std::uintptr_t>> ScanBatch(
+        const ue5mem::ModuleInfo& module,
+        std::string_view section,
+        std::span<const std::string_view> patterns,
         std::size_t limit) const override;
     [[nodiscard]] bool Read(
         std::uintptr_t address,

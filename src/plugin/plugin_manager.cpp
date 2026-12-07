@@ -423,31 +423,50 @@ PersistentUiState ParseUiWindowState(
 }
 
 struct CallbackMetrics {
+    static constexpr std::size_t kCapacity = 512;
+
     std::uint64_t calls{};
     std::uint64_t faults{};
     std::uint64_t slow_calls{};
-    std::deque<double> milliseconds;
+    std::array<double, kCapacity> samples{};
+    std::size_t write_index{};
+    std::size_t count{};
+    mutable std::uint64_t cached_calls{(std::numeric_limits<std::uint64_t>::max)()};
+    mutable CallbackMetricsView cached_view{};
 
-    void Record(double elapsed, bool fault, double slow_threshold) {
+    void Record(double elapsed, bool fault, double slow_threshold) noexcept {
         ++calls;
         if (fault) ++faults;
         if (elapsed >= slow_threshold) ++slow_calls;
-        milliseconds.push_back(elapsed);
-        if (milliseconds.size() > 512) milliseconds.pop_front();
+        samples[write_index] = elapsed;
+        write_index = (write_index + 1U) % kCapacity;
+        if (count < kCapacity) ++count;
     }
 
-    [[nodiscard]] CallbackMetricsView View() const {
+    [[nodiscard]] CallbackMetricsView View() const noexcept {
+        if (cached_calls == calls) return cached_view;
         CallbackMetricsView result{calls, faults, slow_calls};
-        if (milliseconds.empty()) return result;
-        std::vector<double> sorted(milliseconds.begin(), milliseconds.end());
-        std::sort(sorted.begin(), sorted.end());
-        const auto percentile = [&](double value) {
-            const auto index = static_cast<std::size_t>(value * static_cast<double>(sorted.size() - 1));
-            return sorted[index];
-        };
-        result.p50_milliseconds = percentile(0.50);
-        result.p95_milliseconds = percentile(0.95);
-        result.p99_milliseconds = percentile(0.99);
+        if (count != 0) {
+            std::array<double, kCapacity> scratch;
+            std::copy_n(samples.data(), count, scratch.data());
+            const auto idx = [n = count](const double p) noexcept -> std::size_t {
+                return static_cast<std::size_t>(p * static_cast<double>(n - 1U));
+            };
+            const std::size_t i99 = idx(0.99);
+            const std::size_t i95 = idx(0.95);
+            const std::size_t i50 = idx(0.50);
+            std::nth_element(scratch.begin(), scratch.begin() + static_cast<std::ptrdiff_t>(i99),
+                scratch.begin() + static_cast<std::ptrdiff_t>(count));
+            result.p99_milliseconds = scratch[i99];
+            std::nth_element(scratch.begin(), scratch.begin() + static_cast<std::ptrdiff_t>(i95),
+                scratch.begin() + static_cast<std::ptrdiff_t>(i99));
+            result.p95_milliseconds = scratch[i95];
+            std::nth_element(scratch.begin(), scratch.begin() + static_cast<std::ptrdiff_t>(i50),
+                scratch.begin() + static_cast<std::ptrdiff_t>(i95));
+            result.p50_milliseconds = scratch[i50];
+        }
+        cached_view = result;
+        cached_calls = calls;
         return result;
     }
 };
@@ -4156,6 +4175,8 @@ struct PluginManager::LoadedPlugin {
     PluginUiProxyContext ui_proxy_context;
     AnomalyUiServiceV1 ui_proxy{};
     std::shared_ptr<anomaly::PluginScope> scope;
+    std::atomic<std::uint64_t> reconciled_window_generation{0};
+    std::atomic<std::uint64_t> reconciled_persistence_epoch{0};
 };
 
 struct UiResourceWorkerGate final {
@@ -4690,6 +4711,7 @@ void PluginManager::LogImpl(
         std::scoped_lock events_lock(events_mutex_);
         events_.push_back(rendered);
         if (events_.size() > 256) events_.erase(events_.begin(), events_.begin() + 64);
+        events_revision_.fetch_add(1, std::memory_order_release);
     }
     if (logger_ != nullptr) {
         anomaly::LogDetails details;
@@ -5255,6 +5277,7 @@ bool PluginManager::LoadBinary(
         Log(ANOMALY_CORE_LOG_LEVEL_V1_INFO,
             "loaded ABI v1 " + plugin->view.name + " " + plugin->view.version);
         plugins_.push_back(std::move(plugin));
+        plugins_generation_.fetch_add(1, std::memory_order_release);
         return true;
     }
     Log(ANOMALY_CORE_LOG_LEVEL_V1_ERROR, "plugin does not export the current ABI entry: " + source.string());
@@ -5744,30 +5767,10 @@ bool PluginManager::UnloadIndicesWithDeadline(
             }
         }
 
-        // Give the plugin lifecycle callback first ownership of its installed
-        // hooks. BetterPose, for example, sets its callback-side stopping flag
-        // and releases the exact hook handles it owns. A host-initiated batch
-        // removal before on_stop can intermittently fail while the same
-        // individual removals succeed from the lifecycle thread. PreStop is
-        // still the fallback for plugins that leave hooks installed.
-        if (!quarantine && scope != nullptr) {
-            const bool platform_revoked = platform_services_ == nullptr ||
-                platform_services_->RevokeScope(
-                    ScopedPlatformOwner(plugin.service_context), deadline,
-                    anomaly::ScopedPlatformRevokePhase::PreStop);
-            if (!platform_revoked) {
-                quarantine = true;
-                timed_out = StopRemaining(deadline) == std::chrono::milliseconds::zero();
-                quarantine_reason = "platform hook revocation failed";
-            } else {
-                static_cast<void>(scope->RevokeAllExcept(
-                    anomaly::PluginResourceKind::Config));
-            }
-        }
-
         // Config schemas remain scoped through on_stop so plugins can use the
-        // durable Config ABI for their final save. All scoped resources are
-        // revoked before on_unload and before the module can be released.
+        // durable Config ABI for their final save. Now that on_stop has
+        // finished, revoke all scoped platform resources and ledger entries in
+        // a single pass before on_unload and module release.
         if (!quarantine && scope != nullptr) {
             const bool platform_revoked = platform_services_ == nullptr ||
                 platform_services_->RevokeScope(
@@ -5798,6 +5801,7 @@ bool PluginManager::UnloadIndicesWithDeadline(
                 " " + quarantine_reason);
             quarantined_plugins_.push_back(std::move(plugins_[index]));
             plugins_.erase(plugins_.begin() + static_cast<std::ptrdiff_t>(index));
+            plugins_generation_.fetch_add(1, std::memory_order_release);
             continue;
         }
 
@@ -5825,6 +5829,7 @@ bool PluginManager::UnloadIndicesWithDeadline(
         FreeLibrary(plugin.module);
         if (retire_shadow_generations) shadow_store_.Retire(plugin.shadow_generation);
         plugins_.erase(plugins_.begin() + static_cast<std::ptrdiff_t>(index));
+        plugins_generation_.fetch_add(1, std::memory_order_release);
     }
     return all_stopped;
 }
@@ -5854,6 +5859,7 @@ void PluginManager::LoadPersistentUiWindowState() {
         {
             std::scoped_lock lock(plugin_window_visibility_mutex_);
             plugin_window_visibility_ = std::move(state.plugin_windows);
+            plugin_window_visibility_epoch_.fetch_add(1, std::memory_order_release);
         }
         {
             std::scoped_lock lock(favorite_plugins_mutex_);
@@ -5941,6 +5947,19 @@ bool PluginManager::PerformanceDiagnosticsEnabled() const noexcept {
     return performance_diagnostics_enabled_.load(std::memory_order_relaxed);
 }
 
+bool PluginManager::HasPendingMaintenance() const noexcept {
+    if (pending_enablement_reload_.load(std::memory_order_acquire) ||
+        pending_package_changes_nonempty_.load(std::memory_order_acquire)) {
+        return true;
+    }
+    if (anomaly::ProcessAdapterServices().Revision() !=
+        observed_adapter_service_revision_atomic_.load(std::memory_order_acquire)) {
+        return true;
+    }
+    return static_cast<std::uint64_t>(GetTickCount64()) >=
+        next_periodic_maintenance_ms_.load(std::memory_order_acquire);
+}
+
 PluginMaintenanceTiming PluginManager::MaintenancePluginState() {
     const ScopedLogThreadDomain log_domain(anomaly::LogThreadDomain::Worker);
     // Publish copies from the existing serialized maintenance domain. Telemetry
@@ -5962,23 +5981,30 @@ PluginMaintenanceTiming PluginManager::MaintenancePluginState() {
             pending_usage_.clear();
         } catch (...) {}
     }
+    PluginMaintenanceTiming timing{};
     if (!PerformanceDiagnosticsEnabled()) {
         RetryWaitingForAdapterServices();
         PollForChanges();
-        return {};
+    } else {
+        const auto retry_started = std::chrono::steady_clock::now();
+        RetryWaitingForAdapterServices();
+        const auto poll_started = std::chrono::steady_clock::now();
+        PollForChanges();
+        const auto completed = std::chrono::steady_clock::now();
+        timing = {poll_started - retry_started, completed - poll_started};
     }
-    const auto retry_started = std::chrono::steady_clock::now();
-    RetryWaitingForAdapterServices();
-    const auto poll_started = std::chrono::steady_clock::now();
-    PollForChanges();
-    const auto completed = std::chrono::steady_clock::now();
-    return {poll_started - retry_started, completed - poll_started};
+    // Periodic waiting-service retry is every 5s and usage telemetry every 60s.
+    next_periodic_maintenance_ms_.store(
+        static_cast<std::uint64_t>(GetTickCount64()) + 5000ULL,
+        std::memory_order_release);
+    return timing;
 }
 
 void PluginManager::RetryWaitingForAdapterServices() {
     const std::uint64_t revision = anomaly::ProcessAdapterServices().Revision();
     const bool revision_changed = revision != observed_adapter_service_revision_;
     observed_adapter_service_revision_ = revision;
+    observed_adapter_service_revision_atomic_.store(revision, std::memory_order_release);
     if (ui_service_ == nullptr) return;
 
     // The caller drives this from a 10 ms maintenance loop, so the common case has to stay
@@ -6015,18 +6041,30 @@ void PluginManager::PersistUiWindowState() {
 
 void PluginManager::ReconcileWindowVisibility(LoadedPlugin& plugin) noexcept {
     if (plugin.scope == nullptr || ui_resources_ == nullptr) return;
+    const std::uint64_t ui_gen = ui_resources_->WindowVisibilityGeneration();
+    const std::uint64_t persist_epoch =
+        plugin_window_visibility_epoch_.load(std::memory_order_acquire);
+    if (plugin.reconciled_window_generation.load(std::memory_order_acquire) == ui_gen &&
+        plugin.reconciled_persistence_epoch.load(std::memory_order_acquire) == persist_epoch) {
+        return;
+    }
     const anomaly::UiWindowGroupState windows =
         ui_resources_->WindowGroupState(plugin.scope);
     if (windows.window_count != 0) {
         plugin.view.visible = windows.open_window_count != 0;
         std::scoped_lock lock(plugin_window_visibility_mutex_);
         plugin_window_visibility_.erase(plugin.view.id);
-        return;
+    } else {
+        std::scoped_lock lock(plugin_window_visibility_mutex_);
+        const auto persisted = plugin_window_visibility_.find(plugin.view.id);
+        if (persisted != plugin_window_visibility_.end()) {
+            plugin.view.visible = persisted->second;
+        }
     }
-    std::scoped_lock lock(plugin_window_visibility_mutex_);
-    const auto persisted = plugin_window_visibility_.find(plugin.view.id);
-    if (persisted != plugin_window_visibility_.end()) {
-        plugin.view.visible = persisted->second;
+    if (ui_resources_->WindowVisibilityGeneration() == ui_gen &&
+        plugin_window_visibility_epoch_.load(std::memory_order_acquire) == persist_epoch) {
+        plugin.reconciled_window_generation.store(ui_gen, std::memory_order_release);
+        plugin.reconciled_persistence_epoch.store(persist_epoch, std::memory_order_release);
     }
 }
 
@@ -6035,6 +6073,7 @@ void PluginManager::SetPersistentPluginWindowVisibility(
     try {
         std::scoped_lock lock(plugin_window_visibility_mutex_);
         plugin_window_visibility_.insert_or_assign(std::string(plugin_id), visible);
+        plugin_window_visibility_epoch_.fetch_add(1, std::memory_order_release);
     } catch (...) {
     }
 }
@@ -6063,6 +6102,10 @@ void PluginManager::GameUpdate(double delta_seconds) {
     const ScopedLogThreadDomain log_domain(anomaly::LogThreadDomain::Game);
     for (const auto& plugin : plugins_) {
         if (plugin->faulted) continue;
+        if (!plugin->started || plugin->descriptor_v1.on_update == nullptr) {
+            ReconcileWindowVisibility(*plugin);
+            continue;
+        }
         auto callback = plugin->scope != nullptr
             ? plugin->scope->AcquireCallback(plugin->view.generation)
             : anomaly::PluginScope::CallbackLease{};
@@ -6070,33 +6113,27 @@ void PluginManager::GameUpdate(double delta_seconds) {
         ScopedPluginCallback callback_scope(
             plugin->scope, plugin->view.generation, false);
         const auto started = std::chrono::steady_clock::now();
-        bool invoked{};
         bool fault{};
-        if (plugin->started && plugin->descriptor_v1.on_update != nullptr) {
-            invoked = true;
-            try { plugin->descriptor_v1.on_update(plugin->plugin_context, delta_seconds); } catch (...) {
-                fault = true;
-                plugin->faulted = true;
-                plugin->view.status_reason = "Update callback raised an exception";
-                Log(ANOMALY_CORE_LOG_LEVEL_V1_ERROR, "exception in ABI v1 update: " + plugin->view.id);
-            }
+        try { plugin->descriptor_v1.on_update(plugin->plugin_context, delta_seconds); } catch (...) {
+            fault = true;
+            plugin->faulted = true;
+            plugin->view.status_reason = "Update callback raised an exception";
+            Log(ANOMALY_CORE_LOG_LEVEL_V1_ERROR, "exception in ABI v1 update: " + plugin->view.id);
         }
-        if (invoked) {
-            const double elapsed = std::chrono::duration<double, std::milli>(
-                std::chrono::steady_clock::now() - started).count();
-            plugin->update_metrics.Record(
-                elapsed, fault, callback_budgets_.update_slow_milliseconds);
-            if (callback_evidence_observer_) {
-                try {
-                    callback_evidence_observer_({
-                        PluginCallbackEvidenceKind::Update,
-                        plugin->view.id,
-                        plugin->view.generation,
-                        GetCurrentThreadId(),
-                        elapsed * 1000.0,
-                        fault});
-                } catch (...) {
-                }
+        const double elapsed = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - started).count();
+        plugin->update_metrics.Record(
+            elapsed, fault, callback_budgets_.update_slow_milliseconds);
+        if (callback_evidence_observer_) {
+            try {
+                callback_evidence_observer_({
+                    PluginCallbackEvidenceKind::Update,
+                    plugin->view.id,
+                    plugin->view.generation,
+                    GetCurrentThreadId(),
+                    elapsed * 1000.0,
+                    fault});
+            } catch (...) {
             }
         }
         ReconcileWindowVisibility(*plugin);
@@ -6255,6 +6292,7 @@ void PluginManager::PollForChanges() {
     {
         std::scoped_lock lock(pending_package_changes_mutex_);
         changed.swap(pending_package_changes_);
+        pending_package_changes_nonempty_.store(false, std::memory_order_release);
     }
     std::sort(changed.begin(), changed.end());
     changed.erase(std::unique(changed.begin(), changed.end()), changed.end());
@@ -6268,6 +6306,9 @@ void PluginManager::QueuePackageChanges(
         std::scoped_lock lock(pending_package_changes_mutex_);
         for (std::string& package_name : package_names) {
             pending_package_changes_.push_back(std::move(package_name));
+        }
+        if (!pending_package_changes_.empty()) {
+            pending_package_changes_nonempty_.store(true, std::memory_order_release);
         }
     } catch (...) {
     }
@@ -6319,6 +6360,7 @@ void PluginManager::Draw(void* imgui_context) {
                 reinterpret_cast<const AnomalyUiServiceV1*>(&plugin.ui_proxy));
             if (allow_close && plugin.ui_proxy_context.close_requested) {
                 plugin.view.visible = false;
+                plugin.reconciled_window_generation.store(0, std::memory_order_release);
                 if (ui_resources_->WindowGroupState(plugin.scope).window_count == 0) {
                     SetPersistentPluginWindowVisibility(plugin.view.id, false);
                 }
@@ -6421,6 +6463,8 @@ void PluginManager::SetUiService(const AnomalyUiServiceV1* service) {
     }
     if (ui_service_ == nullptr) return;
     observed_adapter_service_revision_ = anomaly::ProcessAdapterServices().Revision();
+    observed_adapter_service_revision_atomic_.store(
+        observed_adapter_service_revision_, std::memory_order_release);
     RetryWaitingPlugins();
 }
 
@@ -6445,6 +6489,7 @@ void PluginManager::ResetInput(const anomaly::InputResetReason reason) noexcept 
 
 void PluginManager::OnUiDeviceLost() noexcept {
     try {
+        last_prepared_ui_generation_ = 0;
         std::shared_ptr<anomaly::UiResourceRenderBackend> backend;
         {
             std::scoped_lock lock(ui_resource_backend_mutex_);
@@ -6459,6 +6504,7 @@ void PluginManager::OnUiDeviceLost() noexcept {
 
 bool PluginManager::OnUiDeviceRebuilt() noexcept {
     try {
+        last_prepared_ui_generation_ = 0;
         const std::uint64_t generation = ui_resources_->DeviceGeneration();
         if (!ui_resources_->RebuildDeviceResources(generation)) return false;
         std::shared_ptr<anomaly::UiResourceRenderBackend> backend;
@@ -6477,6 +6523,7 @@ void PluginManager::SetUiResourceRenderBackend(
     try {
         std::scoped_lock lock(ui_resource_backend_mutex_);
         ui_resource_render_backend_ = std::move(backend);
+        last_prepared_ui_generation_ = 0;
     } catch (...) {
     }
 }
@@ -6499,6 +6546,15 @@ void PluginManager::PrepareUiResources() noexcept {
         }
         if (backend == nullptr) return;
         backend->CollectGarbage(*ui_resources_);
+        const std::uint64_t before_gen = ui_resources_->ResourceMutationGeneration();
+        const std::uint64_t plugins_gen = plugins_generation_.load(std::memory_order_acquire);
+        if (before_gen == last_prepared_ui_generation_ &&
+            plugins_gen == last_prepared_plugins_generation_ &&
+            backend.get() == last_prepared_ui_backend_) {
+            return;
+        }
+        const std::uint64_t device_gen = ui_resources_->DeviceGeneration();
+        bool all_settled = true;
         for (const auto& plugin : plugins_) {
             if (plugin == nullptr || plugin->scope == nullptr) continue;
             for (const anomaly::UiResourceSnapshot& resource :
@@ -6506,11 +6562,24 @@ void PluginManager::PrepareUiResources() noexcept {
                 if (resource.kind == anomaly::UiResourceKind::Font &&
                     resource.state != anomaly::UiResourceState::Failed) {
                     backend->PrepareFont(*ui_resources_, plugin->scope, resource.handle);
+                    if (resource.state != anomaly::UiResourceState::Ready ||
+                        resource.device_generation != device_gen) {
+                        all_settled = false;
+                    }
                 } else if (resource.kind == anomaly::UiResourceKind::Texture &&
                            resource.state != anomaly::UiResourceState::Failed) {
                     backend->PrepareTexture(*ui_resources_, plugin->scope, resource.handle);
+                    if (resource.state != anomaly::UiResourceState::Ready ||
+                        resource.device_generation != device_gen) {
+                        all_settled = false;
+                    }
                 }
             }
+        }
+        if (all_settled && ui_resources_->ResourceMutationGeneration() == before_gen) {
+            last_prepared_ui_generation_ = before_gen;
+            last_prepared_plugins_generation_ = plugins_gen;
+            last_prepared_ui_backend_ = backend.get();
         }
     } catch (...) {
     }
@@ -6884,9 +6953,10 @@ PluginRuntimeDiagnosticsSnapshot PluginManager::DiagnosticsSnapshot() const {
         plugins_.size() + quarantined_plugins_.size() + disabled_plugins_.size());
     const anomaly::IpcDiagnostics ipc_snapshot = ipc_registry_ == nullptr
         ? anomaly::IpcDiagnostics{} : ipc_registry_->Snapshot();
+    const auto adapter_services_snapshot = anomaly::ProcessAdapterServices().Snapshot();
 
     const auto populate_platform_diagnostics =
-        [this, &ipc_snapshot](const LoadedPlugin& plugin, PluginView& view) {
+        [this, &ipc_snapshot, &adapter_services_snapshot](const LoadedPlugin& plugin, PluginView& view) {
             PluginPlatformDiagnosticsView diagnostics;
             const anomaly::PluginCapabilityGrant& grant = plugin.service_context.capabilities;
             diagnostics.capability_enforced = grant.EnforcesRawMemoryCapabilities();
@@ -6972,7 +7042,7 @@ PluginRuntimeDiagnosticsSnapshot PluginManager::DiagnosticsSnapshot() const {
                 ServiceCandidate{ANOMALY_MCP_SERVICE_V1_ID,plugin.service_context.mcp_service.service_version,true},
             };
             for (const ServiceCandidate candidate : platform_services) add_service(candidate);
-            for (const auto& service : anomaly::ProcessAdapterServices().Snapshot()) {
+            for (const auto& service : adapter_services_snapshot) {
                 add_service({service.id, service.version, service.table != nullptr});
             }
             std::sort(
@@ -7073,6 +7143,34 @@ PluginRuntimeDiagnosticsSnapshot PluginManager::DiagnosticsSnapshot() const {
 
 std::vector<PluginView> PluginManager::Plugins() const {
     return DiagnosticsSnapshot().plugins;
+}
+
+std::vector<PluginView> PluginManager::PluginsSummary() const {
+    std::vector<PluginView> result;
+    result.reserve(plugins_.size() + quarantined_plugins_.size() + disabled_plugins_.size());
+    const auto append_loaded = [&](const LoadedPlugin& plugin, const bool quarantined) {
+        PluginView view = plugin.view;
+        view.enabled = !quarantined;
+        view.state = quarantined ? "quarantined"
+            : plugin.faulted ? "faulted"
+            : plugin.waiting_for_service ? "waiting-for-service"
+            : (plugin.started ? "active" : "loaded");
+        if (quarantined) {
+            view.visible = false;
+        } else if (plugin.waiting_for_service) {
+            view.status_reason = "required service is not ready";
+        } else if (!plugin.faulted) {
+            view.status_reason.clear();
+        }
+        result.push_back(std::move(view));
+    };
+    for (const auto& plugin : plugins_) append_loaded(*plugin, false);
+    for (const auto& plugin : quarantined_plugins_) append_loaded(*plugin, true);
+    for (const auto& [id, disabled] : disabled_plugins_) result.push_back(disabled);
+    std::sort(
+        result.begin(), result.end(),
+        [](const PluginView& left, const PluginView& right) { return left.id < right.id; });
+    return result;
 }
 
 std::string PluginManager::DiagnosticsJson() const {

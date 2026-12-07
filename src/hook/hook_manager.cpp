@@ -40,17 +40,13 @@ HookManager::~HookManager() {
     initialized_ = false;
 }
 
-std::string HookManager::GroupKey(std::string_view owner, std::uint64_t generation) {
-    return std::string(owner) + '#' + std::to_string(generation);
-}
-
 bool HookManager::Create(
     std::string owner, std::uint64_t generation, std::string label,
     void* target, void* detour, void** original) {
     if (owner.empty() || target == nullptr || detour == nullptr || original == nullptr) return false;
     std::scoped_lock lock(mutex_);
     if (targets_.contains(target)) return false;
-    const std::string key = GroupKey(owner, generation);
+    const OwnerKey key{owner, generation};
 
     // Prepare all bookkeeping before touching the backend. This makes an
     // allocation/ledger failure a normal rejected Create rather than a live
@@ -137,7 +133,7 @@ bool HookManager::Enable(
     std::string_view owner, const std::uint64_t generation, void* target) noexcept {
     if (target == nullptr) return false;
     std::scoped_lock lock(mutex_);
-    const auto found = groups_.find(GroupKey(owner, generation));
+    const auto found = groups_.find(OwnerKeyView{owner, generation});
     if (found == groups_.end()) return false;
     const auto hook = std::find_if(
         found->second.hooks.begin(), found->second.hooks.end(),
@@ -151,7 +147,7 @@ bool HookManager::Enable(
 
 bool HookManager::EnableOwner(std::string_view owner, std::uint64_t generation) noexcept {
     std::scoped_lock lock(mutex_);
-    const auto found = groups_.find(GroupKey(owner, generation));
+    const auto found = groups_.find(OwnerKeyView{owner, generation});
     if (found == groups_.end()) return false;
     std::vector<HookRecord*> pending;
     for (HookRecord& hook : found->second.hooks) {
@@ -170,7 +166,7 @@ bool HookManager::EnableOwner(std::string_view owner, std::uint64_t generation) 
 
 bool HookManager::DisableOwner(std::string_view owner, std::uint64_t generation) noexcept {
     std::scoped_lock lock(mutex_);
-    const auto found = groups_.find(GroupKey(owner, generation));
+    const auto found = groups_.find(OwnerKeyView{owner, generation});
     if (found == groups_.end()) return false;
     std::vector<HookRecord*> pending;
     for (auto iterator = found->second.hooks.rbegin(); iterator != found->second.hooks.rend(); ++iterator) {
@@ -191,7 +187,7 @@ bool HookManager::Remove(
     std::string_view owner, const std::uint64_t generation, void* target,
     const std::chrono::milliseconds callback_timeout) noexcept {
     if (target == nullptr) return false;
-    const std::string key = GroupKey(owner, generation);
+    const OwnerKeyView key{owner, generation};
     std::shared_ptr<PluginScope> callback_scope;
     {
         std::scoped_lock lock(mutex_);
@@ -228,7 +224,7 @@ bool HookManager::Remove(
 bool HookManager::RemoveOwner(
     std::string_view owner, std::uint64_t generation,
     std::chrono::milliseconds callback_timeout) noexcept {
-    const std::string key = GroupKey(owner, generation);
+    const OwnerKeyView key{owner, generation};
     std::vector<std::shared_ptr<PluginScope>> callback_scopes;
     std::shared_ptr<PluginScope> owner_scope;
     bool disabled = true;
@@ -307,7 +303,7 @@ PluginScope::CallbackLease HookManager::AcquireCallback(
     std::shared_ptr<PluginScope> scope;
     {
         std::scoped_lock lock(mutex_);
-        const auto found = groups_.find(GroupKey(owner, generation));
+        const auto found = groups_.find(OwnerKeyView{owner, generation});
         if (found == groups_.end()) return {};
         scope = found->second.scope;
     }
@@ -320,7 +316,7 @@ PluginScope::CallbackLease HookManager::AcquireCallback(
     std::shared_ptr<PluginScope> scope;
     {
         std::scoped_lock lock(mutex_);
-        const auto found = groups_.find(GroupKey(owner, generation));
+        const auto found = groups_.find(OwnerKeyView{owner, generation});
         if (found == groups_.end()) return {};
         const auto hook = std::find_if(
             found->second.hooks.begin(), found->second.hooks.end(),
@@ -331,6 +327,13 @@ PluginScope::CallbackLease HookManager::AcquireCallback(
         scope = hook->callback_scope;
     }
     return scope == nullptr ? PluginScope::CallbackLease{} : scope->AcquireCallback(generation);
+}
+
+std::shared_ptr<PluginScope> HookManager::FindOwnerScope(
+    std::string_view owner, std::uint64_t generation) const noexcept {
+    std::scoped_lock lock(mutex_);
+    const auto found = groups_.find(OwnerKeyView{owner, generation});
+    return found == groups_.end() ? nullptr : found->second.scope;
 }
 
 std::vector<HookRecordView> HookManager::Snapshot() const {

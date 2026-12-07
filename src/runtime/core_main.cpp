@@ -1321,14 +1321,36 @@ DWORD RunPlatform(const std::shared_ptr<CoreContext>& context, std::stop_token s
         const auto runtime = weak.lock();
         return runtime ? runtime->DiagnosticsJson() : std::string{"{\"state\":\"unavailable\"}"};
     };
+    struct CachedNteCompatibility {
+        std::mutex mutex;
+        bool valid{};
+        std::uint64_t revision{};
+        anomaly::NteCompatibilitySnapshot snapshot;
+    };
+    auto nte_compat_cache = std::make_shared<CachedNteCompatibility>();
     diagnostics.nte_compatibility =
-        [profile = std::weak_ptr<anomaly::NteProfileRuntime>(context->profile_runtime)] {
+        [profile = std::weak_ptr<anomaly::NteProfileRuntime>(context->profile_runtime),
+         cache = std::move(nte_compat_cache)] {
             const auto runtime = profile.lock();
             if (runtime == nullptr) return anomaly::BuildNteCompatibilitySnapshot(
                 {}, {}, {});
+            const std::uint64_t revision = runtime->CompatibilityRevision();
+            {
+                std::scoped_lock lock(cache->mutex);
+                if (cache->valid && cache->revision == revision) {
+                    return cache->snapshot;
+                }
+            }
             const auto current = runtime->Evidence();
-            return anomaly::BuildNteCompatibilitySnapshot(
+            auto built = anomaly::BuildNteCompatibilitySnapshot(
                 current.fingerprint, current.profile, current.resolution);
+            {
+                std::scoped_lock lock(cache->mutex);
+                cache->revision = revision;
+                cache->snapshot = built;
+                cache->valid = true;
+            }
+            return built;
         };
     diagnostics.hooks = [weak = std::weak_ptr<anomaly::NteProfileRuntime>(context->profile_runtime)] {
         const auto runtime = weak.lock();

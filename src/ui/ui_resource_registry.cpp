@@ -1,6 +1,7 @@
 #include "anomaly/ui_resource_registry.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cmath>
 #include <limits>
@@ -443,7 +444,8 @@ public:
         const auto found = leases.find(handle);
         if (found == leases.end()) return false;
         const Lease& lease = found->second;
-        if (lease.kind == UiResourceKind::Window) {
+        const bool is_window = lease.kind == UiResourceKind::Window;
+        if (is_window) {
             const auto window = windows.find(lease.window.stable_id);
             if (window != windows.end() && window->second == handle) windows.erase(window);
         } else {
@@ -462,6 +464,11 @@ public:
             }
         }
         leases.erase(found);
+        if (is_window) {
+            window_visibility_generation.fetch_add(1, std::memory_order_release);
+        } else {
+            resource_mutation_generation.fetch_add(1, std::memory_order_release);
+        }
         return true;
     }
 
@@ -524,6 +531,7 @@ public:
             return {};
         }
         registered->second.ledger_token = token;
+        window_visibility_generation.fetch_add(1, std::memory_order_release);
         return {handle};
     }
 
@@ -608,6 +616,7 @@ public:
             return {};
         }
         registered->second.ledger_token = token;
+        resource_mutation_generation.fetch_add(1, std::memory_order_release);
         return {handle};
     }
 
@@ -704,6 +713,7 @@ public:
             return {};
         }
         registered->second.ledger_token = token;
+        resource_mutation_generation.fetch_add(1, std::memory_order_release);
         return {handle};
     }
 
@@ -721,6 +731,7 @@ public:
             const auto persistent = persistent_windows.find(lease->second.window.stable_id);
             if (persistent != persistent_windows.end()) persistent->second.open = open;
         }
+        window_visibility_generation.fetch_add(1, std::memory_order_release);
         return true;
     }
 
@@ -770,6 +781,7 @@ public:
                     set_open(lease.window, false);
                 }
             }
+            window_visibility_generation.fetch_add(1, std::memory_order_release);
             return true;
         }
         if (any_open) return true;
@@ -784,6 +796,7 @@ public:
             }
         }
         if (!opened_default && first != nullptr) set_open(first->window, true);
+        window_visibility_generation.fetch_add(1, std::memory_order_release);
         return true;
     }
 
@@ -800,6 +813,7 @@ public:
             const auto persistent = persistent_windows.find(lease->second.window.stable_id);
             if (persistent != persistent_windows.end()) persistent->second.open = lease->second.window.open;
         }
+        window_visibility_generation.fetch_add(1, std::memory_order_release);
         return true;
     }
 
@@ -895,6 +909,7 @@ public:
             lease.window.height = found->second.height;
             lease.window.constraints = found->second.constraints;
         }
+        window_visibility_generation.fetch_add(1, std::memory_order_release);
         return true;
     }
 
@@ -980,6 +995,7 @@ public:
         resource->second.font.encoded_bytes = std::move(encoded_bytes);
         resource->second.state = UiResourceState::Queued;
         resource->second.device_generation = 0;
+        resource_mutation_generation.fetch_add(1, std::memory_order_release);
         return true;
     }
 
@@ -1012,6 +1028,7 @@ public:
         resource->second.texture_width = 0;
         resource->second.texture_height = 0;
         resource->second.device_generation = 0;
+        resource_mutation_generation.fetch_add(1, std::memory_order_release);
         return true;
     }
 
@@ -1061,6 +1078,7 @@ public:
             resource->second.texture_width = 0;
             resource->second.texture_height = 0;
         }
+        resource_mutation_generation.fetch_add(1, std::memory_order_release);
         return true;
     }
 
@@ -1089,6 +1107,7 @@ public:
             resource->second.texture_width = width;
             resource->second.texture_height = height;
         }
+        resource_mutation_generation.fetch_add(1, std::memory_order_release);
         return true;
     }
 
@@ -1105,6 +1124,8 @@ public:
     }
 
     mutable std::mutex mutex;
+    std::atomic<std::uint64_t> resource_mutation_generation{1};
+    std::atomic<std::uint64_t> window_visibility_generation{1};
     std::uint64_t next_handle{1};
     std::uint64_t next_resource_id{1};
     std::uint64_t next_unbound_staging_id{1};
@@ -1329,6 +1350,7 @@ bool UiResourceRegistry::SetHostFontScale(const float scale) noexcept {
             resource.device_generation = 0;
         }
     }
+    impl_->resource_mutation_generation.fetch_add(1, std::memory_order_release);
     return true;
 }
 
@@ -1345,13 +1367,23 @@ std::uint64_t UiResourceRegistry::InvalidateDeviceResources() noexcept {
     for (auto& [id, resource] : impl_->resources) {
         if (resource.state == UiResourceState::Ready) resource.state = UiResourceState::StaleDevice;
     }
+    impl_->resource_mutation_generation.fetch_add(1, std::memory_order_release);
     return impl_->device_generation;
 }
 
 bool UiResourceRegistry::RebuildDeviceResources(const std::uint64_t generation) noexcept {
     std::scoped_lock lock(impl_->mutex);
     if (generation == 0 || generation != impl_->device_generation) return false;
+    impl_->resource_mutation_generation.fetch_add(1, std::memory_order_release);
     return true;
+}
+
+std::uint64_t UiResourceRegistry::ResourceMutationGeneration() const noexcept {
+    return impl_->resource_mutation_generation.load(std::memory_order_acquire);
+}
+
+std::uint64_t UiResourceRegistry::WindowVisibilityGeneration() const noexcept {
+    return impl_->window_visibility_generation.load(std::memory_order_acquire);
 }
 
 bool UiResourceRegistry::Release(

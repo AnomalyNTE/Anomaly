@@ -1454,8 +1454,28 @@ AnomalyStatusV1 ScopedPlatformServices::ResolveSignatures(
                 [&](auto text, auto limit) {
                     return impl_->memory_services_.patterns->ScanSection(
                         *section, impl_->memory_services_.patterns->Parse(text), limit);
+                },
+                [&](std::span<const std::string_view> batch_texts, std::size_t limit) {
+                    std::vector<ue5mem::Pattern> batch_parsed;
+                    batch_parsed.reserve(batch_texts.size());
+                    for (const auto item : batch_texts) {
+                        batch_parsed.push_back(impl_->memory_services_.patterns->Parse(item));
+                    }
+                    return impl_->memory_services_.patterns->ScanSectionBatch(*section, batch_parsed, limit);
                 }};
         }
+        struct BatchFlushGuard {
+            SignatureUpdater* target{};
+            explicit BatchFlushGuard(SignatureUpdater* updater_ptr) noexcept : target(updater_ptr) {
+                if (target) target->BeginBatch();
+            }
+            ~BatchFlushGuard() {
+                if (target) {
+                    try { static_cast<void>(target->EndBatch()); } catch (...) {}
+                }
+            }
+        };
+        const BatchFlushGuard batch_guard(updater.get());
         for (std::uint32_t index = 0; index < count; ++index) {
             if (matches[index].size() > 1) {
                 status_codes[index] = ANOMALY_STATUS_V1_CONFLICT;
@@ -1565,6 +1585,14 @@ AnomalyStatusV1 ScopedPlatformServices::ResolveSignatureLayout(
             [&](auto pattern, auto limit) {
                 return impl_->memory_services_.patterns->ScanSection(*section,
                     impl_->memory_services_.patterns->Parse(pattern), limit);
+            },
+            [&](std::span<const std::string_view> batch_texts, std::size_t limit) {
+                std::vector<ue5mem::Pattern> batch_parsed;
+                batch_parsed.reserve(batch_texts.size());
+                for (const auto item : batch_texts) {
+                    batch_parsed.push_back(impl_->memory_services_.patterns->Parse(item));
+                }
+                return impl_->memory_services_.patterns->ScanSectionBatch(*section, batch_parsed, limit);
             }};
         const auto resolved = impl_->SignatureKnowledge(owner.state_directory)->ResolveLayout(scan_context, definition);
         // The SDK copies this message before the next call on this thread.

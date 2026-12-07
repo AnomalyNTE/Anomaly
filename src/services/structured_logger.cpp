@@ -606,6 +606,13 @@ private:
     }
 
     void NotifyWorker() noexcept {
+        if (worker_sleeping_.exchange(false, std::memory_order_seq_cst)) {
+            static_cast<void>(SetEvent(wake_event_));
+        }
+    }
+
+    void ForceNotifyWorker() noexcept {
+        worker_sleeping_.store(false, std::memory_order_release);
         static_cast<void>(SetEvent(wake_event_));
     }
 
@@ -1158,11 +1165,24 @@ private:
                 }
                 if (stopping && queue_drained) break;
 
+                worker_sleeping_.store(true, std::memory_order_seq_cst);
+                // Re-check queue/flush/stop state after publishing worker_sleeping_ so no
+                // producer wakeup can be missed between dequeue and WaitForSingleObject.
+                if (HasReadyRecord() ||
+                    stop_token.stop_requested() ||
+                    state_.load(std::memory_order_acquire) != LoggerState::Running ||
+                    requested_flush_.load(std::memory_order_acquire) >
+                        flushed_.load(std::memory_order_acquire)) {
+                    worker_sleeping_.store(false, std::memory_order_release);
+                    continue;
+                }
+
                 const auto wake_deadline = retain_files && next_retention < next_periodic_flush
                     ? next_retention
                     : next_periodic_flush;
                 const DWORD wait_result =
                     WaitForSingleObject(wake_event_, WaitTimeoutUntil(wake_deadline));
+                worker_sleeping_.store(false, std::memory_order_release);
                 worker_wakeups_.fetch_add(1, std::memory_order_relaxed);
                 if (wait_result == WAIT_FAILED) {
                     SetError(LoggerErrorOperation::Worker,
@@ -1202,14 +1222,15 @@ private:
     std::unique_ptr<QueueCell[]> queue_;
     std::unique_ptr<RingCell[]> ring_;
 
-    std::atomic<std::size_t> enqueue_position_{};
-    std::atomic<std::size_t> dequeue_position_{};
-    std::atomic<LoggerState> state_{LoggerState::Stopped};
+    alignas(64) std::atomic<std::size_t> enqueue_position_{};
+    alignas(64) std::atomic<std::size_t> dequeue_position_{};
+    alignas(64) std::atomic_bool worker_sleeping_{};
+    alignas(64) std::atomic<LoggerState> state_{LoggerState::Stopped};
     std::atomic<std::uint64_t> accepted_{};
     std::atomic<std::uint64_t> processed_{};
     std::atomic<std::uint64_t> requested_flush_{};
     std::atomic<std::uint64_t> flushed_{};
-    std::atomic<std::uint64_t> active_producers_{};
+    alignas(64) std::atomic<std::uint64_t> active_producers_{};
     std::atomic<std::uint64_t> dropped_{};
     std::atomic<std::uint64_t> queue_full_dropped_{};
     std::atomic<std::uint64_t> inactive_dropped_{};

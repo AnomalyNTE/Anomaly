@@ -11,8 +11,11 @@
 #include <cwctype>
 #include <fstream>
 #include <limits>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -313,8 +316,44 @@ template <typename Descriptor, typename IsTerminator, typename NameRva>
         HasPrefix(module_name, L"mfcm");
 }
 
+struct SystemModuleCache final {
+    std::filesystem::path system_directory;
+    std::mutex mutex;
+    std::unordered_map<std::wstring, bool> is_system;
+};
+
+INIT_ONCE g_system_module_cache_once = INIT_ONCE_STATIC_INIT;
+SystemModuleCache* g_system_module_cache = nullptr;
+
+BOOL CALLBACK InitSystemModuleCache(PINIT_ONCE, PVOID, PVOID*) noexcept {
+    try {
+        auto cache = std::make_unique<SystemModuleCache>();
+        std::array<wchar_t, 1024> buffer{};
+        const UINT length = GetSystemDirectoryW(
+            buffer.data(), static_cast<UINT>(buffer.size()));
+        if (length > 0 && length < buffer.size()) {
+            cache->system_directory = std::filesystem::path(std::wstring(buffer.data(), length));
+        }
+        g_system_module_cache = cache.release();
+        return TRUE;
+    } catch (...) {
+        return FALSE;
+    }
+}
+
+SystemModuleCache* GetSystemModuleCache() noexcept {
+    if (!InitOnceExecuteOnce(
+            &g_system_module_cache_once, InitSystemModuleCache, nullptr, nullptr)) {
+        return nullptr;
+    }
+    return g_system_module_cache;
+}
+
 [[nodiscard]] std::filesystem::path SystemDirectory() {
-    std::array<wchar_t, 32768> buffer{};
+    if (auto* cache = GetSystemModuleCache()) {
+        return cache->system_directory;
+    }
+    std::array<wchar_t, 1024> buffer{};
     const UINT length = GetSystemDirectoryW(
         buffer.data(), static_cast<UINT>(buffer.size()));
     if (length == 0 || length >= buffer.size()) return {};
@@ -325,6 +364,25 @@ template <typename Descriptor, typename IsTerminator, typename NameRva>
     const std::filesystem::path& system_directory,
     std::wstring_view module_name) {
     if (system_directory.empty()) return false;
+    if (auto* cache = GetSystemModuleCache();
+        cache != nullptr && cache->system_directory == system_directory) {
+        std::wstring key(module_name);
+        {
+            std::scoped_lock lock(cache->mutex);
+            if (const auto found = cache->is_system.find(key); found != cache->is_system.end()) {
+                return found->second;
+            }
+        }
+        const std::filesystem::path candidate = system_directory / key;
+        const DWORD attributes = GetFileAttributesW(candidate.c_str());
+        const bool exists = attributes != INVALID_FILE_ATTRIBUTES &&
+            (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0;
+        {
+            std::scoped_lock lock(cache->mutex);
+            cache->is_system.emplace(std::move(key), exists);
+        }
+        return exists;
+    }
     const std::filesystem::path candidate =
         system_directory / std::wstring(module_name);
     const DWORD attributes = GetFileAttributesW(candidate.c_str());
@@ -332,34 +390,29 @@ template <typename Descriptor, typename IsTerminator, typename NameRva>
         (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0;
 }
 
-[[nodiscard]] std::optional<std::vector<LoadedModule>> LoadedModules() {
-    std::vector<HMODULE> handles(256);
-    DWORD required{};
-    for (;;) {
-        if (K32EnumProcessModules(
-                GetCurrentProcess(), handles.data(),
-                static_cast<DWORD>(handles.size() * sizeof(HMODULE)), &required) == FALSE) {
-            return std::nullopt;
-        }
-        if (required <= handles.size() * sizeof(HMODULE)) {
-            handles.resize(required / sizeof(HMODULE));
-            break;
-        }
-        handles.resize(required / sizeof(HMODULE) + 16U);
-    }
-
-    std::vector<LoadedModule> result;
-    result.reserve(handles.size());
-    for (const HMODULE handle : handles) {
-        std::array<wchar_t, 32768> path{};
+[[nodiscard]] std::optional<LoadedModule> FindLoadedModuleByName(std::wstring_view module_name) {
+    std::wstring owned(module_name);
+    const HMODULE handle = GetModuleHandleW(owned.c_str());
+    if (handle == nullptr) return std::nullopt;
+    std::wstring path(512, L'\0');
+    while (true) {
         const DWORD length = K32GetModuleFileNameExW(
             GetCurrentProcess(), handle, path.data(), static_cast<DWORD>(path.size()));
-        if (length == 0 || length >= path.size()) continue;
-        const std::filesystem::path module_path(std::wstring(path.data(), length));
-        const std::wstring name = module_path.filename().wstring();
-        if (!name.empty()) result.push_back({Lowercase(name), module_path});
+        if (length == 0) return std::nullopt;
+        if (length < path.size() - 1) {
+            path.resize(length);
+            break;
+        }
+        if (path.size() >= 32768) {
+            path.resize(length);
+            break;
+        }
+        path.resize((std::min)(path.size() * 2, std::size_t{32768}));
     }
-    return result;
+    const std::filesystem::path module_path(std::move(path));
+    const std::wstring name = module_path.filename().wstring();
+    if (name.empty()) return std::nullopt;
+    return LoadedModule{Lowercase(name), module_path};
 }
 
 class DependencyPreflight final {
@@ -376,18 +429,6 @@ public:
                 "Windows system directory is unavailable for dependency preflight");
             return;
         }
-        const auto modules = LoadedModules();
-        if (!modules) {
-            Add(
-                PluginNativeDependencyDiagnosticCode::InternalFailure,
-                entry,
-                entry.filename().wstring(),
-                {},
-                {},
-                "loaded module inventory is unavailable for dependency preflight");
-            return;
-        }
-        loaded_modules_ = *modules;
         Visit(entry);
     }
 
@@ -396,11 +437,15 @@ public:
     }
 
 private:
-    [[nodiscard]] const LoadedModule* FindLoaded(std::wstring_view module_name) const noexcept {
-        const auto found = std::ranges::find_if(loaded_modules_, [&](const LoadedModule& module) {
-            return EqualInsensitive(module.name, module_name);
-        });
-        return found == loaded_modules_.end() ? nullptr : &*found;
+    [[nodiscard]] const LoadedModule* FindLoaded(std::wstring_view module_name) {
+        for (const LoadedModule& module : loaded_modules_) {
+            if (EqualInsensitive(module.name, module_name)) return &module;
+        }
+        if (auto found = FindLoadedModuleByName(module_name)) {
+            loaded_modules_.push_back(std::move(*found));
+            return &loaded_modules_.back();
+        }
+        return nullptr;
     }
 
     void Add(

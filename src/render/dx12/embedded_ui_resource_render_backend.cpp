@@ -15,6 +15,7 @@
 #include "gpu_texture_readback.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -149,6 +150,7 @@ public:
                 std::scoped_lock lock(readbacks_mutex_);
                 if (readbacks_stopped_ || !readbacks_.empty()) return false;
                 readbacks_.push_back(request);
+                has_pending_readbacks_.store(true, std::memory_order_release);
             }
             std::function<bool(std::span<std::uint8_t>)> consume;
             {
@@ -481,31 +483,46 @@ public:
 
     void CollectGarbage(anomaly::UiResourceRegistry& registry) noexcept override {
         try {
-            ProcessReadbacks(registry);
-            ReclaimCompletedUploads();
-            for (auto iterator = textures_.begin(); iterator != textures_.end();) {
-                const std::uint64_t resource_id = iterator->first;
-                if (!PruneTextureLeases(registry, resource_id, iterator->second) &&
-                    !registry.IsResourceLive(resource_id)) {
-                    ++iterator;
-                    RetireTexture(resource_id);
-                } else {
-                    ++iterator;
+            if (has_pending_readbacks_.load(std::memory_order_acquire) ||
+                !active_readbacks_.empty()) {
+                ProcessReadbacks(registry);
+            }
+            if (pending_upload_count_ != 0) {
+                ReclaimCompletedUploads();
+            }
+            const std::uint64_t resource_gen = registry.ResourceMutationGeneration();
+            if (resource_gen != last_gc_resource_generation_) {
+                for (auto iterator = textures_.begin(); iterator != textures_.end();) {
+                    const std::uint64_t resource_id = iterator->first;
+                    if (!PruneTextureLeases(registry, resource_id, iterator->second) &&
+                        !registry.IsResourceLive(resource_id)) {
+                        ++iterator;
+                        RetireTexture(resource_id);
+                    } else {
+                        ++iterator;
+                    }
+                }
+                for (auto iterator = fonts_.begin(); iterator != fonts_.end();) {
+                    const std::uint64_t resource_id = iterator->first;
+                    if (!PruneFontLeases(registry, resource_id, iterator->second) &&
+                        !registry.IsResourceLive(resource_id)) {
+                        retired_fonts_.push_back(std::move(iterator->second));
+                        iterator = fonts_.erase(iterator);
+                        font_atlas_dirty_ = true;
+                    } else {
+                        ++iterator;
+                    }
+                }
+                if (registry.ResourceMutationGeneration() == resource_gen) {
+                    last_gc_resource_generation_ = resource_gen;
                 }
             }
-            for (auto iterator = fonts_.begin(); iterator != fonts_.end();) {
-                const std::uint64_t resource_id = iterator->first;
-                if (!PruneFontLeases(registry, resource_id, iterator->second) &&
-                    !registry.IsResourceLive(resource_id)) {
-                    retired_fonts_.push_back(std::move(iterator->second));
-                    iterator = fonts_.erase(iterator);
-                    font_atlas_dirty_ = true;
-                } else {
-                    ++iterator;
-                }
+            if (!retired_textures_.empty()) {
+                ReclaimRetiredTextures();
             }
-            ReclaimRetiredTextures();
-            RebuildFontAtlas(registry);
+            if (font_atlas_dirty_) {
+                RebuildFontAtlas(registry);
+            }
         } catch (...) {
         }
     }
@@ -515,6 +532,7 @@ public:
             CancelReadbacks();
             pushed_fonts_ = 0;
             device_generation_ = 0;
+            last_gc_resource_generation_ = 0;
             font_atlas_dirty_ = true;
             ReleaseTextures(true);
         } catch (...) {
@@ -525,6 +543,7 @@ public:
         if (device_generation == 0 || !CanTouchImGui()) return false;
         { std::scoped_lock lock(readbacks_mutex_); readbacks_stopped_ = false; }
         device_generation_ = device_generation;
+        last_gc_resource_generation_ = 0;
         // A new backend already has the host fonts configured. OnDeviceLost
         // marks an existing atlas dirty when its device actually changes.
         return true;
@@ -533,13 +552,22 @@ public:
 private:
     void CancelReadbacks() noexcept {
         std::vector<std::shared_ptr<TextureReadbackRequest>> pending;
-        { std::scoped_lock lock(readbacks_mutex_); readbacks_stopped_ = true; pending.swap(readbacks_); }
+        {
+            std::scoped_lock lock(readbacks_mutex_);
+            readbacks_stopped_ = true;
+            pending.swap(readbacks_);
+            has_pending_readbacks_.store(false, std::memory_order_release);
+        }
         for (const auto& request : pending) request->Cancel();
     }
     void ProcessReadbacks(anomaly::UiResourceRegistry& registry) {
         std::erase_if(active_readbacks_,[](const auto& value) { return value->Finished(); });
         std::vector<std::shared_ptr<TextureReadbackRequest>> pending;
-        { std::scoped_lock lock(readbacks_mutex_); pending.swap(readbacks_); }
+        {
+            std::scoped_lock lock(readbacks_mutex_);
+            pending.swap(readbacks_);
+            has_pending_readbacks_.store(false, std::memory_order_release);
+        }
         for (const auto& request : pending) {
             if (request->Cancelled() || request->scope->SourcesFrozen() || ImmediateMode() || !state_.device || !state_.render_queue) { request->Publish(); continue; }
             PrepareTexture(registry,request->scope,request->handle);
@@ -549,7 +577,10 @@ private:
             // Raw UI uploads are recorded into the host frame list. Their copy
             // must finish before this separate readback submission can sample it.
             if (found->second.upload_fence && state_.fence && state_.fence->GetCompletedValue() < found->second.upload_fence) {
-                std::scoped_lock lock(readbacks_mutex_); readbacks_.push_back(request); continue;
+                std::scoped_lock lock(readbacks_mutex_);
+                readbacks_.push_back(request);
+                has_pending_readbacks_.store(true, std::memory_order_release);
+                continue;
             }
             const auto gpu = std::make_shared<TextureReadbackGpu>();
             const bool submitted = gpu->Submit(state_.device,state_.render_queue,found->second.texture.Get(),found->second.read_state);
@@ -830,6 +861,7 @@ private:
                 IID_PPV_ARGS(entry.upload.ReleaseAndGetAddressOf())))) {
             return false;
         }
+        ++pending_upload_count_;
 
         const D3D12_RANGE read_range{};
         void* mapped{};
@@ -951,7 +983,10 @@ private:
     }
 
     void ReleaseUpload(TextureEntry& entry) noexcept {
-        entry.upload.Reset();
+        if (entry.upload != nullptr) {
+            entry.upload.Reset();
+            if (pending_upload_count_ != 0) --pending_upload_count_;
+        }
         ReleaseResidentBytes(entry.upload_byte_size);
         entry.upload_byte_size = 0;
         entry.upload_fence = 0;
@@ -1036,6 +1071,7 @@ private:
     EmbeddedState& state_;
     std::mutex readbacks_mutex_;
     std::vector<std::shared_ptr<TextureReadbackRequest>> readbacks_;
+    std::atomic_bool has_pending_readbacks_{};
     std::vector<std::shared_ptr<TextureReadbackGpu>> active_readbacks_;
     bool readbacks_stopped_{};
     std::unordered_map<std::uint64_t, TextureEntry> textures_;
@@ -1044,6 +1080,8 @@ private:
     std::vector<FontEntry> retired_fonts_;
     std::uint64_t resident_texture_bytes_{};
     std::uint64_t device_generation_{};
+    std::uint64_t last_gc_resource_generation_{};
+    std::size_t pending_upload_count_{};
     std::size_t pushed_fonts_{};
     bool font_atlas_dirty_{};
 };

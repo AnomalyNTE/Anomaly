@@ -1257,8 +1257,8 @@ bool ResolveOneImport(
     HANDLE process, HMODULE local_module,
     const IMAGE_THUNK_DATA64& source, IMAGE_THUNK_DATA64& destination,
     RemoteModuleMap& modules, ManualMapDelivery delivery, std::string& failure,
-    const std::vector<std::byte>& image, ImportOverride* import_override) {
-    ImportProcedureResolver resolver;
+    const std::vector<std::byte>& image, ImportOverride* import_override,
+    ImportProcedureResolver& resolver) {
     FARPROC procedure{};
     if (IMAGE_SNAP_BY_ORDINAL64(source.u1.Ordinal)) {
         procedure = resolver.Resolve(
@@ -1308,6 +1308,7 @@ bool ResolveThunkTable(
     DWORD source_rva, DWORD destination_rva,
     RemoteModuleMap& modules, ManualMapDelivery delivery, std::string& failure,
     ImportOverride* import_override) {
+    ImportProcedureResolver resolver;
     const std::size_t maximum = image.size() / sizeof(IMAGE_THUNK_DATA64);
     for (std::size_t index = 0; index < maximum; ++index) {
         auto* source = Rva<IMAGE_THUNK_DATA64>(
@@ -1322,7 +1323,7 @@ bool ResolveThunkTable(
         const IMAGE_THUNK_DATA64 source_value = *source;
         if (!ResolveOneImport(
                 process, local_module, source_value, *destination,
-                modules, delivery, failure, image, import_override)) {
+                modules, delivery, failure, image, import_override, resolver)) {
             return false;
         }
     }

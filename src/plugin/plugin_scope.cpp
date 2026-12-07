@@ -1,16 +1,26 @@
 #include "anomaly/plugin_scope.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <utility>
 
 namespace anomaly {
 
 struct PluginScope::BarrierState {
+    // Packed atomic state eliminates mutex locks and WakeAllConditionVariable
+    // syscalls on every AcquireCallback/CallbackLease::Reset hot path:
+    //   bits [0..59]: in_flight callback count
+    //   bit 60: accepting new callbacks
+    //   bit 61: lifecycle_allowed (set once BeginStop drains in_flight to 0)
+    //   bit 62: waiter present in BeginStop
+    static constexpr std::uint64_t kAcceptingBit = 1ULL << 60;
+    static constexpr std::uint64_t kLifecycleBit = 1ULL << 61;
+    static constexpr std::uint64_t kWaiterBit = 1ULL << 62;
+    static constexpr std::uint64_t kCountMask = kAcceptingBit - 1ULL;
+
+    std::atomic<std::uint64_t> packed{kAcceptingBit};
     std::mutex mutex;
     std::condition_variable condition;
-    bool accepting{true};
-    bool lifecycle_allowed{};
-    std::size_t in_flight{};
 };
 
 std::uint64_t ResourceLedger::Register(
@@ -120,11 +130,12 @@ PluginScope::CallbackLease& PluginScope::CallbackLease::operator=(CallbackLease&
 
 void PluginScope::CallbackLease::Reset() noexcept {
     if (!state_) return;
-    {
+    const std::uint64_t prev = state_->packed.fetch_sub(1ULL, std::memory_order_acq_rel);
+    const std::uint64_t prev_count = prev & BarrierState::kCountMask;
+    if (prev_count == 1ULL && (prev & BarrierState::kWaiterBit) != 0) {
         std::scoped_lock lock(state_->mutex);
-        if (state_->in_flight != 0) --state_->in_flight;
+        state_->condition.notify_all();
     }
-    state_->condition.notify_all();
     state_.reset();
 }
 
@@ -136,46 +147,78 @@ PluginScope::PluginScope(
 std::uint64_t PluginScope::Register(
     PluginResourceKind kind, std::string label, ResourceLedger::Revoker revoker) {
     std::scoped_lock barrier_lock(barrier_->mutex);
-    if (!barrier_->accepting) return 0;
+    if ((barrier_->packed.load(std::memory_order_acquire) & BarrierState::kAcceptingBit) == 0) {
+        return 0;
+    }
     return ledger_->Register(owner_, generation_, kind, std::move(label), std::move(revoker));
 }
 
 bool PluginScope::Release(std::uint64_t token) noexcept { return ledger_->Release(token); }
 
 PluginScope::CallbackLease PluginScope::AcquireCallback(std::uint64_t generation) noexcept {
-    std::scoped_lock lock(barrier_->mutex);
-    if (!barrier_->accepting || generation != generation_) return {};
-    ++barrier_->in_flight;
-    return CallbackLease(barrier_);
+    if (generation != generation_) return {};
+    std::uint64_t current = barrier_->packed.load(std::memory_order_acquire);
+    while ((current & BarrierState::kAcceptingBit) != 0) {
+        if (barrier_->packed.compare_exchange_weak(
+                current, current + 1ULL,
+                std::memory_order_acq_rel, std::memory_order_acquire)) {
+            return CallbackLease(barrier_);
+        }
+    }
+    return {};
 }
 
 bool PluginScope::FreezeCallbackSources() noexcept {
     std::scoped_lock lock(barrier_->mutex);
-    const bool was_accepting = barrier_->accepting;
-    barrier_->accepting = false;
-    return was_accepting;
+    const std::uint64_t prev =
+        barrier_->packed.fetch_and(~BarrierState::kAcceptingBit, std::memory_order_acq_rel);
+    return (prev & BarrierState::kAcceptingBit) != 0;
 }
 
 PluginScope::CallbackLease PluginScope::AcquireLifecycleLease(
     std::uint64_t generation) noexcept {
-    std::scoped_lock lock(barrier_->mutex);
-    if (!barrier_->lifecycle_allowed || generation != generation_) return {};
-    ++barrier_->in_flight;
-    return CallbackLease(barrier_);
+    if (generation != generation_) return {};
+    std::uint64_t current = barrier_->packed.load(std::memory_order_acquire);
+    while ((current & BarrierState::kLifecycleBit) != 0) {
+        if (barrier_->packed.compare_exchange_weak(
+                current, current + 1ULL,
+                std::memory_order_acq_rel, std::memory_order_acquire)) {
+            return CallbackLease(barrier_);
+        }
+    }
+    return {};
 }
 
 bool PluginScope::BeginStop(std::chrono::milliseconds timeout) noexcept {
     std::unique_lock lock(barrier_->mutex);
-    barrier_->accepting = false;
+    std::uint64_t current = barrier_->packed.load(std::memory_order_acquire);
+    while (true) {
+        const std::uint64_t next =
+            (current & ~BarrierState::kAcceptingBit) | BarrierState::kWaiterBit;
+        if (barrier_->packed.compare_exchange_weak(
+                current, next, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            break;
+        }
+    }
+    const auto is_drained = [&] {
+        return (barrier_->packed.load(std::memory_order_acquire) & BarrierState::kCountMask) == 0;
+    };
     bool drained{};
     if (timeout == std::chrono::milliseconds::max()) {
-        barrier_->condition.wait(lock, [&] { return barrier_->in_flight == 0; });
+        barrier_->condition.wait(lock, is_drained);
         drained = true;
     } else {
-        drained = barrier_->condition.wait_for(
-            lock, timeout, [&] { return barrier_->in_flight == 0; });
+        drained = barrier_->condition.wait_for(lock, timeout, is_drained);
     }
-    if (drained) barrier_->lifecycle_allowed = true;
+    current = barrier_->packed.load(std::memory_order_acquire);
+    while (true) {
+        std::uint64_t next = current & ~BarrierState::kWaiterBit;
+        if (drained) next |= BarrierState::kLifecycleBit;
+        if (barrier_->packed.compare_exchange_weak(
+                current, next, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            break;
+        }
+    }
     return drained;
 }
 
@@ -197,24 +240,21 @@ PluginScopeSnapshot PluginScope::Snapshot() const {
     PluginScopeSnapshot result;
     result.owner = owner_;
     result.generation = generation_;
-    {
-        std::scoped_lock lock(barrier_->mutex);
-        result.accepting_callbacks = barrier_->accepting;
-        result.lifecycle_allowed = barrier_->lifecycle_allowed;
-        result.in_flight_callbacks = barrier_->in_flight;
-    }
+    const std::uint64_t state = barrier_->packed.load(std::memory_order_acquire);
+    result.accepting_callbacks = (state & BarrierState::kAcceptingBit) != 0;
+    result.lifecycle_allowed = (state & BarrierState::kLifecycleBit) != 0;
+    result.in_flight_callbacks = static_cast<std::size_t>(state & BarrierState::kCountMask);
     result.resources = Resources().size();
     return result;
 }
 
 std::size_t PluginScope::InFlightCallbacks() const noexcept {
-    std::scoped_lock lock(barrier_->mutex);
-    return barrier_->in_flight;
+    return static_cast<std::size_t>(
+        barrier_->packed.load(std::memory_order_acquire) & BarrierState::kCountMask);
 }
 
 bool PluginScope::SourcesFrozen() const noexcept {
-    std::scoped_lock lock(barrier_->mutex);
-    return !barrier_->accepting;
+    return (barrier_->packed.load(std::memory_order_acquire) & BarrierState::kAcceptingBit) == 0;
 }
 
 }  // namespace anomaly

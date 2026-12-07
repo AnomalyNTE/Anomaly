@@ -98,9 +98,15 @@ private:
         std::string text;
         std::uint8_t argument_mask{};
     };
+    struct TransparentStringHash final {
+        using is_transparent = void;
+        std::size_t operator()(std::string_view value) const noexcept {
+            return std::hash<std::string_view>{}(value);
+        }
+    };
 
     Locale locale_{Locale::EnUs};
-    std::unordered_map<std::string, Message> messages_;
+    std::unordered_map<std::string, Message, TransparentStringHash, std::equal_to<>> messages_;
 };
 
 struct PluginCatalogLoadResult final {

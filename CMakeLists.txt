@@ -34,6 +34,19 @@ enable_language(ASM_MASM)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+if(MSVC)
+    # Enable intra-project multi-processor compilation across all C/C++ targets
+    # and let MSBuild schedule cl.exe across projects within the global core budget.
+    add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:/MP>)
+    set(CMAKE_VS_GLOBALS "UseMultiToolTask=true;EnforceProcessCountAcrossBuilds=true")
+    # Embed object debug info (/Z7) instead of sharing vc14x.pdb (/Zi) so parallel
+    # compiles never contend on mspdbsrv.exe; link.exe /DEBUG still emits standalone PDBs.
+    foreach(anomaly_z7_variable IN ITEMS
+            CMAKE_C_FLAGS_DEBUG CMAKE_CXX_FLAGS_DEBUG
+            CMAKE_C_FLAGS_RELWITHDEBINFO CMAKE_CXX_FLAGS_RELWITHDEBINFO)
+        string(REPLACE "/Zi" "/Z7" ${anomaly_z7_variable} "${${anomaly_z7_variable}}")
+    endforeach()
+endif()
 get_property(ANOMALY_IS_MULTI_CONFIG GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
 if(ANOMALY_IS_MULTI_CONFIG)
     set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/$<CONFIG>")
@@ -57,10 +70,12 @@ option(ANOMALY_BUILD_SYMBOLS
     "Generate and package linker PDBs for the release components" OFF)
 if(NOT ANOMALY_BUILD_SYMBOLS)
     # RelWithDebInfo is the shipped configuration, so its debug information only
-    # fed the Symbols component; Debug keeps /Zi for local debugging.
+    # fed the Symbols component; Debug keeps /Z7 for local debugging.
     foreach(anomaly_debug_flag_variable IN ITEMS
             CMAKE_C_FLAGS_RELWITHDEBINFO CMAKE_CXX_FLAGS_RELWITHDEBINFO)
         string(REPLACE "/Zi" "" ${anomaly_debug_flag_variable}
+            "${${anomaly_debug_flag_variable}}")
+        string(REPLACE "/Z7" "" ${anomaly_debug_flag_variable}
             "${${anomaly_debug_flag_variable}}")
         string(STRIP "${${anomaly_debug_flag_variable}}"
             ${anomaly_debug_flag_variable})
@@ -71,8 +86,12 @@ if(NOT ANOMALY_BUILD_SYMBOLS)
             CMAKE_MODULE_LINKER_FLAGS_RELWITHDEBINFO)
         string(REPLACE "/debug" "" ${anomaly_debug_link_variable}
             "${${anomaly_debug_link_variable}}")
+        string(REPLACE "/INCREMENTAL" "" ${anomaly_debug_link_variable}
+            "${${anomaly_debug_link_variable}}")
         string(STRIP "${${anomaly_debug_link_variable}}"
             ${anomaly_debug_link_variable})
+        set(${anomaly_debug_link_variable}
+            "${${anomaly_debug_link_variable}} /INCREMENTAL:NO /OPT:REF /OPT:ICF")
     endforeach()
 endif()
 
@@ -331,20 +350,26 @@ set(PLATFORM_UI_RESOURCES_RC "${GENERATED_DIR}/platform_ui_resources.rc")
 # The same artwork is compiled into the image's read-only data, because a core that is mapped without a
 # loader cannot read its own resource directory once its headers are hidden. Generating it here keeps one
 # source of truth: the PNGs above.
-file(READ "${ANOMALY_PLATFORM_LOGO_PATH}" ANOMALY_PLATFORM_LOGO_HEX HEX)
-file(READ "${ANOMALY_ESC_MENU_LOGO_PATH}" ANOMALY_ESC_MENU_LOGO_HEX HEX)
-string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1,"
-    ANOMALY_PLATFORM_LOGO_BYTES "${ANOMALY_PLATFORM_LOGO_HEX}")
-string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1,"
-    ANOMALY_ESC_MENU_LOGO_BYTES "${ANOMALY_ESC_MENU_LOGO_HEX}")
-string(LENGTH "${ANOMALY_PLATFORM_LOGO_HEX}" ANOMALY_PLATFORM_LOGO_HEX_LENGTH)
-string(LENGTH "${ANOMALY_ESC_MENU_LOGO_HEX}" ANOMALY_ESC_MENU_LOGO_HEX_LENGTH)
-math(EXPR ANOMALY_PLATFORM_LOGO_COUNT "${ANOMALY_PLATFORM_LOGO_HEX_LENGTH} / 2")
-math(EXPR ANOMALY_ESC_MENU_LOGO_COUNT "${ANOMALY_ESC_MENU_LOGO_HEX_LENGTH} / 2")
 file(MAKE_DIRECTORY "${GENERATED_DIR}/anomaly")
-configure_file(
-    "${CMAKE_SOURCE_DIR}/cmake/embedded_artwork.hpp.in"
-    "${GENERATED_DIR}/anomaly/embedded_artwork.hpp" @ONLY)
+set(ANOMALY_EMBEDDED_ARTWORK_HPP "${GENERATED_DIR}/anomaly/embedded_artwork.hpp")
+if(NOT EXISTS "${ANOMALY_EMBEDDED_ARTWORK_HPP}" OR
+   "${ANOMALY_PLATFORM_LOGO_PATH}" IS_NEWER_THAN "${ANOMALY_EMBEDDED_ARTWORK_HPP}" OR
+   "${ANOMALY_ESC_MENU_LOGO_PATH}" IS_NEWER_THAN "${ANOMALY_EMBEDDED_ARTWORK_HPP}" OR
+   "${CMAKE_SOURCE_DIR}/cmake/embedded_artwork.hpp.in" IS_NEWER_THAN "${ANOMALY_EMBEDDED_ARTWORK_HPP}")
+    file(READ "${ANOMALY_PLATFORM_LOGO_PATH}" ANOMALY_PLATFORM_LOGO_HEX HEX)
+    file(READ "${ANOMALY_ESC_MENU_LOGO_PATH}" ANOMALY_ESC_MENU_LOGO_HEX HEX)
+    string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1,"
+        ANOMALY_PLATFORM_LOGO_BYTES "${ANOMALY_PLATFORM_LOGO_HEX}")
+    string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1,"
+        ANOMALY_ESC_MENU_LOGO_BYTES "${ANOMALY_ESC_MENU_LOGO_HEX}")
+    string(LENGTH "${ANOMALY_PLATFORM_LOGO_HEX}" ANOMALY_PLATFORM_LOGO_HEX_LENGTH)
+    string(LENGTH "${ANOMALY_ESC_MENU_LOGO_HEX}" ANOMALY_ESC_MENU_LOGO_HEX_LENGTH)
+    math(EXPR ANOMALY_PLATFORM_LOGO_COUNT "${ANOMALY_PLATFORM_LOGO_HEX_LENGTH} / 2")
+    math(EXPR ANOMALY_ESC_MENU_LOGO_COUNT "${ANOMALY_ESC_MENU_LOGO_HEX_LENGTH} / 2")
+    configure_file(
+        "${CMAKE_SOURCE_DIR}/cmake/embedded_artwork.hpp.in"
+        "${ANOMALY_EMBEDDED_ARTWORK_HPP}" @ONLY)
+endif()
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     "${ANOMALY_PLATFORM_LOGO_PATH}" "${ANOMALY_ESC_MENU_LOGO_PATH}")
 set(LAUNCHER_RESOURCES_RC "${GENERATED_DIR}/AnomalyLauncher.rc")
@@ -1055,16 +1080,32 @@ target_compile_options(anomaly_service_graph PRIVATE /W4 /permissive- /EHsc)
 target_link_libraries(
     anomaly_runtime_kernel PUBLIC anomaly_service_graph anomaly_runtime_dispatchers)
 
+if(CMAKE_VERSION VERSION_GREATER_EQUAL "3.26")
+    set(ANOMALY_COPY_DIR_CMD copy_directory_if_different)
+else()
+    set(ANOMALY_COPY_DIR_CMD copy_directory)
+endif()
+
 set(ANOMALY_STAGED_NTE_PROFILE_DIRECTORY
     "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/Anomaly/profiles/nte")
 add_custom_target(anomaly_stage_nte_profiles ALL
-    COMMAND "${CMAKE_COMMAND}" -E remove_directory
-            "${ANOMALY_STAGED_NTE_PROFILE_DIRECTORY}"
-    COMMAND "${CMAKE_COMMAND}" -E copy_directory
+    COMMAND "${CMAKE_COMMAND}" -E ${ANOMALY_COPY_DIR_CMD}
             "${CMAKE_SOURCE_DIR}/profiles/nte"
             "${ANOMALY_STAGED_NTE_PROFILE_DIRECTORY}"
     COMMENT "Synchronizing bundled NTE Profiles"
     VERBATIM)
+
+# Compile plugin_manager.cpp once and share across anomaly_core, anomaly_test_host,
+# anomaly-platform-preview, and anomaly_ui_overlay_fixture (TLS-free for manual-mapped Core).
+add_library(anomaly_plugin_manager STATIC src/plugin/plugin_manager.cpp)
+target_include_directories(anomaly_plugin_manager PRIVATE include)
+target_compile_definitions(anomaly_plugin_manager PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(anomaly_plugin_manager PRIVATE /W4 /permissive- /EHsc /utf-8)
+target_link_libraries(anomaly_plugin_manager PUBLIC
+    ue5mem_core anomaly_plugin_shadow anomaly_plugin_dependency_resolver anomaly_plugin_enablement
+    anomaly_adapter_services anomaly_plugin_runtime
+    anomaly_structured_logger anomaly_scoped_platform anomaly_ui_resources anomaly_mcp_service
+    anomaly_i18n anomaly_plugin_profile nlohmann_json::nlohmann_json)
 
 add_library(anomaly_core SHARED
     src/runtime/core_main.cpp
@@ -1078,7 +1119,6 @@ add_library(anomaly_core SHARED
     src/render/dx12/embedded_renderer.cpp
     src/render/dx12/embedded_ui_resource_render_backend.cpp
     src/ui/embedded_ui.cpp
-    src/plugin/plugin_manager.cpp
 )
 set_target_properties(anomaly_core PROPERTIES
     OUTPUT_NAME "Anomaly.Core"
@@ -1098,6 +1138,7 @@ set(ANOMALY_MANUAL_MAP_TLS_FREE_TARGETS
     anomaly_pak_mod_catalog
     anomaly_memory_files
     anomaly_core
+    anomaly_plugin_manager
     anomaly_i18n
     anomaly_adapter_services
     anomaly_imgui
@@ -1126,6 +1167,7 @@ target_link_libraries(
     anomaly_platform_settings
     anomaly_platform_ui_layout
     anomaly_platform_notice
+    anomaly_plugin_manager
     anomaly_scoped_platform
     anomaly_plugin_shadow anomaly_plugin_dependency_resolver anomaly_plugin_enablement
     anomaly_nte_profile_runtime
@@ -1150,22 +1192,22 @@ add_custom_command(TARGET anomaly_core POST_BUILD
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different
             "${CMAKE_SOURCE_DIR}/config/plugin-repositories.json"
             "$<TARGET_FILE_DIR:anomaly_core>/plugin-repositories.json"
-    COMMAND "${CMAKE_COMMAND}" -E copy_directory
+    COMMAND "${CMAKE_COMMAND}" -E ${ANOMALY_COPY_DIR_CMD}
             "${CMAKE_SOURCE_DIR}/locales/host"
             "$<TARGET_FILE_DIR:anomaly_core>/locales/host"
     # The notice text ships as content, not as a compiled string.
-    COMMAND "${CMAKE_COMMAND}" -E copy_directory
+    COMMAND "${CMAKE_COMMAND}" -E ${ANOMALY_COPY_DIR_CMD}
             "${CMAKE_SOURCE_DIR}/notices"
             "$<TARGET_FILE_DIR:anomaly_core>/notices"
-    COMMAND "${CMAKE_COMMAND}" -E copy_directory
+    COMMAND "${CMAKE_COMMAND}" -E ${ANOMALY_COPY_DIR_CMD}
             "${CMAKE_SOURCE_DIR}/assets/fonts"
             "$<TARGET_FILE_DIR:anomaly_core>/assets/fonts"
     # Theme artwork and presets ship with the runtime too: the preview fixture
     # deploys them and the injected host resolves the same entry points.
-    COMMAND "${CMAKE_COMMAND}" -E copy_directory
+    COMMAND "${CMAKE_COMMAND}" -E ${ANOMALY_COPY_DIR_CMD}
             "${CMAKE_SOURCE_DIR}/assets/images"
             "$<TARGET_FILE_DIR:anomaly_core>/assets/images"
-    COMMAND "${CMAKE_COMMAND}" -E copy_directory
+    COMMAND "${CMAKE_COMMAND}" -E ${ANOMALY_COPY_DIR_CMD}
             "${CMAKE_SOURCE_DIR}/config/themes"
             "$<TARGET_FILE_DIR:anomaly_core>/config/themes")
 
@@ -1224,16 +1266,13 @@ target_compile_definitions(anomaly_injector PRIVATE UNICODE _UNICODE WIN32_LEAN_
 target_compile_options(anomaly_injector PRIVATE /W4 /permissive- /EHsc)
 target_link_libraries(anomaly_injector PRIVATE anomaly_manual_map)
 
-add_executable(anomaly_test_host apps/test_host/main.cpp src/plugin/plugin_manager.cpp)
+add_executable(anomaly_test_host apps/test_host/main.cpp)
 set_target_properties(anomaly_test_host PROPERTIES OUTPUT_NAME "anomaly-test-host")
 target_include_directories(anomaly_test_host PRIVATE include)
 target_compile_definitions(anomaly_test_host PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(anomaly_test_host PRIVATE /W4 /permissive- /EHsc)
 target_link_libraries(anomaly_test_host PRIVATE
-    ue5mem_core anomaly_plugin_shadow anomaly_plugin_dependency_resolver anomaly_plugin_enablement
-    anomaly_adapter_services anomaly_plugin_runtime
-    anomaly_structured_logger anomaly_scoped_platform anomaly_ui_resources anomaly_mcp_service
-    anomaly_i18n anomaly_plugin_profile nlohmann_json::nlohmann_json Psapi)
+    anomaly_plugin_manager Psapi)
 
 if(ANOMALY_BUILD_TEST_FIXTURES)
     enable_testing()
@@ -1360,10 +1399,9 @@ if(ANOMALY_BUILD_TEST_FIXTURES)
     target_compile_options(anomaly_d3d12_interop_fixture PRIVATE /W4 /permissive- /EHsc)
     target_link_libraries(anomaly_d3d12_interop_fixture PRIVATE d3d12 dxgi user32)
     add_test(NAME d3d12_interop COMMAND anomaly_d3d12_interop_fixture)
-    add_executable(anomaly-platform-preview WIN32        apps/platform_preview/main.cpp
+    add_executable(anomaly-platform-preview WIN32 apps/platform_preview/main.cpp
         src/ui/platform_host.cpp
-        "${PLATFORM_UI_RESOURCES_RC}"
-        src/plugin/plugin_manager.cpp)
+        "${PLATFORM_UI_RESOURCES_RC}")
     set_target_properties(anomaly-platform-preview PROPERTIES
         OUTPUT_NAME "anomaly-platform-preview")
     target_include_directories(anomaly-platform-preview PRIVATE include src "${GENERATED_DIR}" "")
@@ -1372,12 +1410,9 @@ if(ANOMALY_BUILD_TEST_FIXTURES)
     target_compile_options(anomaly-platform-preview PRIVATE /W4 /permissive- /EHsc /utf-8)
     target_link_libraries(
         anomaly-platform-preview PRIVATE
-        ue5mem_core anomaly_imgui anomaly_plugin_shadow anomaly_plugin_dependency_resolver
-        anomaly_platform_ui_model anomaly_plugin_enablement anomaly_adapter_services
-        anomaly_platform_settings anomaly_platform_ui_layout anomaly_platform_notice
-        anomaly_plugin_runtime
-        anomaly_structured_logger anomaly_scoped_platform anomaly_ui_resources anomaly_mcp_service
-        anomaly_i18n anomaly_plugin_profile nlohmann_json::nlohmann_json ole32 shell32 comdlg32)
+        anomaly_plugin_manager anomaly_imgui
+        anomaly_platform_ui_model anomaly_platform_settings anomaly_platform_ui_layout
+        anomaly_platform_notice ole32 shell32 comdlg32)
     add_dependencies(anomaly-platform-preview anomaly_stage_nte_profiles)
 endif()
 
@@ -2125,16 +2160,13 @@ if(ANOMALY_BUILD_BUILTIN_PLUGINS)
             COMMAND pwsh -NoProfile -File
                 "${CMAKE_CURRENT_SOURCE_DIR}/tools/check_plugin_i18n.ps1" -Plugin StatusBar)
         add_executable(anomaly_ui_overlay_fixture
-            apps/test_host/ui_overlay_fixture.cpp src/plugin/plugin_manager.cpp)
+            apps/test_host/ui_overlay_fixture.cpp)
         target_include_directories(anomaly_ui_overlay_fixture PRIVATE include)
         target_compile_definitions(anomaly_ui_overlay_fixture PRIVATE
             UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
         target_compile_options(anomaly_ui_overlay_fixture PRIVATE /utf-8 /W4 /permissive- /EHsc)
         target_link_libraries(anomaly_ui_overlay_fixture PRIVATE
-            ue5mem_core anomaly_plugin_shadow anomaly_plugin_dependency_resolver anomaly_plugin_enablement
-            anomaly_adapter_services anomaly_plugin_runtime
-            anomaly_structured_logger anomaly_scoped_platform anomaly_ui_resources anomaly_mcp_service
-            anomaly_i18n anomaly_plugin_profile nlohmann_json::nlohmann_json)
+            anomaly_plugin_manager)
         add_dependencies(anomaly_ui_overlay_fixture anomaly_builtin_status_bar)
         add_test(NAME status_bar_real_host_overlay
             COMMAND anomaly_ui_overlay_fixture "$<TARGET_FILE_DIR:anomaly_builtin_status_bar>")
@@ -2288,30 +2320,86 @@ if(ANOMALY_BUILD_BUILTIN_PLUGINS)
         target_include_directories(${builtin_target} PRIVATE "${CMAKE_SOURCE_DIR}")
         target_compile_definitions(${builtin_target} PRIVATE
             UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+        if(MSVC)
+            target_compile_options(${builtin_target} PRIVATE /utf-8)
+        endif()
     endforeach()
     if(MSVC)
-        target_compile_options(anomaly_builtin_nte_vehicle PRIVATE /utf-8)
-        target_compile_options(anomaly_builtin_pink_paw_heist_esp PRIVATE /utf-8)
-        target_compile_options(anomaly_builtin_box_auto PRIVATE /utf-8)
-        target_compile_options(anomaly_builtin_combat_box PRIVATE /utf-8)
-        target_compile_options(anomaly_builtin_clone_enter PRIVATE /utf-8)
-        target_compile_options(anomaly_builtin_scene_loader PRIVATE /utf-8)
-        target_compile_options(anomaly_builtin_nte_combat_tracker PRIVATE /utf-8)
-        target_compile_options(anomaly_builtin_nte_free_fly PRIVATE /utf-8)
-        target_compile_options(anomaly_builtin_vehicle_flight PRIVATE /utf-8)
-        target_compile_options(anomaly_builtin_skin_changer PRIVATE /utf-8)
-        target_compile_options(anomaly_builtin_autofish PRIVATE /utf-8)
-        target_compile_options(anomaly_builtin_autotaxi PRIVATE /utf-8)
-        target_compile_options(anomaly_builtin_autoclaw PRIVATE /utf-8)
-        target_compile_options(anomaly_builtin_ui_buttons PRIVATE /utf-8)
-        target_compile_options(anomaly_builtin_deserted PRIVATE /utf-8)
-        target_compile_options(anomaly_builtin_hifi_vehicle_music PRIVATE /utf-8)
-        target_compile_options(anomaly_builtin_better_tv PRIVATE /utf-8)
-        target_compile_options(anomaly_builtin_night999 PRIVATE /utf-8)
-        target_compile_options(anomaly_builtin_npc_summon PRIVATE /utf-8)
-        target_compile_options(anomaly_builtin_nailong PRIVATE /utf-8)
-        # 源码里的中文注释要求按 UTF-8 读取，否则 936 代码页会吞掉注释后的代码。
-        target_compile_options(anomaly_builtin_haunted_house PRIVATE /utf-8)
+        # Shared precompiled headers for in-tree builtin plugins (omitting <windows.h>
+        # so plugins that include <winsock2.h> first never hit header ordering conflicts).
+        set(ANOMALY_PLUGIN_PCH_STUB "${GENERATED_DIR}/anomaly_plugin_pch_stub.cpp")
+        if(NOT EXISTS "${ANOMALY_PLUGIN_PCH_STUB}")
+            file(WRITE "${ANOMALY_PLUGIN_PCH_STUB}" "namespace { int anomaly_pch_stub = 0; }\n")
+        endif()
+        add_library(anomaly_pch_plugin_std STATIC "${ANOMALY_PLUGIN_PCH_STUB}")
+        target_link_libraries(anomaly_pch_plugin_std PRIVATE Anomaly::sdk)
+        target_include_directories(anomaly_pch_plugin_std PRIVATE "${CMAKE_SOURCE_DIR}")
+        target_compile_definitions(anomaly_pch_plugin_std PRIVATE
+            UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+        target_compile_options(anomaly_pch_plugin_std PRIVATE /W4 /permissive- /EHsc /utf-8)
+        target_precompile_headers(anomaly_pch_plugin_std PRIVATE
+            $<$<COMPILE_LANGUAGE:CXX>:<algorithm>>
+            $<$<COMPILE_LANGUAGE:CXX>:<array>>
+            $<$<COMPILE_LANGUAGE:CXX>:<atomic>>
+            $<$<COMPILE_LANGUAGE:CXX>:<chrono>>
+            $<$<COMPILE_LANGUAGE:CXX>:<cstdint>>
+            $<$<COMPILE_LANGUAGE:CXX>:<cstring>>
+            $<$<COMPILE_LANGUAGE:CXX>:<filesystem>>
+            $<$<COMPILE_LANGUAGE:CXX>:<map>>
+            $<$<COMPILE_LANGUAGE:CXX>:<memory>>
+            $<$<COMPILE_LANGUAGE:CXX>:<mutex>>
+            $<$<COMPILE_LANGUAGE:CXX>:<optional>>
+            $<$<COMPILE_LANGUAGE:CXX>:<set>>
+            $<$<COMPILE_LANGUAGE:CXX>:<string>>
+            $<$<COMPILE_LANGUAGE:CXX>:<string_view>>
+            $<$<COMPILE_LANGUAGE:CXX>:<unordered_map>>
+            $<$<COMPILE_LANGUAGE:CXX>:<unordered_set>>
+            $<$<COMPILE_LANGUAGE:CXX>:<vector>>
+            $<$<COMPILE_LANGUAGE:CXX>:<anomaly/sdk/cpp.hpp>>
+            $<$<COMPILE_LANGUAGE:CXX>:<anomaly/sdk/localization.hpp>>
+            $<$<COMPILE_LANGUAGE:CXX>:<anomaly/sdk/profile.hpp>>)
+
+        add_library(anomaly_pch_plugin_json STATIC "${ANOMALY_PLUGIN_PCH_STUB}")
+        target_link_libraries(anomaly_pch_plugin_json PRIVATE Anomaly::sdk nlohmann_json::nlohmann_json)
+        target_include_directories(anomaly_pch_plugin_json PRIVATE "${CMAKE_SOURCE_DIR}")
+        target_compile_definitions(anomaly_pch_plugin_json PRIVATE
+            UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+        target_compile_options(anomaly_pch_plugin_json PRIVATE /W4 /permissive- /EHsc /utf-8)
+        target_precompile_headers(anomaly_pch_plugin_json PRIVATE
+            $<$<COMPILE_LANGUAGE:CXX>:<algorithm>>
+            $<$<COMPILE_LANGUAGE:CXX>:<array>>
+            $<$<COMPILE_LANGUAGE:CXX>:<atomic>>
+            $<$<COMPILE_LANGUAGE:CXX>:<chrono>>
+            $<$<COMPILE_LANGUAGE:CXX>:<cstdint>>
+            $<$<COMPILE_LANGUAGE:CXX>:<cstring>>
+            $<$<COMPILE_LANGUAGE:CXX>:<filesystem>>
+            $<$<COMPILE_LANGUAGE:CXX>:<map>>
+            $<$<COMPILE_LANGUAGE:CXX>:<memory>>
+            $<$<COMPILE_LANGUAGE:CXX>:<mutex>>
+            $<$<COMPILE_LANGUAGE:CXX>:<optional>>
+            $<$<COMPILE_LANGUAGE:CXX>:<set>>
+            $<$<COMPILE_LANGUAGE:CXX>:<string>>
+            $<$<COMPILE_LANGUAGE:CXX>:<string_view>>
+            $<$<COMPILE_LANGUAGE:CXX>:<unordered_map>>
+            $<$<COMPILE_LANGUAGE:CXX>:<unordered_set>>
+            $<$<COMPILE_LANGUAGE:CXX>:<vector>>
+            $<$<COMPILE_LANGUAGE:CXX>:<anomaly/sdk/cpp.hpp>>
+            $<$<COMPILE_LANGUAGE:CXX>:<anomaly/sdk/localization.hpp>>
+            $<$<COMPILE_LANGUAGE:CXX>:<anomaly/sdk/profile.hpp>>
+            $<$<COMPILE_LANGUAGE:CXX>:<nlohmann/json.hpp>>)
+
+        foreach(builtin_target IN LISTS ANOMALY_BUILTIN_PLUGIN_TARGETS)
+            # Skip jelly (uses /Zc:threadSafeInit- and custom compile definitions).
+            if(builtin_target STREQUAL "anomaly_builtin_jelly")
+                continue()
+            endif()
+            get_target_property(builtin_links ${builtin_target} LINK_LIBRARIES)
+            if(builtin_links MATCHES "nlohmann_json")
+                target_precompile_headers(${builtin_target} REUSE_FROM anomaly_pch_plugin_json)
+            else()
+                target_precompile_headers(${builtin_target} REUSE_FROM anomaly_pch_plugin_std)
+            endif()
+        endforeach()
     endif()
     add_dependencies(anomaly_test_host ${ANOMALY_BUILTIN_PLUGIN_TARGETS})
 endif()

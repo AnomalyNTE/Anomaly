@@ -654,10 +654,16 @@ bool ApplyPlatformUiFontScale(const float scale) noexcept {
         }
     }
     if (selected == nullptr) return false;
-    io.FontDefault = selected;
-    selected->Scale = selected->FontSize > 0.0f
+    const float desired_font_scale = selected->FontSize > 0.0f
         ? kPlatformFontSizePixels / selected->FontSize
         : 1.0f / selected_scale;
+    if (io.FontDefault == selected &&
+        std::abs(selected->Scale - desired_font_scale) <= 0.0001f &&
+        std::abs(io.FontGlobalScale - scale) <= 0.0001f) {
+        return true;
+    }
+    io.FontDefault = selected;
+    selected->Scale = desired_font_scale;
     io.FontGlobalScale = scale;
     ApplyPlatformUiStyle();
     return true;

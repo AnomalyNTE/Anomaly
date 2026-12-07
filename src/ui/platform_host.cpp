@@ -1687,7 +1687,34 @@ public:
             management_window_scope_, management_window_);
         RecordPerformance(PlatformUiPerformanceStage::WindowState, phase_started);
         if (!window || !window->open) return;
-        RefreshSnapshot(measure);
+        const bool collapsed_now = ManagementShellCollapsed();
+        const bool need_full_diagnostics =
+            !collapsed_now && model_.State().route == Route::Diagnostics;
+        const std::uint64_t current_plugins_gen = plugins_.PluginsGeneration();
+        const std::uint64_t current_window_vis_gen =
+            plugins_.UiResources().WindowVisibilityGeneration();
+        const bool has_pending_work =
+            !model_.PendingOperations().empty() || !awaiting_batches_.empty();
+        const ULONGLONG now_ms = GetTickCount64();
+        const ULONGLONG refresh_interval_ms = collapsed_now
+            ? 1000ULL
+            : (need_full_diagnostics || has_pending_work ? 100ULL : 250ULL);
+        const bool need_snapshot_refresh = revision_ == 0 ||
+            (!collapsed_now && last_snapshot_collapsed_) ||
+            (need_full_diagnostics && !last_snapshot_full_diagnostics_) ||
+            current_plugins_gen != last_snapshot_plugins_gen_ ||
+            current_window_vis_gen != last_snapshot_window_vis_gen_ ||
+            (now_ms - last_snapshot_refresh_ms_ >= refresh_interval_ms);
+        if (need_snapshot_refresh) {
+            RefreshSnapshot(measure, need_full_diagnostics || revision_ == 0);
+            last_snapshot_refresh_ms_ = now_ms;
+            last_snapshot_collapsed_ = collapsed_now;
+            last_snapshot_full_diagnostics_ = need_full_diagnostics || revision_ == 1;
+            last_snapshot_plugins_gen_ = current_plugins_gen;
+            last_snapshot_window_vis_gen_ = current_window_vis_gen;
+        } else if (!collapsed_now) {
+            RefreshSettingsState();
+        }
         phase_started = measure ? std::chrono::steady_clock::now()
                                 : std::chrono::steady_clock::time_point{};
         UpdateStatusToast();
@@ -1855,9 +1882,13 @@ public:
                 if (!width_was_clamped) management_shell_expanded_size_.x = width / ui_scale;
                 if (!height_was_clamped) management_shell_expanded_size_.y = height / ui_scale;
             }
-            static_cast<void>(plugins_.UiResources().SetWindowSize(
-                management_window_scope_, management_window_,
-                management_shell_expanded_size_.x, management_shell_expanded_size_.y));
+            if (std::abs(management_shell_expanded_size_.x - last_reported_window_size_.x) > 0.01f ||
+                std::abs(management_shell_expanded_size_.y - last_reported_window_size_.y) > 0.01f) {
+                last_reported_window_size_ = management_shell_expanded_size_;
+                static_cast<void>(plugins_.UiResources().SetWindowSize(
+                    management_window_scope_, management_window_,
+                    management_shell_expanded_size_.x, management_shell_expanded_size_.y));
+            }
         }
         if (!globally_collapsed) management_shell_apply_initial_size_ = false;
         management_shell_was_collapsed_ = shell_collapsed;
@@ -2705,7 +2736,7 @@ private:
         return catalog_cache_;
     }
 
-    void RefreshSnapshot(const bool measure) {
+    void RefreshSnapshot(const bool measure, const bool full_diagnostics = true) {
         const auto refresh_started = measure ? std::chrono::steady_clock::now()
                                              : std::chrono::steady_clock::time_point{};
         auto phase_started = refresh_started;
@@ -2715,7 +2746,8 @@ private:
         RecordPerformance(PlatformUiPerformanceStage::RefreshCatalog, phase_started);
         phase_started = measure ? std::chrono::steady_clock::now()
                                 : std::chrono::steady_clock::time_point{};
-        const auto runtime_plugins = plugins_.Plugins();
+        auto runtime_plugins =
+            full_diagnostics ? plugins_.Plugins() : plugins_.PluginsSummary();
         RecordPerformance(PlatformUiPerformanceStage::RuntimePlugins, phase_started);
         std::map<std::string, anomaly::PluginEnablementDecision, std::less<>> enablement;
         for (const auto& plugin : runtime_plugins) {
@@ -2728,10 +2760,10 @@ private:
         anomaly::PlatformUiSnapshot snapshot;
         if (catalog && catalog->catalog && catalog->dependencies) {
             snapshot = anomaly::BuildPlatformUiSnapshot(
-                ++revision_, runtime_plugins, *catalog->catalog, *catalog->dependencies,
+                ++revision_, std::move(runtime_plugins), *catalog->catalog, *catalog->dependencies,
                 enablement, catalog->display_names, catalog->descriptions);
         } else {
-            snapshot = anomaly::BuildPlatformUiSnapshot(++revision_, runtime_plugins);
+            snapshot = anomaly::BuildPlatformUiSnapshot(++revision_, std::move(runtime_plugins));
         }
         RecordPerformance(PlatformUiPerformanceStage::BuildSnapshot, phase_started);
         snapshot.diagnostics.runtime_version = diagnostics_.runtime_version;
@@ -2754,25 +2786,29 @@ private:
             }
             RecordPerformance(PlatformUiPerformanceStage::ServiceGraphSnapshot, phase_started);
         }
-        phase_started = measure ? std::chrono::steady_clock::now()
-                                : std::chrono::steady_clock::time_point{};
-        std::vector<anomaly::AvailableServiceVersion> services;
-        for (const auto& service : anomaly::ProcessAdapterServices().Snapshot()) {
-            services.push_back({service.id, service.version});
-        }
-        RecordPerformance(PlatformUiPerformanceStage::AdapterServicesSnapshot, phase_started);
-        phase_started = measure ? std::chrono::steady_clock::now()
-                                : std::chrono::steady_clock::time_point{};
-        if (diagnostics_.nte_compatibility) {
-            snapshot.nte_compatibility = diagnostics_.nte_compatibility();
-            snapshot.nte_compatibility.services = std::move(services);
+        if (full_diagnostics) {
+            phase_started = measure ? std::chrono::steady_clock::now()
+                                    : std::chrono::steady_clock::time_point{};
+            std::vector<anomaly::AvailableServiceVersion> services;
+            for (const auto& service : anomaly::ProcessAdapterServices().Snapshot()) {
+                services.push_back({service.id, service.version});
+            }
+            RecordPerformance(PlatformUiPerformanceStage::AdapterServicesSnapshot, phase_started);
+            phase_started = measure ? std::chrono::steady_clock::now()
+                                    : std::chrono::steady_clock::time_point{};
+            if (diagnostics_.nte_compatibility) {
+                snapshot.nte_compatibility = diagnostics_.nte_compatibility();
+                snapshot.nte_compatibility.services = std::move(services);
+            } else {
+                snapshot.nte_compatibility = anomaly::BuildNteCompatibilitySnapshot(
+                    {}, {}, {}, std::move(services));
+                snapshot.nte_compatibility.reason =
+                    "NTE compatibility provider is not published by this host";
+            }
+            RecordPerformance(PlatformUiPerformanceStage::NteCompatibilitySnapshot, phase_started);
         } else {
-            snapshot.nte_compatibility = anomaly::BuildNteCompatibilitySnapshot(
-                {}, {}, {}, std::move(services));
-            snapshot.nte_compatibility.reason =
-                "NTE compatibility provider is not published by this host";
+            snapshot.nte_compatibility = model_.Snapshot().nte_compatibility;
         }
-        RecordPerformance(PlatformUiPerformanceStage::NteCompatibilitySnapshot, phase_started);
         phase_started = measure ? std::chrono::steady_clock::now()
                                 : std::chrono::steady_clock::time_point{};
         snapshot.operation_results = model_.Snapshot().operation_results;
@@ -3482,19 +3518,47 @@ private:
             return std::string(text);
         }
         constexpr std::string_view suffix{"..."};
-        if (ImGui::CalcTextSize(suffix.data(), suffix.data() + suffix.size()).x > width) return {};
-        std::size_t end = text.size();
-        while (end > 0) {
-            --end;
-            while (end > 0 &&
-                   (static_cast<unsigned char>(text[end]) & 0xc0U) == 0x80U) {
-                --end;
+        const float suffix_width =
+            ImGui::CalcTextSize(suffix.data(), suffix.data() + suffix.size()).x;
+        if (suffix_width > width) return {};
+        const float target_width = width - suffix_width;
+        std::size_t lo = 0;
+        std::size_t hi = text.size();
+        while (lo < hi) {
+            std::size_t mid = lo + (hi - lo + 1) / 2;
+            while (mid > lo && (static_cast<unsigned char>(text[mid]) & 0xc0U) == 0x80U) {
+                --mid;
             }
-            std::string candidate{text.substr(0, end)};
-            candidate += suffix;
-            if (ImGui::CalcTextSize(candidate.c_str()).x <= width) return candidate;
+            if (mid == lo) {
+                mid = lo + 1;
+                while (mid < hi && (static_cast<unsigned char>(text[mid]) & 0xc0U) == 0x80U) {
+                    ++mid;
+                }
+            }
+            if (ImGui::CalcTextSize(text.data(), text.data() + mid).x <= target_width) {
+                lo = mid;
+            } else {
+                std::size_t prev = mid - 1;
+                while (prev > lo && (static_cast<unsigned char>(text[prev]) & 0xc0U) == 0x80U) {
+                    --prev;
+                }
+                hi = prev;
+            }
         }
-        return std::string(suffix);
+        std::string result;
+        result.reserve(lo + suffix.size());
+        result.append(text.data(), lo);
+        result.append(suffix);
+        while (lo > 0 &&
+               ImGui::CalcTextSize(result.data(), result.data() + result.size()).x > width) {
+            --lo;
+            while (lo > 0 && (static_cast<unsigned char>(text[lo]) & 0xc0U) == 0x80U) {
+                --lo;
+            }
+            result.assign(text.data(), lo);
+            result.append(suffix);
+        }
+        return result;
     }
 
     // Draws the glossy top sheen of a plugin tile. AddRectFilledMultiColor cannot be used
@@ -3710,6 +3774,8 @@ private:
                 scale, false);
         }
 
+        constexpr std::array<const char*, 3> kTabIds{
+            "##tab-plugins", "##tab-diagnostics", "##tab-settings"};
         bool held = false;
         for (std::size_t index = 0; index < routes.size(); ++index) {
             const Route route = routes[index];
@@ -3717,10 +3783,8 @@ private:
             const ImVec2 item_min = Offset(bar_min,
                 inset + item_width * static_cast<float>(index), inset);
             ImGui::SetCursorScreenPos(item_min);
-            std::string item_id{"##tab-"};
-            item_id += anomaly::ToString(route);
             const bool clicked = ImGui::InvisibleButton(
-                item_id.c_str(), ImVec2(item_width, item_height));
+                kTabIds[index], ImVec2(item_width, item_height));
             const bool hovered = ImGui::IsItemHovered();
             held = held || ImGui::IsItemActive();
             // Hover only changes the ink of the icon and the label.
@@ -4443,8 +4507,30 @@ private:
         DrawTooltip(Text(anomaly::MessageId::PluginsSortName));
     }
 
+    [[nodiscard]] const std::vector<anomaly::InstalledPluginView>& CachedVisiblePlugins() {
+        const auto& snapshot = model_.Snapshot();
+        const auto& state = model_.State();
+        if (!visible_plugins_cache_valid_ ||
+            visible_plugins_cache_revision_ != snapshot.revision ||
+            visible_plugins_cache_search_ != state.search ||
+            visible_plugins_cache_filter_ != state.plugin_filter ||
+            visible_plugins_cache_sort_ != state.plugin_sort ||
+            visible_plugins_cache_developer_mode_ != developer_mode_ ||
+            visible_plugins_cache_favorites_revision_ != favorites_revision_) {
+            visible_plugins_cache_ = model_.VisiblePlugins(developer_mode_);
+            visible_plugins_cache_revision_ = snapshot.revision;
+            visible_plugins_cache_search_ = state.search;
+            visible_plugins_cache_filter_ = state.plugin_filter;
+            visible_plugins_cache_sort_ = state.plugin_sort;
+            visible_plugins_cache_developer_mode_ = developer_mode_;
+            visible_plugins_cache_favorites_revision_ = favorites_revision_;
+            visible_plugins_cache_valid_ = true;
+        }
+        return visible_plugins_cache_;
+    }
+
     void DrawInstalledPluginWorkspace() {
-        const auto visible = model_.VisiblePlugins(developer_mode_);
+        const auto& visible = CachedVisiblePlugins();
         if (!visible.empty() && std::ranges::none_of(visible, [&](const auto& plugin) {
                 return plugin.id == model_.State().selected_plugin_id;
             })) {
@@ -4482,28 +4568,41 @@ private:
             return;
         }
 
-        if (IsCompact()) {
-            BeginCardChild("PlatformPluginList", ImVec2(0.0f, 0.0f), 6.0f);
-            for (std::size_t index = 0; index < visible.size(); ++index) {
-                DrawShellPluginRow(visible[index],
-                    index == 0 ? std::string_view{} : std::string_view{visible[index - 1].id},
-                    index + 1 == visible.size() ? std::string_view{}
-                                               : std::string_view{visible[index + 1].id});
+        const auto draw_plugin_list = [&](const float width) {
+            BeginCardChild("PlatformPluginList", ImVec2(width, 0.0f), 6.0f);
+            const float row_height = Scaled(IsCompact() ? 60.0f : 64.0f);
+            ImGuiListClipper clipper;
+            clipper.Begin(static_cast<int>(visible.size()), row_height);
+            const std::string_view selected_id = model_.State().selected_plugin_id;
+            const std::string_view focus_id = keyboard_plugin_focus_id_;
+            for (int index = 0; index < static_cast<int>(visible.size()); ++index) {
+                const std::string_view id = visible[static_cast<std::size_t>(index)].id;
+                if ((!selected_id.empty() && id == selected_id) ||
+                    (!focus_id.empty() && id == focus_id)) {
+                    clipper.IncludeItemByIndex(index);
+                }
+            }
+            while (clipper.Step()) {
+                for (int display_index = clipper.DisplayStart; display_index < clipper.DisplayEnd;
+                     ++display_index) {
+                    const std::size_t index = static_cast<std::size_t>(display_index);
+                    DrawShellPluginRow(visible[index],
+                        index == 0 ? std::string_view{} : std::string_view{visible[index - 1].id},
+                        index + 1 == visible.size() ? std::string_view{}
+                                                   : std::string_view{visible[index + 1].id});
+                }
             }
             EndCardChild();
+        };
+
+        if (IsCompact()) {
+            draw_plugin_list(0.0f);
             return;
         }
 
         const float available = ImGui::GetContentRegionAvail().x;
         const float list_width = PluginListWidth(available);
-        BeginCardChild("PlatformPluginList", ImVec2(list_width, 0.0f), 6.0f);
-        for (std::size_t index = 0; index < visible.size(); ++index) {
-            DrawShellPluginRow(visible[index],
-                index == 0 ? std::string_view{} : std::string_view{visible[index - 1].id},
-                index + 1 == visible.size() ? std::string_view{}
-                                           : std::string_view{visible[index + 1].id});
-        }
-        EndCardChild();
+        draw_plugin_list(list_width);
         ImGui::SameLine(0.0f, 0.0f);
         const ImVec2 splitter_origin = ImGui::GetCursorScreenPos();
         ImGui::InvisibleButton("PlatformPluginSplit",
@@ -4601,6 +4700,7 @@ private:
         const bool favorite = !favorites.contains(plugin.id);
         if (favorite) favorites.insert(plugin.id);
         else favorites.erase(plugin.id);
+        ++favorites_revision_;
         plugins_.SetPluginFavorite(plugin.id, favorite);
         anomaly::ReconcileUiStateSelection(model_.Snapshot(), model_.State(), developer_mode_);
     }
@@ -4696,33 +4796,64 @@ private:
         // A favorited plugin carries a small star after its name; the marker
         // takes its room out of the name so the two can never overlap.
         const bool favorite = IsPluginFavorite(plugin);
-        const float star_size = ImGui::GetFontSize() * kFavoriteStarScale;
-        const ImVec2 star_extent = ImGui::GetFont()->CalcTextSizeA(
-            star_size, FLT_MAX, 0.0f, ShellGlyphText(ShellGlyph::StarFilled));
-        const float star_room = favorite ? star_extent.x + Scaled(4.0f) : 0.0f;
-        const std::string name = Ellipsize(plugin.name.empty() ? plugin.id : plugin.name,
-            std::max(Scaled(20.0f), text_width - star_room));
+        const float font_size = ImGui::GetFontSize();
+        const float star_size = font_size * kFavoriteStarScale;
+        ImVec2 star_extent{};
+        float star_room = 0.0f;
+        if (favorite) {
+            star_extent = ImGui::GetFont()->CalcTextSizeA(
+                star_size, FLT_MAX, 0.0f, ShellGlyphText(ShellGlyph::StarFilled));
+            star_room = star_extent.x + Scaled(4.0f);
+        }
+        const std::uint64_t snapshot_rev = model_.Snapshot().revision;
+        if (row_text_cache_revision_ != snapshot_rev ||
+            std::abs(row_text_cache_font_size_ - font_size) > 0.01f) {
+            row_text_cache_.clear();
+            row_text_cache_revision_ = snapshot_rev;
+            row_text_cache_font_size_ = font_size;
+        }
+        auto& cached_row = row_text_cache_[plugin.id];
+        if (!cached_row.valid ||
+            std::abs(cached_row.text_width - text_width) > 0.5f ||
+            cached_row.favorite != favorite) {
+            cached_row.name = Ellipsize(plugin.name.empty() ? plugin.id : plugin.name,
+                std::max(Scaled(20.0f), text_width - star_room));
+            cached_row.name_width = favorite
+                ? ImGui::CalcTextSize(
+                      cached_row.name.data(), cached_row.name.data() + cached_row.name.size()).x
+                : 0.0f;
+            cached_row.metadata.clear();
+            if (!plugin.author.empty() || !plugin.version.empty()) {
+                std::string metadata;
+                if (!plugin.author.empty()) metadata = plugin.author;
+                if (!plugin.version.empty()) {
+                    if (!metadata.empty()) metadata += "  ";
+                    metadata += "v";
+                    metadata += plugin.version;
+                }
+                cached_row.metadata = Ellipsize(metadata, text_width);
+            }
+            cached_row.text_width = text_width;
+            cached_row.favorite = favorite;
+            cached_row.valid = true;
+        }
         const ImVec2 name_position(text_x, origin.y + Scaled(12.0f));
         draw_list->AddText(name_position,
-            ImGui::ColorConvertFloat4ToU32(ThemeColor(theme.text)), name.c_str());
+            ImGui::ColorConvertFloat4ToU32(ThemeColor(theme.text)),
+            cached_row.name.data(), cached_row.name.data() + cached_row.name.size());
         if (favorite) {
             const ImVec2 star_min(
-                name_position.x + ImGui::CalcTextSize(name.c_str()).x + Scaled(4.0f),
+                name_position.x + cached_row.name_width + Scaled(4.0f),
                 name_position.y);
             DrawGlyphCentred(ShellGlyph::StarFilled, star_min,
                 Offset(star_min, star_extent.x, ImGui::GetTextLineHeight()),
                 ImGui::ColorConvertFloat4ToU32(ThemeColor(theme.accent)), star_size);
         }
-        if (!plugin.author.empty() || !plugin.version.empty()) {
-            std::string metadata;
-            if (!plugin.author.empty()) metadata = plugin.author;
-            if (!plugin.version.empty()) {
-                if (!metadata.empty()) metadata += "  ";
-                metadata += "v" + plugin.version;
-            }
-            metadata = Ellipsize(metadata, text_width);
+        if (!cached_row.metadata.empty()) {
             draw_list->AddText(ImVec2(text_x, origin.y + Scaled(33.0f)),
-                ImGui::ColorConvertFloat4ToU32(ThemeColor(theme.text_muted)), metadata.c_str());
+                ImGui::ColorConvertFloat4ToU32(ThemeColor(theme.text_muted)),
+                cached_row.metadata.data(),
+                cached_row.metadata.data() + cached_row.metadata.size());
         }
         draw_list->AddText(Offset(origin, status_x,
                 (height - ImGui::GetTextLineHeight()) * 0.5f),
@@ -5509,16 +5640,35 @@ private:
             logs_follow_live_ = !logs_follow_live_;
         }
 
-        const auto events = plugins_.Events();
+        const std::uint64_t events_revision = plugins_.EventsRevision();
         const std::string_view text_filter(log_filter_.data());
         const std::string_view plugin_filter(model_.State().diagnostics_plugin_id);
-        std::vector<std::size_t> filtered;
-        filtered.reserve(events.size());
-        for (std::size_t index = 0; index < events.size(); ++index) {
-            if (!text_filter.empty() && events[index].find(text_filter) == std::string::npos) continue;
-            if (!plugin_filter.empty() && events[index].find(plugin_filter) == std::string::npos) continue;
-            filtered.push_back(index);
+        const bool events_changed = !logs_cache_valid_ || logs_cache_revision_ != events_revision;
+        if (events_changed) {
+            cached_log_events_ = plugins_.Events();
+            logs_cache_revision_ = events_revision;
         }
+        if (events_changed || logs_cache_text_filter_ != text_filter ||
+            logs_cache_plugin_filter_ != plugin_filter) {
+            cached_log_filtered_.clear();
+            cached_log_filtered_.reserve(cached_log_events_.size());
+            for (std::size_t index = 0; index < cached_log_events_.size(); ++index) {
+                if (!text_filter.empty() &&
+                    cached_log_events_[index].find(text_filter) == std::string::npos) {
+                    continue;
+                }
+                if (!plugin_filter.empty() &&
+                    cached_log_events_[index].find(plugin_filter) == std::string::npos) {
+                    continue;
+                }
+                cached_log_filtered_.push_back(index);
+            }
+            logs_cache_text_filter_.assign(text_filter);
+            logs_cache_plugin_filter_.assign(plugin_filter);
+            logs_cache_valid_ = true;
+        }
+        const auto& events = cached_log_events_;
+        const auto& filtered = cached_log_filtered_;
         ImGui::SameLine();
         if (DrawShellCommandButton("diagnostics-copy-filtered",
                 Text(anomaly::MessageId::DiagnosticsCopyFiltered), ShellGlyph::Copy, false,
@@ -8699,6 +8849,12 @@ private:
     std::optional<ContactInformation> contact_;
     anomaly::PlatformUiModel model_;
     std::uint64_t revision_{};
+    ULONGLONG last_snapshot_refresh_ms_{};
+    bool last_snapshot_collapsed_{};
+    bool last_snapshot_full_diagnostics_{};
+    std::uint64_t last_snapshot_plugins_gen_{};
+    std::uint64_t last_snapshot_window_vis_gen_{};
+    ImVec2 last_reported_window_size_{};
     mutable std::mutex catalog_mutex_;
     mutable std::mutex submission_mutex_;
     mutable std::recursive_mutex operation_mutex_;
@@ -8746,6 +8902,34 @@ private:
     float plugin_list_width_{};
     std::string performance_selected_plugin_id_;
     std::size_t selected_log_index_{};
+    std::uint64_t favorites_revision_{1};
+    bool visible_plugins_cache_valid_{};
+    std::uint64_t visible_plugins_cache_revision_{};
+    std::string visible_plugins_cache_search_;
+    anomaly::PlatformUiPluginFilter visible_plugins_cache_filter_{
+        anomaly::PlatformUiPluginFilter::All};
+    anomaly::PlatformUiPluginSort visible_plugins_cache_sort_{
+        anomaly::PlatformUiPluginSort::Name};
+    bool visible_plugins_cache_developer_mode_{};
+    std::uint64_t visible_plugins_cache_favorites_revision_{};
+    std::vector<anomaly::InstalledPluginView> visible_plugins_cache_;
+    struct CachedPluginRowText {
+        bool valid{};
+        bool favorite{};
+        float text_width{};
+        float name_width{};
+        std::string name;
+        std::string metadata;
+    };
+    std::uint64_t row_text_cache_revision_{};
+    float row_text_cache_font_size_{};
+    std::unordered_map<std::string, CachedPluginRowText> row_text_cache_;
+    bool logs_cache_valid_{};
+    std::uint64_t logs_cache_revision_{};
+    std::string logs_cache_text_filter_;
+    std::string logs_cache_plugin_filter_;
+    std::vector<std::string> cached_log_events_;
+    std::vector<std::size_t> cached_log_filtered_;
     int performance_callback_filter_{};
     int performance_state_filter_{};
     int performance_sort_{};

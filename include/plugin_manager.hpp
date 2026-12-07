@@ -211,6 +211,7 @@ public:
     [[nodiscard]] bool PerformanceDiagnosticsEnabled() const noexcept;
     // Worker/lifecycle maintenance that can mutate plugin generations. The
     // host must serialize this with GameUpdate and Draw.
+    [[nodiscard]] bool HasPendingMaintenance() const noexcept;
     PluginMaintenanceTiming MaintenancePluginState();
     // Worker-only window-state persistence. This uses the registry's own
     // synchronization, but callers must not hold a renderer/plugin gate: it
@@ -272,9 +273,18 @@ public:
         anomaly::UiResourceHandle handle) noexcept;
 
     [[nodiscard]] std::vector<PluginView> Plugins() const;
+    // Lightweight plugin list omitting per-plugin diagnostics/service/ledger
+    // enumeration and callback percentile computation (for non-diagnostic UI).
+    [[nodiscard]] std::vector<PluginView> PluginsSummary() const;
+    [[nodiscard]] std::uint64_t PluginsGeneration() const noexcept {
+        return plugins_generation_.load(std::memory_order_acquire);
+    }
     [[nodiscard]] PluginRuntimeDiagnosticsSnapshot DiagnosticsSnapshot() const;
     [[nodiscard]] std::string DiagnosticsJson() const;
     [[nodiscard]] std::vector<std::string> Events() const;
+    [[nodiscard]] std::uint64_t EventsRevision() const noexcept {
+        return events_revision_.load(std::memory_order_acquire);
+    }
     [[nodiscard]] const std::filesystem::path& Directory() const noexcept { return plugin_directory_; }
     [[nodiscard]] const anomaly::CoreMemoryServices& MemoryServices() const noexcept {
         return memory_services_;
@@ -369,6 +379,12 @@ private:
     std::vector<std::unique_ptr<LoadedPlugin>> quarantined_plugins_;
     mutable std::mutex events_mutex_;
     std::vector<std::string> events_;
+    std::atomic<std::uint64_t> events_revision_{1};
+    std::atomic<std::uint64_t> plugins_generation_{1};
+    std::atomic<std::uint64_t> plugin_window_visibility_epoch_{1};
+    std::uint64_t last_prepared_ui_generation_{};
+    std::uint64_t last_prepared_plugins_generation_{};
+    const anomaly::UiResourceRenderBackend* last_prepared_ui_backend_{};
     std::unordered_map<std::string, PluginView> disabled_plugins_;
     void* imgui_context_{};
     const AnomalyUiServiceV1* ui_service_{};
@@ -381,6 +397,9 @@ private:
     anomaly::PluginFileWatcher file_watcher_;
     anomaly::PluginConfigFileWatcher enablement_file_watcher_;
     std::atomic_bool pending_enablement_reload_{};
+    std::atomic_bool pending_package_changes_nonempty_{};
+    std::atomic<std::uint64_t> observed_adapter_service_revision_atomic_{};
+    std::atomic<std::uint64_t> next_periodic_maintenance_ms_{};
     std::atomic_bool performance_diagnostics_enabled_{};
     std::atomic_bool plugin_load_step_in_progress_{};
     mutable std::mutex pending_package_changes_mutex_;

@@ -191,36 +191,74 @@ void RecordMouseMessage(
     }
 }
 
-void ReconcileAsyncInput(EmbeddedState& state, EmbeddedInputMailbox& mailbox) noexcept {
-    // GetAsyncKeyState reads the desktop-wide keyboard state, which would leak
-    // keystrokes typed into other applications into game-local input (and
-    // therefore into plugin hotkeys). Only reconcile physical keys while the
-    // game window owns the foreground.
-    const bool foreground =
-        state.window != nullptr && GetForegroundWindow() == state.window;
-    if (!foreground) {
-        mailbox.frame.keys.fill(false);
-        mailbox.frame.mouse_buttons.fill(false);
-        UpdateModifiers(mailbox.frame);
-        return;
+bool IsAssignedVirtualKey(std::size_t key) noexcept {
+    // Skip unassigned / reserved virtual-key ranges so we don't burn kernel calls on dead slots.
+    if (key == 0 || key == 0x07 || key == 0x0A || key == 0x0B || key == 0x0E || key == 0x0F ||
+        key == 0x16 || key == 0x1A || (key >= 0x3A && key <= 0x40) ||
+        (key >= 0x88 && key <= 0x8F) || (key >= 0x97 && key <= 0x9F) ||
+        (key >= 0xB8 && key <= 0xB9) || (key >= 0xC1 && key <= 0xDA) ||
+        key == 0xE0 || key == 0xE8) {
+        return false;
     }
-    for (std::size_t key = 1; key < mailbox.frame.keys.size(); ++key) {
-        mailbox.frame.keys[key] =
-            (GetAsyncKeyState(static_cast<int>(key)) & 0x8000) != 0;
+    return true;
+}
+
+struct AsyncInputPoll final {
+    bool foreground{};
+    bool full_scan{};
+    bool cursor_valid{};
+    float mouse_x{};
+    float mouse_y{};
+    std::array<bool, anomaly::kInputKeyCount> keys{};
+    std::array<bool, anomaly::kInputMouseButtonCount> mouse_buttons{};
+};
+
+constexpr UINT kAlwaysPolledModifierKeys[]{
+    VK_SHIFT, VK_CONTROL, VK_MENU,
+    VK_LSHIFT, VK_RSHIFT, VK_LCONTROL, VK_RCONTROL, VK_LMENU, VK_RMENU,
+    VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2};
+
+AsyncInputPoll PollAsyncInputUnlocked(
+    HWND window,
+    bool do_full_scan,
+    const std::array<bool, anomaly::kInputKeyCount>& currently_down) noexcept {
+    AsyncInputPoll polled;
+    polled.foreground = window != nullptr && GetForegroundWindow() == window;
+    if (!polled.foreground) {
+        return polled;
     }
-    constexpr UINT mouse_virtual_keys[]{
-        VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2};
-    for (std::size_t index{}; index < std::size(mouse_virtual_keys); ++index) {
-        mailbox.frame.mouse_buttons[index] =
-            (GetAsyncKeyState(static_cast<int>(mouse_virtual_keys[index])) & 0x8000) != 0;
+    polled.full_scan = do_full_scan;
+    if (do_full_scan) {
+        for (std::size_t key = 1; key < polled.keys.size(); ++key) {
+            if (!IsAssignedVirtualKey(key)) continue;
+            polled.keys[key] = (GetAsyncKeyState(static_cast<int>(key)) & 0x8000) != 0;
+        }
+    } else {
+        // WndProc delivers real-time WM_KEYDOWN/WM_KEYUP transitions. On normal
+        // frames, only reconcile currently held keys (preventing stuck keys),
+        // L/R modifiers, and mouse buttons (~14 calls instead of ~175).
+        polled.keys = currently_down;
+        for (std::size_t key = 1; key < polled.keys.size(); ++key) {
+            if (!polled.keys[key]) continue;
+            polled.keys[key] = (GetAsyncKeyState(static_cast<int>(key)) & 0x8000) != 0;
+        }
+        for (const UINT vk : kAlwaysPolledModifierKeys) {
+            polled.keys[vk] = (GetAsyncKeyState(static_cast<int>(vk)) & 0x8000) != 0;
+        }
     }
+    // Reuse the mouse virtual keys already sampled above (saves 5 kernel calls/frame).
+    polled.mouse_buttons[0] = polled.keys[VK_LBUTTON];
+    polled.mouse_buttons[1] = polled.keys[VK_RBUTTON];
+    polled.mouse_buttons[2] = polled.keys[VK_MBUTTON];
+    polled.mouse_buttons[3] = polled.keys[VK_XBUTTON1];
+    polled.mouse_buttons[4] = polled.keys[VK_XBUTTON2];
     POINT cursor{};
-    if (state.window != nullptr && GetCursorPos(&cursor) &&
-        ScreenToClient(state.window, &cursor)) {
-        mailbox.frame.mouse_x = static_cast<float>(cursor.x);
-        mailbox.frame.mouse_y = static_cast<float>(cursor.y);
+    if (GetCursorPos(&cursor) && ScreenToClient(window, &cursor)) {
+        polled.cursor_valid = true;
+        polled.mouse_x = static_cast<float>(cursor.x);
+        polled.mouse_y = static_cast<float>(cursor.y);
     }
-    UpdateModifiers(mailbox.frame);
+    return polled;
 }
 
 struct DrainedInputFrame final {
@@ -230,17 +268,72 @@ struct DrainedInputFrame final {
 
 DrainedInputFrame DrainInputFrame(EmbeddedState& state) noexcept {
     EmbeddedInputMailbox& mailbox = state.input_mailbox;
+    const ULONGLONG now_ms = GetTickCount64();
+    std::array<bool, anomaly::kInputKeyCount> prior_down{};
+    bool need_full_scan = !state.input_installed;
+    {
+        std::scoped_lock lock(mailbox.mutex);
+        if (mailbox.reset_pending) {
+            const anomaly::InputResetReason reason = mailbox.reset_reason;
+            mailbox.reset_pending = false;
+            mailbox.reset_reason = anomaly::InputResetReason::None;
+            mailbox.last_foreground = false;
+            mailbox.last_full_async_reconcile_ms = 0;
+            return {{}, reason};
+        }
+        if (!need_full_scan) {
+            need_full_scan = !mailbox.last_foreground ||
+                mailbox.last_full_async_reconcile_ms == 0 ||
+                (now_ms - mailbox.last_full_async_reconcile_ms >= 100ULL);
+        }
+        if (!need_full_scan) {
+            prior_down = mailbox.frame.keys;
+        }
+    }
+
+    // Poll Win32 physical state outside input_mailbox.mutex so WndProc is never stalled.
+    const AsyncInputPoll polled = PollAsyncInputUnlocked(state.window, need_full_scan, prior_down);
+
     std::scoped_lock lock(mailbox.mutex);
     if (mailbox.reset_pending) {
         const anomaly::InputResetReason reason = mailbox.reset_reason;
         mailbox.reset_pending = false;
         mailbox.reset_reason = anomaly::InputResetReason::None;
+        mailbox.last_foreground = false;
+        mailbox.last_full_async_reconcile_ms = 0;
         return {{}, reason};
     }
 
-    ReconcileAsyncInput(state, mailbox);
+    mailbox.last_foreground = polled.foreground;
+    if (!polled.foreground) {
+        mailbox.frame.keys.fill(false);
+        mailbox.frame.mouse_buttons.fill(false);
+        mailbox.last_full_async_reconcile_ms = 0;
+    } else {
+        if (polled.full_scan) {
+            mailbox.frame.keys = polled.keys;
+            mailbox.last_full_async_reconcile_ms = now_ms;
+        } else {
+            // Preserve any new WM_KEYDOWN delivered by WndProc while we polled unlocked,
+            // while applying verified releases & modifier/mouse states.
+            for (std::size_t key = 1; key < mailbox.frame.keys.size(); ++key) {
+                if (prior_down[key] && !polled.keys[key]) {
+                    mailbox.frame.keys[key] = false;
+                }
+            }
+            for (const UINT vk : kAlwaysPolledModifierKeys) {
+                mailbox.frame.keys[vk] = polled.keys[vk];
+            }
+        }
+        mailbox.frame.mouse_buttons = polled.mouse_buttons;
+        if (polled.cursor_valid) {
+            mailbox.frame.mouse_x = polled.mouse_x;
+            mailbox.frame.mouse_y = polled.mouse_y;
+        }
+    }
+    UpdateModifiers(mailbox.frame);
     anomaly::InputFrameState frame = mailbox.frame;
-    frame.timestamp_milliseconds = static_cast<std::uint64_t>(GetTickCount64());
+    frame.timestamp_milliseconds = static_cast<std::uint64_t>(now_ms);
     if (mailbox.mouse_position_published) {
         frame.mouse_delta_x = frame.mouse_x - mailbox.last_published_mouse_x;
         frame.mouse_delta_y = frame.mouse_y - mailbox.last_published_mouse_y;
@@ -421,10 +514,14 @@ LRESULT CALLBACK EmbeddedWindowProc(HWND window, UINT message, WPARAM wparam, LP
 
 void RecordEmbeddedInputMessage(
     EmbeddedState& state, UINT message, WPARAM wparam, LPARAM lparam) noexcept {
+    const bool focus_loss = IsFocusLossMessage(message, wparam);
+    if (!focus_loss && !IsKeyboardMessage(message) && !IsMouseMessage(message)) {
+        return;
+    }
     try {
         EmbeddedInputMailbox& mailbox = state.input_mailbox;
         std::scoped_lock lock(mailbox.mutex);
-        if (IsFocusLossMessage(message, wparam)) {
+        if (focus_loss) {
             ClearInputMailbox(mailbox, anomaly::InputResetReason::FocusLost);
             return;
         }

@@ -193,18 +193,47 @@ std::string EllipsizeWindowTitle(const std::string_view value, const float avail
         return std::string(value);
     }
     constexpr std::string_view suffix{"..."};
-    if (ImGui::CalcTextSize(suffix.data(), suffix.data() + suffix.size()).x > available) return {};
-    std::size_t end = value.size();
-    while (end > 0U) {
-        --end;
-        while (end > 0U && (static_cast<unsigned char>(value[end]) & 0xc0U) == 0x80U) {
-            --end;
+    const float suffix_width =
+        ImGui::CalcTextSize(suffix.data(), suffix.data() + suffix.size()).x;
+    if (suffix_width > available) return {};
+    const float target = available - suffix_width;
+    std::size_t lo = 0U;
+    std::size_t hi = value.size();
+    while (lo < hi) {
+        std::size_t mid = lo + (hi - lo + 1U) / 2U;
+        while (mid > lo && (static_cast<unsigned char>(value[mid]) & 0xc0U) == 0x80U) {
+            --mid;
         }
-        std::string candidate{value.substr(0U, end)};
-        candidate += suffix;
-        if (ImGui::CalcTextSize(candidate.c_str()).x <= available) return candidate;
+        if (mid == lo) {
+            mid = lo + 1U;
+            while (mid < hi && (static_cast<unsigned char>(value[mid]) & 0xc0U) == 0x80U) {
+                ++mid;
+            }
+        }
+        if (ImGui::CalcTextSize(value.data(), value.data() + mid).x <= target) {
+            lo = mid;
+        } else {
+            std::size_t prev = mid - 1U;
+            while (prev > lo && (static_cast<unsigned char>(value[prev]) & 0xc0U) == 0x80U) {
+                --prev;
+            }
+            hi = prev;
+        }
     }
-    return std::string(suffix);
+    std::string result;
+    result.reserve(lo + suffix.size());
+    result.append(value.data(), lo);
+    result.append(suffix);
+    while (lo > 0U &&
+           ImGui::CalcTextSize(result.data(), result.data() + result.size()).x > available) {
+        --lo;
+        while (lo > 0U && (static_cast<unsigned char>(value[lo]) & 0xc0U) == 0x80U) {
+            --lo;
+        }
+        result.assign(value.data(), lo);
+        result.append(suffix);
+    }
+    return result;
 }
 
 bool DrawPluginWindowChromeButton(
@@ -605,13 +634,45 @@ void ANOMALY_CALL EndWindow(void*) {
     ImGui::End();
 }
 
+class SmallCString final {
+public:
+    explicit SmallCString(AnomalyStringViewV1 value) {
+        if (value.data == nullptr || value.size == 0) {
+            inline_buf_[0] = '\0';
+            ptr_ = inline_buf_;
+            size_ = 0;
+        } else if (value.size < sizeof(inline_buf_)) {
+            std::memcpy(inline_buf_, value.data, value.size);
+            inline_buf_[value.size] = '\0';
+            ptr_ = inline_buf_;
+            size_ = value.size;
+        } else {
+            heap_.assign(value.data, value.size);
+            ptr_ = heap_.c_str();
+            size_ = heap_.size();
+        }
+    }
+
+    [[nodiscard]] const char* c_str() const noexcept { return ptr_; }
+    [[nodiscard]] std::size_t size() const noexcept { return size_; }
+
+private:
+    char inline_buf_[256];
+    std::string heap_;
+    const char* ptr_{};
+    std::size_t size_{};
+};
+
 void ANOMALY_CALL Text(void*, AnomalyStringViewV1 value) {
-    const std::string text = Copy(value);
-    ImGui::TextUnformatted(text.data(), text.data() + text.size());
+    if (value.data == nullptr || value.size == 0) {
+        ImGui::TextUnformatted("", "");
+        return;
+    }
+    ImGui::TextUnformatted(value.data, value.data + value.size);
 }
 
 void ANOMALY_CALL TextWrapped(void*, AnomalyStringViewV1 value) {
-    const std::string text = Copy(value);
+    const SmallCString text(value);
     ImGui::TextWrapped("%s", text.c_str());
 }
 
@@ -623,25 +684,25 @@ void ANOMALY_CALL TextWrapped(void*, AnomalyStringViewV1 value) {
 // width is therefore a floor for plugin buttons -- never less than the label it
 // has to show. A non-positive width already means auto-size or fill-the-row.
 ImVec2 PluginButtonSize(
-    const std::string& text, const float width, const float height) {
+    const char* text, const float width, const float height) {
     if (!(width > 0.0F)) return ImVec2(width, height);
-    const ImVec2 label_size = ImGui::CalcTextSize(text.c_str(), nullptr, true);
+    const ImVec2 label_size = ImGui::CalcTextSize(text, nullptr, true);
     const float required = label_size.x + ImGui::GetStyle().FramePadding.x * 2.0F;
     return ImVec2(width > required ? width : required, height);
 }
 
 int ANOMALY_CALL Button(
     void*, AnomalyStringViewV1 label, float width, float height) {
-    const std::string text = Copy(label);
-    return ImGui::Button(text.c_str(), PluginButtonSize(text, width, height)) ? 1 : 0;
+    const SmallCString text(label);
+    return ImGui::Button(text.c_str(), PluginButtonSize(text.c_str(), width, height)) ? 1 : 0;
 }
 
 int ANOMALY_CALL ButtonEnabled(
     void*, AnomalyStringViewV1 label, float width, float height, int enabled) {
-    const std::string text = Copy(label);
+    const SmallCString text(label);
     ImGui::BeginDisabled(enabled == 0);
     const bool pressed =
-        ImGui::Button(text.c_str(), PluginButtonSize(text, width, height));
+        ImGui::Button(text.c_str(), PluginButtonSize(text.c_str(), width, height));
     ImGui::EndDisabled();
     return enabled != 0 && pressed ? 1 : 0;
 }

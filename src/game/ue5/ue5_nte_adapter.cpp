@@ -651,6 +651,7 @@ struct Ue5NteAdapter::State {
     BuildFingerprint fingerprint;
     BuildProfile profile;
     ProfileResolutionSnapshot resolution;
+    std::atomic<std::uint64_t> resolution_revision{1};
     std::shared_ptr<const SymbolMemory> memory;
     FeatureLayoutValidatorRegistry feature_layout_validators;
     AdapterServiceRegistry* services{};
@@ -1241,6 +1242,7 @@ struct Ue5NteAdapter::State {
     };
     struct EntityFrameCache {
         std::vector<EntityRecord> entities;
+        std::unordered_map<std::uint64_t, std::size_t> entity_index_by_id;
         std::unordered_map<std::uint64_t, std::string> class_names;
         std::unordered_map<std::uint64_t, std::string> entity_names;
         std::uint64_t generation{};
@@ -1250,6 +1252,27 @@ struct Ue5NteAdapter::State {
         float camera_horizontal_fov{};
         bool partial{};
     };
+    struct CachedReflectedProperty {
+        std::uintptr_t field{};
+        std::int32_t offset{};
+        std::int32_t element_size{};
+        bool found{};
+    };
+    struct ReflectedPropertyKey {
+        std::uintptr_t class_object{};
+        std::string name;
+        bool operator==(const ReflectedPropertyKey&) const noexcept = default;
+    };
+    struct ReflectedPropertyKeyHash {
+        std::size_t operator()(const ReflectedPropertyKey& key) const noexcept {
+            std::size_t h = std::hash<std::uintptr_t>{}(key.class_object);
+            h ^= std::hash<std::string_view>{}(key.name) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            return h;
+        }
+    };
+    mutable std::unordered_map<ReflectedPropertyKey, CachedReflectedProperty, ReflectedPropertyKeyHash>
+        reflected_property_cache;
+    mutable std::uint64_t reflected_property_cache_generation{};
     // FName 的 comparison index 在进程内稳定，同一 name_id 永远对应同一个字符串。
     // 全关卡 actor 扫描会为每个 actor 解析一次实体名（数千次），逐次解码宽字符名
     // 的代价要一秒以上；记忆化后只有首次扫描需要真正解码。失败结果不缓存，
@@ -2308,6 +2331,7 @@ struct Ue5NteAdapter::State {
                 resolution = previous;
             } else {
                 RevokePublishedUnavailable();
+                resolution_revision.fetch_add(1, std::memory_order_release);
             }
         } catch (...) {
         }
@@ -6058,19 +6082,30 @@ struct Ue5NteAdapter::State {
                     return;
                 }
                 levels.reserve(static_cast<std::size_t>(level_count));
-                for (std::int32_t index = 0; index < level_count; ++index) {
-                    std::uintptr_t level_slot{};
-                    std::uintptr_t level{};
-                    if (!AddAddress(
-                            levels_array,
-                            static_cast<std::int64_t>(index) *
-                                static_cast<std::int64_t>(sizeof(std::uintptr_t)),
-                            level_slot) ||
-                        !ReadValue(*memory, level_slot, level)) {
-                        partial = true;
-                        continue;
+                if (level_count > 0) {
+                    std::vector<std::uintptr_t> raw_levels(static_cast<std::size_t>(level_count));
+                    if (memory->Read(
+                            levels_array, raw_levels.data(),
+                            raw_levels.size() * sizeof(std::uintptr_t))) {
+                        for (const std::uintptr_t level : raw_levels) {
+                            if (level != 0) levels.push_back(level);
+                        }
+                    } else {
+                        for (std::int32_t index = 0; index < level_count; ++index) {
+                            std::uintptr_t level_slot{};
+                            std::uintptr_t level{};
+                            if (!AddAddress(
+                                    levels_array,
+                                    static_cast<std::int64_t>(index) *
+                                        static_cast<std::int64_t>(sizeof(std::uintptr_t)),
+                                    level_slot) ||
+                                !ReadValue(*memory, level_slot, level)) {
+                                partial = true;
+                                continue;
+                            }
+                            if (level != 0) levels.push_back(level);
+                        }
                     }
-                    if (level != 0) levels.push_back(level);
                 }
             } else {
                 std::uintptr_t level{};
@@ -6082,9 +6117,27 @@ struct Ue5NteAdapter::State {
                 levels.push_back(level);
             }
 
+            // Hoist immutable profile layout offsets out of the per-actor hot loop.
+            const auto root_component_offset = Layout(profile, "actor.rootComponent");
+            const auto bounds_origin_offset = Layout(profile, "sceneComponent.boundsOrigin");
+            const auto bounds_extent_offset = Layout(profile, "sceneComponent.boundsExtent");
+            const auto internal_index_offset = Layout(profile, "object.internalIndex");
+            const auto name_offset = Layout(profile, "object.nameOffset");
+            const auto class_offset = Layout(profile, "object.class");
+            const auto mobility_offset = Layout(profile, "sceneComponent.mobility");
+
+            struct ClassMetadata {
+                std::int32_t class_index{-1};
+                std::uint32_t class_name_id{};
+            };
+            std::unordered_map<std::uintptr_t, ClassMetadata> class_metadata_cache;
+            class_metadata_cache.reserve(256);
+
             std::unordered_set<std::uintptr_t> seen_actors;
+            std::unordered_map<std::uint64_t, std::size_t> entity_index_by_id;
             if (all_levels) {
                 next.reserve(static_cast<std::size_t>(maximum));
+                entity_index_by_id.reserve(static_cast<std::size_t>(maximum));
                 class_names.reserve(256);
                 entity_names.reserve(static_cast<std::size_t>(maximum));
                 seen_actors.reserve(static_cast<std::size_t>(maximum));
@@ -6092,6 +6145,7 @@ struct Ue5NteAdapter::State {
             const auto finite = [](const std::array<double, 3>& values) {
                 return std::ranges::all_of(values, [](double value) { return std::isfinite(value); });
             };
+            std::vector<std::uintptr_t> actor_ptrs;
             std::uint64_t fallback_index{};
             std::int64_t total_actor_slots{};
             for (const std::uintptr_t level : levels) {
@@ -6109,28 +6163,39 @@ struct Ue5NteAdapter::State {
                 total_actor_slots += actor_count;
                 if (!all_levels) {
                     next.reserve(static_cast<std::size_t>(actor_count));
-                    class_names.reserve(static_cast<std::size_t>(actor_count));
+                    entity_index_by_id.reserve(static_cast<std::size_t>(actor_count));
+                    class_names.reserve(256);
                     entity_names.reserve(static_cast<std::size_t>(actor_count));
                 }
+                bool bulk_actors_ok = false;
+                if (actor_count > 0) {
+                    actor_ptrs.resize(static_cast<std::size_t>(actor_count));
+                    bulk_actors_ok = memory->Read(
+                        actor_array, actor_ptrs.data(),
+                        actor_ptrs.size() * sizeof(std::uintptr_t));
+                }
                 for (std::int32_t index = 0; index < actor_count; ++index, ++fallback_index) {
-                    std::uintptr_t actor_slot{};
                     std::uintptr_t actor{};
-                    if (!AddAddress(
-                            actor_array,
-                            static_cast<std::int64_t>(index) *
-                                static_cast<std::int64_t>(sizeof(std::uintptr_t)),
-                            actor_slot) ||
-                        !ReadValue(*memory, actor_slot, actor)) {
-                        partial = true;
-                        continue;
+                    if (bulk_actors_ok) {
+                        actor = actor_ptrs[static_cast<std::size_t>(index)];
+                    } else {
+                        std::uintptr_t actor_slot{};
+                        if (!AddAddress(
+                                actor_array,
+                                static_cast<std::int64_t>(index) *
+                                    static_cast<std::int64_t>(sizeof(std::uintptr_t)),
+                                actor_slot) ||
+                            !ReadValue(*memory, actor_slot, actor)) {
+                            partial = true;
+                            continue;
+                        }
                     }
                     if (actor == 0 || (all_levels && !seen_actors.insert(actor).second)) continue;
                     std::uintptr_t root{};
                     std::uintptr_t pointer_address{};
                     std::uintptr_t bounds_center_address{};
                     std::uintptr_t bounds_extent_address{};
-                    if (!AddAddress(
-                            actor, Layout(profile, "actor.rootComponent"), pointer_address) ||
+                    if (!AddAddress(actor, root_component_offset, pointer_address) ||
                         !ReadValue(*memory, pointer_address, root)) {
                         partial = true;
                         continue;
@@ -6139,24 +6204,31 @@ struct Ue5NteAdapter::State {
                     // are not renderable entity candidates, but their presence does not
                     // make the rest of the actor-array sample incomplete.
                     if (root == 0) continue;
-                    if (!AddAddress(
-                            root, Layout(profile, "sceneComponent.boundsOrigin"),
-                            bounds_center_address) ||
-                        !AddAddress(
-                            root, Layout(profile, "sceneComponent.boundsExtent"),
-                            bounds_extent_address)) {
+                    if (!AddAddress(root, bounds_origin_offset, bounds_center_address) ||
+                        !AddAddress(root, bounds_extent_offset, bounds_extent_address)) {
                         partial = true;
                         continue;
                     }
 
                     EntityRecord entity;
                     entity.actor = actor;
-                    if (!memory->Read(
-                            bounds_center_address, entity.bounds_center.data(),
-                            sizeof(entity.bounds_center)) ||
-                        !memory->Read(
-                            bounds_extent_address, entity.bounds_extent.data(),
-                            sizeof(entity.bounds_extent))) {
+                    if (bounds_extent_offset == bounds_origin_offset +
+                            static_cast<std::int64_t>(sizeof(entity.bounds_center))) {
+                        std::array<double, 6> packed_bounds{};
+                        if (!memory->Read(
+                                bounds_center_address, packed_bounds.data(),
+                                sizeof(packed_bounds))) {
+                            partial = true;
+                            continue;
+                        }
+                        std::memcpy(entity.bounds_center.data(), packed_bounds.data(), sizeof(entity.bounds_center));
+                        std::memcpy(entity.bounds_extent.data(), packed_bounds.data() + 3, sizeof(entity.bounds_extent));
+                    } else if (!memory->Read(
+                                   bounds_center_address, entity.bounds_center.data(),
+                                   sizeof(entity.bounds_center)) ||
+                               !memory->Read(
+                                   bounds_extent_address, entity.bounds_extent.data(),
+                                   sizeof(entity.bounds_extent))) {
                         partial = true;
                         continue;
                     }
@@ -6172,7 +6244,7 @@ struct Ue5NteAdapter::State {
                     std::int32_t entity_index{-1};
                     std::int32_t class_index{-1};
                     std::uintptr_t address{};
-                    if (AddAddress(actor, Layout(profile, "object.internalIndex"), address)) {
+                    if (AddAddress(actor, internal_index_offset, address)) {
                         static_cast<void>(ReadValue(*memory, address, entity_index));
                     }
                     if (entity_index >= 0) {
@@ -6187,25 +6259,31 @@ struct Ue5NteAdapter::State {
                             entity.object_identity_available = true;
                         }
                     }
-                    if (AddAddress(actor, Layout(profile, "object.nameOffset"), address)) {
+                    if (AddAddress(actor, name_offset, address)) {
                         static_cast<void>(ReadValue(*memory, address, entity.entity_name_id));
                     }
 
                     // Class/name/index metadata is optional. Stable slot/name fallbacks
                     // keep otherwise valid geometry usable when metadata is absent.
                     std::uintptr_t class_object{};
-                    if (AddAddress(actor, Layout(profile, "object.class"), address)) {
+                    if (AddAddress(actor, class_offset, address)) {
                         static_cast<void>(ReadValue(*memory, address, class_object));
                     }
                     if (class_object != 0) {
                         entity.class_object = class_object;
-                        if (AddAddress(
-                                class_object, Layout(profile, "object.internalIndex"), address)) {
-                            static_cast<void>(ReadValue(*memory, address, class_index));
-                        }
-                        if (AddAddress(
-                                class_object, Layout(profile, "object.nameOffset"), address)) {
-                            static_cast<void>(ReadValue(*memory, address, entity.class_name_id));
+                        if (const auto cached_meta = class_metadata_cache.find(class_object);
+                            cached_meta != class_metadata_cache.end()) {
+                            class_index = cached_meta->second.class_index;
+                            entity.class_name_id = cached_meta->second.class_name_id;
+                        } else {
+                            if (AddAddress(class_object, internal_index_offset, address)) {
+                                static_cast<void>(ReadValue(*memory, address, class_index));
+                            }
+                            if (AddAddress(class_object, name_offset, address)) {
+                                static_cast<void>(ReadValue(*memory, address, entity.class_name_id));
+                            }
+                            class_metadata_cache.emplace(
+                                class_object, ClassMetadata{class_index, entity.class_name_id});
                         }
                     }
                     entity.entity_id = entity_index >= 0
@@ -6229,7 +6307,7 @@ struct Ue5NteAdapter::State {
                     }
 
                     std::uint8_t mobility{};
-                    if (AddAddress(root, Layout(profile, "sceneComponent.mobility"), address) &&
+                    if (AddAddress(root, mobility_offset, address) &&
                         ReadValue(*memory, address, mobility)) {
                         if (mobility == 0) entity.flags |= ANOMALY_NTE_ENTITY_V1_STATIC;
                         else if (mobility == 1) entity.flags |= ANOMALY_NTE_ENTITY_V1_STATIONARY;
@@ -6238,11 +6316,13 @@ struct Ue5NteAdapter::State {
                         partial = true;
                     }
                     if (actor == player_pawn) entity.flags |= ANOMALY_NTE_ENTITY_V1_LOCAL_PLAYER;
+                    entity_index_by_id.try_emplace(entity.entity_id, next.size());
                     next.push_back(entity);
                 }
             }
             auto cache = std::make_shared<EntityFrameCache>();
             cache->entities = std::move(next);
+            cache->entity_index_by_id = std::move(entity_index_by_id);
             cache->class_names = std::move(class_names);
             cache->entity_names = std::move(entity_names);
             cache->generation = ++generation;
@@ -6424,6 +6504,17 @@ struct Ue5NteAdapter::State {
                 AddAddress(names->address, slot_offset, block_slot) &&
                 ReadValue(*memory, block_slot, block) && block != 0;
         };
+        std::vector<std::uintptr_t> block_table(kMaximumNameBlocks);
+        std::uintptr_t table_base{};
+        const bool bulk_table_ok = AddAddress(names->address, blocks_offset, table_base) &&
+            memory->Read(table_base, block_table.data(), block_table.size() * sizeof(std::uintptr_t));
+        const auto get_block = [&](const std::uint32_t block_index, std::uintptr_t& block) {
+            if (bulk_table_ok) {
+                block = block_table[block_index];
+                return block != 0;
+            }
+            return block_at(block_index, block);
+        };
         // The newest block is found from the block table itself rather than from the allocator
         // cursor that precedes it: that cursor read back as zero, which limited the search to
         // the pool's first block and made every lookup miss. The table is the one the forward
@@ -6432,7 +6523,7 @@ struct Ue5NteAdapter::State {
         bool found_newest = false;
         for (std::uint32_t block_index = kMaximumNameBlocks; block_index-- > 0;) {
             std::uintptr_t block{};
-            if (!block_at(block_index, block)) continue;
+            if (!get_block(block_index, block)) continue;
             newest_block = block_index;
             found_newest = true;
             break;
@@ -6441,15 +6532,55 @@ struct Ue5NteAdapter::State {
         const auto lowest_block = newest_block >= kMaximumScannedNameBlocks
             ? newest_block - kMaximumScannedNameBlocks + 1
             : 0U;
+        const std::uint64_t block_byte_span = entries_per_block * static_cast<std::uint64_t>(entry_stride);
+        std::vector<std::uint8_t> block_buffer;
+        if (block_byte_span <= 1024U * 1024U) {
+            block_buffer.resize(static_cast<std::size_t>(block_byte_span));
+        }
         for (std::uint32_t block_index = newest_block;; --block_index) {
             std::uintptr_t block{};
-            if (!block_at(block_index, block)) {
+            if (!get_block(block_index, block)) {
                 if (block_index == lowest_block) break;
                 continue;
             }
-            // Only the newest block may be partly filled, and its used span is the entries that
-            // were written -- found by walking down to the first one that was not, because
-            // entries are handed out in order. Every block before it holds a full span.
+            // Bulk-read the entire block (typically 128 KB) in one read to avoid up to
+            // 131,072 individual memory->Read + HasRange calls per block.
+            if (!block_buffer.empty() &&
+                memory->Read(block, block_buffer.data(), block_buffer.size())) {
+                const auto* const buf = block_buffer.data();
+                const std::size_t buf_size = block_buffer.size();
+                auto entries = entries_per_block;
+                if (block_index == newest_block) {
+                    entries = 0;
+                    for (std::uint64_t entry_index = entries_per_block; entry_index-- > 0;) {
+                        const std::size_t off = static_cast<std::size_t>(entry_index * entry_stride);
+                        if (off + sizeof(std::uint16_t) > buf_size) continue;
+                        std::uint16_t header{};
+                        std::memcpy(&header, buf + off, sizeof(header));
+                        if (header != 0) {
+                            entries = entry_index + 1;
+                            break;
+                        }
+                    }
+                    if (entries == 0) {
+                        if (block_index == lowest_block) break;
+                        continue;
+                    }
+                }
+                for (std::uint64_t entry_index = entries; entry_index-- > 0;) {
+                    const std::size_t off = static_cast<std::size_t>(entry_index * entry_stride);
+                    if (off + sizeof(std::uint16_t) + name.size() > buf_size) continue;
+                    std::uint16_t header{};
+                    std::memcpy(&header, buf + off, sizeof(header));
+                    if (static_cast<std::size_t>(header >> length_shift) != name.size()) continue;
+                    if (std::memcmp(buf + off + sizeof(header), name.data(), name.size()) != 0) continue;
+                    name_id = (block_index << block_bits) | static_cast<std::uint32_t>(entry_index);
+                    return Status(ANOMALY_STATUS_V1_OK);
+                }
+                if (block_index == lowest_block) break;
+                continue;
+            }
+            // Fallback for blocks that cannot be bulk-read in one span.
             auto entries = entries_per_block;
             if (block_index == newest_block) {
                 entries = 0;
@@ -6479,8 +6610,6 @@ struct Ue5NteAdapter::State {
                 }
                 std::uint16_t header{};
                 if (!ReadValue(*memory, entry, header)) break;
-                // The length sits in the header, so an entry that cannot match is skipped
-                // without reading its characters.
                 if (static_cast<std::size_t>(header >> length_shift) != name.size()) continue;
                 std::string value(name.size(), '\0');
                 if (!memory->Read(entry + sizeof(header), value.data(), value.size())) break;
@@ -6495,9 +6624,19 @@ struct Ue5NteAdapter::State {
 
     std::string ResolveNameSnapshotLocked(std::uint32_t name_id) const {
         if (name_id == 0) return {};
-        std::size_t size{};
-        if (ResolveNameIdLocked(name_id, nullptr, &size).code != ANOMALY_STATUS_V1_OK ||
-            size <= 1 || size > 1024) {
+        if (const auto cached = name_snapshot_cache.find(name_id);
+            cached != name_snapshot_cache.end()) {
+            return cached->second;
+        }
+        char stack_buf[256];
+        std::size_t size = sizeof(stack_buf);
+        const auto status = ResolveNameIdLocked(name_id, stack_buf, &size);
+        if (status.code == ANOMALY_STATUS_V1_OK && size > 1 && size <= sizeof(stack_buf)) {
+            std::string value(stack_buf, size - 1);
+            name_snapshot_cache.emplace(name_id, value);
+            return value;
+        }
+        if (status.code != ANOMALY_STATUS_V1_BUFFER_TOO_SMALL || size <= 1 || size > 1024) {
             return {};
         }
         std::string value(size, '\0');
@@ -6505,6 +6644,7 @@ struct Ue5NteAdapter::State {
             return {};
         }
         value.resize(size - 1);
+        name_snapshot_cache.emplace(name_id, value);
         return value;
     }
 
@@ -11194,21 +11334,14 @@ struct Ue5NteAdapter::State {
         void* user, std::uint64_t class_id, char* destination,
         std::size_t* size) noexcept {
         auto& state = *static_cast<State*>(user);
-        const std::shared_ptr<const EntityFrameCache> cache = CaptureEntityFrame(state);
-        if (!cache) return Status(ANOMALY_STATUS_V1_UNAVAILABLE, "entity frame is unavailable");
-        const auto found = std::ranges::find_if(cache->entities, [class_id](const auto& entity) {
-            return entity.class_id == class_id;
-        });
-        if (found == cache->entities.end()) return Status(ANOMALY_STATUS_V1_NOT_FOUND);
-        const auto name = cache->class_names.find(class_id);
-        if (name == cache->class_names.end()) return Status(ANOMALY_STATUS_V1_NOT_FOUND);
         std::scoped_lock lock(state.mutex);
         if (!state.SemanticFeatureRunning("nte.entities")) {
             return Status(ANOMALY_STATUS_V1_UNAVAILABLE, "NTE entities service is unavailable");
         }
-        if (state.entity_frame_cache != cache) {
-            return Status(ANOMALY_STATUS_V1_NOT_FOUND, "entity frame changed");
-        }
+        const auto& cache = state.entity_frame_cache;
+        if (!cache) return Status(ANOMALY_STATUS_V1_UNAVAILABLE, "entity frame is unavailable");
+        const auto name = cache->class_names.find(class_id);
+        if (name == cache->class_names.end()) return Status(ANOMALY_STATUS_V1_NOT_FOUND);
         return CopyString(name->second, destination, size);
     }
 
@@ -11216,21 +11349,14 @@ struct Ue5NteAdapter::State {
         void* user, std::uint64_t entity_id, char* destination,
         std::size_t* size) noexcept {
         auto& state = *static_cast<State*>(user);
-        const std::shared_ptr<const EntityFrameCache> cache = CaptureEntityFrame(state);
-        if (!cache) return Status(ANOMALY_STATUS_V1_UNAVAILABLE, "entity frame is unavailable");
-        const auto found = std::ranges::find_if(cache->entities, [entity_id](const auto& entity) {
-            return entity.entity_id == entity_id;
-        });
-        if (found == cache->entities.end()) return Status(ANOMALY_STATUS_V1_NOT_FOUND);
-        const auto name = cache->entity_names.find(entity_id);
-        if (name == cache->entity_names.end()) return Status(ANOMALY_STATUS_V1_NOT_FOUND);
         std::scoped_lock lock(state.mutex);
         if (!state.SemanticFeatureRunning("nte.entities")) {
             return Status(ANOMALY_STATUS_V1_UNAVAILABLE, "NTE entities service is unavailable");
         }
-        if (state.entity_frame_cache != cache) {
-            return Status(ANOMALY_STATUS_V1_NOT_FOUND, "entity frame changed");
-        }
+        const auto& cache = state.entity_frame_cache;
+        if (!cache) return Status(ANOMALY_STATUS_V1_UNAVAILABLE, "entity frame is unavailable");
+        const auto name = cache->entity_names.find(entity_id);
+        if (name == cache->entity_names.end()) return Status(ANOMALY_STATUS_V1_NOT_FOUND);
         return CopyString(name->second, destination, size);
     }
 
@@ -11328,6 +11454,28 @@ struct Ue5NteAdapter::State {
         result->returned = 0;
         result->next_offset = 0;
         result->reserved = 0;
+        const bool unfiltered = request->class_id == 0 && request->class_name_id == 0 &&
+            request->entity_name_id == 0 && request->required_flags == 0 &&
+            request->excluded_flags == 0;
+        if (unfiltered) {
+            result->total_matches = static_cast<std::uint32_t>(cache->entities.size());
+            if (request->offset < result->total_matches) {
+                const std::uint32_t available = result->total_matches - request->offset;
+                result->returned = (std::min)(request->capacity, available);
+                for (std::uint32_t index = 0; index < result->returned; ++index) {
+                    PopulateEntitySnapshot(
+                        *cache, cache->sequence,
+                        cache->entities[static_cast<std::size_t>(request->offset) + index],
+                        &destination[index]);
+                }
+            }
+            const std::uint64_t consumed =
+                static_cast<std::uint64_t>(request->offset) + result->returned;
+            result->next_offset = consumed < result->total_matches
+                ? static_cast<std::uint32_t>(consumed)
+                : result->total_matches;
+            return Status(ANOMALY_STATUS_V1_OK);
+        }
         for (const EntityRecord& actor : cache->entities) {
             if (!EntityMatches(actor, *request)) continue;
             if (result->total_matches >= request->offset &&
@@ -11387,9 +11535,26 @@ struct Ue5NteAdapter::State {
         if (entity.class_object == 0 || requested_name.empty() || requested_name.size() > 128) {
             return false;
         }
+        if (reflected_property_cache_generation != object_generation) {
+            reflected_property_cache.clear();
+            reflected_property_cache_generation = object_generation;
+        }
+        const ReflectedPropertyKey cache_key{entity.class_object, std::string(requested_name)};
+        if (const auto cached = reflected_property_cache.find(cache_key);
+            cached != reflected_property_cache.end()) {
+            if (!cached->second.found) return false;
+            result = {cached->second.field, cached->second.offset, cached->second.element_size};
+            return true;
+        }
+        const auto prop_link_offset = Layout(profile, "ustruct.propertyLink");
+        const auto field_name_offset = Layout(profile, "ffield.name");
+        const auto prop_next_offset = Layout(profile, "fproperty.propertyLinkNext");
+        const auto array_dim_offset = Layout(profile, "fproperty.arrayDim");
+        const auto elem_size_offset = Layout(profile, "fproperty.elementSize");
+        const auto offset_internal_offset = Layout(profile, "fproperty.offsetInternal");
+
         std::uintptr_t property{};
-        if (!ReadPointerAt(
-                *memory, entity.class_object, Layout(profile, "ustruct.propertyLink"), property)) {
+        if (!ReadPointerAt(*memory, entity.class_object, prop_link_offset, property)) {
             return false;
         }
         for (std::uint32_t count = 0; property != 0 && count < 2048; ++count) {
@@ -11400,15 +11565,12 @@ struct Ue5NteAdapter::State {
             std::int32_t array_dim{};
             std::int32_t element_size{};
             std::int32_t offset{};
-            if (!AddAddress(property, Layout(profile, "ffield.name"), name_address) ||
-                !AddAddress(
-                    property, Layout(profile, "fproperty.propertyLinkNext"), next_address) ||
+            if (!AddAddress(property, field_name_offset, name_address) ||
+                !AddAddress(property, prop_next_offset, next_address) ||
                 !ReadValue(*memory, name_address, name_id) ||
-                !ReadValue(*memory, property + Layout(profile, "fproperty.arrayDim"), array_dim) ||
-                !ReadValue(
-                    *memory, property + Layout(profile, "fproperty.elementSize"), element_size) ||
-                !ReadValue(
-                    *memory, property + Layout(profile, "fproperty.offsetInternal"), offset) ||
+                !ReadValue(*memory, property + array_dim_offset, array_dim) ||
+                !ReadValue(*memory, property + elem_size_offset, element_size) ||
+                !ReadValue(*memory, property + offset_internal_offset, offset) ||
                 !ReadValue(*memory, next_address, next) || next == property ||
                 array_dim <= 0 || array_dim > 1024 || element_size <= 0 ||
                 element_size > 1024 * 1024 || offset < 0 || offset > 64 * 1024 * 1024) {
@@ -11416,10 +11578,13 @@ struct Ue5NteAdapter::State {
             }
             if (ResolveNameSnapshotLocked(name_id) == requested_name) {
                 result = {property, offset, element_size};
+                reflected_property_cache.emplace(
+                    cache_key, CachedReflectedProperty{property, offset, element_size, true});
                 return true;
             }
             property = next;
         }
+        reflected_property_cache.emplace(cache_key, CachedReflectedProperty{0, 0, 0, false});
         return false;
     }
 
@@ -11427,6 +11592,10 @@ struct Ue5NteAdapter::State {
         const EntityFrameCache& cache,
         const AnomalyGenerationHandleV1 handle) noexcept {
         if (handle.id == 0 || handle.generation != cache.generation) return nullptr;
+        if (const auto found = cache.entity_index_by_id.find(handle.id);
+            found != cache.entity_index_by_id.end() && found->second < cache.entities.size()) {
+            return &cache.entities[found->second];
+        }
         const auto found = std::ranges::find_if(cache.entities, [handle](const EntityRecord& entity) {
             return entity.entity_id == handle.id;
         });
@@ -15827,6 +15996,11 @@ ProfileResolutionSnapshot Ue5NteAdapter::Resolution() const {
     const auto state = state_;
     std::scoped_lock lock(state->mutex);
     return state->resolution;
+}
+
+std::uint64_t Ue5NteAdapter::ResolutionRevision() const noexcept {
+    const auto state = state_;
+    return state ? state->resolution_revision.load(std::memory_order_acquire) : 0;
 }
 
 }  // namespace anomaly

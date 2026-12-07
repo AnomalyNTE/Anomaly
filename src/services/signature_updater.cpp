@@ -678,6 +678,15 @@ public:
     }
 
     std::string Save() {
+        if (batch_depth_ > 0) {
+            dirty_ = true;
+            return {};
+        }
+        return SaveNow();
+    }
+
+    std::string SaveNow() {
+        dirty_ = false;
         if (directory_.empty()) return {};
         nlohmann::json document{{"version", 1}, {"records", nlohmann::json::array()},
             {"layouts", nlohmann::json::array()}};
@@ -732,6 +741,8 @@ public:
     std::filesystem::path directory_;
     std::mutex mutex_;
     bool loaded_{};
+    std::size_t batch_depth_{};
+    bool dirty_{};
     std::map<Key, std::string> records_;
     std::map<Key, std::string> extended_records_;
     std::map<Key, MemberRecipe> member_records_;
@@ -741,6 +752,22 @@ public:
 SignatureUpdater::SignatureUpdater(std::filesystem::path directory)
     : impl_(std::make_unique<Impl>(std::move(directory))) {}
 SignatureUpdater::~SignatureUpdater() = default;
+
+void SignatureUpdater::BeginBatch() noexcept {
+    std::scoped_lock lock(impl_->mutex_);
+    ++impl_->batch_depth_;
+}
+
+std::string SignatureUpdater::EndBatch() {
+    std::scoped_lock lock(impl_->mutex_);
+    if (impl_->batch_depth_ > 0) {
+        --impl_->batch_depth_;
+    }
+    if (impl_->batch_depth_ == 0 && impl_->dirty_) {
+        return impl_->SaveNow();
+    }
+    return {};
+}
 
 SignatureRecovery SignatureUpdater::Recover(
     const SignatureScanContext& context, std::string_view contract,
@@ -936,7 +963,18 @@ SignatureLayoutResolution SignatureUpdater::ResolveLayout(
     // witness, so one changed prologue cannot take every consumer down with it.
     std::vector<Winner> winners;
     std::vector<Key> keys;
-    for (const auto& witness : definition.witnesses) {
+    std::vector<std::vector<std::uintptr_t>> batched_originals;
+    if (context.scan_batch && definition.witnesses.size() > 1) {
+        std::vector<std::string_view> witness_patterns;
+        witness_patterns.reserve(definition.witnesses.size());
+        for (const auto& witness : definition.witnesses) {
+            witness_patterns.push_back(witness.pattern);
+        }
+        batched_originals = context.scan_batch(witness_patterns, 2);
+        if (stop.stop_requested()) return fail("signature layout resolution cancelled");
+    }
+    for (std::size_t witness_index = 0; witness_index < definition.witnesses.size(); ++witness_index) {
+        const auto& witness = definition.witnesses[witness_index];
         if (stop.stop_requested()) return fail("signature layout resolution cancelled");
         auto key = RecipeKey(context, contract, witness.pattern, "members:");
         MemberRecipe cached;
@@ -947,7 +985,9 @@ SignatureLayoutResolution SignatureUpdater::ResolveLayout(
                 cached = found->second;
         }
         Winner winner;
-        const auto originals = context.scan(witness.pattern, 2);
+        const auto originals = witness_index < batched_originals.size()
+            ? batched_originals[witness_index]
+            : context.scan(witness.pattern, 2);
         if (stop.stop_requested()) return fail("signature layout resolution cancelled");
         // Two candidate sites cannot be told apart; the declaration is refused
         // rather than one of them being picked.

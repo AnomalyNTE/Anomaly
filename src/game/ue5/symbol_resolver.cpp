@@ -1392,11 +1392,46 @@ void ResolveFeatures(
 bool SelectProfileLayout(BuildProfile& profile, const SymbolMemory& memory, std::string& error) {
     error.clear();
     if (profile.layout_candidates.empty()) return true;
+
+    std::map<std::wstring, std::optional<ue5mem::ModuleInfo>, std::less<>> modules;
+    struct BatchGroup {
+        ue5mem::ModuleInfo module;
+        std::string section;
+        std::vector<std::size_t> candidate_indices;
+        std::vector<std::string_view> patterns;
+    };
+    std::map<std::pair<std::uintptr_t, std::string>, std::size_t> group_index;
+    std::vector<BatchGroup> groups;
+    for (std::size_t i = 0; i < profile.layout_candidates.size(); ++i) {
+        const auto& candidate = profile.layout_candidates[i];
+        auto [it, inserted] = modules.try_emplace(candidate.module);
+        if (inserted) it->second = memory.FindModule(candidate.module);
+        if (!it->second) continue;
+        const auto key = std::make_pair(it->second->base, candidate.section);
+        auto [git, ginserted] = group_index.try_emplace(key, groups.size());
+        if (ginserted) {
+            groups.push_back(BatchGroup{*it->second, candidate.section, {}, {}});
+        }
+        auto& group = groups[git->second];
+        group.candidate_indices.push_back(i);
+        group.patterns.push_back(candidate.pattern);
+    }
+
+    std::vector<std::vector<std::uintptr_t>> all_matches(profile.layout_candidates.size());
+    for (const auto& group : groups) {
+        const auto batch_results = group.patterns.size() > 1
+            ? memory.ScanBatch(group.module, group.section, group.patterns, 2)
+            : std::vector<std::vector<std::uintptr_t>>{
+                  memory.Scan(group.module, group.section, group.patterns.front(), 2)};
+        for (std::size_t j = 0; j < group.candidate_indices.size() && j < batch_results.size(); ++j) {
+            all_matches[group.candidate_indices[j]] = batch_results[j];
+        }
+    }
+
     const ProfileLayoutCandidate* selected{};
-    for (const auto& candidate : profile.layout_candidates) {
-        const auto module = memory.FindModule(candidate.module);
-        if (!module) continue;
-        const auto matches = memory.Scan(*module, candidate.section, candidate.pattern, 2);
+    for (std::size_t i = 0; i < profile.layout_candidates.size(); ++i) {
+        const auto& candidate = profile.layout_candidates[i];
+        const auto& matches = all_matches[i];
         if (matches.size() > 1) {
             error = "layout signature is ambiguous";
             return false;
@@ -1446,6 +1481,26 @@ std::vector<std::uintptr_t> LiveSymbolMemory::Scan(
     std::size_t limit) const {
     return services_.patterns->ScanSection(
         module, section, services_.patterns->Parse(pattern), limit);
+}
+
+std::vector<std::vector<std::uintptr_t>> LiveSymbolMemory::ScanBatch(
+    const ue5mem::ModuleInfo& module,
+    std::string_view section,
+    std::span<const std::string_view> patterns,
+    std::size_t limit) const {
+    std::vector<std::vector<std::uintptr_t>> results(patterns.size());
+    if (patterns.empty() || limit == 0) return results;
+    const auto sections = services_.memory->EnumerateSections(module);
+    const auto found = std::ranges::find_if(sections, [&](const auto& candidate) {
+        return candidate.name == section;
+    });
+    if (found == sections.end() || found->virtual_size == 0) return results;
+    std::vector<ue5mem::Pattern> parsed;
+    parsed.reserve(patterns.size());
+    for (const auto text : patterns) {
+        parsed.push_back(services_.patterns->Parse(text));
+    }
+    return services_.patterns->ScanSectionBatch(*found, parsed, limit);
 }
 
 bool LiveSymbolMemory::Read(
@@ -1752,20 +1807,131 @@ ProfileResolutionSnapshot SymbolResolver::Resolve(
     }
     snapshot.state = ProfileResolutionState::ProfileLoaded;
     snapshot.profile_hash = profile->source_hash;
+
+    // Cache module and section metadata for this Resolve() pass so 37+ symbols
+    // and their validators don't re-enumerate modules and PE headers repeatedly.
+    class CachedResolveMemory final : public SymbolMemory {
+    public:
+        explicit CachedResolveMemory(const SymbolMemory& inner) : inner_(inner) {}
+
+        std::optional<ue5mem::ModuleInfo> FindModule(std::wstring_view name) const override {
+            const auto found = modules_.find(name);
+            if (found != modules_.end()) return found->second;
+            auto resolved = inner_.FindModule(name);
+            modules_.emplace(std::wstring(name), resolved);
+            return resolved;
+        }
+        std::vector<ue5mem::SectionInfo> Sections(const ue5mem::ModuleInfo& module) const override {
+            const auto found = sections_.find(module.base);
+            if (found != sections_.end()) return found->second;
+            auto resolved = inner_.Sections(module);
+            sections_.emplace(module.base, resolved);
+            return resolved;
+        }
+        std::vector<std::uintptr_t> Scan(
+            const ue5mem::ModuleInfo& module, std::string_view section,
+            std::string_view pattern, std::size_t limit) const override {
+            return inner_.Scan(module, section, pattern, limit);
+        }
+        std::vector<std::vector<std::uintptr_t>> ScanBatch(
+            const ue5mem::ModuleInfo& module, std::string_view section,
+            std::span<const std::string_view> patterns, std::size_t limit) const override {
+            return inner_.ScanBatch(module, section, patterns, limit);
+        }
+        bool Read(std::uintptr_t address, void* destination, std::size_t size) const override {
+            return inner_.Read(address, destination, size);
+        }
+        bool Write(std::uintptr_t address, const void* source, std::size_t size) const override {
+            return inner_.Write(address, source, size);
+        }
+        std::optional<SymbolMemoryRegion> Query(std::uintptr_t address) const override {
+            return inner_.Query(address);
+        }
+
+    private:
+        const SymbolMemory& inner_;
+        mutable std::map<std::wstring, std::optional<ue5mem::ModuleInfo>, std::less<>> modules_;
+        mutable std::map<std::uintptr_t, std::vector<ue5mem::SectionInfo>> sections_;
+    };
+    const CachedResolveMemory cached_memory(*memory_);
+
+    // Group valid patterns by (module, section) and batch-scan each section once.
+    struct SymbolBatchGroup {
+        ue5mem::ModuleInfo module;
+        std::string section;
+        std::vector<std::string_view> ids;
+        std::vector<std::string_view> patterns;
+    };
+    std::map<std::pair<std::uintptr_t, std::string>, std::size_t> batch_group_index;
+    std::vector<SymbolBatchGroup> batch_groups;
+    std::map<std::string_view, std::vector<std::uintptr_t>> prefetched_matches;
+    std::map<std::string_view, std::string> pattern_parse_errors;
+    if (!stop.stop_requested()) {
+        for (const auto& [id, definition] : profile->symbols) {
+            const auto module = cached_memory.FindModule(definition.module);
+            if (!module) continue;
+            const auto sections = cached_memory.Sections(*module);
+            const auto section = std::ranges::find_if(sections, [&](const auto& candidate) {
+                return candidate.name == definition.section;
+            });
+            if (section == sections.end()) continue;
+            try {
+                static_cast<void>(ue5mem::Pattern::Parse(definition.pattern));
+            } catch (const std::invalid_argument& exception) {
+                pattern_parse_errors.emplace(id, exception.what());
+                continue;
+            }
+            const auto key = std::make_pair(module->base, definition.section);
+            auto [it, inserted] = batch_group_index.try_emplace(key, batch_groups.size());
+            if (inserted) {
+                batch_groups.push_back(SymbolBatchGroup{*module, definition.section, {}, {}});
+            }
+            batch_groups[it->second].ids.push_back(id);
+            batch_groups[it->second].patterns.push_back(definition.pattern);
+        }
+        for (const auto& group : batch_groups) {
+            if (stop.stop_requested()) break;
+            if (group.patterns.size() <= 1) continue;
+            try {
+                auto results = cached_memory.ScanBatch(
+                    group.module, group.section, group.patterns,
+                    options_.maximum_candidates + 1);
+                for (std::size_t i = 0; i < group.ids.size() && i < results.size(); ++i) {
+                    prefetched_matches.emplace(group.ids[i], std::move(results[i]));
+                }
+            } catch (const std::exception&) {
+                // Fall back to individual scanning in the per-symbol loop below.
+            }
+        }
+    }
+
+    struct UpdaterBatchGuard {
+        SignatureUpdater* updater{};
+        explicit UpdaterBatchGuard(SignatureUpdater* target) noexcept : updater(target) {
+            if (updater) updater->BeginBatch();
+        }
+        ~UpdaterBatchGuard() {
+            if (updater) {
+                try { static_cast<void>(updater->EndBatch()); } catch (...) {}
+            }
+        }
+    };
+    const UpdaterBatchGuard updater_batch(options_.signature_updater.get());
+
     for (const auto& [id, definition] : profile->symbols) {
         if (stop.stop_requested()) break;
         ResolvedSymbol symbol;
         symbol.id = id;
         symbol.module = definition.module;
         symbol.active_pattern = definition.pattern;
-        const auto module = memory_->FindModule(definition.module);
+        const auto module = cached_memory.FindModule(definition.module);
         if (!module) {
             symbol.state = SymbolResolutionState::ModuleMissing;
             symbol.diagnostics.push_back("module is unavailable");
             snapshot.symbols.emplace(id, std::move(symbol));
             continue;
         }
-        const auto sections = memory_->Sections(*module);
+        const auto sections = cached_memory.Sections(*module);
         const auto section = std::ranges::find_if(sections, [&](const auto& candidate) {
             return candidate.name == definition.section;
         });
@@ -1779,10 +1945,13 @@ ProfileResolutionSnapshot SymbolResolver::Resolve(
         SignatureScanContext scan_context{
             *module, *section,
             [&](auto address, auto destination, auto size) {
-                return memory_->Read(address, destination, size);
+                return cached_memory.Read(address, destination, size);
             },
             [&](auto pattern, auto limit) {
-                return memory_->Scan(*module, definition.section, pattern, limit);
+                return cached_memory.Scan(*module, definition.section, pattern, limit);
+            },
+            [&](std::span<const std::string_view> patterns, std::size_t limit) {
+                return cached_memory.ScanBatch(*module, definition.section, patterns, limit);
             }};
         const std::string contract = SymbolDeclarationContract(definition) + ":" + id;
         bool recovery_attempted{};
@@ -1805,20 +1974,30 @@ ProfileResolutionSnapshot SymbolResolver::Resolve(
         };
 
         std::vector<std::uintptr_t> matches;
-        try {
-            matches = memory_->Scan(
-                *module, definition.section, definition.pattern,
-                options_.maximum_candidates + 1);
-        } catch (const std::invalid_argument& exception) {
+        if (const auto parse_err = pattern_parse_errors.find(id); parse_err != pattern_parse_errors.end()) {
             symbol.state = SymbolResolutionState::PatternInvalid;
-            symbol.diagnostics.push_back(exception.what());
+            symbol.diagnostics.push_back(parse_err->second);
             snapshot.symbols.emplace(id, std::move(symbol));
             continue;
-        } catch (const std::exception& exception) {
-            symbol.state = SymbolResolutionState::NotFound;
-            symbol.diagnostics.push_back(exception.what());
-            snapshot.symbols.emplace(id, std::move(symbol));
-            continue;
+        }
+        if (const auto prefetched = prefetched_matches.find(id); prefetched != prefetched_matches.end()) {
+            matches = std::move(prefetched->second);
+        } else {
+            try {
+                matches = cached_memory.Scan(
+                    *module, definition.section, definition.pattern,
+                    options_.maximum_candidates + 1);
+            } catch (const std::invalid_argument& exception) {
+                symbol.state = SymbolResolutionState::PatternInvalid;
+                symbol.diagnostics.push_back(exception.what());
+                snapshot.symbols.emplace(id, std::move(symbol));
+                continue;
+            } catch (const std::exception& exception) {
+                symbol.state = SymbolResolutionState::NotFound;
+                symbol.diagnostics.push_back(exception.what());
+                snapshot.symbols.emplace(id, std::move(symbol));
+                continue;
+            }
         }
         if (matches.empty()) {
             if (const auto recovered = recover()) {
@@ -1848,14 +2027,14 @@ ProfileResolutionSnapshot SymbolResolver::Resolve(
         bool address_failed{};
         bool validation_failed{};
         for (const auto instruction : matches) {
-            const auto address = ResolveAddress(definition, instruction, *memory_);
+            const auto address = ResolveAddress(definition, instruction, cached_memory);
             if (!address) {
                 address_failed = true;
                 continue;
             }
             std::vector<std::string> diagnostics;
             if (!ValidateAll(
-                    *profile, definition, *module, *address, *memory_, validators_,
+                    *profile, definition, *module, *address, cached_memory, validators_,
                     &diagnostics).valid) {
                 validation_failed = true;
                 if (matches.size() == 1) {
@@ -1873,9 +2052,9 @@ ProfileResolutionSnapshot SymbolResolver::Resolve(
         if (valid.empty() && !recovery_attempted) {
             if (const auto recovered = recover()) {
                 const auto address = std::ranges::find(matches, *recovered) == matches.end()
-                    ? ResolveAddress(definition, *recovered, *memory_) : std::nullopt;
+                    ? ResolveAddress(definition, *recovered, cached_memory) : std::nullopt;
                 if (address && Contains(module->base, module->size, *address) &&
-                    ValidateAll(*profile, definition, *module, *address, *memory_,
+                    ValidateAll(*profile, definition, *module, *address, cached_memory,
                         validators_, &symbol.diagnostics).valid) {
                     valid.push_back({*recovered, *address});
                     symbol.candidate_count = 1;
@@ -1914,8 +2093,10 @@ ProfileResolutionSnapshot SymbolResolver::Resolve(
         if (symbol.recovered) symbol.diagnostics.push_back("signature recovered from instruction structure");
         if (options_.signature_updater && !stop.stop_requested()) {
             try {
+                const bool original_unique = !using_recovery && matches.size() == 1;
                 const auto diagnostic = options_.signature_updater->Learn(
-                    scan_context, contract, definition.pattern, symbol.instruction, stop);
+                    scan_context, contract, definition.pattern, symbol.instruction, stop,
+                    original_unique);
                 if (!diagnostic.empty()) symbol.diagnostics.push_back(diagnostic);
             } catch (const std::exception& exception) {
                 symbol.diagnostics.push_back("signature learning: " + std::string(exception.what()));
@@ -1924,7 +2105,7 @@ ProfileResolutionSnapshot SymbolResolver::Resolve(
         snapshot.symbols.emplace(id, std::move(symbol));
     }
 
-    ResolveFeatures(*profile, snapshot, *memory_, feature_layout_validators_);
+    ResolveFeatures(*profile, snapshot, cached_memory, feature_layout_validators_);
     snapshot.duration = std::chrono::duration_cast<std::chrono::microseconds>(
         std::chrono::steady_clock::now() - started);
     return snapshot;

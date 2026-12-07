@@ -265,6 +265,8 @@ struct EmbeddedInputMailbox {
     std::int64_t pending_wheel_delta{};
     bool mouse_position_published{};
     bool reset_pending{};
+    bool last_foreground{};
+    ULONGLONG last_full_async_reconcile_ms{};
     anomaly::InputResetReason reset_reason{anomaly::InputResetReason::None};
 };
 

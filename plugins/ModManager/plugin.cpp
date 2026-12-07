@@ -13,6 +13,8 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -252,6 +254,7 @@ void ANOMALY_CALL Worker(void*, AnomalyGenerationHandleV1) noexcept {
         {
             std::scoped_lock lock(g.mutex);
             if (g.stopping) return;
+            g.task = {};
             action = std::exchange(g.action, {});
             services_ready = g.services_ready; binding_pending = g.session != nullptr;
             busy = g.busy; visual_ready = g.visual_ready; compatibility = g.compatibility;
@@ -307,10 +310,16 @@ void ANOMALY_CALL Worker(void*, AnomalyGenerationHandleV1) noexcept {
         });
 
         if (listed && !compatibility) {
+            std::unordered_map<std::string_view, bool> previous_enabled;
+            previous_enabled.reserve(previous.size());
+            for (const auto& old : previous) previous_enabled.emplace(old.key, old.enabled);
+            std::unordered_set<std::string_view> current_keys;
+            current_keys.reserve(rows.size());
             bool index_failed{};
             for (const auto& row : rows) {
-                const auto old = std::find_if(previous.begin(), previous.end(), [&](const Row& value) { return value.key == row.key; });
-                const bool changed = g.catalog_seen && (old == previous.end() ? row.enabled : old->enabled != row.enabled);
+                current_keys.insert(row.key);
+                const auto old = previous_enabled.find(row.key);
+                const bool changed = g.catalog_seen && (old == previous_enabled.end() ? row.enabled : old->second != row.enabled);
                 if (!changed && g.visual_index.contains(row.key)) continue;
                 if (changed) if (const auto cached = g.visual_index.find(row.key); cached != g.visual_index.end())
                     g.pending_visual.insert(cached->second.begin(), cached->second.end());
@@ -323,7 +332,7 @@ void ANOMALY_CALL Worker(void*, AnomalyGenerationHandleV1) noexcept {
                 g.visual_index[row.key] = std::move(assets.values);
             }
             if (g.catalog_seen) for (const auto& old : previous)
-                if (std::none_of(rows.begin(), rows.end(), [&](const Row& row) { return row.key == old.key; })) {
+                if (!current_keys.contains(old.key)) {
                     if (old.enabled) if (const auto cached = g.visual_index.find(old.key); cached != g.visual_index.end())
                         g.pending_visual.insert(cached->second.begin(), cached->second.end());
                     g.visual_index.erase(old.key);
@@ -369,7 +378,8 @@ void ANOMALY_CALL Worker(void*, AnomalyGenerationHandleV1) noexcept {
             if (listed && g.rows != rows) g.rows.swap(rows);
             if (prepared) { g.prepared = std::move(prepared); g.busy = true; }
             else if (action || auto_visual) g.busy = false;
-            if (g.scheduler->schedule(g.scheduler->user, 1000, Worker, nullptr, &g.task).code)
+            const std::uint32_t next_delay_ms = g.action.has_value() ? 0U : 1000U;
+            if (g.scheduler->schedule(g.scheduler->user, next_delay_ms, Worker, nullptr, &g.task).code)
                 g.status = g.localizer.Text("status.worker_failed", "Refresh stopped; reload plugin.");
         }
     } catch (...) {
@@ -378,11 +388,24 @@ void ANOMALY_CALL Worker(void*, AnomalyGenerationHandleV1) noexcept {
     }
 }
 void Request(Action action) {
-    std::scoped_lock lock(g.mutex);
-    if (g.stopping || g.busy || g.compatibility) return;
-    g.action = std::move(action); g.busy = true;
-    g.save_error.clear();
-    g.status = g.localizer.Text("status.queued", "Queued");
+    AnomalyGenerationHandleV1 pending_task{};
+    {
+        std::scoped_lock lock(g.mutex);
+        if (g.stopping || g.busy || g.compatibility) return;
+        g.action = std::move(action); g.busy = true;
+        g.save_error.clear();
+        g.status = g.localizer.Text("status.queued", "Queued");
+        pending_task = std::exchange(g.task, {});
+    }
+    // Reschedule the worker immediately instead of waiting up to 1000 ms for the poll timer.
+    if (pending_task.id != 0 && g.scheduler != nullptr) {
+        static_cast<void>(g.scheduler->cancel(g.scheduler->user, pending_task));
+        AnomalyGenerationHandleV1 immediate{};
+        if (g.scheduler->schedule(g.scheduler->user, 0, Worker, nullptr, &immediate).code == 0) {
+            std::scoped_lock lock(g.mutex);
+            if (!g.stopping && g.task.id == 0) g.task = immediate;
+        }
+    }
 }
 void ReportReload(Reload::Result result) {
     switch (result) {

@@ -94,10 +94,20 @@ struct SurfaceOptions final {
 // should stay neutral (the launcher) turns it off and frosts without a colour.
 [[nodiscard]] bool InitializeRenderer(ID3D11Device* device, ID3D11DeviceContext* context,
     bool palette_tint = true) noexcept;
+// Number of contiguous shader-visible SRV descriptors needed by the D3D12
+// LiquidGlass backend when sharing the host's descriptor heap.
+inline constexpr std::size_t kD3D12DescriptorCount = 8;
+
 // A host whose back buffer is a D3D12 resource: the material records into the
-// command list the host is already drawing the UI with.
+// command list the host is already drawing the UI with. Supplying an external
+// block of kD3D12DescriptorCount SRVs (CPU/GPU descriptor handle ptr values
+// and stride) from the host's shader-visible heap avoids switching descriptor
+// heaps on every capture and glass surface draw.
 [[nodiscard]] bool InitializeRendererD3D12(ID3D12Device* device, DXGI_FORMAT format,
-    bool palette_tint = true) noexcept;
+    bool palette_tint = true,
+    std::size_t external_srv_cpu_ptr = 0,
+    std::uint64_t external_srv_gpu_ptr = 0,
+    std::uint32_t external_srv_stride = 0) noexcept;
 // Called once per frame, next to the back buffer that frame will present, before
 // the UI is recorded. It resets the per-frame state the surfaces draw from.
 // host_heap is the shader-visible heap the host binds before it draws the UI.

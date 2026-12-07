@@ -167,13 +167,15 @@ public:
         invocation_tracker_->Close();
         {
             std::scoped_lock lock(external_activity_mutex_);
-            external_calls_closing_ = true;
+            external_calls_state_.fetch_or(kExternalClosingBit, std::memory_order_acq_rel);
         }
         RequestStop();
         {
             std::unique_lock lock(external_activity_mutex_);
-            external_activity_condition_.wait(
-                lock, [this] { return active_external_calls_ == 0; });
+            external_activity_condition_.wait(lock, [this] {
+                return (external_calls_state_.load(std::memory_order_acquire) &
+                        kExternalCountMask) == 0;
+            });
         }
         JoinWorkers();
     }
@@ -597,24 +599,31 @@ private:
         PostState& state_;
     };
 
+    static constexpr std::uint64_t kExternalClosingBit = 1ULL << 63;
+    static constexpr std::uint64_t kExternalCountMask = kExternalClosingBit - 1ULL;
+
     class ExternalActivity final {
     public:
         explicit ExternalActivity(Impl& owner) noexcept : owner_(&owner) {
-            std::scoped_lock lock(owner_->external_activity_mutex_);
-            if (owner_->external_calls_closing_) {
-                owner_ = nullptr;
-            } else {
-                ++owner_->active_external_calls_;
+            std::uint64_t current = owner_->external_calls_state_.load(std::memory_order_acquire);
+            while ((current & kExternalClosingBit) == 0) {
+                if (owner_->external_calls_state_.compare_exchange_weak(
+                        current, current + 1ULL,
+                        std::memory_order_acq_rel, std::memory_order_acquire)) {
+                    return;
+                }
             }
+            owner_ = nullptr;
         }
 
         ~ExternalActivity() {
             if (owner_ == nullptr) return;
-            {
+            const std::uint64_t prev =
+                owner_->external_calls_state_.fetch_sub(1ULL, std::memory_order_acq_rel);
+            if ((prev & kExternalCountMask) == 1ULL && (prev & kExternalClosingBit) != 0) {
                 std::scoped_lock lock(owner_->external_activity_mutex_);
-                --owner_->active_external_calls_;
+                owner_->external_activity_condition_.notify_all();
             }
-            owner_->external_activity_condition_.notify_all();
         }
 
         [[nodiscard]] explicit operator bool() const noexcept {
@@ -748,8 +757,7 @@ private:
     bool joining_workers_{};
     std::mutex external_activity_mutex_;
     std::condition_variable external_activity_condition_;
-    std::size_t active_external_calls_{};
-    bool external_calls_closing_{};
+    std::atomic<std::uint64_t> external_calls_state_{};
     mutable std::mutex post_mutex_;
     std::mutex generation_transition_mutex_;
     std::condition_variable post_condition_;

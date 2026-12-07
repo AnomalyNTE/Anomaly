@@ -315,17 +315,34 @@ private:
     }
 
     void MonitorExternalStop(std::stop_token stop_token) noexcept {
-        while (!stop_token.stop_requested() && !stop_requested_.load()) {
-            const DWORD result = WaitForSingleObject(external_stop_event_, 25);
+        HANDLE cancel_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (cancel_event == nullptr) {
+            while (!stop_token.stop_requested() && !stop_requested_.load()) {
+                const DWORD result = WaitForSingleObject(external_stop_event_, 25);
+                if (result == WAIT_OBJECT_0) {
+                    RequestStop();
+                    return;
+                }
+                if (result == WAIT_FAILED) {
+                    ReportFailure(GetLastError());
+                    return;
+                }
+            }
+            return;
+        }
+        std::stop_callback on_stop(stop_token, [cancel_event] {
+            static_cast<void>(SetEvent(cancel_event));
+        });
+        if (!stop_token.stop_requested() && !stop_requested_.load()) {
+            HANDLE handles[2]{external_stop_event_, cancel_event};
+            const DWORD result = WaitForMultipleObjects(2, handles, FALSE, INFINITE);
             if (result == WAIT_OBJECT_0) {
                 RequestStop();
-                return;
-            }
-            if (result == WAIT_FAILED) {
+            } else if (result == WAIT_FAILED) {
                 ReportFailure(GetLastError());
-                return;
             }
         }
+        CloseHandle(cancel_event);
     }
 
     void StopExternalMonitor() noexcept {
