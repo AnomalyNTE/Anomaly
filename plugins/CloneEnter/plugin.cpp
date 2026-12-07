@@ -412,6 +412,7 @@ void SetCombatStatus(void* user, const std::string& text) noexcept {
 // - 撤销后仍留着旧指针 ⇒ 旧表随语义端点一起释放，用它就是野指针。
 // 这里按秒重查并按结果同步缓存：新发布的补上，被撤销的清空。开销是每秒几个服务查找。
 void LogRewardDiagnostic(Context& context, const std::string& message);
+std::string GetConfigDir() noexcept;
 
 template <typename Service>
 void RefreshLateService(Context& context, const Service*& slot, const char* id,
@@ -3259,7 +3260,7 @@ std::uintptr_t FindDataAsset(Context& context) noexcept {
     }
     {
         const auto* actors = context.actors;
-        std::FILE* dfp = std::fopen("D:\\actors-diag.txt", "a");
+        std::FILE* dfp = std::fopen((GetConfigDir() + "\\actors-diag.txt").c_str(), "a");
         if (dfp != nullptr) {
             std::fprintf(dfp, "actors=%p frame=%p snapshot_at=%p class_name_utf8=%p\n",
                          static_cast<const void*>(actors),
@@ -3272,7 +3273,7 @@ std::uintptr_t FindDataAsset(Context& context) noexcept {
             actors->class_name_utf8 != nullptr) {
             AnomalyNteEntityFrameV1 aframe{sizeof(aframe)};
             const auto st = actors->frame(actors->user, &aframe);
-            dfp = std::fopen("D:\\actors-diag.txt", "a");
+            dfp = std::fopen((GetConfigDir() + "\\actors-diag.txt").c_str(), "a");
             if (dfp != nullptr) {
                 std::fprintf(dfp, "actors frame code=%d count=%u\n",
                              static_cast<int>(st.code), aframe.entity_count);
@@ -3477,7 +3478,7 @@ bool LoadCache(Context& context) noexcept {
     context.entries_loaded = true;
     context.cache_validated = false;
     {
-        std::FILE* dfp = std::fopen("D:\\cache-diag.txt", "a");
+        std::FILE* dfp = std::fopen((GetConfigDir() + "\\cache-diag.txt").c_str(), "a");
         if (dfp != nullptr) {
             std::fprintf(dfp, "cache loaded (pending validation): %zu entries\n",
                          context.entries.size());
