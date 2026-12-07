@@ -67,8 +67,19 @@ set "BUILD_DIR=%~dp0.build\windows-vs2022"
 set "PACKAGE_DIR=%BUILD_DIR%\game-package"
 
 rem Fixtures, test plugin packages and PDBs stay out of the default build.
-"%CMAKE%" --preset windows-vs2022 -DANOMALY_BUILD_TEST_FIXTURES=%FIXTURES% -DANOMALY_BUILD_SYMBOLS=%SYMBOLS% -DANOMALY_BUILD_TEST_PLUGINS=%TESTPLUGINS%
-if errorlevel 1 exit /b %errorlevel%
+rem Skip redundant CMake reconfigure when CMakeCache.txt already matches the requested options
+rem (MSBuild ZERO_CHECK still automatically reconfigures whenever CMakeLists.txt changes).
+set "NEED_CONFIGURE=1"
+if exist "%BUILD_DIR%\CMakeCache.txt" (
+    findstr /x /c:"ANOMALY_BUILD_TEST_FIXTURES:BOOL=%FIXTURES%" "%BUILD_DIR%\CMakeCache.txt" >nul 2>nul && ^
+    findstr /x /c:"ANOMALY_BUILD_SYMBOLS:BOOL=%SYMBOLS%" "%BUILD_DIR%\CMakeCache.txt" >nul 2>nul && ^
+    findstr /x /c:"ANOMALY_BUILD_TEST_PLUGINS:BOOL=%TESTPLUGINS%" "%BUILD_DIR%\CMakeCache.txt" >nul 2>nul && ^
+    set "NEED_CONFIGURE=0"
+)
+if "%NEED_CONFIGURE%"=="1" (
+    "%CMAKE%" --preset windows-vs2022 -DANOMALY_BUILD_TEST_FIXTURES=%FIXTURES% -DANOMALY_BUILD_SYMBOLS=%SYMBOLS% -DANOMALY_BUILD_TEST_PLUGINS=%TESTPLUGINS%
+    if errorlevel 1 exit /b %errorlevel%
+)
 
 "%CMAKE%" --build --preset windows-relwithdebinfo --parallel
 if errorlevel 1 exit /b %errorlevel%

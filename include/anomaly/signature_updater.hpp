@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <span>
 #include <stop_token>
 #include <string>
 #include <string_view>
@@ -18,6 +19,8 @@ struct SignatureScanContext {
     ue5mem::SectionInfo section;
     std::function<bool(std::uintptr_t, void*, std::size_t)> read;
     std::function<std::vector<std::uintptr_t>(std::string_view, std::size_t)> scan;
+    std::function<std::vector<std::vector<std::uintptr_t>>(
+        std::span<const std::string_view>, std::size_t)> scan_batch{};
 };
 
 struct SignatureRecovery {
@@ -93,6 +96,9 @@ public:
     [[nodiscard]] SignatureLayoutResolution ResolveLayout(
         const SignatureScanContext& context, const SignatureLayoutDefinition& definition,
         std::stop_token stop = {});
+
+    void BeginBatch() noexcept;
+    [[nodiscard]] std::string EndBatch();
 
 private:
     class Impl;

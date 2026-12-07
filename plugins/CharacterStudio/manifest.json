@@ -2,7 +2,7 @@
   "schemaVersion": 2,
   "id": "anomaly.character-studio",
   "name": "Character Studio",
-  "description": "Local character models with a complete catalog, names in the game language, unlimited duplicate spawning, looping idle animations, camera-relative placement, and controls to move or remove each model.",
+  "description": "Local character models with a complete catalog, unlimited duplicate spawning, idle animations, a dedicated Follow tab with 22 formations, independent walk/run animation and saved settings, and controls to move or remove each model.",
   "author": "Anomaly",
   "license": "AGPL-3.0-only",
   "version": "1.0.0",
@@ -20,6 +20,18 @@
   ],
   "loadPhase": "game-ready",
   "services": [
+    {
+      "id": "anomaly.game-lifecycle",
+      "minVersion": 1
+    },
+    {
+      "id": "anomaly.config",
+      "minVersion": 1
+    },
+    {
+      "id": "anomaly.scheduler",
+      "minVersion": 1
+    },
     {
       "id": "anomaly.core",
       "minVersion": 1
@@ -66,6 +78,8 @@
     }
   ],
   "capabilities": [
+    "configuration",
+    "scheduler",
     "memory-read",
     "ue5-names",
     "ue5-objects",

@@ -1,0 +1,120 @@
+#pragma once
+#include "engine.hpp"
+#include <deque>
+#include <optional>
+#include <span>
+#include <unordered_map>
+#include <unordered_set>
+
+namespace creative_mode {
+inline bool SamePose(const Pose& a,const Pose& b) { return a.position == b.position && a.rotation == b.rotation && a.scale == b.scale; }
+inline bool SameItem(const Item& a,const Item& b) { return a.asset == b.asset && SamePose(a.pose,b.pose) && a.collision == b.collision && a.group == b.group && a.subgroups == b.subgroups; }
+enum class EditKind { place,remove,transform,duplicate,group,ungroup,restore,clear,rename };
+struct HistoryObject { std::uint64_t id{}; Item item; };
+struct HistoryRoot { std::uint64_t id{}; Pose pose; };
+struct HistoryState {
+    std::vector<HistoryObject> objects;
+    std::vector<std::uint64_t> selection;
+    HistoryRoot root;
+    GroupNames names;
+};
+inline HistoryState CaptureHistory(std::span<const LiveItem> items,std::span<const std::uint64_t> selection,HistoryRoot root = {},const GroupNames& names = {}) {
+    HistoryState result; result.objects.reserve(items.size()); result.selection.assign(selection.begin(),selection.end()); result.root = root;
+    result.names = names; for (const auto& item : items) result.objects.push_back({item.id,item.item});
+    return result;
+}
+struct HistoryChange { std::uint64_t id{}; std::optional<Item> before,after; };
+struct HistoryEntry {
+    EditKind kind{};
+    std::vector<HistoryChange> changes;
+    std::vector<std::uint64_t> selection_before,selection_after;
+    HistoryRoot root_before,root_after;
+    std::optional<GroupNames> names_before,names_after;
+    bool MetadataOnly() const {
+        return std::all_of(changes.begin(),changes.end(),[](const auto& change) {
+            return change.before && change.after && change.before->asset == change.after->asset &&
+                SamePose(change.before->pose,change.after->pose) && change.before->collision == change.after->collision;
+        });
+    }
+    std::size_t Bytes() const {
+        auto size = sizeof(*this)+changes.capacity()*sizeof(HistoryChange)+(selection_before.capacity()+selection_after.capacity())*sizeof(std::uint64_t);
+        for (const auto& change : changes) { if (change.before) size += change.before->asset.capacity()+1+change.before->subgroups.capacity()*sizeof(std::uint32_t); if (change.after) size += change.after->asset.capacity()+1+change.after->subgroups.capacity()*sizeof(std::uint32_t); }
+        for (const auto* names : {&names_before,&names_after}) if (*names) for (const auto& [id,name] : **names) size += sizeof(GroupNames::value_type)+4*sizeof(void*)+name.capacity()+1;
+        return size;
+    }
+};
+inline HistoryEntry HistoryDifference(EditKind kind,const HistoryState& before,const HistoryState& after) {
+    HistoryEntry result; result.kind = kind; result.selection_before = before.selection; result.selection_after = after.selection;
+    result.root_before = before.root; result.root_after = after.root;
+    if (before.names != after.names) { result.names_before = before.names; result.names_after = after.names; }
+    std::unordered_map<std::uint64_t,const Item*> old,newer;
+    for (const auto& object : before.objects) old.emplace(object.id,&object.item);
+    for (const auto& object : after.objects) newer.emplace(object.id,&object.item);
+    for (const auto& object : before.objects) {
+        const auto found = newer.find(object.id);
+        if (found == newer.end()) result.changes.push_back({object.id,object.item,{}});
+        else if (!SameItem(object.item,*found->second)) result.changes.push_back({object.id,object.item,*found->second});
+    }
+    for (const auto& object : after.objects) if (!old.contains(object.id)) result.changes.push_back({object.id,{},object.item});
+    result.changes.shrink_to_fit(); return result;
+}
+inline HistoryState HistoryEndpoint(const HistoryEntry& entry,bool after) {
+    HistoryState result; result.selection = after ? entry.selection_after : entry.selection_before; result.root = after ? entry.root_after : entry.root_before;
+    if (const auto& names = after ? entry.names_after : entry.names_before) result.names = *names;
+    for (const auto& change : entry.changes) if (const auto& item = after ? change.after : change.before) result.objects.push_back({change.id,*item});
+    return result;
+}
+class EditHistory {
+public:
+    static constexpr std::size_t MaximumSteps = 64,MaximumBytes = 64*1024*1024;
+    struct Pending { EditKind kind; HistoryState before; std::uint64_t gesture{}; };
+    const Pending* Current() const { return pending_ ? &*pending_ : nullptr; }
+    void Begin(EditKind kind,HistoryState state,std::uint64_t gesture = 0) { pending_ = Pending{kind,std::move(state),gesture}; }
+    std::optional<EditKind> Commit(HistoryState state) {
+        if (!pending_) return {};
+        auto entry = HistoryDifference(pending_->kind,pending_->before,state); pending_.reset();
+        if (entry.changes.empty() && !entry.names_before) return {};
+        const auto kind = entry.kind;
+        for (const auto& redo : redo_) bytes_ -= redo.Bytes(); redo_.clear();
+        Push(undo_,std::move(entry)); return kind;
+    }
+    std::optional<HistoryEntry> Take(bool redo) {
+        auto& stack = redo ? redo_ : undo_; if (stack.empty()) return {};
+        bytes_ -= stack.back().Bytes(); auto entry = std::move(stack.back()); stack.pop_back(); return entry;
+    }
+    void Complete(HistoryEntry entry,bool redo) { Push(redo ? undo_ : redo_,std::move(entry)); }
+    void Interrupted(const HistoryEntry& entry,HistoryState actual,bool redo) {
+        // A missing asset can stop a batch after some actors were restored.
+        // Keep the remaining work on its original stack and the completed
+        // portion on the opposite stack, rather than losing either direction.
+        std::unordered_set<std::uint64_t> ids; for (const auto& change : entry.changes) ids.insert(change.id);
+        std::erase_if(actual.objects,[&](const auto& object) { return !ids.contains(object.id); });
+        auto before = HistoryEndpoint(entry,false),after = HistoryEndpoint(entry,true);
+        if (!entry.names_before) before.names = after.names = actual.names;
+        auto remaining = redo ? HistoryDifference(entry.kind,actual,after) : HistoryDifference(entry.kind,before,actual);
+        auto completed = redo ? HistoryDifference(entry.kind,before,actual) : HistoryDifference(entry.kind,actual,after);
+        if (!remaining.changes.empty() || remaining.names_before) Push(redo ? redo_ : undo_,std::move(remaining));
+        if (!completed.changes.empty() || completed.names_before) Push(redo ? undo_ : redo_,std::move(completed));
+    }
+    std::size_t UndoCount() const { return undo_.size(); }
+    std::size_t RedoCount() const { return redo_.size(); }
+    std::size_t Bytes() const { return bytes_; }
+    void Clear() { undo_.clear(); redo_.clear(); pending_.reset(); bytes_ = 0; }
+private:
+    void Push(std::deque<HistoryEntry>& stack,HistoryEntry entry) {
+        bytes_ += entry.Bytes(); stack.push_back(std::move(entry));
+        while (undo_.size()+redo_.size() > MaximumSteps || (bytes_ > MaximumBytes && undo_.size()+redo_.size() > 1)) {
+            auto& oldest = undo_.empty() ? redo_ : undo_;
+            bytes_ -= oldest.front().Bytes(); oldest.pop_front();
+        }
+    }
+    std::deque<HistoryEntry> undo_,redo_;
+    std::optional<Pending> pending_;
+    std::size_t bytes_{};
+};
+struct HistoryReplay {
+    HistoryEntry entry;
+    bool redo{},metadata_only{};
+    std::size_t cursor{};
+};
+}

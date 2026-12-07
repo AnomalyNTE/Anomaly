@@ -608,7 +608,8 @@ DWORD PrepareWebSocketService(
     context->websocket = std::move(server);
     RuntimeLog(
         context, anomaly::LogLevel::Info, "websocket.ready",
-        "websocket=ready address=127.0.0.1:14514");
+        "websocket=ready address=127.0.0.1:" +
+            std::to_string(context->websocket->Snapshot().port));
     return stop_token.stop_requested() ? ERROR_CANCELLED : ERROR_SUCCESS;
 }
 
@@ -893,7 +894,8 @@ DWORD PreparePakMods(
             std::shared_ptr<const anomaly::Ue5CookedPropertyMigration>>>();
         const auto weak_session = context->session;
         const auto property_migration = [weak_profile, weak_session, memory_services, migration_cache,
-            log = options.log]() -> std::shared_ptr<const anomaly::Ue5CookedPropertyMigration> {
+            log = options.log](std::string_view native_path) -> std::shared_ptr<const anomaly::Ue5CookedPropertyMigration> {
+            if (native_path != anomaly::kNteVehicleCookedNativePath) return {};
             if (migration_cache->first) return migration_cache->second;
             const auto runtime = weak_profile.lock();
             const auto session = weak_session.lock();
@@ -1215,6 +1217,15 @@ DWORD PreparePluginHost(
                         owner, generation));
                 }
             });
+        plugins->SetGameStopInvoker(
+            [session](std::function<void()> operation, std::chrono::milliseconds timeout) -> std::uint32_t {
+                const auto runtime = session.lock();
+                if (!runtime) return ERROR_NOT_READY;
+                return runtime->Dispatchers().Invoke(anomaly::ExecutionDomain::Game,
+                    std::move(operation), timeout);
+            });
+        RuntimeLog(context, anomaly::LogLevel::Info, "plugin.game-cleanup.ready",
+            "Game cleanup dispatcher configured with yielding maintenance gate");
         const auto esc_menu_logo = LoadNteEscMenuLogoBytes();
         if (!plugins->InstallDefaultNteEscMenuButton(esc_menu_logo)) {
             // The logo is a resource inside this image, and a core that was mapped without a loader -- the
@@ -1310,14 +1321,36 @@ DWORD RunPlatform(const std::shared_ptr<CoreContext>& context, std::stop_token s
         const auto runtime = weak.lock();
         return runtime ? runtime->DiagnosticsJson() : std::string{"{\"state\":\"unavailable\"}"};
     };
+    struct CachedNteCompatibility {
+        std::mutex mutex;
+        bool valid{};
+        std::uint64_t revision{};
+        anomaly::NteCompatibilitySnapshot snapshot;
+    };
+    auto nte_compat_cache = std::make_shared<CachedNteCompatibility>();
     diagnostics.nte_compatibility =
-        [profile = std::weak_ptr<anomaly::NteProfileRuntime>(context->profile_runtime)] {
+        [profile = std::weak_ptr<anomaly::NteProfileRuntime>(context->profile_runtime),
+         cache = std::move(nte_compat_cache)] {
             const auto runtime = profile.lock();
             if (runtime == nullptr) return anomaly::BuildNteCompatibilitySnapshot(
                 {}, {}, {});
+            const std::uint64_t revision = runtime->CompatibilityRevision();
+            {
+                std::scoped_lock lock(cache->mutex);
+                if (cache->valid && cache->revision == revision) {
+                    return cache->snapshot;
+                }
+            }
             const auto current = runtime->Evidence();
-            return anomaly::BuildNteCompatibilitySnapshot(
+            auto built = anomaly::BuildNteCompatibilitySnapshot(
                 current.fingerprint, current.profile, current.resolution);
+            {
+                std::scoped_lock lock(cache->mutex);
+                cache->revision = revision;
+                cache->snapshot = built;
+                cache->valid = true;
+            }
+            return built;
         };
     diagnostics.hooks = [weak = std::weak_ptr<anomaly::NteProfileRuntime>(context->profile_runtime)] {
         const auto runtime = weak.lock();

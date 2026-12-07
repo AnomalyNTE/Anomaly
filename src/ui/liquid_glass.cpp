@@ -115,6 +115,7 @@ struct Command final {
     ImRect sampled_region;
     ImRect blurred_region;
     bool bounded_copy{};
+    bool can_reuse_surface_state{};
 };
 
 // The same schedule drives both backends and the calculation of each filter's input pixels.
@@ -483,6 +484,8 @@ struct D3d12Level final {
 // blur, the same three the D3D11 host binds.
 constexpr std::size_t kGlassSurfaceFirst = LevelCount;
 constexpr std::size_t kGlassDescriptorCount = kGlassSurfaceFirst + 3;
+static_assert(kGlassDescriptorCount == kD3D12DescriptorCount,
+    "LiquidGlass D3D12 descriptor count must match header constant");
 
 struct D3d12Renderer final {
     ComPtr<ID3D12Device> device;
@@ -496,9 +499,13 @@ struct D3d12Renderer final {
     // shader-visible heap: every chain pass owns a table of its own for the one
     // texture it samples, and the last three descriptors are the material's
     // backdrop -- the sharp capture, its heavy blur and its light blur, the
-    // same three the D3D11 host binds.
+    // same three the D3D11 host binds. When the host supplies a reserved block
+    // inside its own shader-visible heap, srv_heap stays null and no heap
+    // switching occurs during command recording.
     ComPtr<ID3D12DescriptorHeap> srv_heap;
+    bool uses_host_heap{};
     UINT srv_stride{};
+    D3D12_CPU_DESCRIPTOR_HANDLE srv_cpu_base{};
     D3D12_GPU_DESCRIPTOR_HANDLE srv_base{};
     D3D12_GPU_DESCRIPTOR_HANDLE surface_table{};
     ComPtr<ID3D12Resource> capture;
@@ -515,6 +522,8 @@ struct D3d12Renderer final {
     D3D12_CPU_DESCRIPTOR_HANDLE frame_rtv{};
     ID3D12DescriptorHeap* host_heap{};
     int captured_frame{-1};
+    bool frame_desc_ready{};
+    bool surface_pipeline_ready{};
 };
 
 [[nodiscard]] D3D12_RESOURCE_BARRIER MakeBarrier(ID3D12Resource* const resource,
@@ -545,7 +554,7 @@ struct D3d12Renderer final {
 [[nodiscard]] D3D12_CPU_DESCRIPTOR_HANDLE SrvHandle(
     const D3d12Renderer& renderer, const std::size_t slot) noexcept {
     D3D12_CPU_DESCRIPTOR_HANDLE handle{};
-    handle.ptr = renderer.srv_heap->GetCPUDescriptorHandleForHeapStart().ptr +
+    handle.ptr = renderer.srv_cpu_base.ptr +
         static_cast<SIZE_T>(renderer.srv_stride) * slot;
     return handle;
 }
@@ -647,36 +656,6 @@ struct D3d12Renderer final {
     return true;
 }
 
-// Each filter pass binds its source's fixed descriptor and draws the required target pixels.
-void RunPass(D3d12Renderer& renderer, const BlurPass& pass, D3d12Level& target,
-    const Extent source, const RECT& region) noexcept {
-    ID3D12GraphicsCommandList* const list = renderer.list;
-    PassConstants constants;
-    constants.texel[0] = 1.0F / static_cast<float>(source.width);
-    constants.texel[1] = 1.0F / static_cast<float>(source.height);
-    constants.texel[2] = pass.dx;
-    constants.texel[3] = pass.dy;
-    constants.pass[0] = pass.spread;
-    list->SetPipelineState(pass.spread ? renderer.blur.Get() : renderer.downsample.Get());
-    list->SetGraphicsRoot32BitConstants(0, sizeof(constants) / sizeof(UINT), &constants, 0);
-    list->SetGraphicsRootDescriptorTable(1, PassTable(renderer, pass.source));
-
-    const D3D12_RESOURCE_BARRIER barriers[]{
-        MakeBarrier(target.texture.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-            D3D12_RESOURCE_STATE_RENDER_TARGET)};
-    list->ResourceBarrier(1, barriers);
-    list->OMSetRenderTargets(1, &target.rtv, FALSE, nullptr);
-    const D3D12_VIEWPORT viewport{0.0F, 0.0F, static_cast<float>(target.width),
-        static_cast<float>(target.height), 0.0F, 1.0F};
-    list->RSSetViewports(1, &viewport);
-    list->RSSetScissorRects(1, &region);
-    list->DrawInstanced(3, 1, 0, 0);
-    const D3D12_RESOURCE_BARRIER back[]{
-        MakeBarrier(target.texture.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET,
-            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)};
-    list->ResourceBarrier(1, back);
-}
-
 // ImGui's D3D12 backend binds its shader-visible heap once, around the whole
 // draw data, and neither its per-command path nor ImDrawCallback_ResetRenderState
 // ever binds it again. Anything that switches heaps therefore has to hand the
@@ -691,17 +670,21 @@ void RestoreHostHeap(D3d12Renderer& renderer) noexcept {
 void D3d12Capture(const Command& command) noexcept {
     D3d12Renderer* const renderer = g_d3d12.get();
     if (renderer == nullptr || renderer->list == nullptr || renderer->back_buffer == nullptr) return;
-    const D3D12_RESOURCE_DESC description = renderer->back_buffer->GetDesc();
-    if (description.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D) return;
-    if (!EnsureCapture(*renderer, static_cast<UINT>(description.Width),
-            static_cast<UINT>(description.Height), description.Format)) {
-        return;
+    if (!renderer->frame_desc_ready) {
+        const D3D12_RESOURCE_DESC description = renderer->back_buffer->GetDesc();
+        if (description.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D) return;
+        if (!EnsureCapture(*renderer, static_cast<UINT>(description.Width),
+                static_cast<UINT>(description.Height), description.Format)) {
+            return;
+        }
+        renderer->frame_desc_ready = true;
     }
     const Extent full{renderer->width, renderer->height};
     const CapturePlan plan = PlanCapture(command, full, {renderer->half.width, renderer->half.height},
         {renderer->quarter.width, renderer->quarter.height});
     if (!HasPixels(plan.copy)) return;
     ID3D12GraphicsCommandList* const list = renderer->list;
+    renderer->surface_pipeline_ready = false;
     D3D12_RESOURCE_BARRIER barriers[]{
         MakeBarrier(renderer->back_buffer, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE),
         MakeBarrier(renderer->capture.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST)};
@@ -724,24 +707,78 @@ void D3d12Capture(const Command& command) noexcept {
         list->OMSetRenderTargets(1, &renderer->frame_rtv, FALSE, nullptr);
         return;
     }
-    ID3D12DescriptorHeap* const heaps[]{renderer->srv_heap.Get()};
-    list->SetDescriptorHeaps(1, heaps);
+    if (!renderer->uses_host_heap) {
+        ID3D12DescriptorHeap* const heaps[]{renderer->srv_heap.Get()};
+        list->SetDescriptorHeaps(1, heaps);
+    }
     list->SetGraphicsRootSignature(renderer->root_signature.Get());
     list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     D3d12Level* const levels[LevelCount]{nullptr, &renderer->half, &renderer->half_scratch,
         &renderer->quarter, &renderer->quarter_scratch};
+    ID3D12Resource* pending_rt{};
+    ID3D12PipelineState* current_pso{};
+    UINT current_vp_w{};
+    UINT current_vp_h{};
     for (std::size_t i = 0; i < plan.count; ++i) {
         if (!HasPixels(plan.passes[i])) continue;
         const BlurPass& pass = kBlurPasses[i];
-        const D3d12Level* source = levels[pass.source];
-        RunPass(*renderer, pass, *levels[pass.target], source ? Extent{source->width, source->height} : full,
-            plan.passes[i]);
+        const D3d12Level* source_level = levels[pass.source];
+        const Extent source = source_level ? Extent{source_level->width, source_level->height} : full;
+        D3d12Level& target = *levels[pass.target];
+        ID3D12Resource* const target_resource = target.texture.Get();
+        D3D12_RESOURCE_BARRIER pass_barriers[2];
+        UINT barrier_count{};
+        if (pending_rt != nullptr && pending_rt != target_resource) {
+            pass_barriers[barrier_count++] = MakeBarrier(
+                pending_rt, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        }
+        if (pending_rt != target_resource) {
+            pass_barriers[barrier_count++] = MakeBarrier(
+                target_resource, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                D3D12_RESOURCE_STATE_RENDER_TARGET);
+        }
+        if (barrier_count != 0) list->ResourceBarrier(barrier_count, pass_barriers);
+        pending_rt = target_resource;
+
+        ID3D12PipelineState* const want_pso =
+            pass.spread ? renderer->blur.Get() : renderer->downsample.Get();
+        if (want_pso != current_pso) {
+            list->SetPipelineState(want_pso);
+            current_pso = want_pso;
+        }
+        PassConstants constants;
+        constants.texel[0] = 1.0F / static_cast<float>(source.width);
+        constants.texel[1] = 1.0F / static_cast<float>(source.height);
+        constants.texel[2] = pass.dx;
+        constants.texel[3] = pass.dy;
+        constants.pass[0] = pass.spread;
+        list->SetGraphicsRoot32BitConstants(0, sizeof(constants) / sizeof(UINT), &constants, 0);
+        list->SetGraphicsRootDescriptorTable(1, PassTable(*renderer, pass.source));
+        list->OMSetRenderTargets(1, &target.rtv, FALSE, nullptr);
+        if (target.width != current_vp_w || target.height != current_vp_h) {
+            const D3D12_VIEWPORT viewport{0.0F, 0.0F, static_cast<float>(target.width),
+                static_cast<float>(target.height), 0.0F, 1.0F};
+            list->RSSetViewports(1, &viewport);
+            current_vp_w = target.width;
+            current_vp_h = target.height;
+        }
+        list->RSSetScissorRects(1, &plan.passes[i]);
+        list->DrawInstanced(3, 1, 0, 0);
+    }
+    if (pending_rt != nullptr) {
+        const D3D12_RESOURCE_BARRIER final_barrier = MakeBarrier(
+            pending_rt, D3D12_RESOURCE_STATE_RENDER_TARGET,
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        list->ResourceBarrier(1, &final_barrier);
     }
     list->OMSetRenderTargets(1, &renderer->frame_rtv, FALSE, nullptr);
     const D3D12_VIEWPORT viewport{0.0F, 0.0F, static_cast<float>(renderer->width),
         static_cast<float>(renderer->height), 0.0F, 1.0F};
     list->RSSetViewports(1, &viewport);
-    RestoreHostHeap(*renderer);
+    if (!renderer->uses_host_heap) {
+        RestoreHostHeap(*renderer);
+    }
 }
 
 
@@ -771,22 +808,31 @@ void D3d12Surface(const Command& command, const ImDrawCmd& draw_command) noexcep
         scissor.bottom = (std::min)(scissor.bottom, static_cast<LONG>(draw_command.ClipRect.w));
         if (scissor.right <= scissor.left || scissor.bottom <= scissor.top) return;
     }
-    ID3D12DescriptorHeap* const heaps[]{renderer->srv_heap.Get()};
-    list->SetDescriptorHeaps(1, heaps);
-    list->SetGraphicsRootSignature(renderer->root_signature.Get());
-    list->SetPipelineState(renderer->glass.Get());
+    const bool reuse =
+        renderer->uses_host_heap && command.can_reuse_surface_state && renderer->surface_pipeline_ready;
+    if (!reuse) {
+        if (!renderer->uses_host_heap) {
+            ID3D12DescriptorHeap* const heaps[]{renderer->srv_heap.Get()};
+            list->SetDescriptorHeaps(1, heaps);
+        }
+        list->SetGraphicsRootSignature(renderer->root_signature.Get());
+        list->SetPipelineState(renderer->glass.Get());
+        list->SetGraphicsRootDescriptorTable(1, renderer->surface_table);
+        list->OMSetRenderTargets(1, &renderer->frame_rtv, FALSE, nullptr);
+        const D3D12_VIEWPORT viewport{0.0F, 0.0F, static_cast<float>(renderer->width),
+            static_cast<float>(renderer->height), 0.0F, 1.0F};
+        list->RSSetViewports(1, &viewport);
+        list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+        renderer->surface_pipeline_ready = renderer->uses_host_heap;
+    }
     list->SetGraphicsRoot32BitConstants(0, sizeof(constants) / sizeof(UINT), &constants, 0);
-    list->SetGraphicsRootDescriptorTable(1, renderer->surface_table);
-    list->OMSetRenderTargets(1, &renderer->frame_rtv, FALSE, nullptr);
-    const D3D12_VIEWPORT viewport{0.0F, 0.0F, static_cast<float>(renderer->width),
-        static_cast<float>(renderer->height), 0.0F, 1.0F};
-    list->RSSetViewports(1, &viewport);
     list->RSSetScissorRects(1, &scissor);
-    list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
     list->DrawInstanced(4, 1, 0, 0);
     // Hand the host's heap back: every ImGui draw after this one resolves its
     // texture through it.
-    RestoreHostHeap(*renderer);
+    if (!renderer->uses_host_heap) {
+        RestoreHostHeap(*renderer);
+    }
 }
 
 
@@ -1060,7 +1106,10 @@ bool InitializeRenderer(ID3D11Device* device, ID3D11DeviceContext* context,
 
 
 bool InitializeRendererD3D12(ID3D12Device* const device, const DXGI_FORMAT format,
-    const bool palette_tint) noexcept {
+    const bool palette_tint,
+    const std::size_t external_srv_cpu_ptr,
+    const std::uint64_t external_srv_gpu_ptr,
+    const std::uint32_t external_srv_stride) noexcept {
     ShutdownRenderer();
     if (device == nullptr || format == DXGI_FORMAT_UNKNOWN) return false;
     try {
@@ -1195,17 +1244,25 @@ bool InitializeRendererD3D12(ID3D12Device* const device, const DXGI_FORMAT forma
         }
         renderer->rtv_stride =
             device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
-        D3D12_DESCRIPTOR_HEAP_DESC srv_description{};
-        srv_description.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-        srv_description.NumDescriptors = static_cast<UINT>(kGlassDescriptorCount);
-        srv_description.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
-        if (FAILED(device->CreateDescriptorHeap(
-                &srv_description, IID_PPV_ARGS(&renderer->srv_heap)))) {
-            return false;
+        if (external_srv_cpu_ptr != 0 && external_srv_gpu_ptr != 0 && external_srv_stride != 0) {
+            renderer->uses_host_heap = true;
+            renderer->srv_stride = external_srv_stride;
+            renderer->srv_cpu_base.ptr = external_srv_cpu_ptr;
+            renderer->srv_base.ptr = external_srv_gpu_ptr;
+        } else {
+            D3D12_DESCRIPTOR_HEAP_DESC srv_description{};
+            srv_description.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+            srv_description.NumDescriptors = static_cast<UINT>(kGlassDescriptorCount);
+            srv_description.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+            if (FAILED(device->CreateDescriptorHeap(
+                    &srv_description, IID_PPV_ARGS(&renderer->srv_heap)))) {
+                return false;
+            }
+            renderer->srv_stride =
+                device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            renderer->srv_cpu_base = renderer->srv_heap->GetCPUDescriptorHandleForHeapStart();
+            renderer->srv_base = renderer->srv_heap->GetGPUDescriptorHandleForHeapStart();
         }
-        renderer->srv_stride =
-            device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-        renderer->srv_base = renderer->srv_heap->GetGPUDescriptorHandleForHeapStart();
         renderer->surface_table.ptr = renderer->srv_base.ptr +
             static_cast<UINT64>(renderer->srv_stride) * kGlassSurfaceFirst;
         g_d3d12 = std::move(renderer);
@@ -1226,6 +1283,8 @@ void BeginD3D12Frame(ID3D12GraphicsCommandList* const list,
     renderer->frame_rtv = frame_rtv;
     renderer->host_heap = host_heap;
     renderer->captured_frame = -1;
+    renderer->frame_desc_ready = false;
+    renderer->surface_pipeline_ready = false;
 }
 void ShutdownRenderer() noexcept {
     g_d3d12.reset();
@@ -1395,11 +1454,23 @@ void BoundFrameCaptures(const ImDrawData& data) noexcept {
     const ImRect screen(ImVec2(0, 0), data.DisplaySize);
     const ImRect empty(FLT_MAX, FLT_MAX, -FLT_MAX, -FLT_MAX);
     ImRect sharp = empty, blurred = empty;
+    enum class NextDrawKind : std::uint8_t { None, Glass, ImGui };
+    NextDrawKind next_draw = NextDrawKind::None;
+    Command* next_surface = nullptr;
     for (int i = data.CmdLists.Size - 1; i >= 0; --i) {
-        const auto& draws = data.CmdLists[i]->CmdBuffer;
+        auto& draws = data.CmdLists[i]->CmdBuffer;
         for (int j = draws.Size - 1; j >= 0; --j) {
-            const ImDrawCmd& draw = draws[j];
-            if (draw.UserCallback == CaptureCallback) {
+            ImDrawCmd& draw = draws[j];
+            if (draw.UserCallback == ImDrawCallback_ResetRenderState) {
+                if (next_draw != NextDrawKind::ImGui) {
+                    // No ImGui geometry follows before the next glass command or frame end;
+                    // skip redundant ImGui_ImplDX12/11_SetupRenderState.
+                    draw.UserCallback = nullptr;
+                    draw.ClipRect = ImVec4(0.0f, 0.0f, 0.0f, 0.0f);
+                } else {
+                    next_surface = nullptr;
+                }
+            } else if (draw.UserCallback == CaptureCallback) {
                 auto& capture = *static_cast<Command*>(draw.UserCallbackData);
                 capture.bounded_copy = true;
                 capture.sampled_region = sharp;
@@ -1410,8 +1481,17 @@ void BoundFrameCaptures(const ImDrawData& data) noexcept {
                     capture.blurred_region = blurred;
                     blurred = empty;
                 }
+                next_draw = NextDrawKind::Glass;
+                next_surface = nullptr;
             } else if (draw.UserCallback == SurfaceCallback) {
-                const auto& c = static_cast<const Command*>(draw.UserCallbackData)->constants;
+                auto& surface = *static_cast<Command*>(draw.UserCallbackData);
+                surface.can_reuse_surface_state = false;
+                if (next_surface != nullptr) {
+                    next_surface->can_reuse_surface_state = true;
+                }
+                next_surface = &surface;
+                next_draw = NextDrawKind::Glass;
+                const auto& c = surface.constants;
                 // Magnification pulls towards a point inside the lens bounds, including for
                 // ring sectors. Add the feather, refracted RGB taps and their linear footprint.
                 const float reach = (std::max)(1.0f, c.edge[2]) * 0.5f + 1.0f +
@@ -1421,8 +1501,15 @@ void BoundFrameCaptures(const ImDrawData& data) noexcept {
                 if (lens.GetWidth() <= 0 || lens.GetHeight() <= 0) continue;
                 sharp.Add(lens);
                 if (c.optics[2] > 0.0f) blurred.Add(lens);
-            } else if (draw.UserCallback && draw.UserCallback != ImDrawCallback_ResetRenderState) {
+            } else if (draw.UserCallback != nullptr) {
                 sharp = blurred = screen;
+                next_draw = NextDrawKind::ImGui;
+                next_surface = nullptr;
+            } else if (draw.ElemCount > 0 &&
+                       draw.ClipRect.z > draw.ClipRect.x &&
+                       draw.ClipRect.w > draw.ClipRect.y) {
+                next_draw = NextDrawKind::ImGui;
+                next_surface = nullptr;
             }
         }
     }
@@ -1931,10 +2018,12 @@ bool BeginTabBar(const char* id, const ImGuiTabBarFlags flags) noexcept {
     return true;
 }
 
+float TabBarTrailingHeight() noexcept { return 3.0f * CurrentScale(); }
+
 void EndTabBar() noexcept {
     ImGui::EndTabBar();
     PopTabBarStyle();
-    ImGui::Dummy(ImVec2(0.0f, 3.0f * CurrentScale()));
+    ImGui::Dummy(ImVec2(0.0f, TabBarTrailingHeight()));
 }
 
 ImVec2 GlyphInkCenter(ImFont* font, const float size, const char* glyph) noexcept {

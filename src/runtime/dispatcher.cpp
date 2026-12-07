@@ -1,6 +1,7 @@
 #include "anomaly/dispatcher.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <condition_variable>
 #include <deque>
@@ -107,7 +108,10 @@ public:
             task->state = stale ? TaskState::Cancelled : TaskState::Queued;
             tasks_.emplace(task->handle.value, task);
             try {
-                if (!stale) queue_.push_back(task);
+                if (!stale) {
+                    queue_.push_back(task);
+                    queued_count_.fetch_add(1, std::memory_order_release);
+                }
             } catch (...) {
                 tasks_.erase(task->handle.value);
                 throw;
@@ -259,8 +263,17 @@ public:
 
     void BindToCurrentThread() noexcept {
         const auto current = std::this_thread::get_id();
+        const std::size_t current_hash = std::hash<std::thread::id>{}(current);
+        if (bound_thread_hash_.load(std::memory_order_acquire) == current_hash &&
+            bound_thread_set_.load(std::memory_order_acquire)) {
+            return;
+        }
         std::scoped_lock lock(mutex_);
-        if (bound_thread_ == std::thread::id{}) bound_thread_ = current;
+        if (bound_thread_ == std::thread::id{}) {
+            bound_thread_ = current;
+            bound_thread_hash_.store(current_hash, std::memory_order_release);
+            bound_thread_set_.store(true, std::memory_order_release);
+        }
         assert(bound_thread_ == current && "Dispatcher used from the wrong thread");
     }
 
@@ -277,10 +290,21 @@ public:
 
     std::size_t Pump(std::size_t max_callbacks) noexcept {
         if (max_callbacks == 0) return 0;
+        const auto current = std::this_thread::get_id();
+        const std::size_t current_hash = std::hash<std::thread::id>{}(current);
+        if (bound_thread_set_.load(std::memory_order_acquire) &&
+            bound_thread_hash_.load(std::memory_order_acquire) == current_hash &&
+            queued_count_.load(std::memory_order_acquire) == 0) {
+            return 0;
+        }
         BindToCurrentThread();
         {
             std::scoped_lock lock(mutex_);
-            if (bound_thread_ != std::this_thread::get_id()) return 0;
+            if (bound_thread_ != current) return 0;
+            if (queue_.empty()) {
+                queued_count_.store(0, std::memory_order_release);
+                return 0;
+            }
         }
 
         std::size_t invoked{};
@@ -293,10 +317,14 @@ public:
                 while (!queue_.empty() && queue_.front()->state != TaskState::Queued) {
                     queue_.pop_front();
                 }
-                if (queue_.empty()) break;
+                if (queue_.empty()) {
+                    queued_count_.store(0, std::memory_order_release);
+                    break;
+                }
 
                 task = queue_.front();
                 queue_.pop_front();
+                queued_count_.store(queue_.size(), std::memory_order_release);
                 const auto current = current_generations_.find(task->owner);
                 stale = current != current_generations_.end() &&
                     current->second != task->generation;
@@ -449,6 +477,9 @@ private:
     OwnerCounts queued_counts_;
     OwnerCounts in_flight_counts_;
     std::thread::id bound_thread_;
+    std::atomic_bool bound_thread_set_{};
+    std::atomic_size_t bound_thread_hash_{};
+    std::atomic_size_t queued_count_{};
     std::uint64_t next_handle_{1};
     const std::size_t terminal_history_capacity_;
 };

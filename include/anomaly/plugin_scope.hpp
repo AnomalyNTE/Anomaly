@@ -32,6 +32,7 @@ enum class PluginResourceKind : std::uint8_t {
     NteEscMenuButton,
     Json,
     Web,
+    GameStopCleanup,
 };
 
 struct PluginResourceRecord {

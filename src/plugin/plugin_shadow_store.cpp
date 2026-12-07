@@ -34,12 +34,9 @@ bool CopyPackageTree(
         if (std::filesystem::is_directory(status)) {
             std::filesystem::create_directory(target, error);
         } else if (std::filesystem::is_regular_file(status)) {
-            std::filesystem::create_directories(target.parent_path(), error);
-            if (!error) {
-                std::filesystem::copy_file(
-                    iterator->path(), target, std::filesystem::copy_options::overwrite_existing,
-                    error);
-            }
+            std::filesystem::copy_file(
+                iterator->path(), target, std::filesystem::copy_options::overwrite_existing,
+                error);
         } else {
             failure = "package tree contains a non-regular entry";
             return false;

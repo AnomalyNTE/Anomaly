@@ -4,6 +4,7 @@
 #include "anomaly/plugin_scope.hpp"
 #include "anomaly/sdk/services/interop.h"
 #include "anomaly/sdk/services/platform.h"
+#include "anomaly/sdk/services/game_lifecycle.h"
 
 #include <chrono>
 #include <cstddef>
@@ -45,6 +46,12 @@ struct ScopedPlatformDiagnosticsView final {
 enum class ScopedPlatformRevokePhase : std::uint8_t {
     PreStop,
     Final,
+};
+
+struct ScopedGameStopCleanup final {
+    std::shared_ptr<PluginScope> scope;
+    AnomalyGameStopCleanupV1 callback{};
+    void* callback_user{};
 };
 
 // Host-owned service implementation for one PluginManager.  The SDK tables are
@@ -140,6 +147,16 @@ public:
     [[nodiscard]] bool IsWorkerThread() const noexcept;
     [[nodiscard]] AnomalyStatusV1 CancelTask(
         const ScopedPluginServiceOwner& owner, AnomalyGenerationHandleV1 handle) noexcept;
+
+    [[nodiscard]] AnomalyStatusV1 RegisterGameStopCleanup(
+        const ScopedPluginServiceOwner& owner, AnomalyGameStopCleanupV1 callback,
+        void* callback_user, AnomalyGenerationHandleV1* handle) noexcept;
+    [[nodiscard]] AnomalyStatusV1 UnregisterGameStopCleanup(
+        const ScopedPluginServiceOwner& owner, AnomalyGenerationHandleV1 handle) noexcept;
+    // Only after Freeze + BeginStop. Copied records keep the generation alive
+    // independently of the manager while a timed-out Game invocation completes.
+    [[nodiscard]] std::vector<ScopedGameStopCleanup> GameStopCleanups(
+        const ScopedPluginServiceOwner& owner) const;
 
     [[nodiscard]] AnomalyStatusV1 RegisterCommand(
         const ScopedPluginServiceOwner& owner,

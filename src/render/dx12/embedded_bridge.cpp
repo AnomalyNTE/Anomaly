@@ -1,3 +1,4 @@
+#include "anomaly/game_update_gate.hpp"
 #include "embedded_host_internal.hpp"
 #include "embedded_d3d12_interop.hpp"
 #include "embedded_present_scope.hpp"
@@ -68,7 +69,17 @@ static ResetCommandListFn g_reset_command_list{};
 // still the one in place. Internal linkage: nothing outside this file reads it.
 static void* g_execute_command_lists_target{};
 std::unique_ptr<anomaly::HookManager> g_hooks;
+std::shared_ptr<anomaly::PluginScope> g_renderer_hook_scope;
 std::atomic_bool g_performance_diagnostics_enabled{};
+
+anomaly::PluginScope::CallbackLease AcquireRendererHookLease() noexcept {
+    if (g_renderer_hook_scope != nullptr) {
+        return g_renderer_hook_scope->AcquireCallback(kRendererHookGeneration);
+    }
+    return g_hooks != nullptr
+        ? g_hooks->AcquireCallback(kRendererHookOwner, kRendererHookGeneration)
+        : anomaly::PluginScope::CallbackLease{};
+}
 
 void EmbeddedPerformanceProbe::SetEnabled(const bool enabled) noexcept {
     const bool previous = enabled_.exchange(enabled, std::memory_order_acq_rel);
@@ -544,9 +555,7 @@ HRESULT STDMETHODCALLTYPE HookResizeBuffers1(
 
 void STDMETHODCALLTYPE HookResourceBarrier(ID3D12GraphicsCommandList* list, UINT count,
     const D3D12_RESOURCE_BARRIER* barriers) {
-    auto callback = g_hooks != nullptr
-        ? g_hooks->AcquireCallback(kRendererHookOwner, kRendererHookGeneration)
-        : anomaly::PluginScope::CallbackLease{};
+    auto callback = AcquireRendererHookLease();
     g_resource_barrier(list, count, barriers);
     if (g_present_active.Get() || g_frame_aux_active.Get()) return;
     if (auto* state = callback ? g_state.load(std::memory_order_acquire) : nullptr) {
@@ -556,9 +565,7 @@ void STDMETHODCALLTYPE HookResourceBarrier(ID3D12GraphicsCommandList* list, UINT
 
 HRESULT STDMETHODCALLTYPE HookResetCommandList(ID3D12GraphicsCommandList* list,
     ID3D12CommandAllocator* allocator, ID3D12PipelineState* pipeline) {
-    auto callback = g_hooks != nullptr
-        ? g_hooks->AcquireCallback(kRendererHookOwner, kRendererHookGeneration)
-        : anomaly::PluginScope::CallbackLease{};
+    auto callback = AcquireRendererHookLease();
     const auto result = g_reset_command_list(list, allocator, pipeline);
     if (FAILED(result) || g_frame_aux_active.Get()) return result;
     if (auto* state = callback ? g_state.load(std::memory_order_acquire) : nullptr) {
@@ -616,9 +623,7 @@ void STDMETHODCALLTYPE HookExecuteCommandLists(
     const bool requested = g_performance_diagnostics_enabled.load(std::memory_order_relaxed);
     const auto lease_started = requested ? std::chrono::steady_clock::now()
                                          : std::chrono::steady_clock::time_point{};
-    auto callback = g_hooks != nullptr
-        ? g_hooks->AcquireCallback(kRendererHookOwner, kRendererHookGeneration)
-        : anomaly::PluginScope::CallbackLease{};
+    auto callback = AcquireRendererHookLease();
     auto* const state = callback ? g_state.load(std::memory_order_acquire) : nullptr;
     const bool sampled = requested && state != nullptr && state->performance.Enabled();
     if (sampled) state->performance.ObserveExecute();
@@ -798,7 +803,7 @@ bool InstallHooks() {
                 "frame_aux-reset-command-list", targets.reset_command_list,
                 reinterpret_cast<void*>(HookResetCommandList), reinterpret_cast<void**>(&g_reset_command_list))) return false;
     }
-    return g_hooks->Create(
+    const bool installed = g_hooks->Create(
                std::string(kRendererHookOwner), kRendererHookGeneration, "create-swap-chain",
                targets.create_swap_chain, reinterpret_cast<void*>(HookCreateSwapChain),
                reinterpret_cast<void**>(&g_create_swap_chain)) &&
@@ -830,8 +835,14 @@ bool InstallHooks() {
         g_hooks->Create(
             std::string(kRendererHookOwner), kRendererHookGeneration, "present1",
             targets.present1, reinterpret_cast<void*>(HookPresent1),
-            reinterpret_cast<void**>(&g_present1)) &&
-        g_hooks->EnableOwner(kRendererHookOwner, kRendererHookGeneration);
+            reinterpret_cast<void**>(&g_present1));
+    if (!installed) return false;
+    g_renderer_hook_scope = g_hooks->FindOwnerScope(kRendererHookOwner, kRendererHookGeneration);
+    if (!g_hooks->EnableOwner(kRendererHookOwner, kRendererHookGeneration)) {
+        g_renderer_hook_scope.reset();
+        return false;
+    }
+    return true;
 }
 
 [[nodiscard]] bool RemoveHooks() noexcept {
@@ -847,6 +858,7 @@ bool InstallHooks() {
             return false;
         }
         if (!owner_registered) {
+            g_renderer_hook_scope.reset();
             g_hooks.reset();
         } else {
             static_cast<void>(
@@ -859,6 +871,7 @@ bool InstallHooks() {
                 // renderer state when this bounded handoff fails.
                 return false;
             }
+            g_renderer_hook_scope.reset();
             g_hooks.reset();
         }
     }
@@ -1141,7 +1154,7 @@ void RunEmbeddedPlatform(
             if (game_pump) static_cast<void>(game_pump());
             const auto lock_started = sampled ? std::chrono::steady_clock::now()
                                               : std::chrono::steady_clock::time_point{};
-            std::unique_lock plugin_lock(*plugin_mutex);
+            anomaly::TryGameUpdate(*plugin_mutex, [&] {
             const auto update_started = sampled ? std::chrono::steady_clock::now()
                                                 : std::chrono::steady_clock::time_point{};
             if (tick_enabled->load(std::memory_order_relaxed)) {
@@ -1167,6 +1180,7 @@ void RunEmbeddedPlatform(
                         EmbeddedPerformanceStage::GameTotal, completed - total_started);
                 }
             }
+            });
         });
     }
     EmbeddedState* expected_state{};
@@ -1204,30 +1218,28 @@ void RunEmbeddedPlatform(
                                                  : std::chrono::steady_clock::time_point{};
         const auto plugin_lock_started = sampled ? std::chrono::steady_clock::now()
                                                  : std::chrono::steady_clock::time_point{};
-        {
-            std::unique_lock plugin_lock(*state.plugin_mutex);
-            const auto maintenance_work_started = sampled ? std::chrono::steady_clock::now()
-                : std::chrono::steady_clock::time_point{};
-            if (sampled) {
-                state.performance.Record(
-                    EmbeddedPerformanceStage::WorkerPluginLockWait,
-                    maintenance_work_started - plugin_lock_started);
-            }
-            PluginMaintenanceTiming timing;
-            if (state.plugins != nullptr && !state.plugins->PluginLoadStepInProgress()) {
-                timing = state.plugins->MaintenancePluginState();
-            }
-            if (sampled) {
-                state.performance.Record(
-                    EmbeddedPerformanceStage::WorkerRetryServices,
-                    timing.retry_waiting_for_services);
-                state.performance.Record(
-                    EmbeddedPerformanceStage::WorkerPollChanges,
-                    timing.poll_for_changes);
-                state.performance.Record(
-                    EmbeddedPerformanceStage::WorkerPluginMaintenance,
-                    std::chrono::steady_clock::now() - maintenance_work_started);
-            }
+        if (state.plugins != nullptr && state.plugins->HasPendingMaintenance()) {
+            state.plugins->RunLifecycleOperation(*state.plugin_mutex, [&] {
+                const auto maintenance_work_started = sampled ? std::chrono::steady_clock::now()
+                    : std::chrono::steady_clock::time_point{};
+                if (sampled) {
+                    state.performance.Record(
+                        EmbeddedPerformanceStage::WorkerPluginLockWait,
+                        maintenance_work_started - plugin_lock_started);
+                }
+                const auto timing = state.plugins->MaintenancePluginState();
+                if (sampled) {
+                    state.performance.Record(
+                        EmbeddedPerformanceStage::WorkerRetryServices,
+                        timing.retry_waiting_for_services);
+                    state.performance.Record(
+                        EmbeddedPerformanceStage::WorkerPollChanges,
+                        timing.poll_for_changes);
+                    state.performance.Record(
+                        EmbeddedPerformanceStage::WorkerPluginMaintenance,
+                        std::chrono::steady_clock::now() - maintenance_work_started);
+                }
+            });
         }
         // A game tick hook that failed during runtime startup is retried here, off the game
         // thread and off the plugin lock. The profile runtime republishes the framework

@@ -10,7 +10,7 @@ std::shared_ptr<const Ue5CookedPropertyMigration> CreateNteVehiclePropertyMigrat
     const SymbolMemory& memory, const Ue5ObjectLookup& lookup) {
     auto migration = std::make_shared<Ue5CookedPropertyMigration>();
     migration->native_class = "HTWheeledVehicleDrivable";
-    migration->native_path = "/Script/HTGame/HTWheeledVehicleDrivable";
+    migration->native_path = kNteVehicleCookedNativePath;
     const auto value = [&](std::string_view key) -> std::uint32_t {
         const auto found = profile.layout.find(key);
         if (found == profile.layout.end() || found->second < 0 || found->second > (std::numeric_limits<std::uint32_t>::max)())

@@ -172,6 +172,8 @@ std::string BuildSnapshot() {
     AppendUnsigned(output, ANOMALY_DIAGNOSTICS_SERVICE_V1_VERSION);
     output.append(",\n    \"ANOMALY_SCHEDULER_SERVICE_V1_VERSION\": ");
     AppendUnsigned(output, ANOMALY_SCHEDULER_SERVICE_V1_VERSION);
+    output.append(",\n    \"ANOMALY_GAME_LIFECYCLE_SERVICE_V1_VERSION\": ");
+    AppendUnsigned(output, ANOMALY_GAME_LIFECYCLE_SERVICE_V1_VERSION);
     output.append(",\n    \"ANOMALY_IPC_SERVICE_V1_VERSION\": ");
     AppendUnsigned(output, ANOMALY_IPC_SERVICE_V1_VERSION);
     output.append(",\n    \"ANOMALY_WEBSOCKET_SERVICE_V1_VERSION\": ");
@@ -1064,6 +1066,17 @@ std::string BuildSnapshot() {
         false);
     AppendStruct(
         output,
+        "AnomalyGameLifecycleServiceV1",
+        sizeof(AnomalyGameLifecycleServiceV1),
+        alignof(AnomalyGameLifecycleServiceV1),
+        {{"struct_size", offsetof(AnomalyGameLifecycleServiceV1, struct_size)},
+         {"service_version", offsetof(AnomalyGameLifecycleServiceV1, service_version)},
+         {"user", offsetof(AnomalyGameLifecycleServiceV1, user)},
+         {"register_stop_cleanup", offsetof(AnomalyGameLifecycleServiceV1, register_stop_cleanup)},
+         {"unregister_stop_cleanup", offsetof(AnomalyGameLifecycleServiceV1, unregister_stop_cleanup)}},
+        false);
+    AppendStruct(
+        output,
         "AnomalySchedulerServiceV1",
         sizeof(AnomalySchedulerServiceV1),
         alignof(AnomalySchedulerServiceV1),
@@ -1384,6 +1397,25 @@ std::string BuildSnapshot() {
         false);
     AppendStruct(
         output,
+        "AnomalyUiLayoutMetricsV1",
+        sizeof(AnomalyUiLayoutMetricsV1),
+        alignof(AnomalyUiLayoutMetricsV1),
+        {{"struct_size", offsetof(AnomalyUiLayoutMetricsV1, struct_size)},
+         {"reserved", offsetof(AnomalyUiLayoutMetricsV1, reserved)},
+         {"available_width", offsetof(AnomalyUiLayoutMetricsV1, available_width)},
+         {"available_height", offsetof(AnomalyUiLayoutMetricsV1, available_height)},
+         {"cursor_x", offsetof(AnomalyUiLayoutMetricsV1, cursor_x)},
+         {"font_size", offsetof(AnomalyUiLayoutMetricsV1, font_size)},
+         {"frame_height", offsetof(AnomalyUiLayoutMetricsV1, frame_height)},
+         {"item_spacing_x", offsetof(AnomalyUiLayoutMetricsV1, item_spacing_x)},
+         {"item_spacing_y", offsetof(AnomalyUiLayoutMetricsV1, item_spacing_y)},
+         {"frame_padding_x", offsetof(AnomalyUiLayoutMetricsV1, frame_padding_x)},
+         {"cell_padding_x", offsetof(AnomalyUiLayoutMetricsV1, cell_padding_x)},
+         {"cell_padding_y", offsetof(AnomalyUiLayoutMetricsV1, cell_padding_y)},
+         {"tab_bar_trailing_height", offsetof(AnomalyUiLayoutMetricsV1, tab_bar_trailing_height)}},
+        false);
+    AppendStruct(
+        output,
         "AnomalyUiServiceV1",
         sizeof(AnomalyUiServiceV1),
         alignof(AnomalyUiServiceV1),
@@ -1446,7 +1478,9 @@ std::string BuildSnapshot() {
          {"overlay_glass_ring_sector", offsetof(AnomalyUiServiceV1, overlay_glass_ring_sector)},
          {"draw_screen_primitives", offsetof(AnomalyUiServiceV1, draw_screen_primitives)},
          {"checkbox_square", offsetof(AnomalyUiServiceV1, checkbox_square)},
-         {"button_selected", offsetof(AnomalyUiServiceV1, button_selected)}},
+         {"button_selected", offsetof(AnomalyUiServiceV1, button_selected)},
+         {"get_layout_metrics", offsetof(AnomalyUiServiceV1, get_layout_metrics)},
+         {"draw_screen_text", offsetof(AnomalyUiServiceV1, draw_screen_text)}},
         false);
     AppendStruct(
         output,
@@ -1610,7 +1644,8 @@ std::string BuildSnapshot() {
         {{"struct_size", offsetof(AnomalyGpuTextureServiceV1, struct_size)},
          {"service_version", offsetof(AnomalyGpuTextureServiceV1, service_version)},
          {"user", offsetof(AnomalyGpuTextureServiceV1, user)},
-         {"request_shared_d3d12", offsetof(AnomalyGpuTextureServiceV1, request_shared_d3d12)}},
+         {"request_shared_d3d12", offsetof(AnomalyGpuTextureServiceV1, request_shared_d3d12)},
+         {"read_rgba8", offsetof(AnomalyGpuTextureServiceV1, read_rgba8)}},
         false);
     AppendStruct(
         output,
@@ -2580,6 +2615,8 @@ std::string BuildSnapshot() {
         ANOMALY_RUNTIME_INFO_SERVICE_V1_VERSION, "AnomalyRuntimeInfoServiceV1", false);
     AppendService(output, ANOMALY_DIAGNOSTICS_SERVICE_V1_ID,
         ANOMALY_DIAGNOSTICS_SERVICE_V1_VERSION, "AnomalyDiagnosticsServiceV1", false);
+    AppendService(output, ANOMALY_GAME_LIFECYCLE_SERVICE_V1_ID,
+        ANOMALY_GAME_LIFECYCLE_SERVICE_V1_VERSION, "AnomalyGameLifecycleServiceV1", false);
     AppendService(output, ANOMALY_SCHEDULER_SERVICE_V1_ID,
         ANOMALY_SCHEDULER_SERVICE_V1_VERSION, "AnomalySchedulerServiceV1", false);
     AppendService(output, ANOMALY_IPC_SERVICE_V1_ID,

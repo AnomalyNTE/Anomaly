@@ -187,6 +187,7 @@ public:
     // Worker reads a fresh owned snapshot; absent/stopped sessions return nullopt.
     [[nodiscard]] std::optional<std::string> AccountKey(bool* sources_disagree = nullptr) const;
     [[nodiscard]] ProfileResolutionSnapshot Resolution() const;
+    [[nodiscard]] std::uint64_t ResolutionRevision() const noexcept;
 
 private:
     struct State;

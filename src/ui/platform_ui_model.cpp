@@ -6,6 +6,7 @@
 #include <functional>
 #include <map>
 #include <sstream>
+#include <unordered_map>
 #include <utility>
 
 namespace anomaly {
@@ -23,18 +24,45 @@ bool HasCompleteNteCompatibilityFeatureSet(
     });
 }
 
-std::string Lower(std::string_view value) {
-    std::string result;
-    result.reserve(value.size());
-    for (const unsigned char character : value) {
-        result.push_back(static_cast<char>(std::tolower(character)));
-    }
-    return result;
+unsigned char AsciiLower(const unsigned char ch) noexcept {
+    return (ch >= 'A' && ch <= 'Z') ? static_cast<unsigned char>(ch + ('a' - 'A')) : ch;
 }
 
-bool ContainsInsensitive(std::string_view value, std::string_view needle) {
+int CompareInsensitive(const std::string_view left, const std::string_view right) noexcept {
+    const std::size_t n = (std::min)(left.size(), right.size());
+    for (std::size_t i = 0; i < n; ++i) {
+        const unsigned char a = AsciiLower(static_cast<unsigned char>(left[i]));
+        const unsigned char b = AsciiLower(static_cast<unsigned char>(right[i]));
+        if (a != b) return a < b ? -1 : 1;
+    }
+    if (left.size() == right.size()) return 0;
+    return left.size() < right.size() ? -1 : 1;
+}
+
+bool LessInsensitive(const std::string_view left, const std::string_view right) noexcept {
+    return CompareInsensitive(left, right) < 0;
+}
+
+bool EqualsInsensitive(const std::string_view left, const std::string_view right) noexcept {
+    if (left.size() != right.size()) return false;
+    for (std::size_t i = 0; i < left.size(); ++i) {
+        if (AsciiLower(static_cast<unsigned char>(left[i])) !=
+            AsciiLower(static_cast<unsigned char>(right[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool ContainsInsensitive(std::string_view value, std::string_view needle) noexcept {
     if (needle.empty()) return true;
-    return Lower(value).find(Lower(needle)) != std::string::npos;
+    if (needle.size() > value.size()) return false;
+    const auto it = std::search(value.begin(), value.end(), needle.begin(), needle.end(),
+        [](const char a, const char b) noexcept {
+            return AsciiLower(static_cast<unsigned char>(a)) ==
+                AsciiLower(static_cast<unsigned char>(b));
+        });
+    return it != value.end();
 }
 
 std::string Join(const std::vector<std::string>& values, std::string_view separator) {
@@ -186,17 +214,22 @@ bool HasDependency(
     });
 }
 
-std::string StateSortKey(const InstalledPluginView& plugin) {
-    return Lower(plugin.state);
-}
-
-std::string SortKey(const InstalledPluginView& plugin, PlatformUiPluginSort sort) {
+std::string_view SortKeyView(
+    const InstalledPluginView& plugin, const PlatformUiPluginSort sort) noexcept {
     switch (sort) {
-    case PlatformUiPluginSort::State: return StateSortKey(plugin);
-    case PlatformUiPluginSort::Author: return Lower(plugin.author);
-    case PlatformUiPluginSort::Name: return Lower(plugin.name);
+    case PlatformUiPluginSort::State: return plugin.state;
+    case PlatformUiPluginSort::Author: return plugin.author;
+    case PlatformUiPluginSort::Name: return plugin.name;
     }
     return {};
+}
+
+bool PluginSortsBefore(
+    const InstalledPluginView& left, const InstalledPluginView& right,
+    const PlatformUiPluginSort sort) noexcept {
+    const int cmp = CompareInsensitive(SortKeyView(left, sort), SortKeyView(right, sort));
+    if (cmp != 0) return cmp < 0;
+    return LessInsensitive(left.id, right.id);
 }
 
 }  // namespace
@@ -211,25 +244,29 @@ PlatformUiPluginState InstalledPluginView::UiState() const noexcept {
     if (dependency_state != PluginDependencyState::Ready) {
         return PlatformUiPluginState::DependencyBlocked;
     }
-    const std::string normalized = Lower(this->state);
-    if (normalized == "active" || normalized == "running") return PlatformUiPluginState::Active;
-    if (normalized == "loaded") return PlatformUiPluginState::Loaded;
-    if (normalized == "disabled" || normalized == "not-loaded") {
+    const std::string_view s = this->state;
+    if (EqualsInsensitive(s, "active") || EqualsInsensitive(s, "running")) {
+        return PlatformUiPluginState::Active;
+    }
+    if (EqualsInsensitive(s, "loaded")) return PlatformUiPluginState::Loaded;
+    if (EqualsInsensitive(s, "disabled") || EqualsInsensitive(s, "not-loaded")) {
         return PlatformUiPluginState::Disabled;
     }
-    if (normalized == "faulted" || normalized == "fault") return PlatformUiPluginState::Faulted;
-    if (normalized == "quarantined" || normalized == "quarantine") {
+    if (EqualsInsensitive(s, "faulted") || EqualsInsensitive(s, "fault")) {
+        return PlatformUiPluginState::Faulted;
+    }
+    if (EqualsInsensitive(s, "quarantined") || EqualsInsensitive(s, "quarantine")) {
         return PlatformUiPluginState::Quarantined;
     }
-    if (normalized == "waiting-for-service" || normalized == "waiting") {
+    if (EqualsInsensitive(s, "waiting-for-service") || EqualsInsensitive(s, "waiting")) {
         return PlatformUiPluginState::WaitingForService;
     }
-    if (normalized == "rejected") return PlatformUiPluginState::Rejected;
-    if (normalized == "dependency-blocked" || normalized == "blocked") {
+    if (EqualsInsensitive(s, "rejected")) return PlatformUiPluginState::Rejected;
+    if (EqualsInsensitive(s, "dependency-blocked") || EqualsInsensitive(s, "blocked")) {
         return PlatformUiPluginState::DependencyBlocked;
     }
-    if (normalized == "incompatible") return PlatformUiPluginState::Incompatible;
-    if (normalized == "stopping") return PlatformUiPluginState::Stopping;
+    if (EqualsInsensitive(s, "incompatible")) return PlatformUiPluginState::Incompatible;
+    if (EqualsInsensitive(s, "stopping")) return PlatformUiPluginState::Stopping;
     if (!enabled && !has_runtime_view) return PlatformUiPluginState::Disabled;
     return PlatformUiPluginState::Unknown;
 }
@@ -456,10 +493,7 @@ std::vector<InstalledPluginView> FilterAndSortPlugins(
         }
     }
     std::stable_sort(result.begin(), result.end(), [&](const auto& left, const auto& right) {
-        const std::string left_key = SortKey(left, sort);
-        const std::string right_key = SortKey(right, sort);
-        if (left_key != right_key) return left_key < right_key;
-        return Lower(left.id) < Lower(right.id);
+        return PluginSortsBefore(left, right, sort);
     });
     return result;
 }
@@ -520,10 +554,21 @@ std::string ReconcilePluginSelection(
 void ReconcileUiStateSelection(
     const PlatformUiSnapshot& snapshot, PlatformUiState& state,
     bool include_developer) {
-    const auto sorted = FilterAndSortPlugins(
-        snapshot.installed_plugins, state.search, state.plugin_filter, state.plugin_sort,
-        include_developer, state.favorite_plugin_ids);
-    state.selected_plugin_id = ReconcilePluginSelection(sorted, state.selected_plugin_id);
+    const InstalledPluginView* best = nullptr;
+    for (const auto& plugin : snapshot.installed_plugins) {
+        if (!include_developer && plugin.audience == PluginAudience::Developer) continue;
+        if (!MatchesPluginSearch(plugin, state.search) ||
+            !MatchesPluginFilter(plugin, state.plugin_filter, state.favorite_plugin_ids)) {
+            continue;
+        }
+        if (!state.selected_plugin_id.empty() && plugin.id == state.selected_plugin_id) {
+            return;
+        }
+        if (best == nullptr || PluginSortsBefore(plugin, *best, state.plugin_sort)) {
+            best = &plugin;
+        }
+    }
+    state.selected_plugin_id = best != nullptr ? best->id : std::string{};
 }
 
 PlatformUiSnapshot BuildPlatformUiSnapshot(
@@ -538,7 +583,7 @@ PlatformUiSnapshot BuildPlatformUiSnapshot(
         snapshot.installed_plugins.push_back(std::move(view));
     }
     std::sort(snapshot.installed_plugins.begin(), snapshot.installed_plugins.end(),
-        [](const auto& left, const auto& right) { return Lower(left.id) < Lower(right.id); });
+        [](const auto& left, const auto& right) { return LessInsensitive(left.id, right.id); });
     ComputeSummary(snapshot);
     return snapshot;
 }
@@ -554,19 +599,27 @@ PlatformUiSnapshot BuildPlatformUiSnapshot(
     PlatformUiSnapshot snapshot;
     snapshot.revision = revision;
 
-    std::map<std::string, InstalledPluginView, std::less<>> merged;
+    const std::size_t estimated = runtime_plugins.size() + catalog.Entries().size();
+    snapshot.installed_plugins.reserve(estimated);
+    std::unordered_map<std::string, std::size_t> index_by_id;
+    index_by_id.reserve(estimated);
     for (auto& runtime : runtime_plugins) {
         if (runtime.id.empty()) continue;
         InstalledPluginView view(std::move(runtime));
         view.catalog_status = PluginCatalogStatus::Valid;
-        merged[view.id] = std::move(view);
+        const auto [it, inserted] = index_by_id.emplace(view.id, snapshot.installed_plugins.size());
+        if (inserted) {
+            snapshot.installed_plugins.push_back(std::move(view));
+        } else {
+            snapshot.installed_plugins[it->second] = std::move(view);
+        }
     }
 
     for (const auto& entry : catalog.Entries()) {
         const std::string id = CatalogEntryId(entry);
         if (id.empty()) continue;
-        auto found = merged.find(id);
-        if (found == merged.end()) {
+        auto found = index_by_id.find(id);
+        if (found == index_by_id.end()) {
             InstalledPluginView view;
             view.id = id;
             view.name = entry.manifest ? entry.manifest->name : id;
@@ -577,21 +630,22 @@ PlatformUiSnapshot BuildPlatformUiSnapshot(
             view.state.clear();
             view.enabled = false;
             view.visible = false;
-            found = merged.emplace(id, std::move(view)).first;
+            found = index_by_id.emplace(id, snapshot.installed_plugins.size()).first;
+            snapshot.installed_plugins.push_back(std::move(view));
         }
-        auto& view = found->second;
+        auto& view = snapshot.installed_plugins[found->second];
         SetCatalogState(view, entry);
         SetDependencyState(view, dependencies);
         const auto decision = enablement.find(id);
         ApplyMetadataState(view, &entry, decision == enablement.end() ? nullptr : &decision->second);
     }
 
-    for (auto& [id, view] : merged) {
-        const auto display_name = display_names.find(id);
+    for (auto& view : snapshot.installed_plugins) {
+        const auto display_name = display_names.find(view.id);
         if (display_name != display_names.end() && !display_name->second.empty()) {
             view.name = display_name->second;
         }
-        const auto description = descriptions.find(id);
+        const auto description = descriptions.find(view.id);
         if (description != descriptions.end() && !description->second.empty()) {
             view.description = description->second;
         }
@@ -601,10 +655,8 @@ PlatformUiSnapshot BuildPlatformUiSnapshot(
         }
         if (view.state.empty()) view.state = view.has_runtime_view ? "loaded" : "not-loaded";
     }
-    snapshot.installed_plugins.reserve(merged.size());
-    for (auto& [id, view] : merged) snapshot.installed_plugins.push_back(std::move(view));
     std::sort(snapshot.installed_plugins.begin(), snapshot.installed_plugins.end(),
-        [](const auto& left, const auto& right) { return Lower(left.id) < Lower(right.id); });
+        [](const auto& left, const auto& right) { return LessInsensitive(left.id, right.id); });
     ComputeSummary(snapshot);
     return snapshot;
 }

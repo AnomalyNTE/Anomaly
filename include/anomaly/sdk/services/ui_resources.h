@@ -163,7 +163,9 @@ typedef enum AnomalyHotkeyFlagsV1 {
     // By default modifiers match exactly. This permits additional modifiers.
     ANOMALY_HOTKEY_V1_ALLOW_EXTRA_MODIFIERS = 1u << 0u,
     ANOMALY_HOTKEY_V1_ALLOW_WHILE_UI_CAPTURED = 1u << 1u,
-    ANOMALY_HOTKEY_V1_ONLY_WHILE_UI_CAPTURED = 1u << 2u
+    ANOMALY_HOTKEY_V1_ONLY_WHILE_UI_CAPTURED = 1u << 2u,
+    // While the host UI is open, reserve matching key messages instead of forwarding them to the game.
+    ANOMALY_HOTKEY_V1_CONSUME_GAME_INPUT = 1u << 3u
 } AnomalyHotkeyFlagsV1;
 
 typedef void (ANOMALY_CALL *AnomalyHotkeyCallbackV1)(
@@ -240,10 +242,19 @@ typedef struct AnomalyGpuTextureServiceV1 {
     AnomalyStatusV1 (ANOMALY_CALL *request_shared_d3d12)(
         void* user, uint64_t shared_nt_handle, uint32_t width, uint32_t height, uint32_t flags,
         AnomalyGenerationHandleV1* handle);
+    // Optional append-only. Worker only: read one scoped texture into tightly
+    // packed RGBA8. GPU copying is submitted by Render; waits and pixel copying
+    // occur on Worker. Cancellation follows the plugin scope. The destination
+    // must hold width * height * 4 bytes (maximum 2048 * 2048 * 4).
+    AnomalyStatusV1 (ANOMALY_CALL *read_rgba8)(
+        void* user, AnomalyGenerationHandleV1 handle, AnomalyMutableByteSpanV1 destination,
+        uint32_t* width, uint32_t* height);
 } AnomalyGpuTextureServiceV1;
 typedef enum AnomalyGpuTextureFlagsV1 {
     ANOMALY_GPU_TEXTURE_V1_NONE = 0,
-    ANOMALY_GPU_TEXTURE_V1_FORCE_OPAQUE = 1u << 0u
+    ANOMALY_GPU_TEXTURE_V1_FORCE_OPAQUE = 1u << 0u,
+    // Producer leaves this texture readable by both pixel and compute shaders.
+    ANOMALY_GPU_TEXTURE_V1_ALL_SHADER_STAGES = 1u << 1u
 } AnomalyGpuTextureFlagsV1;
 
 typedef struct AnomalyInputServiceV1 {

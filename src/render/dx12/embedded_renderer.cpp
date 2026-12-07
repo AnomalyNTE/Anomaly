@@ -1068,7 +1068,9 @@ bool InitializeGraphicsD3D12(EmbeddedState& state, IDXGISwapChain* swap_chain) {
     render_target_heap_description.NumDescriptors = description.BufferCount;
     D3D12_DESCRIPTOR_HEAP_DESC shader_heap_description{};
     shader_heap_description.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-    shader_heap_description.NumDescriptors = kEmbeddedShaderResourceDescriptorCapacity;
+    shader_heap_description.NumDescriptors =
+        kEmbeddedShaderResourceDescriptorCapacity +
+        static_cast<UINT>(anomaly::glass::kD3D12DescriptorCount);
     shader_heap_description.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
     if (FAILED(device->CreateDescriptorHeap(
             &render_target_heap_description, IID_PPV_ARGS(&state.render_target_heap))) ||
@@ -1176,10 +1178,22 @@ bool InitializeGraphicsD3D12(EmbeddedState& state, IDXGISwapChain* swap_chain) {
     state.render_target_format = description.BufferDesc.Format;
     state.dx12_initialized = true;
     state.render_api = EmbeddedRenderApi::D3D12;
-    // Same material, recorded into this frame's command list. Optional: a
-    // failure leaves every surface on its neutral fallback fill.
+    // Same material, recorded into this frame's command list using the top
+    // reserved descriptor slots of state.shader_heap so zero descriptor-heap
+    // switches occur during glass captures or surface draws.
+    D3D12_CPU_DESCRIPTOR_HANDLE glass_srv_cpu =
+        state.shader_heap->GetCPUDescriptorHandleForHeapStart();
+    glass_srv_cpu.ptr +=
+        static_cast<SIZE_T>(kEmbeddedShaderResourceDescriptorCapacity) *
+        shader_descriptor_increment;
+    D3D12_GPU_DESCRIPTOR_HANDLE glass_srv_gpu =
+        state.shader_heap->GetGPUDescriptorHandleForHeapStart();
+    glass_srv_gpu.ptr +=
+        static_cast<UINT64>(kEmbeddedShaderResourceDescriptorCapacity) *
+        shader_descriptor_increment;
     static_cast<void>(anomaly::glass::InitializeRendererD3D12(
-        state.device, state.render_target_format, true));
+        state.device, state.render_target_format, true,
+        glass_srv_cpu.ptr, glass_srv_gpu.ptr, shader_descriptor_increment));
     return CompleteGraphicsInitialization(state);
 }
 
@@ -2266,7 +2280,9 @@ void CaptureCommandQueue(ID3D12CommandQueue* queue) {
     auto* state = g_state.load(std::memory_order_acquire);
     if (state == nullptr) return;
     state->execute_hook_calls.fetch_add(1, std::memory_order_relaxed);
-    if (queue == nullptr) return;
+    if (queue == nullptr || state->renderer.load(std::memory_order_acquire) == RendererLifecycle::Ready) {
+        return;
+    }
     const D3D12_COMMAND_LIST_TYPE type = queue->GetDesc().Type;
     if (type >= 0 && type < 31) {
         state->observed_queue_types.fetch_or(

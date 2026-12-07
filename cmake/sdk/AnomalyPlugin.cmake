@@ -76,23 +76,29 @@ function(anomaly_add_plugin target)
     set(anomaly_package_resource_directories locales assets profile ${ANOMALY_RESOURCE_DIRECTORIES})
     list(REMOVE_DUPLICATES anomaly_package_resource_directories)
     set(anomaly_existing_resource_directories)
-    add_custom_command(TARGET ${target} POST_BUILD
+    set(anomaly_post_build_commands
         COMMAND "${CMAKE_COMMAND}" -E copy_if_different
-                "${ANOMALY_MANIFEST}" "$<TARGET_FILE_DIR:${target}>/manifest.json"
-        VERBATIM)
+                "${ANOMALY_MANIFEST}" "$<TARGET_FILE_DIR:${target}>/manifest.json")
+    if(CMAKE_VERSION VERSION_GREATER_EQUAL "3.26")
+        set(anomaly_copy_dir_cmd copy_directory_if_different)
+    else()
+        set(anomaly_copy_dir_cmd copy_directory)
+    endif()
     foreach(anomaly_resource_directory IN LISTS anomaly_package_resource_directories)
         if(EXISTS "${anomaly_package_source_directory}/${anomaly_resource_directory}")
             list(APPEND anomaly_existing_resource_directories "${anomaly_resource_directory}")
             if(anomaly_resource_directory STREQUAL "profile")
-                add_custom_command(TARGET ${target} POST_BUILD
+                list(APPEND anomaly_post_build_commands
                     COMMAND "${CMAKE_COMMAND}" -E rm -rf "$<TARGET_FILE_DIR:${target}>/profile"
-                    VERBATIM)
+                    COMMAND "${CMAKE_COMMAND}" -E copy_directory
+                            "${anomaly_package_source_directory}/${anomaly_resource_directory}"
+                            "$<TARGET_FILE_DIR:${target}>/${anomaly_resource_directory}")
+            else()
+                list(APPEND anomaly_post_build_commands
+                    COMMAND "${CMAKE_COMMAND}" -E ${anomaly_copy_dir_cmd}
+                            "${anomaly_package_source_directory}/${anomaly_resource_directory}"
+                            "$<TARGET_FILE_DIR:${target}>/${anomaly_resource_directory}")
             endif()
-            add_custom_command(TARGET ${target} POST_BUILD
-                COMMAND "${CMAKE_COMMAND}" -E copy_directory
-                        "${anomaly_package_source_directory}/${anomaly_resource_directory}"
-                        "$<TARGET_FILE_DIR:${target}>/${anomaly_resource_directory}"
-                VERBATIM)
         endif()
     endforeach()
     set_property(TARGET ${target} PROPERTY ANOMALY_PACKAGE_DIRECTORY "${ANOMALY_OUTPUT_DIRECTORY}")
@@ -103,12 +109,14 @@ function(anomaly_add_plugin target)
         ANOMALY_PACKAGE_BUNDLED_TARGETS "${ANOMALY_BUNDLED_TARGETS}")
     foreach(anomaly_bundled_target IN LISTS ANOMALY_BUNDLED_TARGETS)
         add_dependencies(${target} ${anomaly_bundled_target})
-        add_custom_command(TARGET ${target} POST_BUILD
+        list(APPEND anomaly_post_build_commands
             COMMAND "${CMAKE_COMMAND}" -E copy_if_different
                     "$<TARGET_FILE:${anomaly_bundled_target}>"
-                    "$<TARGET_FILE_DIR:${target}>/$<TARGET_FILE_NAME:${anomaly_bundled_target}>"
-            VERBATIM)
+                    "$<TARGET_FILE_DIR:${target}>/$<TARGET_FILE_NAME:${anomaly_bundled_target}>")
     endforeach()
+    add_custom_command(TARGET ${target} POST_BUILD
+        ${anomaly_post_build_commands}
+        VERBATIM)
     if(ANOMALY_NO_RELEASE)
         return()
     endif()

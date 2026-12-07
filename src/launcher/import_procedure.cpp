@@ -61,13 +61,20 @@ FARPROC ImportProcedureResolver::Resolve(HMODULE module, const char* name) {
             const auto* ordinals =
                 ImageRva<WORD>(image, exports->AddressOfNameOrdinals, exports->NumberOfNames);
             if (names == nullptr || ordinals == nullptr) return nullptr;
-            for (DWORD slot = 0; slot < exports->NumberOfNames; ++slot) {
-                const auto candidate = ImageString(image, names[slot]);
+            const std::string_view target_name(name);
+            DWORD low = 0;
+            DWORD high = exports->NumberOfNames;
+            while (low < high) {
+                const DWORD mid = low + (high - low) / 2;
+                const auto candidate = ImageString(image, names[mid]);
                 if (!candidate) return nullptr;
-                if (*candidate == name) {
-                    index = ordinals[slot];
+                const int cmp = candidate->compare(target_name);
+                if (cmp == 0) {
+                    index = ordinals[mid];
                     break;
                 }
+                if (cmp < 0) low = mid + 1;
+                else high = mid;
             }
         }
         if (index >= exports->NumberOfFunctions) return nullptr;
@@ -86,14 +93,20 @@ FARPROC ImportProcedureResolver::Resolve(HMODULE module, const char* name) {
         }
         std::wstring library(forwarder->begin(), forwarder->begin() + separator);
         if (library.find(L'.') == std::wstring::npos) library += L".dll";
-        const HMODULE forwarded = LoadLibraryExW(
-            library.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
-        if (forwarded == nullptr) return nullptr;
-        try {
-            forwarded_modules_.push_back(forwarded);
-        } catch (...) {
-            FreeLibrary(forwarded);
-            throw;
+        HMODULE forwarded{};
+        if (const auto cached = forwarded_cache_.find(library); cached != forwarded_cache_.end()) {
+            forwarded = cached->second;
+        } else {
+            forwarded = LoadLibraryExW(
+                library.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+            if (forwarded == nullptr) return nullptr;
+            try {
+                forwarded_modules_.push_back(forwarded);
+                forwarded_cache_.emplace(std::move(library), forwarded);
+            } catch (...) {
+                FreeLibrary(forwarded);
+                throw;
+            }
         }
         module = forwarded;
         name = forwarder->data() + separator + 1;

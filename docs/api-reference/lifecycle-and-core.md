@@ -202,3 +202,9 @@ C++ 侧直接用 SDK 的 `anomaly::sdk::Localizer`（`include/anomaly/sdk/locali
 该字段只用于分类，不改变资源冲突判断；覆盖多个皮肤的 mod 列出全部皮肤，而不是列出皮肤组合；
 非载具分组不能用于车辆清理。
 兼容模式拒绝 `set_enabled` 与 `synchronize`。完整资源索引仅描述覆盖路径，不代表已加载对象或所有依赖关系。
+
+## anomaly.game-lifecycle
+
+Version 1 provides scope-owned `register_stop_cleanup` and `unregister_stop_cleanup` callbacks for restoring game state before Stop/Unload. Register during Load/Start; the callback user must remain valid until unregister succeeds or Unload. Game state is accessed only on Game.
+
+The host freezes and drains ordinary callbacks, then invokes cleanups in reverse registration order on the Game dispatcher under a lifecycle lease. Cleanup must not perform file or network I/O. Failure or timeout quarantines the generation and retains its context and DLL until process teardown. A callback may still be finishing after a dispatcher timeout.

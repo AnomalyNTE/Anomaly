@@ -118,7 +118,8 @@ inline Gizmo BuildGizmo(const AnomalyUe5AhudFrameV1& frame, const Pose& pose, Mo
         if (mode != Mode::Rotate) continue;
         auto& ring = gizmo.rings[i];
         const auto points = geometry::RingPoints(pose.position, gizmo.axes[i], gizmo.length);
-        for (const auto& world : points) {
+        for (std::size_t sample = 0; sample < points.size(); sample += 2) {
+            const auto& world = points[sample];
             Point p{}; ring.visible.push_back(Project(frame,world,p) ? 1 : 0); ring.points.push_back(p);
             ring.front.push_back(geometry::FacesCamera(world,pose.position,gizmo.toward) ? 1 : 0);
         }
@@ -129,10 +130,14 @@ struct Frame {
     AnomalyGenerationHandleV1 world{};
     std::uint64_t id{};
     Pose pose;
-    bool preview{}, selected{};
+    bool preview{}, selected{},uniform_scale_only{};
     std::uint32_t width{}, height{};
     Box selected_box, preview_box;
     std::array<Gizmo,3> gizmos;
+    std::vector<std::pair<Point,Point>> snap_grid;
+    std::array<bool,3> handle_visibility{};
+    bool snap_guides{};
+    double grid_step{};
 };
 inline void BuildHandles(Frame& result,const AnomalyUe5AhudFrameV1& native,const Settings& settings) {
     const std::array shown{settings.move_handles,settings.rotate_handles,settings.scale_handles};
@@ -149,7 +154,7 @@ inline PickedHandle PickHandle(const Frame& frame,Point mouse) {
             if (box.visible[i] && std::hypot(mouse[0]-box.points[i][0],mouse[1]-box.points[i][1]) < 8)
                 return {Mode::Scale,3};
         if (std::hypot(mouse[0]-scale.origin[0],mouse[1]-scale.origin[1]) < 8) return {Mode::Scale,3};
-        for (int axis = 0; axis < 3; ++axis) {
+        for (int axis = 0; !frame.uniform_scale_only && axis < 3; ++axis) {
             const auto& arrow = scale.arrows[axis];
             if (arrow.visible && std::hypot(arrow.tip[0]-arrow.base[0],arrow.tip[1]-arrow.base[1]) >= 12 &&
                 std::hypot(mouse[0]-arrow.tip[0],mouse[1]-arrow.tip[1]) < 9) return {Mode::Scale,axis};
@@ -169,6 +174,8 @@ struct TransformIntent {
     std::uint64_t id{};
     bool preview{};
     Pose pose;
+    std::uint64_t gesture{};
+    bool complete{};
 };
 struct Drag {
     std::shared_ptr<const Frame> start;
@@ -176,6 +183,8 @@ struct Drag {
     int axis{-1};
     Mode mode{};
     geometry::Drag ring;
+    Pose last_pose;
+    std::uint64_t gesture{};
     bool Active() const { return start != nullptr; }
     void Clear() { start.reset(); axis = -1; }
     bool Begin(std::shared_ptr<const Frame> frame, Point mouse) {
@@ -196,16 +205,17 @@ struct Drag {
             ring.openness = geometry::Openness(ring.axis,g.toward);
             geometry::BeginDrag(ring,mouse,circle.points[best],circle.points[best+1]);
         }
-        cursor = mouse; start = std::move(frame); return true;
+        cursor = mouse; start = std::move(frame); last_pose = start->pose; return true;
     }
-    TransformIntent Intent(const Pose& pose) const { return {start->world,start->id,start->preview,pose}; }
+    TransformIntent Intent(const Pose& pose,bool complete = false) const { return {start->world,start->id,start->preview,pose,gesture,complete}; }
     TransformIntent Move(Point mouse, bool fine, bool snap, const Settings& settings) {
         auto pose = start->pose;
         const auto& g = start->gizmos[static_cast<std::size_t>(mode)];
         const auto factor = fine ? 0.1 : 1.0;
         if (mode == Mode::Move) {
             auto amount = geometry::ArrowTravel(g.arrows[axis].base,g.arrows[axis].tip,g.length,cursor,mouse)*factor;
-            if (snap) amount = std::round(amount/settings.grid)*settings.grid;
+            if (snap && std::abs(amount) > 1e-8)
+                amount = std::round((pose.position[axis]+amount)/settings.grid)*settings.grid-pose.position[axis];
             for (std::size_t i = 0; i < 3; ++i) pose.position[i] += g.axes[axis][i]*amount;
         } else if (mode == Mode::Scale) {
             double travel{};
@@ -227,7 +237,7 @@ struct Drag {
             }
             pose = RotatedPose(pose,g.axes[axis],angle);
         }
-        return Intent(pose);
+        last_pose = pose; return Intent(pose);
     }
 };
 }

@@ -11,12 +11,14 @@
 #include <set>
 #include <stdexcept>
 #include <type_traits>
+#include <optional>
+#include <span>
 
 namespace creative_mode {
 using Address = std::uintptr_t;
 using Handle = AnomalyGenerationHandleV1;
 inline bool Same(Handle a, Handle b) { return a.id == b.id && a.generation == b.generation; }
-bool InvokeNative(Address entry, Address receiver, Address function, void* parameters) noexcept;
+bool InvokeNative(Address entry, Address receiver, Address function, void* parameters,std::uint32_t* fault_code) noexcept;
 bool InvokeAccessor(Address entry, Address receiver, Address* result) noexcept;
 bool InvokeDeferredCapture(Address entry, Address receiver) noexcept;
 bool ExportSharedNative(Address resource, Address* shared_handle) noexcept;
@@ -104,7 +106,7 @@ struct RegistryBinding {
 struct LiveItem {
     std::uint64_t id{};
     Item item;
-    Handle actor;
+    Handle actor{};
     Vector center{}, extent{};
     bool has_collision_data{};
     std::array<Vector,8> corners{};
@@ -120,7 +122,7 @@ public:
     void Initialize(const AnomalyHostApiV1* host) {
         if (!profile_.Load(host, "compatibility.profile.json", {"nte", "HTGame.exe", ".text", "creative-mode-v1"},
                            {"ue5.ProcessEvent.prologue","ue5.RenderTarget.RhiRef.entry","ue5.RHITexture.NativeResource.entry","ue5.AssetRegistry.Query.entry"})) LocalizedStatus("error.profile", "The compatibility profile could not be loaded");
-        registry_ = Rip("ue5.GObjects"); world_slot_ = Rip("ue5.GWorld");
+        registry_ = Rip("ue5.GObjects");
         const auto* selected = profile_.Selected("ue5.ProcessEvent");
         if (!selected || !profile_.Address("ue5.ProcessEvent") || selected->values.at("entryOffset") != 5)
             LocalizedStatus("error.entry", "The engine invocation entry did not validate");
@@ -272,11 +274,24 @@ public:
         auto& function = functions_.at(path);
         Parameters parameters(function, l10n_); fill(parameters);
         const auto target = Resolve(function.handle);
-        if (faulted_ || !framework_.is_game_thread(framework_.user) || !Resolve(Pin(receiver)) || !target)
-            LocalizedStatus("error.call", "Engine call is unavailable: {0}", path);
-        if (!InvokeNative(entry_, receiver, target, function.size ? parameters.bytes.data() : nullptr)) {
+        std::string guard = faulted_ ? "previous-native-fault" : !framework_.is_game_thread(framework_.user) ? "game-thread" : "";
+        if (guard.empty()) {
+            const auto pinned = Pin(receiver);
+            if (!pinned.id) guard = receiver ? "receiver-unregistered-"+std::to_string(Member<std::int32_t>(receiver,"object.internalIndex")) : "receiver-null";
+            else if (!pinned.generation) guard = "receiver-generation";
+            else if (!Resolve(pinned)) guard = "receiver-stale";
+            else if (!target) guard = "function";
+        }
+        if (!guard.empty()) {
+            const std::array<std::string_view,2> arguments{path,guard};
+            throw std::runtime_error(l10n_.Format("error.call_guard","Engine call failed: {0}, stage {1}",arguments));
+        }
+        std::uint32_t exception{};
+        if (!InvokeNative(entry_, receiver, target, function.size ? parameters.bytes.data() : nullptr,&exception)) {
             faulted_ = true;
-            LocalizedStatus("error.call", "Engine call is unavailable: {0}", path);
+            const auto stage = "native-exception-"+std::to_string(exception);
+            const std::array<std::string_view,2> arguments{path,stage};
+            throw std::runtime_error(l10n_.Format("error.call_guard","Engine call failed: {0}, stage {1}",arguments));
         }
         return parameters;
     }
@@ -412,6 +427,7 @@ public:
             LocalizedStatus("error.preview_api","The native model preview interfaces are unavailable");
         Bind("/Script/Engine.GameplayStatics:SpawnObject",{{"ObjectClass","ClassProperty",8},{"Outer","ObjectProperty",8},{"ReturnValue","ObjectProperty",8}});
         Bind("/Script/Engine.KismetRenderingLibrary:ResizeRenderTarget2D",{{"TextureRenderTarget","ObjectProperty",8},{"Width","IntProperty",4},{"Height","IntProperty",4}});
+        Bind("/Script/Engine.KismetRenderingLibrary:ReleaseRenderTarget2D",{{"TextureRenderTarget","ObjectProperty",8}});
         Bind("/Script/Engine.SceneCaptureComponent:ClearShowOnlyComponents",{});
         Bind("/Script/Engine.SceneCaptureComponent:ShowOnlyActorComponents",{{"InActor","ObjectProperty",8},{"bIncludeFromChildActors","BoolProperty",1}});
         Bind("/Script/Engine.SceneCaptureComponent:SetShowFlagSettings",{{"InShowFlagSettings","ArrayProperty",16}});
@@ -518,15 +534,16 @@ public:
         }).Get<Address>("ReturnValue");
         if (!actor) LocalizedStatus("error.preview_api","The native model preview interfaces are unavailable");
         try {
-            Set(actor,"Actor:SetLifeSpan","InLifespan",LeaseSeconds);
+            // Complete deferred construction before invoking actor/component
+            // instance methods: capture actors are not usable before this step.
+            if (Call("/Script/Engine.GameplayStatics:FinishSpawningActor",statics,[&](Parameters& p) {
+                p.Put("Actor",actor); p.Put("SpawnTransform",transform); p.Put("TransformScaleMethod",std::uint8_t{0});
+            }).Get<Address>("ReturnValue") != actor) LocalizedStatus("error.preview_api","The native model preview interfaces are unavailable");
             Set(actor,"Actor:SetReplicates","bInReplicates",false);
             Set(actor,"Actor:SetReplicateMovement","bInReplicateMovement",false);
             Set(actor,"Actor:SetActorEnableCollision","bNewActorEnableCollision",false);
             Set(ObjectField(actor,"RootComponent"),"SceneComponent:SetMobility","NewMobility",std::uint8_t{2});
-            if (Call("/Script/Engine.GameplayStatics:FinishSpawningActor",statics,[&](Parameters& p) {
-                p.Put("Actor",actor); p.Put("SpawnTransform",transform); p.Put("TransformScaleMethod",std::uint8_t{0});
-            }).Get<Address>("ReturnValue") != actor) LocalizedStatus("error.preview_api","The native model preview interfaces are unavailable");
-            Set(actor,"Actor:SetLifeSpan","InLifespan",LeaseSeconds);
+            Set(actor,"Actor:SetLifeSpan","InLifespan",lease_seconds_);
             return {0,Item{{},pose,false},Pin(actor)};
         } catch (...) { try { Call("/Script/Engine.Actor:K2_DestroyActor",actor); } catch (...) {} throw; }
     }
@@ -543,7 +560,30 @@ public:
             core_.write_memory(core_.user,object+field.offset,{reinterpret_cast<const std::uint8_t*>(&value),sizeof(value)}).code != 0)
             LocalizedStatus("error.property","Engine field contract mismatch: {0}",spec.name);
     }
-    Handle CreateSharedTarget(Address capture_component,std::uint32_t size) {
+    void ConfigureSceneCapture(Address component,float fov) {
+        SetNamed(component,"bCaptureEveryFrame","SetBoolPropertyByName",false);
+        SetNamed(component,"bCaptureOnMovement","SetBoolPropertyByName",false);
+        SetNamed(component,"bAlwaysPersistRenderingState","SetBoolPropertyByName",true);
+        SetNamed(component,"bUseRayTracingIfEnabled","SetBoolPropertyByName",false);
+        WriteProperty(component,{"PrimitiveRenderMode","EnumProperty|ByteProperty",1},std::uint8_t{1});
+        WriteProperty(component,{"CaptureSource","EnumProperty|ByteProperty",1},CaptureSource::FinalColorLDR);
+        WriteProperty(component,{"FOVAngle","FloatProperty",4},fov);
+        WriteProperty(component,{"LODDistanceFactor","FloatProperty",4},1.0f);
+        WriteProperty(component,{"PostProcessBlendWeight","FloatProperty",4},0.0f);
+        // Engine show-flag names are runtime data. Screen HUDs and host ImGui
+        // are never part of this scene view; in-world widgets are disabled too.
+        const std::wstring_view hidden[]{L"WidgetComponents",L"MotionBlur",L"DepthOfField",L"TemporalAA"};
+        std::array<ShowFlagSetting,std::size(hidden)> flags{};
+        for (std::size_t i = 0; i < flags.size(); ++i) {
+            const auto count = static_cast<std::int32_t>(hidden[i].size()+1);
+            flags[i].name = {reinterpret_cast<Address>(hidden[i].data()),count,count};
+        }
+        Call("/Script/Engine.SceneCaptureComponent:SetShowFlagSettings",component,[&](Parameters& p) {
+            p.Put("InShowFlagSettings",NativeArray{reinterpret_cast<Address>(flags.data()),
+                static_cast<std::int32_t>(flags.size()),static_cast<std::int32_t>(flags.size())});
+        });
+    }
+    Handle CreateSharedTarget(Address capture_component,std::uint32_t size,std::uint32_t height = 0) {
         const auto target = Call("/Script/Engine.GameplayStatics:SpawnObject",Require("/Script/Engine.Default__GameplayStatics"),[&](Parameters& p) {
             p.Put("ObjectClass",Require("/Script/Engine.TextureRenderTarget2D")); p.Put("Outer",World());
         }).Get<Address>("ReturnValue");
@@ -557,9 +597,17 @@ public:
         WriteProperty(target,{"ClearColor","StructProperty",16,"LinearColor"},std::array<float,4>{0.04f,0.045f,0.055f,1});
         SetNamed(capture_component,"TextureTarget","SetObjectPropertyByName",target);
         Call("/Script/Engine.KismetRenderingLibrary:ResizeRenderTarget2D",Require("/Script/Engine.Default__KismetRenderingLibrary"),[&](Parameters& p) {
-            p.Put("TextureRenderTarget",target); p.Put("Width",static_cast<std::int32_t>(size)); p.Put("Height",static_cast<std::int32_t>(size));
+            p.Put("TextureRenderTarget",target); p.Put("Width",static_cast<std::int32_t>(size)); p.Put("Height",static_cast<std::int32_t>(height ? height : size));
         });
         return Pin(target);
+    }
+    void ReleaseSharedTarget(Handle component,Handle target) {
+        const auto texture = Resolve(target);
+        if (!texture) return;
+        if (const auto receiver = Resolve(component)) SetNamed(receiver,"TextureTarget","SetObjectPropertyByName",Address{});
+        Call("/Script/Engine.KismetRenderingLibrary:ReleaseRenderTarget2D",Require("/Script/Engine.Default__KismetRenderingLibrary"),[&](Parameters& p) {
+            p.Put("TextureRenderTarget",texture);
+        });
     }
     // Render-domain access to this plugin's pinned capture target. Both virtual
     // getters are validated at their controlled entries; only the native D3D12
@@ -590,7 +638,24 @@ public:
         if (!ExportSharedNative(native,&shared)) LocalizedStatus("error.preview_gpu","The model preview GPU resource is unavailable");
         return shared;
     }
-    Address World() const { return Read<Address>(world_slot_); }
+    Handle WorldForActor(Handle actor) {
+        const auto object = Resolve(actor); if (!object) return {};
+        const auto level = Member<Address>(object,"object.outer"); if (!level) return {};
+        if (level != level_) {
+            if (!IsA(level,"Level")) return {};
+            level_world_ = Property(Class(level),{"OwningWorld","ObjectProperty",sizeof(Address)});
+            level_ = level;
+        }
+        const auto world = Read<Address>(level+level_world_.offset);
+        if (!world || !IsA(world,"World")) return {};
+        return Pin(world);
+    }
+    void SetWorld(Handle world) { active_world_ = world; }
+    Address World() const {
+        const auto world = Resolve(active_world_);
+        if (!world) LocalizedStatus("error.changed","The world changed; submit the action again");
+        return world;
+    }
     std::pair<Vector,Vector> DropPoint(Handle controller,Handle pawn,editor::Point screen,double distance) {
         const auto ray = Call("/Script/Engine.PlayerController:DeprojectScreenPositionToWorld",Resolve(controller),[&](Parameters& p) {
             p.Put("ScreenX",screen[0]); p.Put("ScreenY",screen[1]);
@@ -599,12 +664,16 @@ public:
         const auto start = ray.Get<Vector>("WorldLocation"), direction = ray.Get<Vector>("WorldDirection");
         const auto end = editor::geometry::Add(start,editor::geometry::Scale(direction,100000));
         std::array<Address,1> ignored{Resolve(pawn)};
+        const auto hit = TraceRay(start,end,std::span<Address>(ignored.data(),ignored[0] ? 1 : 0));
+        return hit.value_or(std::pair{editor::geometry::Add(start,editor::geometry::Scale(direction,distance)),Vector{0,0,1}});
+    }
+    std::optional<std::pair<Vector,Vector>> TraceRay(const Vector& start,const Vector& end,std::span<Address> ignored) {
         const auto trace = Call("/Script/Engine.KismetSystemLibrary:LineTraceSingle",Require("/Script/Engine.Default__KismetSystemLibrary"),[&](Parameters& p) {
             p.Put("WorldContextObject",World()); p.Put("Start",start); p.Put("End",end); p.Put("TraceChannel",std::uint8_t{0});
-            p.Put("bTraceComplex",true); p.Put("ActorsToIgnore",NativeArray{reinterpret_cast<Address>(ignored.data()),ignored[0] ? 1 : 0,1});
+            p.Put("bTraceComplex",true); p.Put("ActorsToIgnore",NativeArray{reinterpret_cast<Address>(ignored.data()),static_cast<std::int32_t>(ignored.size()),static_cast<std::int32_t>(ignored.size())});
             p.Put("DrawDebugType",std::uint8_t{0}); p.Put("bIgnoreSelf",true);
         });
-        if (!trace.Get<bool>("ReturnValue")) return {editor::geometry::Add(start,editor::geometry::Scale(direction,distance)),Vector{0,0,1}};
+        if (!trace.Get<bool>("ReturnValue")) return {};
         const auto hit = trace.Get<std::array<std::uint8_t,264>>("OutHit");
         const auto structure = Require("/Script/Engine.HitResult");
         const auto location = Property(structure,{"ImpactPoint","StructProperty",sizeof(Vector),"Vector_NetQuantize"});
@@ -613,13 +682,51 @@ public:
             LocalizedStatus("error.drop","The cursor could not be projected into the current world");
         Vector point{},up{}; std::memcpy(point.data(),hit.data()+location.offset,sizeof(Vector)); std::memcpy(up.data(),hit.data()+normal.offset,sizeof(Vector));
         if (!Finite(point) || !Finite(up)) LocalizedStatus("error.drop","The cursor could not be projected into the current world");
-        return {point,up};
+        return std::pair{point,up};
+    }
+    struct BoxHit { bool blocked{},initial{}; float depth{}; Vector point{},normal{}; };
+    BoxHit TraceBox(const Vector& center,const Vector& extent,std::span<Address> ignored) {
+        Bind("/Script/Engine.KismetSystemLibrary:BoxTraceSingle",{{"WorldContextObject","ObjectProperty",8},
+            {"Start","StructProperty",sizeof(Vector),"Vector"},{"End","StructProperty",sizeof(Vector),"Vector"},
+            {"HalfSize","StructProperty",sizeof(Vector),"Vector"},{"orientation","StructProperty",sizeof(Vector),"Rotator"},
+            {"TraceChannel","EnumProperty|ByteProperty",1},{"bTraceComplex","BoolProperty",1},{"ActorsToIgnore","ArrayProperty",16},
+            {"DrawDebugType","EnumProperty|ByteProperty",1},{"OutHit","StructProperty",264,"HitResult"},
+            {"bIgnoreSelf","BoolProperty",1},{"TraceColor","StructProperty",16,"LinearColor"},{"TraceHitColor","StructProperty",16,"LinearColor"},
+            {"DrawTime","FloatProperty",4},{"ReturnValue","BoolProperty",1}});
+        auto half = extent; for (auto& value : half) value = std::max(.1,value-.1);
+        auto end = center; end[2] += .1;
+        const auto trace = Call("/Script/Engine.KismetSystemLibrary:BoxTraceSingle",Require("/Script/Engine.Default__KismetSystemLibrary"),[&](Parameters& p) {
+            p.Put("WorldContextObject",World()); p.Put("Start",center); p.Put("End",end); p.Put("HalfSize",half); p.Put("orientation",Vector{});
+            p.Put("TraceChannel",std::uint8_t{0}); p.Put("bTraceComplex",true);
+            p.Put("ActorsToIgnore",NativeArray{reinterpret_cast<Address>(ignored.data()),static_cast<std::int32_t>(ignored.size()),static_cast<std::int32_t>(ignored.size())});
+            p.Put("DrawDebugType",std::uint8_t{0}); p.Put("bIgnoreSelf",true);
+        });
+        BoxHit result; result.blocked = trace.Get<bool>("ReturnValue"); if (!result.blocked) return result;
+        const auto hit = trace.Get<std::array<std::uint8_t,264>>("OutHit");
+        const auto type = Require("/Script/Engine.HitResult");
+        const auto point = Property(type,{"ImpactPoint","StructProperty",sizeof(Vector),"Vector_NetQuantize"});
+        const auto normal = Property(type,{"ImpactNormal","StructProperty",sizeof(Vector),"Vector_NetQuantizeNormal"});
+        const auto depth = Property(type,{"PenetrationDepth","FloatProperty",sizeof(float)});
+        const auto initial = Property(type,{"bStartPenetrating","BoolProperty",sizeof(bool)},false);
+        if (point.offset+sizeof(Vector) > hit.size() || normal.offset+sizeof(Vector) > hit.size() || depth.offset+sizeof(float) > hit.size() || initial.offset+initial.bool_byte >= hit.size())
+            LocalizedStatus("error.drop","The cursor could not be projected into the current world");
+        std::memcpy(result.point.data(),hit.data()+point.offset,sizeof(Vector)); std::memcpy(result.normal.data(),hit.data()+normal.offset,sizeof(Vector));
+        std::memcpy(&result.depth,hit.data()+depth.offset,sizeof(float)); result.initial = (hit[initial.offset+initial.bool_byte]&initial.bool_mask) != 0;
+        return result;
     }
     Address LoadedMesh(std::string_view path) {
         if (!AssetPath(path)) LocalizedStatus("error.path", "Use a complete /Game or /Engine mesh asset path");
         const auto loaded = Find(path);
         if (!loaded) LocalizedStatus("error.unloaded", "This model is not loaded. Visit its area and refresh the catalog before placing it.");
         return Mesh(loaded);
+    }
+    Pose PreviewMeshPose(std::string_view path,const Pose& stage) {
+        const auto mesh = LoadedMesh(path);
+        const std::string function = IsA(mesh,"SkeletalMesh") ? "/Script/Engine.SkeletalMesh:GetBounds" : "/Script/Engine.StaticMesh:GetBounds";
+        Bind(function,{{"ReturnValue","StructProperty",sizeof(MeshBounds),"BoxSphereBounds"}});
+        const auto bounds = Call(function,mesh).Get<MeshBounds>("ReturnValue");
+        if (!Finite(bounds.origin) || !Finite(bounds.extent)) LocalizedStatus("error.preview_bounds","The model has invalid bounds");
+        return ModelPreviewPose(bounds,stage);
     }
     LiveItem Spawn(const Item& item, std::uint64_t id, bool preview) {
         if (!item.pose.Valid()) LocalizedStatus("error.pose", "Position, angles and positive scale must be valid numbers");
@@ -642,7 +749,7 @@ public:
         try {
             // Engine-owned expiry survives plugin stop. No delegate or callback
             // into this DLL is ever installed on a generated actor.
-            Set(actor, "Actor:SetLifeSpan", "InLifespan", LeaseSeconds);
+            Set(actor, "Actor:SetLifeSpan", "InLifespan", lease_seconds_);
             Set(actor, "Actor:SetReplicates", "bInReplicates", false);
             Set(actor, "Actor:SetReplicateMovement", "bInReplicateMovement", false);
             const auto body = ObjectField(actor, skeletal ? "SkeletalMeshComponent" : "StaticMeshComponent");
@@ -663,7 +770,7 @@ public:
             LiveItem record{id, item, Pin(actor)};
             if (!record.actor.id) LocalizedStatus("error.spawn", "The engine could not create this object");
             record.has_collision_data = has_collision_data;
-            Set(actor, "Actor:SetLifeSpan", "InLifespan", LeaseSeconds);
+            Set(actor, "Actor:SetLifeSpan", "InLifespan", lease_seconds_);
             Move(record, item.pose);
             Collision(actor, body, item.collision && !preview);
             return record;
@@ -680,26 +787,36 @@ public:
         if (const auto actor = Resolve(item.actor); actor && Alive(item)) Call("/Script/Engine.Actor:K2_DestroyActor", actor);
     }
     void Renew(const LiveItem& item) {
-        Set(Resolve(item.actor), "Actor:SetLifeSpan", "InLifespan", LeaseSeconds);
+        Set(Resolve(item.actor), "Actor:SetLifeSpan", "InLifespan", lease_seconds_);
     }
+    void SetSceneSize(std::size_t count) { lease_seconds_ = std::max(LeaseSeconds,static_cast<float>(count)/1000); }
     void Move(LiveItem& item, const Pose& pose,bool update_bounds = true) {
         if (!pose.Valid()) LocalizedStatus("error.pose", "Position, angles and positive scale must be valid numbers");
         const auto actor = Resolve(item.actor);
         if (!actor) LocalizedStatus("error.stale", "This placed object no longer exists");
         const auto requested = NativeTransform(pose);
-        if (!Call("/Script/Engine.Actor:K2_SetActorTransform", actor, [&](Parameters& p) {
+        const auto moved = Call("/Script/Engine.Actor:K2_SetActorTransform", actor, [&](Parameters& p) {
             p.Put("NewTransform", requested); p.Put("bSweep", false); p.Put("bTeleport", true);
-        }).Get<bool>("ReturnValue")) LocalizedStatus("error.move", "The engine rejected this transform");
+        }).Get<bool>("ReturnValue");
         const auto actual = Call("/Script/Engine.Actor:GetTransform", actor).Get<Transform>("ReturnValue");
         double quaternion_dot{};
         for (std::size_t i = 0; i < 4; ++i) quaternion_dot += requested.rotation[i] * actual.rotation[i];
+        const auto reject = [&] {
+            if (core_.log) {
+                const auto vector = [](const Vector& v) { return std::to_string(v[0])+","+std::to_string(v[1])+","+std::to_string(v[2]); };
+                const auto result = std::to_string(moved),position = vector(requested.translation),actual_position = vector(actual.translation),scale = vector(requested.scale),actual_scale = vector(actual.scale),rotation = std::to_string(quaternion_dot);
+                const std::array args{std::string_view(item.item.asset),std::string_view(result),std::string_view(position),std::string_view(actual_position),std::string_view(scale),std::string_view(actual_scale),std::string_view(rotation)};
+                core_.log(core_.user,ANOMALY_CORE_LOG_LEVEL_V1_WARNING,anomaly::sdk::StringView(l10n_.Format("diagnostic.transform","Transform check failed: asset={0}, moved={1}, position={2} -> {3}, scale={4} -> {5}, rotation dot={6}",args)));
+            }
+            LocalizedStatus("error.move", "The engine rejected this transform");
+        };
         for (std::size_t axis = 0; axis < 3; ++axis)
             if (!std::isfinite(actual.translation[axis]) || !std::isfinite(actual.scale[axis]) ||
                 std::abs(actual.translation[axis] - requested.translation[axis]) > 0.1 ||
                 std::abs(actual.scale[axis] - requested.scale[axis]) > 0.001)
-                LocalizedStatus("error.move", "The engine rejected this transform");
+                reject();
         if (!std::isfinite(quaternion_dot) || std::abs(std::abs(quaternion_dot) - 1) > 0.0001)
-            LocalizedStatus("error.move", "The engine rejected this transform");
+            reject();
         item.item.pose = pose;
         if (!update_bounds) return;
         const auto bounds = Call("/Script/Engine.Actor:GetActorBounds", actor, [&](Parameters& p) {
@@ -729,6 +846,23 @@ public:
         if (!actor) LocalizedStatus("error.stale", "This placed object no longer exists");
         const auto body = ObjectField(actor, IsA(actor, "SkeletalMeshActor") ? "SkeletalMeshComponent" : "StaticMeshComponent");
         Collision(actor, body, enabled); item.item.collision = enabled;
+    }
+    void Attach(const LiveItem& item,const LiveItem& parent) {
+        Bind("/Script/Engine.Actor:K2_AttachToActor",{{"ParentActor","ObjectProperty",8},{"SocketName","NameProperty",sizeof(NativeName)},
+            {"LocationRule","EnumProperty|ByteProperty",1},{"RotationRule","EnumProperty|ByteProperty",1},{"ScaleRule","EnumProperty|ByteProperty",1},
+            {"bWeldSimulatedBodies","BoolProperty",1},{"ReturnValue","BoolProperty",1}});
+        if (!Call("/Script/Engine.Actor:K2_AttachToActor",Resolve(item.actor),[&](Parameters& p) {
+            p.Put("ParentActor",Resolve(parent.actor)); p.Put("SocketName",NativeName{});
+            p.Put("LocationRule",std::uint8_t{1}); p.Put("RotationRule",std::uint8_t{1}); p.Put("ScaleRule",std::uint8_t{1});
+            p.Put("bWeldSimulatedBodies",false);
+        }).Get<bool>("ReturnValue")) LocalizedStatus("blueprint.error_attach","The engine could not attach a blueprint object");
+    }
+    void Detach(const LiveItem& item) {
+        Bind("/Script/Engine.Actor:K2_DetachFromActor",{{"LocationRule","EnumProperty|ByteProperty",1},
+            {"RotationRule","EnumProperty|ByteProperty",1},{"ScaleRule","EnumProperty|ByteProperty",1}});
+        Call("/Script/Engine.Actor:K2_DetachFromActor",Resolve(item.actor),[](Parameters& p) {
+            p.Put("LocationRule",std::uint8_t{1}); p.Put("RotationRule",std::uint8_t{1}); p.Put("ScaleRule",std::uint8_t{1});
+        });
     }
     bool Faulted() const { return faulted_; }
 private:
@@ -769,7 +903,10 @@ private:
     const anomaly::sdk::Localizer& l10n_;
     const CatalogNames& catalog_names_;
     anomaly::sdk::ProfileSnapshot profile_;
-    Address registry_{}, world_slot_{}, entry_{};
+    float lease_seconds_{LeaseSeconds};
+    Address registry_{}, entry_{}, level_{};
+    Field level_world_{};
+    Handle active_world_{};
     bool faulted_{};
     std::map<std::string, Function, std::less<>> functions_;
 };

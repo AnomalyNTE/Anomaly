@@ -44,20 +44,6 @@
   },
   "symbols": [
     {
-      "name": "ue5.GWorld",
-      "candidates": [
-        {
-          "pattern": "48 8B 1D ?? ?? ?? ?? 48 85 DB 74 ?? 41 B0 01",
-          "entry": "48 8B 1D",
-          "values": {
-            "displacementOffset": 3,
-            "instructionSize": 7,
-            "subtract": 0
-          }
-        }
-      ]
-    },
-    {
       "name": "ue5.GObjects",
       "candidates": [
         {

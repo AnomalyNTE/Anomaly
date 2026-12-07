@@ -7,6 +7,7 @@
 #include "anomaly/plugin_enablement.hpp"
 #include "anomaly/input_service.hpp"
 #include "anomaly/ipc_registry.hpp"
+#include "anomaly/mcp_service.hpp"
 #include "anomaly/nte_esc_menu_button.hpp"
 #include "anomaly/plugin_scope.hpp"
 #include "anomaly/plugin_shadow_store.hpp"
@@ -191,6 +192,10 @@ public:
     bool StopForRuntime(std::chrono::milliseconds timeout = std::chrono::milliseconds(1000));
     void SetQueuedCallbackCanceller(
         std::function<void(std::string_view, std::uint64_t)> canceller);
+    // Invokes a bounded host-owned restoration callback on the validated Game
+    // dispatcher. A timeout may leave it running; quarantine retains its owner.
+    void SetGameStopInvoker(
+        std::function<std::uint32_t(std::function<void()>, std::chrono::milliseconds)> invoker);
     void SetCallbackEvidenceObserver(
         std::function<void(const PluginCallbackEvidence&)> observer);
     // Set before LoadAll. Coalesces successful starts and active plugins (including
@@ -206,6 +211,7 @@ public:
     [[nodiscard]] bool PerformanceDiagnosticsEnabled() const noexcept;
     // Worker/lifecycle maintenance that can mutate plugin generations. The
     // host must serialize this with GameUpdate and Draw.
+    [[nodiscard]] bool HasPendingMaintenance() const noexcept;
     PluginMaintenanceTiming MaintenancePluginState();
     // Worker-only window-state persistence. This uses the registry's own
     // synchronization, but callers must not hold a renderer/plugin gate: it
@@ -230,6 +236,7 @@ public:
     void PublishInputFrame(
         const anomaly::InputFrameState& frame, anomaly::InputUiCaptureState capture = {});
     void PublishUiCapture(anomaly::InputUiCaptureState capture);
+    [[nodiscard]] bool ConsumesGameKey(anomaly::InputKey key,anomaly::InputModifierMask modifiers,anomaly::InputUiCaptureState capture) const noexcept;
     void ResetInput(anomaly::InputResetReason reason) noexcept;
     void OnUiDeviceLost() noexcept;
     [[nodiscard]] bool OnUiDeviceRebuilt() noexcept;
@@ -238,6 +245,9 @@ public:
     void SetUiResourceRenderBackend(
         std::shared_ptr<anomaly::UiResourceRenderBackend> backend) noexcept;
     void PrepareUiResources() noexcept;
+    [[nodiscard]] bool ReadUiTexture(
+        const std::shared_ptr<anomaly::PluginScope>& scope,
+        anomaly::UiResourceHandle handle, std::span<std::uint8_t> destination) noexcept;
     // Prepares a host-owned texture whose scope is not part of a loaded
     // plugin generation.
     void PrepareUiTexture(
@@ -263,9 +273,18 @@ public:
         anomaly::UiResourceHandle handle) noexcept;
 
     [[nodiscard]] std::vector<PluginView> Plugins() const;
+    // Lightweight plugin list omitting per-plugin diagnostics/service/ledger
+    // enumeration and callback percentile computation (for non-diagnostic UI).
+    [[nodiscard]] std::vector<PluginView> PluginsSummary() const;
+    [[nodiscard]] std::uint64_t PluginsGeneration() const noexcept {
+        return plugins_generation_.load(std::memory_order_acquire);
+    }
     [[nodiscard]] PluginRuntimeDiagnosticsSnapshot DiagnosticsSnapshot() const;
     [[nodiscard]] std::string DiagnosticsJson() const;
     [[nodiscard]] std::vector<std::string> Events() const;
+    [[nodiscard]] std::uint64_t EventsRevision() const noexcept {
+        return events_revision_.load(std::memory_order_acquire);
+    }
     [[nodiscard]] const std::filesystem::path& Directory() const noexcept { return plugin_directory_; }
     [[nodiscard]] const anomaly::CoreMemoryServices& MemoryServices() const noexcept {
         return memory_services_;
@@ -312,6 +331,7 @@ private:
         std::string message,
         std::string plugin_id,
         std::uint64_t generation);
+    AnomalyStatusV1 RunGameStopCleanups(LoadedPlugin& plugin, std::chrono::steady_clock::time_point deadline);
     bool LoadBinary(
         const std::filesystem::path& source,
         const std::filesystem::path& binary,
@@ -350,6 +370,7 @@ private:
     std::shared_ptr<anomaly::ResourceLedger> lifecycle_ledger_ =
         std::make_shared<anomaly::ResourceLedger>();
     std::unique_ptr<anomaly::ScopedPlatformServices> platform_services_;
+    std::unique_ptr<anomaly::McpService> mcp_service_;
     std::unique_ptr<anomaly::IpcRegistry> ipc_registry_;
     std::shared_ptr<NteEscMenuButtonRegistry> nte_esc_menu_buttons_;
     std::shared_ptr<anomaly::PluginScope> host_nte_esc_menu_scope_;
@@ -358,6 +379,12 @@ private:
     std::vector<std::unique_ptr<LoadedPlugin>> quarantined_plugins_;
     mutable std::mutex events_mutex_;
     std::vector<std::string> events_;
+    std::atomic<std::uint64_t> events_revision_{1};
+    std::atomic<std::uint64_t> plugins_generation_{1};
+    std::atomic<std::uint64_t> plugin_window_visibility_epoch_{1};
+    std::uint64_t last_prepared_ui_generation_{};
+    std::uint64_t last_prepared_plugins_generation_{};
+    const anomaly::UiResourceRenderBackend* last_prepared_ui_backend_{};
     std::unordered_map<std::string, PluginView> disabled_plugins_;
     void* imgui_context_{};
     const AnomalyUiServiceV1* ui_service_{};
@@ -370,6 +397,9 @@ private:
     anomaly::PluginFileWatcher file_watcher_;
     anomaly::PluginConfigFileWatcher enablement_file_watcher_;
     std::atomic_bool pending_enablement_reload_{};
+    std::atomic_bool pending_package_changes_nonempty_{};
+    std::atomic<std::uint64_t> observed_adapter_service_revision_atomic_{};
+    std::atomic<std::uint64_t> next_periodic_maintenance_ms_{};
     std::atomic_bool performance_diagnostics_enabled_{};
     std::atomic_bool plugin_load_step_in_progress_{};
     mutable std::mutex pending_package_changes_mutex_;
@@ -391,6 +421,7 @@ private:
     mutable std::mutex ui_resource_backend_mutex_;
     std::shared_ptr<anomaly::UiResourceRenderBackend> ui_resource_render_backend_;
     std::function<void(std::string_view, std::uint64_t)> queued_callback_canceller_;
+    std::function<std::uint32_t(std::function<void()>, std::chrono::milliseconds)> game_stop_invoker_;
     std::function<void(const PluginCallbackEvidence&)> callback_evidence_observer_;
     std::function<void(std::vector<PluginUsageObservation>)> usage_observer_;
     std::unordered_map<std::string, std::chrono::system_clock::time_point> pending_usage_;

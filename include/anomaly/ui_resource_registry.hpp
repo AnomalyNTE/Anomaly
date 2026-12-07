@@ -307,6 +307,10 @@ public:
     [[nodiscard]] std::uint64_t InvalidateDeviceResources() noexcept;
     [[nodiscard]] bool RebuildDeviceResources(std::uint64_t generation) noexcept;
 
+    // Monotonic lock-free mutation counters for render-thread fast paths.
+    [[nodiscard]] std::uint64_t ResourceMutationGeneration() const noexcept;
+    [[nodiscard]] std::uint64_t WindowVisibilityGeneration() const noexcept;
+
     // Releases one resource lease. Scope teardown instead calls the ledger
     // revoker registered at creation time, which reaches the same path.
     [[nodiscard]] bool Release(

@@ -2057,6 +2057,20 @@ ImVec2 Scale(float x, float y) noexcept {
     return ImVec2(Scale(x), Scale(y));
 }
 
+void AdjustLauncherStartupPosition(
+    HWND window, const anomaly::PlatformUiPalette palette) noexcept {
+    // Naiwa uses the transparent band for its sticker. Other palettes centre the
+    // visible canvas, while keeping the same window size and drawing coordinates.
+    if (palette == anomaly::PlatformUiPalette::Naiwa) return;
+    RECT bounds{};
+    if (!GetWindowRect(window, &bounds)) return;
+    const int band_top = static_cast<int>(Scale(kLauncherBandTop));
+    const int canvas_height = bounds.bottom - bounds.top - band_top;
+    const int window_y = (GetSystemMetrics(SM_CYSCREEN) - canvas_height) / 2 - band_top;
+    static_cast<void>(SetWindowPos(window, nullptr, bounds.left, window_y, 0, 0,
+        SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER));
+}
+
 float ButtonHeight(float logical_height) noexcept {
     return (std::max)(Scale(logical_height), ImGui::GetFrameHeight());
 }
@@ -2920,18 +2934,14 @@ float StatusRefreshReserve() {
     return ButtonHeight(38.0f) + Scale(16.0f) + Scale(8.0f);
 }
 
-// The refresh belongs on a mode's status line, at its right edge: it acts on exactly
-// the state shown beside it. On an action row below it followed a right-aligned
-// button and was pushed off the panel entirely. Both modes carry one, so the
-// placement and the centring live here rather than being repeated.
+// Both modes keep the refresh at the right edge, centred against the heading and
+// status together, including any wrapped status lines.
 bool StatusRefreshButton(
-    const char* id, const char* tooltip, const bool enabled, const float status_top) {
+    const char* id, const char* tooltip, const bool enabled,
+    const float status_top, const float status_bottom) {
     const float icon_extent = ButtonHeight(38.0f);
     ImGui::SameLine();
-    // Centred against the status line rather than sitting on its baseline, which a
-    // frame-height button always overflows.
-    ImGui::SetCursorPosY(
-        status_top - (icon_extent - ImGui::GetTextLineHeight()) * 0.5f);
+    ImGui::SetCursorPosY((status_top + status_bottom - icon_extent) * 0.5f);
     ImGui::SetCursorPosX(
         ImGui::GetWindowWidth() - icon_extent - Scale(16.0f));
     return IconButton(id, 0xe72c, tooltip, enabled);
@@ -2943,14 +2953,14 @@ void DrawProxyMode(
     const auto& theme = ue5mem::PlatformUiTheme();
     using State = anomaly::launcher::ProxyInstallationState;
 
-    ImGui::TextDisabled("%s",
-        Text(translator, anomaly::MessageId::LauncherSectionInstallation));
+    ImGui::TextUnformatted(Text(translator, anomaly::MessageId::LauncherSectionInstallation));
+    const float status_top = ImGui::GetItemRectMin().y - ImGui::GetWindowPos().y;
     ImGui::TextColored(ProxyStateColor(snapshot.proxy.state), "%s",
         Text(translator, ProxyStateMessageId(snapshot.proxy.state)));
-    const float status_top = ImGui::GetItemRectMin().y - ImGui::GetWindowPos().y;
+    const float status_bottom = ImGui::GetItemRectMax().y - ImGui::GetWindowPos().y;
     if (StatusRefreshButton(
             "refresh-proxy", Text(translator, anomaly::MessageId::LauncherProxyRefresh),
-            !snapshot.busy && !snapshot.game_directory.empty(), status_top)) {
+            !snapshot.busy && !snapshot.game_directory.empty(), status_top, status_bottom)) {
         controller.RefreshProxy();
     }
     if (snapshot.proxy.state == State::UpdateAvailable) {
@@ -7374,13 +7384,13 @@ void DrawAttachMode(
     LauncherController& controller, const LauncherSnapshot& snapshot,
     const anomaly::Translator& translator) {
     const auto& theme = ue5mem::PlatformUiTheme();
-    ImGui::TextDisabled("%s", Text(translator, anomaly::MessageId::LauncherSectionProcesses));
-    // The status is the controller's own last message, which already carries every
-    // distinction this needs: waiting for HTGame.exe while the launch runs, then the
-    // attached PID or the failure, coloured by its kind. It replaced a static "ready"
-    // line that said the same thing no matter what the launcher was doing, and it
-    // also restores the reporting the deleted footer used to provide.
-    const bool show_message = snapshot.message_scope != MessageScope::Proxy;
+    ImGui::TextUnformatted(Text(translator, anomaly::MessageId::LauncherSectionProcesses));
+    const float process_status_top =
+        ImGui::GetItemRectMin().y - ImGui::GetWindowPos().y;
+    // Keep attach progress and errors visible. A settings confirmation belongs on
+    // the settings page; here the process snapshot supplies the status instead.
+    const bool show_message = snapshot.message_scope != MessageScope::Proxy &&
+        snapshot.message.id != anomaly::MessageId::LauncherStatusSettingsSaved;
     const ImVec4 status_ink = show_message && snapshot.message_kind == MessageKind::Error
         ? ThemeColor(theme.danger)
         : show_message && snapshot.message_kind == MessageKind::Success
@@ -7401,12 +7411,12 @@ void DrawAttachMode(
     // The process summary needs a refresh of its own. Without one the launcher keeps
     // reporting the process it attached to after that process has exited, and the
     // stale list leaves the attach action disabled until the launcher is restarted.
-    const float process_status_top =
-        ImGui::GetItemRectMin().y - ImGui::GetWindowPos().y;
+    const float process_status_bottom =
+        ImGui::GetItemRectMax().y - ImGui::GetWindowPos().y;
     if (StatusRefreshButton(
             "refresh-processes",
             Text(translator, anomaly::MessageId::LauncherProcessRefresh),
-            !snapshot.busy, process_status_top)) {
+            !snapshot.busy, process_status_top, process_status_bottom)) {
         controller.RefreshProcesses();
     }
 
@@ -7497,7 +7507,7 @@ void DrawLaunchMode(
     const LauncherSnapshot& snapshot, const anomaly::Translator& translator) {
     static int launch_mode = 0;
 
-    ImGui::TextDisabled("%s", Text(translator, anomaly::MessageId::LauncherSectionNteLauncher));
+    ImGui::TextUnformatted(Text(translator, anomaly::MessageId::LauncherSectionNteLauncher));
     DrawReadOnlyPath("##NteLauncherDirectory", snapshot.launcher_executable.parent_path(), 38.0f, translator);
     ImGui::SameLine();
     const std::string choose_label = Format(translator, anomaly::MessageId::LauncherChooseNteLauncher,
@@ -7509,7 +7519,7 @@ void DrawLaunchMode(
         }
     }
     ImGui::Spacing();
-    ImGui::TextDisabled("%s", Text(translator, anomaly::MessageId::LauncherSectionGameDirectory));
+    ImGui::TextUnformatted(Text(translator, anomaly::MessageId::LauncherSectionGameDirectory));
     DrawReadOnlyPath("##GameDirectory", snapshot.game_directory, 38.0f, translator);
     ImGui::SameLine();
     if (IconButton("choose-game-directory", 0xe838,
@@ -8703,6 +8713,11 @@ int DrawLauncher(
     const auto frame_translator = g_translator.load();
     const anomaly::Translator& translator = *frame_translator;
     ApplyLauncherTheme(snapshot.theme, snapshot.custom_colors);
+    // Reuse the first asynchronously loaded theme before presenting it. Later
+    // theme changes must not move a window the user may already have positioned.
+    if (graphics.theme_version == 0 && snapshot.theme != nullptr) {
+        AdjustLauncherStartupPosition(window, snapshot.theme->palette);
+    }
     UploadLauncherTheme(graphics, snapshot.theme);
     const ImGuiIO& io = ImGui::GetIO();
     // The root window is the shell canvas, pushed down by the transparent band above it: the band is

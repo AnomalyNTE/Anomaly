@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <span>
 
 namespace anomaly {
 
@@ -43,6 +44,12 @@ struct UiTextureDrawRequest final {
 class UiResourceRenderBackend {
 public:
     virtual ~UiResourceRenderBackend() = default;
+
+    // Worker ingress. Implementations queue the GPU copy to their Render owner
+    // and return scoped, tightly packed pixels without exposing graphics types.
+    virtual bool ReadTexture(
+        UiResourceRegistry&, const std::shared_ptr<PluginScope>&,
+        UiResourceHandle, std::span<std::uint8_t>) noexcept { return false; }
 
     virtual bool PushFont(
         UiResourceRegistry& registry, const std::shared_ptr<PluginScope>& scope,

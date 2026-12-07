@@ -11,6 +11,32 @@
 #include <vector>
 
 namespace anomaly {
+namespace {
+
+// Compiled once per process via Win32 INIT_ONCE (TLS-free for manual-mapped Core).
+INIT_ONCE g_plugin_profile_validator_once = INIT_ONCE_STATIC_INIT;
+nlohmann::json_schema::json_validator* g_plugin_profile_validator = nullptr;
+
+BOOL CALLBACK InitializePluginProfileValidator(PINIT_ONCE, PVOID, PVOID*) noexcept {
+    try {
+        auto validator = std::make_unique<nlohmann::json_schema::json_validator>();
+        validator->set_root_schema(nlohmann::json::parse(detail::kPluginProfileSchemaJson));
+        g_plugin_profile_validator = validator.release();
+        return TRUE;
+    } catch (...) {
+        return FALSE;
+    }
+}
+
+const nlohmann::json_schema::json_validator* CachedPluginProfileValidator() noexcept {
+    if (!InitOnceExecuteOnce(
+            &g_plugin_profile_validator_once, InitializePluginProfileValidator, nullptr, nullptr)) {
+        return nullptr;
+    }
+    return g_plugin_profile_validator;
+}
+
+}  // namespace
 
 PluginProfileResult ParsePluginProfile(const std::string_view text) {
     if (text.empty() || text.size() > kMaximumPluginProfileBytes)
@@ -29,9 +55,11 @@ PluginProfileResult ParsePluginProfile(const std::string_view text) {
         };
         auto document = std::make_shared<nlohmann::json>(
             nlohmann::json::parse(text.begin(), text.end(), callback));
-        nlohmann::json_schema::json_validator validator;
-        validator.set_root_schema(nlohmann::json::parse(detail::kPluginProfileSchemaJson));
-        validator.validate(*document);
+        const auto* validator = CachedPluginProfileValidator();
+        if (validator == nullptr) {
+            throw std::runtime_error("plugin profile schema validator is unavailable");
+        }
+        validator->validate(*document);
         std::unordered_set<std::string> names;
         for (const auto& symbol : document->at("symbols")) {
             if (!names.insert(symbol.at("name").get<std::string>()).second)

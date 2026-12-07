@@ -2,6 +2,8 @@
 
 #include <Windows.h>
 
+#include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace anomaly::launcher {
@@ -20,6 +22,7 @@ public:
 
 private:
     std::vector<HMODULE> forwarded_modules_;
+    std::unordered_map<std::wstring, HMODULE> forwarded_cache_;
 };
 
 }  // namespace anomaly::launcher

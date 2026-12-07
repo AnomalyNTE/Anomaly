@@ -18,12 +18,18 @@
     {
       "name": "windows-debug",
       "configurePreset": "windows-vs2022",
-      "configuration": "Debug"
+      "configuration": "Debug",
+      "nativeToolOptions": [
+        "/m"
+      ]
     },
     {
       "name": "windows-relwithdebinfo",
       "configurePreset": "windows-vs2022",
-      "configuration": "RelWithDebInfo"
+      "configuration": "RelWithDebInfo",
+      "nativeToolOptions": [
+        "/m"
+      ]
     }
   ]
 }

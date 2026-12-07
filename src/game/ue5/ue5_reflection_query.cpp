@@ -14,6 +14,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -134,7 +135,7 @@ bool ReadValue(
 std::optional<std::int64_t> Layout(
     const BuildProfile& profile,
     const std::string_view key) noexcept {
-    const auto found = profile.layout.find(std::string(key));
+    const auto found = profile.layout.find(key);
     if (found == profile.layout.end() || found->second < 0 ||
         found->second > kMaximumLayoutOffset) {
         return std::nullopt;
@@ -239,72 +240,83 @@ class NameResolver final {
 public:
     NameResolver(const BuildProfile& profile, const ProfileResolutionSnapshot& resolution,
                  const SymbolMemory& memory) noexcept
-        : profile_(profile), resolution_(resolution), memory_(memory) {}
-
-    [[nodiscard]] bool Available() const noexcept {
+        : profile_(profile), resolution_(resolution), memory_(memory) {
         const auto* const symbol = resolution_.FindSymbol("ue5.FNamePool");
-        return symbol != nullptr && symbol->Available() &&
-            Layout(profile_, "names.blocksOffset").has_value() &&
-            Layout(profile_, "names.blockBits").has_value() &&
-            Layout(profile_, "names.entryStride").has_value() &&
-            Layout(profile_, "names.headerLengthShift").has_value();
-    }
-
-    [[nodiscard]] std::string Resolve(const std::uint32_t id) const noexcept {
-        if (id == 0) return {};
-        const auto* const names = resolution_.FindSymbol("ue5.FNamePool");
         const auto blocks_offset = Layout(profile_, "names.blocksOffset");
         const auto block_bits = Layout(profile_, "names.blockBits");
         const auto entry_stride = Layout(profile_, "names.entryStride");
         const auto length_shift = Layout(profile_, "names.headerLengthShift");
-        if (names == nullptr || !names->Available() || !blocks_offset || !block_bits ||
-            !entry_stride || !length_shift || *block_bits <= 0 || *block_bits >= 31 ||
-            *entry_stride <= 0 || *length_shift <= 0 || *length_shift >= 16) {
-            return {};
+        if (symbol != nullptr && symbol->Available() && blocks_offset && block_bits &&
+            entry_stride && length_shift && *block_bits > 0 && *block_bits < 31 &&
+            *entry_stride > 0 && *length_shift > 0 && *length_shift < 16) {
+            available_ = true;
+            names_address_ = symbol->address;
+            blocks_offset_ = static_cast<std::uint64_t>(*blocks_offset);
+            block_bits_ = static_cast<std::uint32_t>(*block_bits);
+            entry_stride_ = static_cast<std::uint64_t>(*entry_stride);
+            length_shift_ = static_cast<std::uint32_t>(*length_shift);
         }
+    }
 
-        const std::uint32_t block_index = id >> *block_bits;
-        const std::uint32_t entry_index = id & ((std::uint32_t{1} << *block_bits) - 1U);
-        const auto block_stride = static_cast<std::uint64_t>(block_index) *
-            sizeof(std::uintptr_t);
-        std::uintptr_t block_slot{};
+    [[nodiscard]] bool Available() const noexcept {
+        return available_;
+    }
+
+    [[nodiscard]] std::string Resolve(const std::uint32_t id) const noexcept {
+        if (id == 0 || !available_) return {};
+        if (const auto cached = name_cache_.find(id); cached != name_cache_.end()) {
+            return cached->second;
+        }
+        const std::uint32_t block_index = id >> block_bits_;
+        const std::uint32_t entry_index = id & ((std::uint32_t{1} << block_bits_) - 1U);
         std::uintptr_t block{};
-        if (block_stride > static_cast<std::uint64_t>(kMaximumLayoutOffset) ||
-            !AddUnsignedAddress(
-                names->address, static_cast<std::uint64_t>(*blocks_offset) + block_stride,
-                block_slot) ||
-            !ReadValue(memory_, block_slot, block) || block == 0) {
-            return {};
+        if (const auto cached_block = block_cache_.find(block_index);
+            cached_block != block_cache_.end()) {
+            block = cached_block->second;
+        } else {
+            const auto block_stride = static_cast<std::uint64_t>(block_index) *
+                sizeof(std::uintptr_t);
+            std::uintptr_t block_slot{};
+            if (block_stride > static_cast<std::uint64_t>(kMaximumLayoutOffset) ||
+                !AddUnsignedAddress(names_address_, blocks_offset_ + block_stride, block_slot) ||
+                !ReadValue(memory_, block_slot, block) || block == 0) {
+                return {};
+            }
+            block_cache_.emplace(block_index, block);
         }
 
-        const auto entry_distance = static_cast<std::uint64_t>(entry_index) *
-            static_cast<std::uint64_t>(*entry_stride);
+        const auto entry_distance = static_cast<std::uint64_t>(entry_index) * entry_stride_;
         std::uintptr_t entry{};
         std::uint16_t header{};
         if (!AddUnsignedAddress(block, entry_distance, entry) ||
             !ReadValue(memory_, entry, header)) {
             return {};
         }
-        const std::size_t length = header >> *length_shift;
+        const std::size_t length = header >> length_shift_;
         const bool wide = (header & 1U) != 0;
         if (length == 0 || length > kMaximumNameBytes) return {};
         std::uintptr_t text{};
         if (!AddUnsignedAddress(entry, sizeof(header), text)) return {};
+        std::string result;
         if (!wide) {
-            std::string result(length, '\0');
+            result.resize(length);
             if (!memory_.Read(text, result.data(), result.size())) return {};
-            return result;
+        } else {
+            std::vector<wchar_t> wide_value(length);
+            if (!memory_.Read(text, wide_value.data(), wide_value.size() * sizeof(wchar_t))) return {};
+            const int required = WideCharToMultiByte(
+                CP_UTF8, WC_ERR_INVALID_CHARS, wide_value.data(), static_cast<int>(wide_value.size()),
+                nullptr, 0, nullptr, nullptr);
+            if (required <= 0) return {};
+            result.resize(static_cast<std::size_t>(required));
+            if (WideCharToMultiByte(
+                    CP_UTF8, WC_ERR_INVALID_CHARS, wide_value.data(), static_cast<int>(wide_value.size()),
+                    result.data(), required, nullptr, nullptr) != required) {
+                return {};
+            }
         }
-        std::vector<wchar_t> wide_value(length);
-        if (!memory_.Read(text, wide_value.data(), wide_value.size() * sizeof(wchar_t))) return {};
-        const int required = WideCharToMultiByte(
-            CP_UTF8, WC_ERR_INVALID_CHARS, wide_value.data(), static_cast<int>(wide_value.size()),
-            nullptr, 0, nullptr, nullptr);
-        if (required <= 0) return {};
-        std::string result(static_cast<std::size_t>(required), '\0');
-        return WideCharToMultiByte(
-            CP_UTF8, WC_ERR_INVALID_CHARS, wide_value.data(), static_cast<int>(wide_value.size()),
-            result.data(), required, nullptr, nullptr) == required ? result : std::string{};
+        name_cache_.emplace(id, result);
+        return result;
     }
 
     [[nodiscard]] std::string ResolveFText(const std::uintptr_t address) const noexcept {
@@ -315,6 +327,14 @@ private:
     const BuildProfile& profile_;
     const ProfileResolutionSnapshot& resolution_;
     const SymbolMemory& memory_;
+    bool available_{};
+    std::uintptr_t names_address_{};
+    std::uint64_t blocks_offset_{};
+    std::uint32_t block_bits_{};
+    std::uint64_t entry_stride_{};
+    std::uint32_t length_shift_{};
+    mutable std::unordered_map<std::uint32_t, std::uintptr_t> block_cache_;
+    mutable std::unordered_map<std::uint32_t, std::string> name_cache_;
 };
 
 std::optional<std::uintptr_t> ParseAddress(std::string_view value) noexcept {
@@ -860,10 +880,14 @@ std::string FunctionsJson(
         static_cast<std::size_t>((std::numeric_limits<std::uint32_t>::max)())));
     const std::uint32_t end = (std::min)(registry.count, request.cursor + (std::min)(
         maximum_scan, registry.count - request.cursor));
+    const auto name_offset = *Layout(context.profile, "object.nameOffset");
+    const auto class_offset = *Layout(context.profile, "object.class");
     const auto num_parms_offset = *Layout(context.profile, "ufunction.numParms");
     const auto parms_size_offset = *Layout(context.profile, "ufunction.parmsSize");
     const auto return_value_offset = *Layout(context.profile, "ufunction.returnValueOffset");
 
+    std::unordered_map<std::uintptr_t, bool> function_class_cache;
+    std::unordered_map<std::uint32_t, std::uintptr_t> chunk_cache;
     std::string entries;
     std::size_t matched{};
     std::size_t unreadable{};
@@ -871,11 +895,58 @@ std::string FunctionsJson(
     for (std::uint32_t index = request.cursor; index < end; ++index) {
         std::uintptr_t object{};
         std::uint32_t serial{};
-        if (!ReadObjectSlot(context, registry, index, object, serial)) {
+        const std::uint32_t page = index / registry.chunk_size;
+        const std::uint32_t slot = index % registry.chunk_size;
+        std::uintptr_t chunk{};
+        if (const auto cached_chunk = chunk_cache.find(page); cached_chunk != chunk_cache.end()) {
+            chunk = cached_chunk->second;
+        } else if (page < registry.num_chunks) {
+            std::uintptr_t page_slot{};
+            if (AddUnsignedAddress(
+                    registry.items, static_cast<std::uint64_t>(page) * sizeof(std::uintptr_t),
+                    page_slot) &&
+                ReadValue(context.memory, page_slot, chunk) && chunk != 0) {
+                chunk_cache.emplace(page, chunk);
+            }
+        }
+        std::uintptr_t item{};
+        std::uintptr_t object_address{};
+        std::uintptr_t serial_address{};
+        if (chunk == 0 ||
+            !AddUnsignedAddress(chunk, static_cast<std::uint64_t>(slot) * registry.item_stride, item) ||
+            !AddUnsignedAddress(item, registry.object_offset, object_address) ||
+            !AddUnsignedAddress(item, registry.serial_offset, serial_address) ||
+            !ReadValue(context.memory, object_address, object) ||
+            !ReadValue(context.memory, serial_address, serial)) {
             ++unreadable;
             continue;
         }
         if (object == 0) continue;
+        // Fast class filter: skip ~98% of non-UFunction objects before decoding names.
+        std::uintptr_t class_field{};
+        std::uintptr_t class_object{};
+        if (AddAddress(object, class_offset, class_field) &&
+            ReadValue(context.memory, class_field, class_object) && class_object != 0) {
+            auto [it, inserted] = function_class_cache.try_emplace(class_object, false);
+            if (inserted) {
+                std::uintptr_t cls_name_field{};
+                std::uint32_t cls_name_id{};
+                if (AddAddress(class_object, name_offset, cls_name_field) &&
+                    ReadValue(context.memory, cls_name_field, cls_name_id)) {
+                    it->second = EqualsInsensitive(names.Resolve(cls_name_id), "Function");
+                }
+            }
+            if (!it->second) continue;
+        } else {
+            // Still verify readability if object header itself is unreadable.
+            std::uintptr_t name_field{};
+            std::uint32_t probe{};
+            if (!AddAddress(object, name_offset, name_field) ||
+                !ReadValue(context.memory, name_field, probe)) {
+                ++unreadable;
+            }
+            continue;
+        }
         ObjectDescription description;
         if (!DescribeObject(context, names, object, description)) {
             ++unreadable;

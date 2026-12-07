@@ -62,11 +62,11 @@ public:
         for (std::size_t index = 0; index < arguments.size(); ++index) {
             views[index] = StringView(arguments[index]);
         }
-        std::array<char, kInlineBytes> buffer{};
-        std::size_t size = buffer.size();
+        char buffer[kInlineBytes];
+        std::size_t size = sizeof(buffer);
         AnomalyStatusV1 status = Translate(key, english_fallback, views, arguments.size(),
-                                           buffer.data(), &size);
-        if (status.code == ANOMALY_STATUS_V1_BUFFER_TOO_SMALL && size > buffer.size() &&
+                                           buffer, &size);
+        if (status.code == ANOMALY_STATUS_V1_BUFFER_TOO_SMALL && size > sizeof(buffer) &&
             size <= kMaximumBytes) {
             // The service reports the required byte count (NUL included) for the retry.
             std::string sized(size, '\0');
@@ -79,8 +79,8 @@ public:
             }
             return FormatFallback(english_fallback, arguments);
         }
-        if (status.code == ANOMALY_STATUS_V1_OK && size != 0 && size <= buffer.size()) {
-            return std::string(buffer.data(), size - 1U);
+        if (status.code == ANOMALY_STATUS_V1_OK && size != 0 && size <= sizeof(buffer)) {
+            return std::string(buffer, size - 1U);
         }
         return FormatFallback(english_fallback, arguments);
     }

@@ -1405,6 +1405,7 @@ public:
         profile_.reset();
         resolution_.reset();
         adapter_.reset();
+        ++compatibility_revision_;
         tick_evidence_gate_.reset();
         tick_hook_.reset();
         process_event_hook_.reset();
@@ -1478,6 +1479,7 @@ public:
             profile_ = std::move(*selected);
             resolution_ = std::make_shared<ProfileResolutionSnapshot>(std::move(resolved));
         }
+        ++compatibility_revision_;
         if (profile_ && NteProfileGenerationQuarantined()) {
             diagnostics_.push_back(
                 "profile generation not activated: prior hook generation is quarantined");
@@ -1675,9 +1677,11 @@ public:
                 diagnostics_.push_back(
                     "adapter startup rollback quarantined a hook generation");
                 started_ = true;
+                ++compatibility_revision_;
                 return true;
             } else {
                 adapter_.reset();
+                ++compatibility_revision_;
             }
         } else {
             tick_hook_ready_ = hook_ready;
@@ -1738,6 +1742,7 @@ public:
         auto damage_function_hook = std::move(damage_function_hook_);
         auto outgoing_transform_probe = std::move(outgoing_transform_probe_);
         auto adapter = std::move(adapter_);
+        ++compatibility_revision_;
         auto tick_evidence_gate = std::move(tick_evidence_gate_);
         // Close while holding the Runtime state mutex so Started()==false is
         // only observable after the smoke observer has been fenced.
@@ -1828,6 +1833,12 @@ public:
     std::shared_ptr<Ue5NteAdapter> Adapter() const {
         std::scoped_lock lock(mutex_);
         return adapter_;
+    }
+
+    std::uint64_t CompatibilityRevision() const noexcept {
+        std::scoped_lock lock(mutex_);
+        const std::uint64_t adapter_rev = adapter_ ? adapter_->ResolutionRevision() : 0;
+        return (compatibility_revision_ << 32U) ^ (adapter_rev & 0xFFFFFFFFULL);
     }
 
     NteProfileEvidenceSnapshot Evidence() const {
@@ -2239,6 +2250,7 @@ private:
     std::unique_ptr<Ue5DamageFunctionHook> damage_function_hook_;
     std::unique_ptr<Ue5OutboundBitCountProbe> outgoing_transform_probe_;
     std::vector<std::string> diagnostics_;
+    std::uint64_t compatibility_revision_{1};
 };
 
 NteProfileRuntime::NteProfileRuntime(NteProfileRuntimeOptions options)
@@ -2264,6 +2276,9 @@ std::shared_ptr<const ProfileResolutionSnapshot> NteProfileRuntime::Resolution()
 }
 std::shared_ptr<Ue5NteAdapter> NteProfileRuntime::Adapter() const { return impl_->Adapter(); }
 NteProfileEvidenceSnapshot NteProfileRuntime::Evidence() const { return impl_->Evidence(); }
+std::uint64_t NteProfileRuntime::CompatibilityRevision() const noexcept {
+    return impl_->CompatibilityRevision();
+}
 std::string NteProfileRuntime::DiagnosticsJson() const { return impl_->DiagnosticsJson(); }
 std::vector<HookRecordView> NteProfileRuntime::Hooks() const { return impl_->Hooks(); }
 std::string NteProfileRuntime::ExecuteReflectionQuery(const std::string_view request) const {

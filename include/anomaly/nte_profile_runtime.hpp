@@ -72,6 +72,7 @@ public:
     [[nodiscard]] std::shared_ptr<const ProfileResolutionSnapshot> Resolution() const;
     [[nodiscard]] std::shared_ptr<Ue5NteAdapter> Adapter() const;
     [[nodiscard]] NteProfileEvidenceSnapshot Evidence() const;
+    [[nodiscard]] std::uint64_t CompatibilityRevision() const noexcept;
     [[nodiscard]] std::string DiagnosticsJson() const;
     [[nodiscard]] std::vector<HookRecordView> Hooks() const;
     [[nodiscard]] std::string ExecuteReflectionQuery(std::string_view request) const;

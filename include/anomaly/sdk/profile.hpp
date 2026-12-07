@@ -329,7 +329,7 @@ public:
             for (const auto& candidate : symbol.candidates)
                 results_.try_emplace(candidate.pattern);
         }
-        const auto v3 = prefer_batch
+        const auto v3 = (prefer_batch && results_.size() > 1)
             ? host.Query<AnomalySignatureServiceV3>(ANOMALY_SIGNATURE_SERVICE_V3_ID,
                 ANOMALY_SIGNATURE_SERVICE_V3_VERSION)
             : ServiceRef<AnomalySignatureServiceV3>{};
@@ -396,7 +396,7 @@ public:
     [[nodiscard]] bool Load(const AnomalyHostApiV1* api, std::string_view filename,
                             const ProfileContract& expected,
                             std::initializer_list<std::string_view> known_entries = {},
-                            bool batch_signatures = false,
+                            bool batch_signatures = true,
                             std::string_view layout_symbol = {},
                             std::string* diagnostic = nullptr,
                             bool require_layout_symbol = true) noexcept {

@@ -29,11 +29,12 @@ struct CachedRange {
     bool writable{};
 };
 
-constexpr auto kRangeCacheTtl = std::chrono::seconds(1);
+constexpr ULONGLONG kRangeCacheTtlMs = 1000;
 
 struct RangeCacheState {
     std::vector<CachedRange> ranges;
-    std::chrono::steady_clock::time_point stamp{};
+    CachedRange last{};
+    ULONGLONG stamp_ms{};
 };
 
 // The core is manually mapped and cannot carry loader-managed static TLS.
@@ -60,11 +61,14 @@ bool HasRange(std::uintptr_t address, std::size_t size, bool write) {
     const auto end = address + size;
     auto& state = g_range_cache.Get();
     auto& cache = state.ranges;
-    const auto now = std::chrono::steady_clock::now();
-    if (state.stamp.time_since_epoch().count() == 0 ||
-        now - state.stamp > kRangeCacheTtl) {
+    const ULONGLONG now_ms = GetTickCount64();
+    if (state.stamp_ms == 0 || now_ms - state.stamp_ms > kRangeCacheTtlMs) {
         cache.clear();
-        state.stamp = now;
+        state.last = {};
+        state.stamp_ms = now_ms;
+    } else if (address >= state.last.base && end <= state.last.end &&
+               (!write || state.last.writable)) {
+        return true;
     }
     const auto covering = std::upper_bound(
         cache.begin(), cache.end(), address,
@@ -72,6 +76,7 @@ bool HasRange(std::uintptr_t address, std::size_t size, bool write) {
     if (covering != cache.begin()) {
         const auto& range = *(covering - 1);
         if (address >= range.base && end <= range.end && (!write || range.writable)) {
+            state.last = range;
             return true;
         }
     }
@@ -92,7 +97,10 @@ bool HasRange(std::uintptr_t address, std::size_t size, bool write) {
         const auto region_base = reinterpret_cast<std::uintptr_t>(info.BaseAddress);
         const auto region_end = region_base + info.RegionSize;
         if (region_end <= cursor) return false;
-        if (readable) RangeCacheRemember(cache, region_base, region_end, writable);
+        if (readable) {
+            RangeCacheRemember(cache, region_base, region_end, writable);
+            state.last = CachedRange{region_base, region_end, writable};
+        }
         cursor = std::min(region_end, end);
     }
     return true;
@@ -228,15 +236,59 @@ std::vector<ModuleInfo> EnumerateModules() {
     return modules;
 }
 
+std::optional<ModuleInfo> DescribeModuleHandle(HMODULE handle) {
+    if (handle == nullptr) return std::nullopt;
+    MODULEINFO native{};
+    if (!K32GetModuleInformation(GetCurrentProcess(), handle, &native, sizeof(native))) {
+        return std::nullopt;
+    }
+    std::wstring path(512, L'\0');
+    while (true) {
+        const DWORD length = K32GetModuleFileNameExW(
+            GetCurrentProcess(), handle, path.data(), static_cast<DWORD>(path.size()));
+        if (length == 0) {
+            path.clear();
+            break;
+        }
+        if (length < path.size() - 1) {
+            path.resize(length);
+            break;
+        }
+        if (path.size() >= 32768) {
+            path.resize(length);
+            break;
+        }
+        path.resize((std::min)(path.size() * 2, std::size_t{32768}));
+    }
+    ModuleInfo module;
+    module.path = std::move(path);
+    module.name = BaseName(module.path);
+    module.base = reinterpret_cast<std::uintptr_t>(native.lpBaseOfDll);
+    module.size = native.SizeOfImage;
+    return module;
+}
+
 std::optional<ModuleInfo> FindModule(std::wstring_view name) {
-    const auto modules = EnumerateModules();
     if (name.empty()) {
+        if (auto direct = DescribeModuleHandle(GetModuleHandleW(nullptr))) {
+            return direct;
+        }
+        const auto modules = EnumerateModules();
         const auto main_base = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
         const auto main_module = std::find_if(modules.begin(), modules.end(), [&](const auto& module) {
             return module.base == main_base;
         });
         return main_module == modules.end() ? std::nullopt : std::optional<ModuleInfo>(*main_module);
     }
+    if (name.find_first_of(L"\\/") == std::wstring_view::npos) {
+        std::wstring owned(name);
+        if (auto direct = DescribeModuleHandle(GetModuleHandleW(owned.c_str()))) {
+            if (EqualInsensitive(direct->name, name)) {
+                return direct;
+            }
+        }
+    }
+    const auto modules = EnumerateModules();
     for (const auto& module : modules) {
         if (EqualInsensitive(module.name, name) || EqualInsensitive(module.path, name)) {
             return module;

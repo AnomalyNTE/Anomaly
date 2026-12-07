@@ -1,0 +1,200 @@
+#pragma once
+#include <unordered_map>
+#include "model.hpp"
+#include <Windows.h>
+#include <compressapi.h>
+#include <bit>
+#include <span>
+
+namespace creative_mode {
+struct Blueprint {
+    std::vector<Item> items;
+    Vector origin{};
+    std::string world;
+    GroupNames group_names;
+    Pose LocalPose(std::size_t index) const {
+        auto pose = items[index].pose;
+        for (std::size_t axis = 0; axis < 3; ++axis) pose.position[axis] -= origin[axis];
+        return pose;
+    }
+};
+
+namespace blueprint_file {
+inline constexpr std::array<std::uint8_t,8> Magic{'A','N','O','B','P','\r','\n',0x1a};
+inline constexpr std::size_t HeaderSize = 24, MaximumBytes = Limits::LayoutBytes;
+enum class Failure { invalid, version, compression };
+struct Error { Failure reason; };
+inline void Require(bool condition) { if (!condition) throw Error{Failure::invalid}; }
+inline std::uint32_t Checksum(std::span<const std::uint8_t> bytes) {
+    std::uint32_t crc = ~0u;
+    for (const auto byte : bytes) {
+        crc ^= byte;
+        for (unsigned bit = 0; bit < 8; ++bit) crc = (crc >> 1) ^ (0xedb88320u & (0u-(crc&1)));
+    }
+    return ~crc;
+}
+struct Writer {
+    std::vector<std::uint8_t> bytes;
+    void Integer(std::uint64_t value,unsigned size) {
+        for (unsigned i = 0; i < size; ++i) bytes.push_back(static_cast<std::uint8_t>(value >> (8*i)));
+    }
+    void Double(double value) { Integer(std::bit_cast<std::uint64_t>(value),8); }
+};
+struct Reader {
+    std::span<const std::uint8_t> bytes;
+    std::size_t offset{};
+    std::uint64_t Integer(unsigned size) {
+        Require(size <= bytes.size()-offset);
+        std::uint64_t result{};
+        for (unsigned i = 0; i < size; ++i) result |= std::uint64_t{bytes[offset++]} << (8*i);
+        return result;
+    }
+    double Double() { return std::bit_cast<double>(Integer(8)); }
+    std::string Path() {
+        const auto length = Integer(2); Require(length <= 512 && length <= bytes.size()-offset);
+        std::string path(reinterpret_cast<const char*>(bytes.data()+offset),static_cast<std::size_t>(length));
+        offset += length; Require(AssetPath(path)); return path;
+    }
+};
+struct Compressor {
+    COMPRESSOR_HANDLE handle{};
+    Compressor() { if (!CreateCompressor(COMPRESS_ALGORITHM_XPRESS_HUFF,nullptr,&handle)) throw Error{Failure::compression}; }
+    ~Compressor() { CloseCompressor(handle); }
+};
+struct Decompressor {
+    DECOMPRESSOR_HANDLE handle{};
+    Decompressor() { if (!CreateDecompressor(COMPRESS_ALGORITHM_XPRESS_HUFF,nullptr,&handle)) throw Error{Failure::compression}; }
+    ~Decompressor() { CloseDecompressor(handle); }
+};
+// v4 is section-based: adding an optional section does not alter the object
+// records. Counts, asset indices and group IDs always use 32-bit wire fields.
+enum class Section : std::uint32_t { scene = 1,assets = 2,objects = 3,groups = 4 };
+inline void AppendSection(Writer& output,Section kind,const Writer& body) {
+    Require(body.bytes.size() <= MaximumBytes);
+    output.Integer(static_cast<std::uint32_t>(kind),4); output.Integer(body.bytes.size(),4);
+    output.bytes.insert(output.bytes.end(),body.bytes.begin(),body.bytes.end());
+}
+inline std::vector<std::uint8_t> Encode(const Blueprint& blueprint) {
+    Require(!blueprint.items.empty() && blueprint.items.size() <= Limits::MaximumSceneItems && Finite(blueprint.origin) &&
+        !blueprint.world.empty() && blueprint.world.size() <= 1024);
+    std::vector<std::string_view> paths; std::vector<std::uint32_t> indices;
+    std::unordered_map<std::string_view,std::uint32_t> path_indices;
+    for (const auto& item : blueprint.items) {
+        Require(AssetPath(item.asset) && item.pose.Valid());
+        auto [found,inserted] = path_indices.try_emplace(item.asset,static_cast<std::uint32_t>(paths.size()));
+        if (inserted) paths.push_back(item.asset);
+        indices.push_back(found->second);
+    }
+    Writer raw,scene,assets,objects;
+    scene.Integer(blueprint.world.size(),2); scene.bytes.insert(scene.bytes.end(),blueprint.world.begin(),blueprint.world.end());
+    for (const auto axis : blueprint.origin) scene.Double(axis);
+    AppendSection(raw,Section::scene,scene);
+    assets.Integer(paths.size(),4);
+    for (const auto path : paths) { assets.Integer(path.size(),2); assets.bytes.insert(assets.bytes.end(),path.begin(),path.end()); }
+    AppendSection(raw,Section::assets,assets);
+    objects.Integer(blueprint.items.size(),4);
+    for (std::size_t i = 0; i < blueprint.items.size(); ++i) {
+        const auto& item = blueprint.items[i]; const auto& p = item.pose;
+        const std::array values{p.position[0],p.position[1],p.position[2],p.rotation[0],p.rotation[1],p.rotation[2],p.scale[0],p.scale[1],p.scale[2]};
+        std::uint16_t mask = item.collision ? 1u<<9 : 0;
+        for (unsigned n = 0; n < values.size(); ++n) if (values[n] != (n < 6 ? 0.0 : 1.0)) mask |= 1u<<n;
+        objects.Integer(indices[i],4); objects.Integer(mask,2);
+        for (unsigned n = 0; n < values.size(); ++n) if (mask&(1u<<n)) objects.Double(values[n]);
+    }
+    AppendSection(raw,Section::objects,objects);
+    const auto grouped = std::count_if(blueprint.items.begin(),blueprint.items.end(),[](const auto& item) { return item.group || !item.subgroups.empty(); });
+    if (grouped || !blueprint.group_names.empty()) {
+        Writer groups; groups.Integer(static_cast<std::uint64_t>(grouped),4);
+        for (std::size_t i = 0; i < blueprint.items.size(); ++i) {
+            const auto& item = blueprint.items[i]; if (!item.group && item.subgroups.empty()) continue;
+            Require(item.group && item.subgroups.size() <= Limits::HierarchyDepth);
+            groups.Integer(i,4); groups.Integer(item.group,4); groups.Integer(item.subgroups.size(),4);
+            for (const auto id : item.subgroups) { Require(id); groups.Integer(id,4); }
+        }
+        groups.Integer(blueprint.group_names.size(),4);
+        for (const auto& [id,name] : blueprint.group_names) {
+            Require(id && !name.empty() && name.size() <= 128 && name.find('\0') == std::string::npos);
+            groups.Integer(id,4); groups.Integer(name.size(),2); groups.bytes.insert(groups.bytes.end(),name.begin(),name.end());
+        }
+        AppendSection(raw,Section::groups,groups);
+    }
+    Require(raw.bytes.size() <= MaximumBytes);
+    Compressor compressor; SIZE_T size{};
+    static_cast<void>(Compress(compressor.handle,raw.bytes.data(),raw.bytes.size(),nullptr,0,&size));
+    if (GetLastError() != ERROR_INSUFFICIENT_BUFFER) throw Error{Failure::compression};
+    std::vector<std::uint8_t> packed(size);
+    if (!Compress(compressor.handle,raw.bytes.data(),raw.bytes.size(),packed.data(),packed.size(),&size)) throw Error{Failure::compression};
+    packed.resize(size);
+    const bool compressed = packed.size() < raw.bytes.size(); const auto& body = compressed ? packed : raw.bytes;
+    Writer result; result.bytes.insert(result.bytes.end(),Magic.begin(),Magic.end());
+    result.Integer(4,2); result.Integer(compressed ? 1 : 0,2); result.Integer(raw.bytes.size(),4);
+    result.Integer(body.size(),4); result.Integer(Checksum(raw.bytes),4);
+    result.bytes.insert(result.bytes.end(),body.begin(),body.end()); return result.bytes;
+}
+inline Blueprint Decode(std::span<const std::uint8_t> file) {
+    Require(file.size() >= HeaderSize && file.size() <= MaximumBytes+HeaderSize && std::equal(Magic.begin(),Magic.end(),file.begin()));
+    Reader header{file,8}; if (header.Integer(2) != 4) throw Error{Failure::version};
+    const auto codec = header.Integer(2),raw_size = header.Integer(4),packed_size = header.Integer(4),checksum = header.Integer(4);
+    Require(codec <= 1 && raw_size && raw_size <= MaximumBytes && packed_size == file.size()-HeaderSize);
+    auto payload = file.subspan(HeaderSize); std::vector<std::uint8_t> unpacked;
+    if (codec == 1) {
+        unpacked.resize(static_cast<std::size_t>(raw_size)); Decompressor decompressor; SIZE_T size{};
+        Require(Decompress(decompressor.handle,payload.data(),payload.size(),unpacked.data(),unpacked.size(),&size) && size == raw_size);
+        payload = unpacked;
+    } else Require(payload.size() == raw_size);
+    Require(Checksum(payload) == checksum);
+    std::array<std::span<const std::uint8_t>,4> sections; Reader directory{payload};
+    while (directory.offset < payload.size()) {
+        const auto kind = directory.Integer(4),length = directory.Integer(4);
+        Require(length <= payload.size()-directory.offset);
+        if (kind >= 1 && kind <= sections.size()) {
+            auto& section = sections[static_cast<std::size_t>(kind-1)]; Require(section.empty() && length);
+            section = payload.subspan(directory.offset,static_cast<std::size_t>(length));
+        }
+        directory.offset += static_cast<std::size_t>(length);
+    }
+    Require(!sections[0].empty() && !sections[1].empty() && !sections[2].empty());
+    Blueprint result;
+    Reader scene{sections[0]}; const auto world_length = scene.Integer(2); Require(world_length && world_length <= 1024 && world_length <= scene.bytes.size()-scene.offset);
+    result.world.assign(reinterpret_cast<const char*>(scene.bytes.data()+scene.offset),static_cast<std::size_t>(world_length)); scene.offset += static_cast<std::size_t>(world_length);
+    for (auto& axis : result.origin) axis = scene.Double();
+    Require(Finite(result.origin) && result.world.find('\0') == std::string::npos && scene.offset == scene.bytes.size());
+    Reader objects{sections[2]}; const auto count = objects.Integer(4);
+    // Every object has a 32-bit asset index and a 16-bit property mask.
+    Require(count && count <= (objects.bytes.size()-objects.offset)/6);
+    Reader assets{sections[1]}; const auto paths_count = assets.Integer(4);
+    Require(paths_count && paths_count <= count && paths_count <= (assets.bytes.size()-assets.offset)/2);
+    std::vector<std::string> paths;
+    for (std::size_t i = 0; i < paths_count; ++i) paths.push_back(assets.Path());
+    Require(assets.offset == assets.bytes.size());
+    // Grow only after valid records are decoded, rather than allocating from
+    // an untrusted count before its records have been checked.
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto index = objects.Integer(4),mask = objects.Integer(2); Require(index < paths.size() && mask < (1u<<10));
+        Item item; item.asset = paths[static_cast<std::size_t>(index)]; item.collision = (mask&(1u<<9)) != 0;
+        const std::array<Vector*,3> vectors{&item.pose.position,&item.pose.rotation,&item.pose.scale};
+        for (unsigned n = 0; n < 9; ++n) if (mask&(std::uint64_t{1}<<n)) (*vectors[n/3])[n%3] = objects.Double();
+        Require(item.pose.Valid()); result.items.push_back(std::move(item));
+    }
+    Require(objects.offset == objects.bytes.size());
+    if (!sections[3].empty()) {
+        Reader groups{sections[3]}; const auto grouped = groups.Integer(4); Require(grouped <= count);
+        std::vector<bool> seen(static_cast<std::size_t>(count));
+        for (std::size_t n = 0; n < grouped; ++n) {
+            const auto index = groups.Integer(4),group = groups.Integer(4),depth = groups.Integer(4);
+            Require(index < count && group && depth <= Limits::HierarchyDepth && !seen[static_cast<std::size_t>(index)]);
+            seen[static_cast<std::size_t>(index)] = true; auto& item = result.items[static_cast<std::size_t>(index)]; item.group = static_cast<std::uint32_t>(group);
+            for (std::size_t d = 0; d < depth; ++d) { const auto id = groups.Integer(4); Require(id); item.subgroups.push_back(static_cast<std::uint32_t>(id)); }
+        }
+        const auto names = groups.Integer(4); Require(names <= (groups.bytes.size()-groups.offset)/6);
+        for (std::size_t n = 0; n < names; ++n) {
+            const auto id = groups.Integer(4),length = groups.Integer(2); Require(id && length && length <= 128 && length <= groups.bytes.size()-groups.offset);
+            std::string name(reinterpret_cast<const char*>(groups.bytes.data()+groups.offset),static_cast<std::size_t>(length)); groups.offset += static_cast<std::size_t>(length);
+            Require(name.find('\0') == std::string::npos && result.group_names.emplace(static_cast<std::uint32_t>(id),std::move(name)).second);
+        }
+        Require(groups.offset == groups.bytes.size());
+    }
+    return result;
+}
+}
+}

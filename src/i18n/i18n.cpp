@@ -336,7 +336,7 @@ PluginTranslation PluginCatalog::Translate(
     const std::span<const std::string_view> arguments) const {
     PluginTranslation result;
     const auto fallback_mask = InspectFormat(english_fallback);
-    const auto found = messages_.find(std::string(key));
+    const auto found = messages_.find(key);
     const bool localized = found != messages_.end() && fallback_mask.has_value() &&
         found->second.argument_mask == *fallback_mask;
     result.used_english_fallback = !localized;

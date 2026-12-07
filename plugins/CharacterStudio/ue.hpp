@@ -12,6 +12,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <vector>
 
 namespace character_studio {
@@ -66,7 +67,30 @@ struct ResourceLayout {
 };
 
 class Engine {
+    static constexpr std::size_t ObjectBufferSize = 64;
+    struct ObjectLayout {
+        std::size_t chunks{}, count{}, chunk_count{}, chunk_size{}, item_stride{}, object{}, serial{};
+        std::size_t internal_index{};
+        std::size_t header_begin{}, header_size{}, slot_begin{}, slot_size{};
+    };
+    struct ObjectHeader {
+        Address chunks{};
+        std::int32_t count{}, chunk_count{};
+    };
 public:
+    class ObjectBatch;
+    // Proof of a live identity, used only within the synchronous Game operation
+    // that obtained it. This does not retain a UObject or survive a callback.
+    class ObjectRef {
+        friend class Engine;
+        friend class ObjectBatch;
+        explicit ObjectRef(Address address) : address_(address) {}
+        Address address_{};
+    public:
+        ObjectRef() = default;
+        Address get() const { return address_; }
+        explicit operator bool() const { return address_ != 0; }
+    };
     Engine(Process& process, anomaly::sdk::Profile resource, Address registry,
            const anomaly::sdk::Localizer& l10n)
         : process_(process), resource_(std::move(resource)), registry_(registry),
@@ -80,11 +104,25 @@ public:
             Offset("array.count"), Offset("array.capacity"), Offset("map.size"),
             Offset("childMesh.elementStride"), Offset("childMesh.valueOffset"),
             Offset("dataTable.rowMapInlineBits")};
+        objects_ = {Offset("objects.itemsOffset"), Offset("objects.countOffset"),
+            Offset("objects.numChunksOffset"), Offset("objects.chunkSize"),
+            Offset("objects.itemStride"), Offset("objects.objectOffset"),
+            Offset("objects.serialOffset"), Offset("object.internalIndex")};
+        objects_.header_begin = std::min({objects_.chunks, objects_.count, objects_.chunk_count});
+        objects_.header_size = std::max({objects_.chunks + sizeof(Address),
+            objects_.count + sizeof(std::int32_t), objects_.chunk_count + sizeof(std::int32_t)}) -
+            objects_.header_begin;
+        objects_.slot_begin = std::min(objects_.object, objects_.serial);
+        objects_.slot_size = std::max(objects_.object + sizeof(Address),
+            objects_.serial + sizeof(std::uint32_t)) - objects_.slot_begin;
         const auto fits = [](std::size_t offset, std::size_t size, std::size_t total) {
             return offset <= total && size <= total - offset;
         };
         const auto& d = data_layout_;
-        if (!d.text_size || !d.soft_object_size || !d.map_size || !d.child_stride ||
+        if (!objects_.chunk_size || objects_.header_size > ObjectBufferSize ||
+            objects_.slot_size > ObjectBufferSize ||
+            !fits(objects_.slot_begin, objects_.slot_size, objects_.item_stride) ||
+            !d.text_size || !d.soft_object_size || !d.map_size || !d.child_stride ||
             !d.inline_flag_bits || d.inline_flag_bits % 32 ||
             d.soft_object_size != contracts_.at("/Script/Engine.KismetSystemLibrary.LoadAsset_Blocking")
                                      .fields.front().size ||
@@ -122,7 +160,13 @@ public:
     }
     std::string Text(Address address) { return process_.ResolveText(address); }
     std::string Spelling(Name name) {
-        auto value = process_.ResolveName(name.index);
+        auto found = names_.find(name.index);
+        if (found == names_.end()) {
+            auto value = process_.ResolveName(name.index);
+            if (value.empty()) return {};
+            found = names_.emplace(name.index, std::move(value)).first;
+        }
+        auto value = found->second;
         if (name.number) value += "_" + std::to_string(name.number - 1);
         return value;
     }
@@ -148,7 +192,7 @@ public:
         std::uint32_t serial{};
         const auto object = ObjectAt(index, serial);
         if (!object || serial != ANOMALY_UE5_OBJECT_HANDLE_SERIAL(handle) ||
-            Layout<std::int32_t>(object, "object.internalIndex") !=
+            Read<std::int32_t>(object + objects_.internal_index) !=
                 static_cast<std::int32_t>(index)) return 0;
         return object;
     }
@@ -156,12 +200,13 @@ public:
         if (!object) return {};
         const auto generation = process_.Generation();
         if (!generation) return {};
-        const auto index = Layout<std::int32_t>(object, "object.internalIndex");
+        const auto index = Read<std::int32_t>(object + objects_.internal_index);
         if (index < 0) return {};
         std::uint32_t serial{};
         if (ObjectAt(static_cast<std::uint32_t>(index), serial) != object) return {};
         return {(std::uint64_t(serial) << 32) | (std::uint64_t(index) + 1), generation};
     }
+    ObjectRef ResolveObject(Handle handle) { return ObjectRef(Resolve(handle)); }
     Address Find(std::string_view path) {
         auto object = Resolve(process_.Find(path));
         // Host exact paths use ':' between an owner and its function in some versions.
@@ -180,6 +225,14 @@ public:
         return object;
     }
     Property PropertyAt(Address type, std::string_view name) {
+        // FFields belong to their reflected owner. Cache only under a validated
+        // UObject identity, so recycled classes/functions cannot reuse offsets.
+        const auto owner = Pin(type);
+        if (!owner.id)
+            throw std::runtime_error(localizer.Text("error.reflection_owner_stale",
+                "The reflection owner is no longer valid"));
+        const auto key = std::make_tuple(owner.generation, owner.id, std::string(name));
+        if (const auto cached = properties_.find(key); cached != properties_.end()) return cached->second;
         auto field = Layout<Address>(type, "ustruct.propertyLink");
         for (unsigned seen = 0; field && seen < 4096; ++seen) {
             if (Spelling(Layout<Name>(field, "ffield.name")) == name) {
@@ -198,6 +251,7 @@ public:
                 }
                 if (result.type == "StructProperty")
                     result.structure = Layout<Address>(field, "fstructProperty.struct");
+                properties_.emplace(key, result);
                 return result;
             }
             field = Layout<Address>(field, "fproperty.propertyLinkNext");
@@ -317,11 +371,16 @@ public:
     struct Function {
         Handle handle{};
         std::size_t size{};
+        std::string path;
         std::map<std::string, Property, std::less<>> fields;
     };
-    Function& Bind(const std::string& path) {
-        if (auto found = functions_.find(path); found != functions_.end() &&
-            Resolve(found->second.handle)) return found->second;
+    Function& Bind(const std::string& path, Address* target = nullptr) {
+        if (auto found = functions_.find(path); found != functions_.end()) {
+            if (const auto address = Resolve(found->second.handle)) {
+                if (target) *target = address;
+                return found->second;
+            }
+        }
         const auto& spec = contracts_.at(path);
         const auto function = Find(path);
         if (!IsA(function, "Function"))
@@ -330,6 +389,7 @@ public:
         Function result;
         result.handle = Pin(function);
         result.size = spec.size;
+        result.path = path;
         const auto count = Layout<std::uint8_t>(function, "ufunction.numParms");
         const auto size = Layout<std::uint16_t>(function, "ufunction.parmsSize");
         const auto ret = Layout<std::uint16_t>(function, "ufunction.returnValueOffset");
@@ -375,6 +435,7 @@ public:
                 "Return value offset mismatch: {0}", arguments));
         }
         result.size = size;
+        if (target) *target = function;
         return functions_.insert_or_assign(path, std::move(result)).first->second;
     }
     class Parameters {
@@ -405,13 +466,82 @@ public:
         Function& function_;
         const anomaly::sdk::Localizer& localizer;
     };
+    class PreparedCall {
+        friend class Engine;
+        PreparedCall(Engine& engine, Function& function, Address target)
+            : engine_(&engine), function_(&function), target_(target) {}
+        Engine* engine_{};
+        Function* function_{};
+        Address target_{};
+    public:
+        PreparedCall() = default;
+        template<class Fill> Parameters operator()(ObjectRef object, Fill fill) const {
+            Parameters params(*function_, engine_->localizer);
+            fill(params);
+            if (!object || !engine_->process_.Invoke(object.get(), target_, params.data.data(), function_->size)) {
+                const std::array arguments{std::string_view(function_->path)};
+                throw std::runtime_error(engine_->localizer.Format("error.reflection_call_failed",
+                    "Native reflection call failed: {0}", arguments));
+            }
+            return params;
+        }
+    };
+    PreparedCall Prepare(const std::string& path) {
+        Address target{};
+        auto& function = Bind(path, &target);
+        return PreparedCall(*this, function, target);
+    }
+    // FChunkedFixedUObjectArray growth preserves existing chunks. A batch shares
+    // only the registry header/chunk addresses; every object slot and internal
+    // index is still read live. Newly spawned objects use the ordinary live path.
+    class ObjectBatch {
+    public:
+        explicit ObjectBatch(Engine& engine)
+            : engine_(engine), generation_(engine.process_.Generation()) {}
+        ObjectRef Resolve(Handle handle) {
+            if (!handle.id || !static_cast<std::uint32_t>(handle.id) ||
+                !generation_ || handle.generation != generation_) return {};
+            const auto index = ANOMALY_UE5_OBJECT_HANDLE_INDEX(handle);
+            std::uint32_t serial{};
+            const auto object = At(index, serial);
+            if (!object || serial != ANOMALY_UE5_OBJECT_HANDLE_SERIAL(handle) ||
+                engine_.Read<std::int32_t>(object + engine_.objects_.internal_index) !=
+                    static_cast<std::int32_t>(index)) return {};
+            return ObjectRef(object);
+        }
+        ObjectRef Pin(Address object) {
+            if (!object || !generation_) return {};
+            const auto index = engine_.Read<std::int32_t>(object + engine_.objects_.internal_index);
+            if (index < 0) return {};
+            std::uint32_t serial{};
+            return At(static_cast<std::uint32_t>(index), serial) == object ? ObjectRef(object) : ObjectRef{};
+        }
+    private:
+        Address At(std::uint32_t index, std::uint32_t& serial) {
+            if (!sampled_) { header_ = engine_.ReadObjectHeader(); sampled_ = true; }
+            if (!engine_.ValidObjectIndex(header_, index)) return 0;
+            const auto chunk_index = index / engine_.objects_.chunk_size;
+            auto chunk = chunks_.find(chunk_index);
+            if (chunk == chunks_.end())
+                chunk = chunks_.emplace(chunk_index,
+                    engine_.Read<Address>(header_.chunks + chunk_index * sizeof(Address))).first;
+            return engine_.ReadObjectSlot(chunk->second, index, serial);
+        }
+        Engine& engine_;
+        std::uint64_t generation_{};
+        ObjectHeader header_{};
+        bool sampled_{};
+        std::map<std::size_t, Address> chunks_;
+    };
     template<class Fill> Parameters Call(const std::string& path, Address object, Fill fill) {
-        auto& function = Bind(path);
+        Address target{};
+        auto& function = Bind(path, &target);
         Parameters params(function, localizer);
         fill(params);
+        // Pin checks both the live slot and its internal index. Resolving that
+        // just-created handle again adds no validation in this synchronous call.
         const auto receiver = Pin(object);
-        const auto target = Resolve(function.handle);
-        if (!receiver.id || !Resolve(receiver) || !target ||
+        if (!receiver.id || !target ||
             !process_.Invoke(object, target, params.data.data(), function.size)) {
             const std::array arguments{std::string_view(path)};
             throw std::runtime_error(localizer.Format("error.reflection_call_failed",
@@ -427,29 +557,50 @@ public:
         Call(std::string("/Script/Engine.") + function, object,
              [&](Parameters& p) { p.Put(param, value); });
     }
-    void Reset() { functions_.clear(); }
+    void Reset() { functions_.clear(); properties_.clear(); names_.clear(); }
 private:
+    template<class T> static T Buffered(const std::uint8_t* data, std::size_t offset) {
+        T value;
+        std::memcpy(&value, data + offset, sizeof(value));
+        return value;
+    }
+    ObjectHeader ReadObjectHeader() {
+        const auto& o = objects_;
+        std::array<std::uint8_t, ObjectBufferSize> header;
+        Bytes(registry_ + o.header_begin, header.data(), o.header_size);
+        return {Buffered<Address>(header.data(), o.chunks - o.header_begin),
+            Buffered<std::int32_t>(header.data(), o.count - o.header_begin),
+            Buffered<std::int32_t>(header.data(), o.chunk_count - o.header_begin)};
+    }
+    bool ValidObjectIndex(const ObjectHeader& header, std::uint32_t index) const {
+        return header.count > 0 && index < static_cast<std::uint32_t>(header.count) &&
+            header.chunk_count > 0 && index / objects_.chunk_size < static_cast<std::size_t>(header.chunk_count);
+    }
+    Address ReadObjectSlot(Address chunk, std::uint32_t index, std::uint32_t& serial) {
+        const auto& o = objects_;
+        std::array<std::uint8_t, ObjectBufferSize> item;
+        const auto slot = chunk + (index % o.chunk_size) * o.item_stride;
+        Bytes(slot + o.slot_begin, item.data(), o.slot_size);
+        serial = Buffered<std::uint32_t>(item.data(), o.serial - o.slot_begin);
+        return Buffered<Address>(item.data(), o.object - o.slot_begin);
+    }
     Address ObjectAt(std::uint32_t index, std::uint32_t& serial) {
-        // Spawning/loading can grow GUObjectArray within this Game callback.
-        // Host snapshots still use the count sampled at the start of the tick.
-        const auto count = Layout<std::int32_t>(registry_, "objects.countOffset");
-        const auto chunks_count = Layout<std::int32_t>(registry_, "objects.numChunksOffset");
-        const auto chunk_size = Offset("objects.chunkSize");
-        if (count <= 0 || index >= static_cast<std::uint32_t>(count) || !chunk_size ||
-            chunks_count <= 0 || index / chunk_size >= static_cast<std::size_t>(chunks_count))
-            return 0;
-        const auto chunks = Layout<Address>(registry_, "objects.itemsOffset");
-        const auto chunk = Read<Address>(chunks + (index / chunk_size) * sizeof(Address));
-        const auto slot = chunk + (index % chunk_size) * Offset("objects.itemStride");
-        serial = Layout<std::uint32_t>(slot, "objects.serialOffset");
-        return Layout<Address>(slot, "objects.objectOffset");
+        // Spawn/loading can grow the registry during a callback. Callers outside
+        // a bounded existing-object batch always obtain the current header.
+        const auto header = ReadObjectHeader();
+        if (!ValidObjectIndex(header, index)) return 0;
+        const auto chunk = Read<Address>(header.chunks + (index / objects_.chunk_size) * sizeof(Address));
+        return ReadObjectSlot(chunk, index, serial);
     }
     Process& process_;
     anomaly::sdk::Profile resource_;
     FunctionContracts contracts_;
     ResourceLayout data_layout_;
+    ObjectLayout objects_;
     Address registry_{};
     std::map<std::string, Function, std::less<>> functions_;
+    std::map<std::tuple<std::uint64_t, std::uint64_t, std::string>, Property> properties_;
+    std::map<std::uint32_t, std::string> names_;
     const anomaly::sdk::Localizer& localizer;
 };
 } // namespace character_studio

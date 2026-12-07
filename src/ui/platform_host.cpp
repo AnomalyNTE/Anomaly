@@ -1,3 +1,4 @@
+#include "anomaly/game_update_gate.hpp"
 #include "platform_host.hpp"
 
 #include "anomaly/host_ui_service.hpp"
@@ -1088,24 +1089,20 @@ std::shared_ptr<ThemeLayoutCache> LoadThemeLayoutCache(
 // The shell root window, recorded while it draws so the render loop can keep it
 // behind every plugin window.
 ImGuiWindow* g_platform_shell_root = nullptr;
+bool g_platform_shell_visible = false;
 
 // Rectangles of the plugin windows drawn on top last frame. The shell's
 // geometric hits consult this instead of ImGui's hover ownership: a plugin
 // window being present must not disable the shell's own controls, but a pointer
 // inside one of these rectangles must not reach through it either.
 std::vector<ImRect> g_plugin_window_rects;
-double g_plugin_window_rects_stamp = -1.0;
+ULONGLONG g_plugin_window_rects_stamp_ms = 0;
 
 [[nodiscard]] bool PointerOverShell() noexcept;
 
-[[nodiscard]] double PlatformMonotonicSeconds() noexcept {
-    using Clock = std::chrono::steady_clock;
-    static const Clock::time_point origin = Clock::now();
-    return std::chrono::duration<double>(Clock::now() - origin).count();
-}
-
 void RecordPluginWindowRects() {
     g_plugin_window_rects.clear();
+    if (!g_platform_shell_visible || g_platform_shell_root == nullptr) return;
     ImGuiContext* const context = ImGui::GetCurrentContext();
     if (context == nullptr) return;
     for (ImGuiWindow* const window : context->Windows) {
@@ -1121,6 +1118,7 @@ void RecordPluginWindowRects() {
         }
         g_plugin_window_rects.push_back(window->Rect());
     }
+    g_plugin_window_rects_stamp_ms = GetTickCount64();
 }
 
 [[nodiscard]] bool PointerOverShell() noexcept {
@@ -1732,7 +1730,34 @@ public:
             management_window_scope_, management_window_);
         RecordPerformance(PlatformUiPerformanceStage::WindowState, phase_started);
         if (!window || !window->open) return;
-        RefreshSnapshot(measure);
+        const bool collapsed_now = ManagementShellCollapsed();
+        const bool need_full_diagnostics =
+            !collapsed_now && model_.State().route == Route::Diagnostics;
+        const std::uint64_t current_plugins_gen = plugins_.PluginsGeneration();
+        const std::uint64_t current_window_vis_gen =
+            plugins_.UiResources().WindowVisibilityGeneration();
+        const bool has_pending_work =
+            !model_.PendingOperations().empty() || !awaiting_batches_.empty();
+        const ULONGLONG now_ms = GetTickCount64();
+        const ULONGLONG refresh_interval_ms = collapsed_now
+            ? 1000ULL
+            : (need_full_diagnostics || has_pending_work ? 100ULL : 250ULL);
+        const bool need_snapshot_refresh = revision_ == 0 ||
+            (!collapsed_now && last_snapshot_collapsed_) ||
+            (need_full_diagnostics && !last_snapshot_full_diagnostics_) ||
+            current_plugins_gen != last_snapshot_plugins_gen_ ||
+            current_window_vis_gen != last_snapshot_window_vis_gen_ ||
+            (now_ms - last_snapshot_refresh_ms_ >= refresh_interval_ms);
+        if (need_snapshot_refresh) {
+            RefreshSnapshot(measure, need_full_diagnostics || revision_ == 0);
+            last_snapshot_refresh_ms_ = now_ms;
+            last_snapshot_collapsed_ = collapsed_now;
+            last_snapshot_full_diagnostics_ = need_full_diagnostics || revision_ == 1;
+            last_snapshot_plugins_gen_ = current_plugins_gen;
+            last_snapshot_window_vis_gen_ = current_window_vis_gen;
+        } else if (!collapsed_now) {
+            RefreshSettingsState();
+        }
         phase_started = measure ? std::chrono::steady_clock::now()
                                 : std::chrono::steady_clock::time_point{};
         UpdateStatusToast();
@@ -1845,6 +1870,7 @@ public:
             const ImVec2 management_window_origin = ImGui::GetWindowPos();
             const ImVec2 management_window_size = ImGui::GetWindowSize();
             g_platform_shell_root = ImGui::GetCurrentWindow()->RootWindow;
+            g_platform_shell_visible = !notice_pending && !ManagementShellCollapsed();
             management_shell_locked_ = anomaly::HostUiCurrentWindowLocked();
             UpdateLayout();
             // Unanswered: draw no shell, only the card.
@@ -1905,9 +1931,13 @@ public:
                 if (!width_was_clamped) management_shell_expanded_size_.x = width / ui_scale;
                 if (!height_was_clamped) management_shell_expanded_size_.y = height / ui_scale;
             }
-            static_cast<void>(plugins_.UiResources().SetWindowSize(
-                management_window_scope_, management_window_,
-                management_shell_expanded_size_.x, management_shell_expanded_size_.y));
+            if (std::abs(management_shell_expanded_size_.x - last_reported_window_size_.x) > 0.01f ||
+                std::abs(management_shell_expanded_size_.y - last_reported_window_size_.y) > 0.01f) {
+                last_reported_window_size_ = management_shell_expanded_size_;
+                static_cast<void>(plugins_.UiResources().SetWindowSize(
+                    management_window_scope_, management_window_,
+                    management_shell_expanded_size_.x, management_shell_expanded_size_.y));
+            }
         }
         if (!globally_collapsed) management_shell_apply_initial_size_ = false;
         management_shell_was_collapsed_ = shell_collapsed;
@@ -2755,7 +2785,7 @@ private:
         return catalog_cache_;
     }
 
-    void RefreshSnapshot(const bool measure) {
+    void RefreshSnapshot(const bool measure, const bool full_diagnostics = true) {
         const auto refresh_started = measure ? std::chrono::steady_clock::now()
                                              : std::chrono::steady_clock::time_point{};
         auto phase_started = refresh_started;
@@ -2765,7 +2795,8 @@ private:
         RecordPerformance(PlatformUiPerformanceStage::RefreshCatalog, phase_started);
         phase_started = measure ? std::chrono::steady_clock::now()
                                 : std::chrono::steady_clock::time_point{};
-        const auto runtime_plugins = plugins_.Plugins();
+        auto runtime_plugins =
+            full_diagnostics ? plugins_.Plugins() : plugins_.PluginsSummary();
         RecordPerformance(PlatformUiPerformanceStage::RuntimePlugins, phase_started);
         std::map<std::string, anomaly::PluginEnablementDecision, std::less<>> enablement;
         for (const auto& plugin : runtime_plugins) {
@@ -2778,10 +2809,10 @@ private:
         anomaly::PlatformUiSnapshot snapshot;
         if (catalog && catalog->catalog && catalog->dependencies) {
             snapshot = anomaly::BuildPlatformUiSnapshot(
-                ++revision_, runtime_plugins, *catalog->catalog, *catalog->dependencies,
+                ++revision_, std::move(runtime_plugins), *catalog->catalog, *catalog->dependencies,
                 enablement, catalog->display_names, catalog->descriptions);
         } else {
-            snapshot = anomaly::BuildPlatformUiSnapshot(++revision_, runtime_plugins);
+            snapshot = anomaly::BuildPlatformUiSnapshot(++revision_, std::move(runtime_plugins));
         }
         RecordPerformance(PlatformUiPerformanceStage::BuildSnapshot, phase_started);
         snapshot.diagnostics.runtime_version = diagnostics_.runtime_version;
@@ -2804,25 +2835,29 @@ private:
             }
             RecordPerformance(PlatformUiPerformanceStage::ServiceGraphSnapshot, phase_started);
         }
-        phase_started = measure ? std::chrono::steady_clock::now()
-                                : std::chrono::steady_clock::time_point{};
-        std::vector<anomaly::AvailableServiceVersion> services;
-        for (const auto& service : anomaly::ProcessAdapterServices().Snapshot()) {
-            services.push_back({service.id, service.version});
-        }
-        RecordPerformance(PlatformUiPerformanceStage::AdapterServicesSnapshot, phase_started);
-        phase_started = measure ? std::chrono::steady_clock::now()
-                                : std::chrono::steady_clock::time_point{};
-        if (diagnostics_.nte_compatibility) {
-            snapshot.nte_compatibility = diagnostics_.nte_compatibility();
-            snapshot.nte_compatibility.services = std::move(services);
+        if (full_diagnostics) {
+            phase_started = measure ? std::chrono::steady_clock::now()
+                                    : std::chrono::steady_clock::time_point{};
+            std::vector<anomaly::AvailableServiceVersion> services;
+            for (const auto& service : anomaly::ProcessAdapterServices().Snapshot()) {
+                services.push_back({service.id, service.version});
+            }
+            RecordPerformance(PlatformUiPerformanceStage::AdapterServicesSnapshot, phase_started);
+            phase_started = measure ? std::chrono::steady_clock::now()
+                                    : std::chrono::steady_clock::time_point{};
+            if (diagnostics_.nte_compatibility) {
+                snapshot.nte_compatibility = diagnostics_.nte_compatibility();
+                snapshot.nte_compatibility.services = std::move(services);
+            } else {
+                snapshot.nte_compatibility = anomaly::BuildNteCompatibilitySnapshot(
+                    {}, {}, {}, std::move(services));
+                snapshot.nte_compatibility.reason =
+                    "NTE compatibility provider is not published by this host";
+            }
+            RecordPerformance(PlatformUiPerformanceStage::NteCompatibilitySnapshot, phase_started);
         } else {
-            snapshot.nte_compatibility = anomaly::BuildNteCompatibilitySnapshot(
-                {}, {}, {}, std::move(services));
-            snapshot.nte_compatibility.reason =
-                "NTE compatibility provider is not published by this host";
+            snapshot.nte_compatibility = model_.Snapshot().nte_compatibility;
         }
-        RecordPerformance(PlatformUiPerformanceStage::NteCompatibilitySnapshot, phase_started);
         phase_started = measure ? std::chrono::steady_clock::now()
                                 : std::chrono::steady_clock::time_point{};
         snapshot.operation_results = model_.Snapshot().operation_results;
@@ -3532,19 +3567,47 @@ private:
             return std::string(text);
         }
         constexpr std::string_view suffix{"..."};
-        if (ImGui::CalcTextSize(suffix.data(), suffix.data() + suffix.size()).x > width) return {};
-        std::size_t end = text.size();
-        while (end > 0) {
-            --end;
-            while (end > 0 &&
-                   (static_cast<unsigned char>(text[end]) & 0xc0U) == 0x80U) {
-                --end;
+        const float suffix_width =
+            ImGui::CalcTextSize(suffix.data(), suffix.data() + suffix.size()).x;
+        if (suffix_width > width) return {};
+        const float target_width = width - suffix_width;
+        std::size_t lo = 0;
+        std::size_t hi = text.size();
+        while (lo < hi) {
+            std::size_t mid = lo + (hi - lo + 1) / 2;
+            while (mid > lo && (static_cast<unsigned char>(text[mid]) & 0xc0U) == 0x80U) {
+                --mid;
             }
-            std::string candidate{text.substr(0, end)};
-            candidate += suffix;
-            if (ImGui::CalcTextSize(candidate.c_str()).x <= width) return candidate;
+            if (mid == lo) {
+                mid = lo + 1;
+                while (mid < hi && (static_cast<unsigned char>(text[mid]) & 0xc0U) == 0x80U) {
+                    ++mid;
+                }
+            }
+            if (ImGui::CalcTextSize(text.data(), text.data() + mid).x <= target_width) {
+                lo = mid;
+            } else {
+                std::size_t prev = mid - 1;
+                while (prev > lo && (static_cast<unsigned char>(text[prev]) & 0xc0U) == 0x80U) {
+                    --prev;
+                }
+                hi = prev;
+            }
         }
-        return std::string(suffix);
+        std::string result;
+        result.reserve(lo + suffix.size());
+        result.append(text.data(), lo);
+        result.append(suffix);
+        while (lo > 0 &&
+               ImGui::CalcTextSize(result.data(), result.data() + result.size()).x > width) {
+            --lo;
+            while (lo > 0 && (static_cast<unsigned char>(text[lo]) & 0xc0U) == 0x80U) {
+                --lo;
+            }
+            result.assign(text.data(), lo);
+            result.append(suffix);
+        }
+        return result;
     }
 
     // Draws the glossy top sheen of a plugin tile. AddRectFilledMultiColor cannot be used
@@ -3798,6 +3861,8 @@ private:
                 scale, false);
         }
 
+        constexpr std::array<const char*, 3> kTabIds{
+            "##tab-plugins", "##tab-diagnostics", "##tab-settings"};
         bool held = false;
         for (std::size_t index = 0; index < routes.size(); ++index) {
             const Route route = routes[index];
@@ -3805,10 +3870,8 @@ private:
             const ImVec2 item_min = Offset(bar_min,
                 inset + item_width * static_cast<float>(index), inset);
             ImGui::SetCursorScreenPos(item_min);
-            std::string item_id{"##tab-"};
-            item_id += anomaly::ToString(route);
             const bool clicked = ImGui::InvisibleButton(
-                item_id.c_str(), ImVec2(item_width, item_height));
+                kTabIds[index], ImVec2(item_width, item_height));
             const bool hovered = ImGui::IsItemHovered();
             held = held || ImGui::IsItemActive();
             // Hover only changes the ink of the icon and the label.
@@ -4221,10 +4284,30 @@ private:
         compact_plugin_detail_pending_id_.clear();
     }
 
-    void DrawPluginsShellNative() {
+    void ResetPluginReelTransientState() noexcept {
+        plugin_zoom_id_.clear();
+        plugin_press_id_.clear();
+        plugin_press_started_at_ = 0.0;
+        plugin_press_panned_ = false;
+        plugin_press_on_switch_ = false;
+        plugin_reel_armed_ = false;
+        plugin_grid_drag_ = false;
+        plugin_switch_drag_active_ = false;
+        plugin_switch_drag_id_.clear();
+        plugin_switch_drag_px_ = 0.0f;
+        plugin_switch_drag_velocity_ = 0.0f;
+    }
+
+    void DrawPluginsShell() {
         auto& state = model_.State();
-        ResolveCompactPluginDetail();
-        const bool compact_detail = IsCompact() && compact_plugin_detail_ &&
+        const bool horizontal_layout = settings_snapshot_.values.interface_horizontal_layout;
+        if (horizontal_layout) {
+            compact_plugin_detail_ = false;
+            compact_plugin_detail_pending_id_.clear();
+        } else {
+            ResolveCompactPluginDetail();
+        }
+        const bool compact_detail = !horizontal_layout && IsCompact() && compact_plugin_detail_ &&
             state.plugin_tab == Tab::Installed;
         const auto* selected = model_.Snapshot().FindPlugin(state.selected_plugin_id);
         if (compact_detail && selected != nullptr) {
@@ -4263,6 +4346,23 @@ private:
                     Offset(disc, Scaled(34.0f), Scaled(34.0f)),
                     anomaly::glass::Variant::Regular, 12.0f);
                 ImGui::SetCursorScreenPos(disc);
+                if (repository_catalog) {
+                    if (DrawShellIconButton("repository-refresh", ShellGlyph::Refresh,
+                            Text(anomaly::MessageId::PluginsRefreshRepositories)) &&
+                        diagnostics_.repository_refresh) {
+                        const auto submission = diagnostics_.repository_refresh();
+                        if (submission.accepted) {
+                            status_ = Text(anomaly::MessageId::RepositoryRefreshQueued);
+                            status_failure_ = false;
+                        } else {
+                            const std::array<std::string_view, 1> arguments{submission.message};
+                            status_ = Format(
+                                anomaly::MessageId::RepositoryRefreshFailed, arguments);
+                            status_failure_ = true;
+                        }
+                    }
+                    return;
+                }
                 if (installed && DrawShellIconButton("plugin-page-more", ShellGlyph::More,
                         Text(anomaly::MessageId::PluginsMoreActions))) {
                     ImGui::OpenPopup("Plugin page actions");
@@ -4283,7 +4383,7 @@ private:
 
         ImGui::BeginChild("PlatformPluginsRoute", ImVec2(0.0f, 0.0f), false,
             ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
-        DrawPluginsTopBarNative(installed);
+        DrawPluginsTopBar(installed);
         if (third_party) {
             BeginShellBodyChild("PlatformThirdPartyPlugins", {}, true);
             DrawRepositoryChannelsEditor();
@@ -4301,12 +4401,15 @@ private:
                     repository.reason.c_str());
             }
         } else {
-            DrawInstalledPluginWorkspaceNative();
+            DrawInstalledPluginWorkspace();
         }
         ImGui::EndChild();
     }
 
-    void DrawPluginsTopBarNative(const bool installed) {
+    // The tabs, the search field, the state filter and the sort order sit on
+    // one row; a window too narrow for that moves the filter and the sort to a
+    // second row under the search field.
+    void DrawPluginsTopBar(const bool installed) {
         auto& state = model_.State();
         const std::size_t installed_count = model_.Snapshot().runtime_summary.installed;
         const std::string installed_label =
@@ -4343,6 +4446,7 @@ private:
             state.plugin_tab = static_cast<Tab>(selected);
             compact_plugin_detail_ = false;
             compact_plugin_detail_pending_id_.clear();
+            ResetPluginReelTransientState();
         }
         if (installed) {
             const float controls_y = one_row ? Scaled(8.0f) : row_height + Scaled(8.0f);
@@ -4360,207 +4464,13 @@ private:
             ImGui::SetCursorScreenPos(Offset(origin, sort_x, controls_y));
             DrawPluginSortControl();
         }
-        ImGui::EndChild();
-    }
-
-    void DrawInstalledPluginWorkspaceNative() {
-        const auto visible = model_.VisiblePlugins(developer_mode_);
-        if (!visible.empty() && std::ranges::none_of(visible, [&](const auto& plugin) {
-                return plugin.id == model_.State().selected_plugin_id;
-            })) {
-            model_.State().selected_plugin_id = visible.front().id;
-        }
-        keyboard_plugin_navigation_consumed_ = false;
-        if (visible.empty()) {
-            keyboard_plugin_focus_id_.clear();
-            BeginShellBodyChild("PlatformPluginEmpty", {}, true);
-            if (model_.Snapshot().installed_plugins.empty()) {
-                ImGui::TextDisabled("%s", Text(anomaly::MessageId::PluginsNoInstalled));
-            } else if (!model_.State().search.empty()) {
-                const std::array<std::string_view, 1> arguments{model_.State().search};
-                const std::string no_match =
-                    Format(anomaly::MessageId::PluginsNoSearchMatch, arguments);
-                ImGui::TextUnformatted(no_match.c_str());
-                const std::string clear_search = StableLabel(
-                    anomaly::MessageId::PluginsClearSearch, "empty-clear-search");
-                if (ImGui::Button(clear_search.c_str())) {
-                    search_.fill('\0');
-                    model_.State().search.clear();
-                    focus_plugin_search_ = true;
-                }
-            } else {
-                ImGui::TextDisabled("%s", Text(anomaly::MessageId::PluginsNoFilterMatch));
-                const std::string reset_filters = StableLabel(
-                    anomaly::MessageId::PluginsResetFilters, "empty-reset-filters");
-                if (ImGui::Button(reset_filters.c_str())) {
-                    model_.State().plugin_filter = Filter::All;
-                    anomaly::ReconcileUiStateSelection(
-                        model_.Snapshot(), model_.State(), developer_mode_);
-                }
-            }
-            EndShellBodyChild();
-            return;
-        }
-
-        if (IsCompact()) {
-            BeginCardChild("PlatformPluginList", ImVec2(0.0f, 0.0f), 6.0f);
-            for (std::size_t index = 0; index < visible.size(); ++index) {
-                DrawShellPluginRow(visible[index],
-                    index == 0 ? std::string_view{} : std::string_view{visible[index - 1].id},
-                    index + 1 == visible.size() ? std::string_view{}
-                                               : std::string_view{visible[index + 1].id});
-            }
-            EndCardChild();
-            return;
-        }
-
-        const float available = ImGui::GetContentRegionAvail().x;
-        const float list_width = PluginListWidth(available);
-        BeginCardChild("PlatformPluginList", ImVec2(list_width, 0.0f), 6.0f);
-        for (std::size_t index = 0; index < visible.size(); ++index) {
-            DrawShellPluginRow(visible[index],
-                index == 0 ? std::string_view{} : std::string_view{visible[index - 1].id},
-                index + 1 == visible.size() ? std::string_view{}
-                                           : std::string_view{visible[index + 1].id});
-        }
-        EndCardChild();
-        ImGui::SameLine(0.0f, 0.0f);
-        const ImVec2 splitter_origin = ImGui::GetCursorScreenPos();
-        ImGui::InvisibleButton("PlatformPluginSplit",
-            ImVec2(Scaled(10.0f), ImGui::GetContentRegionAvail().y));
-        if (ImGui::IsItemActive()) {
-            plugin_list_width_ =
-                (list_width + ImGui::GetIO().MouseDelta.x) / PlatformUiScale();
-        }
-        // A grabber capsule that only shows while the divider is in use.
-        if (ImGui::IsItemHovered() || ImGui::IsItemActive()) {
-            ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
-            const float middle = splitter_origin.y + ImGui::GetItemRectSize().y * 0.5f;
-            ImGui::GetWindowDrawList()->AddRectFilled(
-                ImVec2(splitter_origin.x + Scaled(3.5f), middle - Scaled(18.0f)),
-                ImVec2(splitter_origin.x + Scaled(6.5f), middle + Scaled(18.0f)),
-                ImGui::GetColorU32(InkColor(ImGui::IsItemActive() ? 0.40f : 0.24f)),
-                Scaled(2.0f));
-        }
-        ImGui::SameLine(0.0f, 0.0f);
-        BeginCardChild("PlatformPluginDetail", ImVec2(0.0f, 0.0f), 0.0f,
-            ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
-        const auto* selected = model_.Snapshot().FindPlugin(model_.State().selected_plugin_id);
-        if (selected != nullptr) DrawPluginPublicDetail(*selected);
-        else ImGui::TextDisabled("%s", Text(anomaly::MessageId::PluginsSelectDetails));
-        EndCardChild();
-    }
-
-    void DrawPluginsShellHorizontal() {
-        auto& state = model_.State();
-        state.plugin_tab = Tab::Installed;
-        compact_plugin_detail_ = false;
-        DrawShellPageHeader(Text(anomaly::MessageId::ShellRoutePlugins),
-            std::string_view{},
-            [this](const ImVec2& origin, const ImVec2& size) {
-                const float more_x = size.x - Scaled(42.0f);
-                const ImVec2 disc = Offset(origin, more_x, Scaled(10.0f));
-                DrawGlass(ImGui::GetWindowDrawList(), Offset(disc, -Scaled(4.0f), -Scaled(4.0f)),
-                    Offset(disc, Scaled(34.0f), Scaled(34.0f)),
-                    anomaly::glass::Variant::Regular, 12.0f);
-                ImGui::SetCursorScreenPos(disc);
-                if (DrawShellIconButton("plugin-page-more", ShellGlyph::More,
-                        Text(anomaly::MessageId::PluginsMoreActions))) {
-                    ImGui::OpenPopup("Plugin page actions");
-                }
-                if (ImGui::BeginPopup("Plugin page actions")) {
-                    const bool reload_pending = HasPendingMutation({}, Mutation::ReloadAll);
-                    if (ImGui::MenuItem(Text(anomaly::MessageId::PluginsReloadAll),
-                            nullptr, false, !reload_pending)) {
-                        SubmitIntent(model_.NewIntent(
-                            anomaly::PlatformUiIntentKind::ReloadAllInstalled, {}, Mutation::ReloadAll));
-                    }
-                    if (reload_pending) {
-                        DrawTooltip(Text(anomaly::MessageId::PluginsReloadAllPending));
-                    }
-                    ImGui::EndPopup();
-                }
-            });
-
-        ImGui::BeginChild("PlatformPluginsRoute", ImVec2(0.0f, 0.0f), false,
-            ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
-        if (settings_snapshot_.values.interface_horizontal_layout) {
-            DrawPluginsTopBar(true);
-            DrawInstalledPluginWorkspace();
-        } else {
-            const auto native_visible = model_.VisiblePlugins(developer_mode_);
-            BeginShellBodyChild("PlatformPluginNativeList", {}, false);
-            for (std::size_t index = 0; index < native_visible.size(); ++index) {
-                DrawShellPluginRow(native_visible[index],
-                    index == 0 ? std::string_view{}
-                               : std::string_view{native_visible[index - 1].id},
-                    index + 1 == native_visible.size() ? std::string_view{}
-                                                      : std::string_view{native_visible[index + 1].id});
-            }
-            EndShellBodyChild();
-        }
-        ImGui::EndChild();
-    }
-
-    void DrawPluginsShell() {
-        if (settings_snapshot_.values.interface_horizontal_layout) {
-            DrawPluginsShellHorizontal();
-        } else {
-            DrawPluginsShellNative();
-        }
-    }
-
-    // The tabs, the search field, the state filter and the sort order sit on
-    // one row; a window too narrow for that moves the filter and the sort to a
-    // second row under the search field.
-    void DrawPluginsTopBar(const bool installed) {
-        const auto& theme = anomaly::PlatformUiTheme();
-        const std::size_t installed_count = model_.Snapshot().runtime_summary.installed;
-        // One fixed tab: this page has a single destination, so the chip is a
-        // label with the installed count rather than a selector.
-        const std::string installed_label =
-            std::string(PluginTabLabel(Tab::Installed)) + "  " + std::to_string(installed_count);
-        const std::array<const char*, 5> filter_labels{FilterLabel(Filter::All),
-            FilterLabel(Filter::Favorites), FilterLabel(Filter::Running),
-            FilterLabel(Filter::Disabled), FilterLabel(Filter::Issues)};
-        const float filter_width = IsCompact() ? Scaled(100.0f)
-            : anomaly::glass::SegmentedControlWidth(filter_labels, FilterSegmentOptions());
-        const float edge = Scaled(4.0f);
-        const float gap = Scaled(10.0f);
-        const float row_height = Scaled(52.0f);
-        const float tab_height = Scaled(40.0f);
-        const float available = ImGui::GetContentRegionAvail().x;
-        const float search_collapsed = Scaled(40.0f);
-        const float tabs_width =
-            ImGui::CalcTextSize(installed_label.c_str()).x + Scaled(30.0f);
-        const bool one_row = !installed || available >= edge + tabs_width + gap +
-            search_collapsed + Scaled(8.0f) + filter_width + edge;
-        ImGui::BeginChild("PlatformPluginsTopBar",
-            ImVec2(0.0f, one_row ? row_height : row_height * 2.0f), false,
-            ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
-        const ImVec2 origin = ImGui::GetWindowPos();
-        const float width = ImGui::GetWindowSize().x;
-        ImGui::SetCursorScreenPos(Offset(origin, edge, Scaled(6.0f)));
-        ImGui::InvisibleButton("plugin-tab", ImVec2(tabs_width, tab_height));
-        const ImVec2 chip_min = ImGui::GetItemRectMin();
-        const ImVec2 chip_max = ImGui::GetItemRectMax();
-        ImDrawList* const list = ImGui::GetWindowDrawList();
-        list->AddRectFilled(chip_min, chip_max,
-            ImGui::ColorConvertFloat4ToU32(ThemeColorWithAlpha(theme.accent, 0.26f)),
-            tab_height * 0.5f);
-        list->AddRect(chip_min, chip_max,
-            ImGui::ColorConvertFloat4ToU32(ThemeColorWithAlpha(theme.accent, 0.55f)),
-            tab_height * 0.5f, 0, Scaled(1.0f));
         // Dragging is resolved after the controls, and only where none of them sits
         // under the pointer: an item submitted first would otherwise swallow the
-        // press for the search field and the filter segments.
+        // press for the tabs, the search field, the filter segments, or the sort control.
         {
             const ImVec2 pointer = ImGui::GetIO().MousePos;
             const ImRect drag_bounds(origin,
                 Offset(origin, width, one_row ? row_height : row_height * 2.0f));
-            if (ImGui::IsMouseClicked(ImGuiMouseButton_Left) &&
-                drag_bounds.Contains(pointer)) {
-            }
             if (ImGui::IsMouseClicked(ImGuiMouseButton_Left) &&
                 drag_bounds.Contains(pointer) && !ImGui::IsAnyItemHovered() &&
                 PointerOverShell()) {
@@ -4573,24 +4483,6 @@ private:
                     plugin_topbar_drag_ = false;
                 }
             }
-        }
-        const ImVec2 label_size = ImGui::CalcTextSize(installed_label.c_str());
-        list->AddText(
-            ImVec2(std::round(chip_min.x + (tabs_width - label_size.x) * 0.5f),
-                std::round(chip_min.y + (tab_height - label_size.y) * 0.5f)),
-            ImGui::ColorConvertFloat4ToU32(ThemeColor(theme.accent)), installed_label.c_str());
-        if (installed) {
-            const float controls_y = one_row ? Scaled(8.0f) : row_height + Scaled(8.0f);
-            const float filter_x = width - edge - filter_width;
-            // The search field is anchored to the filter and grows to the
-            // left; on its own row it may reach the left edge.
-            const float search_right = filter_x - Scaled(8.0f);
-            const float search_limit = one_row ? edge + tabs_width + gap : edge;
-            DrawPluginSearchField(Offset(origin, search_right, controls_y),
-                std::max(search_collapsed, std::min(Scaled(320.0f), search_right - search_limit)),
-                search_collapsed);
-            ImGui::SetCursorScreenPos(Offset(origin, filter_x, controls_y));
-            DrawPluginFilterControl(IsCompact());
         }
         ImGui::EndChild();
     }
@@ -4760,8 +4652,30 @@ private:
         DrawTooltip(Text(anomaly::MessageId::PluginsSortName));
     }
 
+    [[nodiscard]] const std::vector<anomaly::InstalledPluginView>& CachedVisiblePlugins() {
+        const auto& snapshot = model_.Snapshot();
+        const auto& state = model_.State();
+        if (!visible_plugins_cache_valid_ ||
+            visible_plugins_cache_revision_ != snapshot.revision ||
+            visible_plugins_cache_search_ != state.search ||
+            visible_plugins_cache_filter_ != state.plugin_filter ||
+            visible_plugins_cache_sort_ != state.plugin_sort ||
+            visible_plugins_cache_developer_mode_ != developer_mode_ ||
+            visible_plugins_cache_favorites_revision_ != favorites_revision_) {
+            visible_plugins_cache_ = model_.VisiblePlugins(developer_mode_);
+            visible_plugins_cache_revision_ = snapshot.revision;
+            visible_plugins_cache_search_ = state.search;
+            visible_plugins_cache_filter_ = state.plugin_filter;
+            visible_plugins_cache_sort_ = state.plugin_sort;
+            visible_plugins_cache_developer_mode_ = developer_mode_;
+            visible_plugins_cache_favorites_revision_ = favorites_revision_;
+            visible_plugins_cache_valid_ = true;
+        }
+        return visible_plugins_cache_;
+    }
+
     void DrawInstalledPluginWorkspace() {
-        const auto visible = model_.VisiblePlugins(developer_mode_);
+        const auto& visible = CachedVisiblePlugins();
         if (!visible.empty() && std::ranges::none_of(visible, [&](const auto& plugin) {
                 return plugin.id == model_.State().selected_plugin_id;
             })) {
@@ -4799,7 +4713,71 @@ private:
             return;
         }
 
-        DrawPluginTileGrid(visible);
+        if (settings_snapshot_.values.interface_horizontal_layout) {
+            DrawPluginTileGrid(visible);
+            return;
+        }
+
+        const auto draw_plugin_list = [&](const float width) {
+            BeginCardChild("PlatformPluginList", ImVec2(width, 0.0f), 6.0f);
+            const float row_height = Scaled(IsCompact() ? 60.0f : 64.0f);
+            ImGuiListClipper clipper;
+            clipper.Begin(static_cast<int>(visible.size()), row_height);
+            const std::string_view selected_id = model_.State().selected_plugin_id;
+            const std::string_view focus_id = keyboard_plugin_focus_id_;
+            for (int index = 0; index < static_cast<int>(visible.size()); ++index) {
+                const std::string_view id = visible[static_cast<std::size_t>(index)].id;
+                if ((!selected_id.empty() && id == selected_id) ||
+                    (!focus_id.empty() && id == focus_id)) {
+                    clipper.IncludeItemByIndex(index);
+                }
+            }
+            while (clipper.Step()) {
+                for (int display_index = clipper.DisplayStart; display_index < clipper.DisplayEnd;
+                     ++display_index) {
+                    const std::size_t index = static_cast<std::size_t>(display_index);
+                    DrawShellPluginRow(visible[index],
+                        index == 0 ? std::string_view{} : std::string_view{visible[index - 1].id},
+                        index + 1 == visible.size() ? std::string_view{}
+                                                   : std::string_view{visible[index + 1].id});
+                }
+            }
+            EndCardChild();
+        };
+
+        if (IsCompact()) {
+            draw_plugin_list(0.0f);
+            return;
+        }
+
+        const float available = ImGui::GetContentRegionAvail().x;
+        const float list_width = PluginListWidth(available);
+        draw_plugin_list(list_width);
+        ImGui::SameLine(0.0f, 0.0f);
+        const ImVec2 splitter_origin = ImGui::GetCursorScreenPos();
+        ImGui::InvisibleButton("PlatformPluginSplit",
+            ImVec2(Scaled(10.0f), ImGui::GetContentRegionAvail().y));
+        if (ImGui::IsItemActive()) {
+            plugin_list_width_ =
+                (list_width + ImGui::GetIO().MouseDelta.x) / PlatformUiScale();
+        }
+        // A grabber capsule that only shows while the divider is in use.
+        if (ImGui::IsItemHovered() || ImGui::IsItemActive()) {
+            ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
+            const float middle = splitter_origin.y + ImGui::GetItemRectSize().y * 0.5f;
+            ImGui::GetWindowDrawList()->AddRectFilled(
+                ImVec2(splitter_origin.x + Scaled(3.5f), middle - Scaled(18.0f)),
+                ImVec2(splitter_origin.x + Scaled(6.5f), middle + Scaled(18.0f)),
+                ImGui::GetColorU32(InkColor(ImGui::IsItemActive() ? 0.40f : 0.24f)),
+                Scaled(2.0f));
+        }
+        ImGui::SameLine(0.0f, 0.0f);
+        BeginCardChild("PlatformPluginDetail", ImVec2(0.0f, 0.0f), 0.0f,
+            ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+        const auto* selected = model_.Snapshot().FindPlugin(model_.State().selected_plugin_id);
+        if (selected != nullptr) DrawPluginPublicDetail(*selected);
+        else ImGui::TextDisabled("%s", Text(anomaly::MessageId::PluginsSelectDetails));
+        EndCardChild();
     }
 
     [[nodiscard]] bool PluginToggleAllowed(
@@ -4872,6 +4850,7 @@ private:
         const bool favorite = !favorites.contains(plugin.id);
         if (favorite) favorites.insert(plugin.id);
         else favorites.erase(plugin.id);
+        ++favorites_revision_;
         plugins_.SetPluginFavorite(plugin.id, favorite);
         anomaly::ReconcileUiStateSelection(model_.Snapshot(), model_.State(), developer_mode_);
     }
@@ -4967,33 +4946,64 @@ private:
         // A favorited plugin carries a small star after its name; the marker
         // takes its room out of the name so the two can never overlap.
         const bool favorite = IsPluginFavorite(plugin);
-        const float star_size = ImGui::GetFontSize() * kFavoriteStarScale;
-        const ImVec2 star_extent = ImGui::GetFont()->CalcTextSizeA(
-            star_size, FLT_MAX, 0.0f, ShellGlyphText(ShellGlyph::StarFilled));
-        const float star_room = favorite ? star_extent.x + Scaled(4.0f) : 0.0f;
-        const std::string name = Ellipsize(plugin.name.empty() ? plugin.id : plugin.name,
-            std::max(Scaled(20.0f), text_width - star_room));
+        const float font_size = ImGui::GetFontSize();
+        const float star_size = font_size * kFavoriteStarScale;
+        ImVec2 star_extent{};
+        float star_room = 0.0f;
+        if (favorite) {
+            star_extent = ImGui::GetFont()->CalcTextSizeA(
+                star_size, FLT_MAX, 0.0f, ShellGlyphText(ShellGlyph::StarFilled));
+            star_room = star_extent.x + Scaled(4.0f);
+        }
+        const std::uint64_t snapshot_rev = model_.Snapshot().revision;
+        if (row_text_cache_revision_ != snapshot_rev ||
+            std::abs(row_text_cache_font_size_ - font_size) > 0.01f) {
+            row_text_cache_.clear();
+            row_text_cache_revision_ = snapshot_rev;
+            row_text_cache_font_size_ = font_size;
+        }
+        auto& cached_row = row_text_cache_[plugin.id];
+        if (!cached_row.valid ||
+            std::abs(cached_row.text_width - text_width) > 0.5f ||
+            cached_row.favorite != favorite) {
+            cached_row.name = Ellipsize(plugin.name.empty() ? plugin.id : plugin.name,
+                std::max(Scaled(20.0f), text_width - star_room));
+            cached_row.name_width = favorite
+                ? ImGui::CalcTextSize(
+                      cached_row.name.data(), cached_row.name.data() + cached_row.name.size()).x
+                : 0.0f;
+            cached_row.metadata.clear();
+            if (!plugin.author.empty() || !plugin.version.empty()) {
+                std::string metadata;
+                if (!plugin.author.empty()) metadata = plugin.author;
+                if (!plugin.version.empty()) {
+                    if (!metadata.empty()) metadata += "  ";
+                    metadata += "v";
+                    metadata += plugin.version;
+                }
+                cached_row.metadata = Ellipsize(metadata, text_width);
+            }
+            cached_row.text_width = text_width;
+            cached_row.favorite = favorite;
+            cached_row.valid = true;
+        }
         const ImVec2 name_position(text_x, origin.y + Scaled(12.0f));
         draw_list->AddText(name_position,
-            ImGui::ColorConvertFloat4ToU32(ThemeColor(theme.text)), name.c_str());
+            ImGui::ColorConvertFloat4ToU32(ThemeColor(theme.text)),
+            cached_row.name.data(), cached_row.name.data() + cached_row.name.size());
         if (favorite) {
             const ImVec2 star_min(
-                name_position.x + ImGui::CalcTextSize(name.c_str()).x + Scaled(4.0f),
+                name_position.x + cached_row.name_width + Scaled(4.0f),
                 name_position.y);
             DrawGlyphCentred(ShellGlyph::StarFilled, star_min,
                 Offset(star_min, star_extent.x, ImGui::GetTextLineHeight()),
                 ImGui::ColorConvertFloat4ToU32(ThemeColor(theme.accent)), star_size);
         }
-        if (!plugin.author.empty() || !plugin.version.empty()) {
-            std::string metadata;
-            if (!plugin.author.empty()) metadata = plugin.author;
-            if (!plugin.version.empty()) {
-                if (!metadata.empty()) metadata += "  ";
-                metadata += "v" + plugin.version;
-            }
-            metadata = Ellipsize(metadata, text_width);
+        if (!cached_row.metadata.empty()) {
             draw_list->AddText(ImVec2(text_x, origin.y + Scaled(33.0f)),
-                ImGui::ColorConvertFloat4ToU32(ThemeColor(theme.text_muted)), metadata.c_str());
+                ImGui::ColorConvertFloat4ToU32(ThemeColor(theme.text_muted)),
+                cached_row.metadata.data(),
+                cached_row.metadata.data() + cached_row.metadata.size());
         }
         draw_list->AddText(Offset(origin, status_x,
                 (height - ImGui::GetTextLineHeight()) * 0.5f),
@@ -5071,36 +5081,77 @@ private:
         constexpr std::string_view suffix{"..."};
         const float suffix_width = measure(suffix.data(), suffix.data() + suffix.size());
         if (suffix_width > width) return {};
-        std::size_t end = text.size();
-        while (end > 0) {
-            --end;
-            while (end > 0 && (static_cast<unsigned char>(text[end]) & 0xc0U) == 0x80U) {
-                --end;
+        const float target_width = width - suffix_width;
+        std::size_t lo = 0;
+        std::size_t hi = text.size();
+        while (lo < hi) {
+            std::size_t mid = lo + (hi - lo + 1) / 2;
+            while (mid > lo && (static_cast<unsigned char>(text[mid]) & 0xc0U) == 0x80U) {
+                --mid;
             }
-            if (measure(text.data(), text.data() + end) + suffix_width <= width) {
-                std::string candidate{text.substr(0, end)};
-                candidate += suffix;
-                return candidate;
+            if (mid == lo) {
+                mid = lo + 1;
+                while (mid < hi && (static_cast<unsigned char>(text[mid]) & 0xc0U) == 0x80U) {
+                    ++mid;
+                }
+            }
+            if (measure(text.data(), text.data() + mid) <= target_width) {
+                lo = mid;
+            } else {
+                std::size_t prev = mid - 1;
+                while (prev > lo && (static_cast<unsigned char>(text[prev]) & 0xc0U) == 0x80U) {
+                    --prev;
+                }
+                hi = prev;
             }
         }
-        return std::string(suffix);
+        std::string result;
+        result.reserve(lo + suffix.size());
+        result.append(text.data(), lo);
+        result.append(suffix);
+        while (lo > 0 && measure(result.data(), result.data() + result.size()) > width) {
+            --lo;
+            while (lo > 0 && (static_cast<unsigned char>(text[lo]) & 0xc0U) == 0x80U) {
+                --lo;
+            }
+            result.assign(text.data(), lo);
+            result.append(suffix);
+        }
+        return result;
     }
 
-    void DrawPluginTile(const anomaly::InstalledPluginView& plugin, const ImVec2 size) {
+    struct PluginTileFrameMetrics {
+        float scale_factor{};
+        float icon_scale{};
+        float switch_scale{};
+        float pad{};
+        ImVec2 switch_size{};
+        float star_size{};
+        float rounding{};
+        float icon_size{};
+        float name_size{};
+        float small_size{};
+        ImFont* glyph_font{};
+        ImFont* name_font{};
+        ImFont* small_font{};
+        bool glass_active{};
+        bool dark_appearance{};
+        ImU32 glass_frost_color{};
+    };
+
+    void DrawPluginTile(const anomaly::InstalledPluginView& plugin, const ImVec2 size,
+        const PluginTileFrameMetrics& metrics) {
         const auto& theme = anomaly::PlatformUiTheme();
         ImDrawList* const draw_list = ImGui::GetWindowDrawList();
         const ImVec2 origin = ImGui::GetCursorScreenPos();
         const ImVec2 maximum = Offset(origin, size.x, size.y);
         plugin_card_bounds_next_.Add(ImRect(origin, maximum));
-        const float s = (std::clamp)(size.y / Scaled(kPluginTileHeight), 1.0f, 2.4f);
-        const float icon_scale = 1.0f + (s - 1.0f) * 0.55f;
-        const float switch_scale = 1.0f + (s - 1.0f) * 0.35f;
-        const float pad = Scaled(10.0f) * (1.0f + (s - 1.0f) * 0.45f);
-        const ImVec2 switch_size(
-            Scaled(38.0f) * switch_scale, Scaled(22.0f) * switch_scale);
+        const float switch_scale = metrics.switch_scale;
+        const float pad = metrics.pad;
+        const ImVec2 switch_size = metrics.switch_size;
         const ImVec2 switch_position(
             origin.x + size.x - pad - switch_size.x, origin.y + pad * 0.8f);
-        const float star_size = Scaled(15.0f);
+        const float star_size = metrics.star_size;
         const ImVec2 star_min(switch_position.x - Scaled(8.0f) * switch_scale - star_size,
             switch_position.y + (switch_size.y - star_size) * 0.5f);
         ImGui::PushID(plugin.id.c_str());
@@ -5109,13 +5160,14 @@ private:
         ImGui::InvisibleButton("tile", ImVec2(hit_width, size.y));
         const bool hovered = ImGui::IsItemHovered();
         const ImVec2 mouse = ImGui::GetIO().MousePos;
+        const bool shell_owns_pointer = PointerOverShell();
         const bool pointer_on_switch =
             mouse.x >= switch_position.x && mouse.x <= switch_position.x + switch_size.x &&
             mouse.y >= switch_position.y && mouse.y <= switch_position.y + switch_size.y;
         {
             const bool over = !pointer_on_switch &&
                 mouse.x >= origin.x && mouse.x <= maximum.x &&
-                mouse.y >= origin.y && mouse.y <= maximum.y && PointerOverShell();
+                mouse.y >= origin.y && mouse.y <= maximum.y && shell_owns_pointer;
             if (over && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
                 plugin_press_started_at_ = ImGui::GetTime();
                 plugin_press_scroll_ = plugin_scroll_px_;
@@ -5133,20 +5185,19 @@ private:
         }
         // The star is resolved from the pointer like the switch: item activation
         // bookkeeping inside the tile cannot be allowed to swallow it.
-        const ImVec2 star_pointer = ImGui::GetIO().MousePos;
         const bool pointer_on_star =
-            star_pointer.x >= star_min.x && star_pointer.x <= star_min.x + star_size &&
-            star_pointer.y >= star_min.y && star_pointer.y <= star_min.y + star_size;
-        if (pointer_on_star && PointerOverShell() &&
+            mouse.x >= star_min.x && mouse.x <= star_min.x + star_size &&
+            mouse.y >= star_min.y && mouse.y <= star_min.y + star_size;
+        if (pointer_on_star && shell_owns_pointer &&
             ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
             TogglePluginFavorite(plugin);
         }
-        if (!pointer_on_star && ImGui::IsItemClicked() && PointerOverShell()) {
+        if (!pointer_on_star && ImGui::IsItemClicked() && shell_owns_pointer) {
             model_.State().selected_plugin_id = plugin.id;
         }
         // Double-clicking a card opens or hides the plugin window, the same intent
         // the native row uses.
-        if (!pointer_on_star && !pointer_on_switch && PointerOverShell() &&
+        if (!pointer_on_star && !pointer_on_switch && shell_owns_pointer &&
             mouse.x >= origin.x && mouse.x <= maximum.x &&
             mouse.y >= origin.y && mouse.y <= maximum.y &&
             plugin.IsRunning() && plugin.visibility_control &&
@@ -5157,26 +5208,16 @@ private:
             SubmitIntent(std::move(intent));
         }
 
-        const float rounding = Scaled(12.0f) * (std::min)(1.0f, s * 0.75f);
-        if (anomaly::glass::Active()) {
-            // One shared backdrop for the whole grid; each card is a single
-            // surface, so a page costs nine quads rather than nine captures.
-            anomaly::glass::SurfaceOptions options;
-            options.variant = anomaly::glass::Variant::Regular;
-            options.rounding = rounding;
-            options.scale = PlatformUiScale();
-            options.shadow = false;
-            options.tint_strength = anomaly::glass::DarkAppearance() ? 0.30f : 0.16f;
-            anomaly::glass::DrawSurface(draw_list, origin, maximum, options);
-            draw_list->AddRectFilled(origin, maximum,
-                ImGui::ColorConvertFloat4ToU32(ThemeColorWithAlpha(theme.child_background,
-                    anomaly::glass::DarkAppearance() ? 0.16f : 0.30f)),
-                rounding);
+        const float rounding = metrics.rounding;
+        if (metrics.glass_active) {
+            // The glass backing surface for every visible tile was batched in a single
+            // consecutive pass before tile content so BoundFrameCaptures reuses the glass
+            // pipeline state and elides redundant ResetRenderState callbacks.
+            draw_list->AddRectFilled(origin, maximum, metrics.glass_frost_color, rounding);
         } else {
-            const bool dark_surface = anomaly::glass::DarkAppearance();
             ImU32 face_top = 0;
             ImU32 face_bottom = 0;
-            if (dark_surface) {
+            if (metrics.dark_appearance) {
                 face_top = IM_COL32(255, 255, 255, hovered ? 32 : 26);
                 face_bottom = IM_COL32(255, 255, 255, 12);
             } else {
@@ -5194,7 +5235,7 @@ private:
                 rounding, 0, 1.0f);
         }
 
-        const float icon_size = Scaled(30.0f) * icon_scale;
+        const float icon_size = metrics.icon_size;
         DrawGenericPluginIcon(Offset(origin, pad, pad * 0.9f), icon_size);
 
         const float text_x = pad + icon_size + Scaled(9.0f) * switch_scale;
@@ -5202,44 +5243,47 @@ private:
         // page draws, placed immediately to the left of the favourite star.
         const anomaly::PlatformUiPluginState tile_state = plugin.UiState();
         const bool show_state_mark = plugin.HasIssue();
-        ImFont* const glyph_font = ue5mem::PlatformUiFontForScale(
-            PlatformUiScale() * (star_size / ue5mem::PlatformUiBaseFontSize()));
-        const char* const state_glyph = ShellGlyphText(StateGlyph(tile_state));
-        const ImVec2 state_extent = (glyph_font != nullptr ? glyph_font : ImGui::GetFont())
-            ->CalcTextSizeA(star_size, FLT_MAX, 0.0f, state_glyph);
-        const float state_room = show_state_mark
-            ? state_extent.x + Scaled(6.0f) : 0.0f;
+        const char* state_glyph = nullptr;
+        ImVec2 state_extent{};
+        float state_room = 0.0f;
+        if (show_state_mark) {
+            state_glyph = ShellGlyphText(StateGlyph(tile_state));
+            state_extent = metrics.glyph_font->CalcTextSizeA(
+                star_size, FLT_MAX, 0.0f, state_glyph);
+            state_room = state_extent.x + Scaled(6.0f);
+        }
         const float text_width = (std::max)(
             Scaled(24.0f), star_min.x - origin.x - text_x - Scaled(6.0f) - state_room);
-        constexpr float kPluginTypeBoost = 4.0f;
-        const float base_font = ue5mem::PlatformUiBaseFontSize();
-        const float name_px = base_font + kPluginTypeBoost;
-        ImFont* name_font = ue5mem::PlatformUiFontForScale(
-            PlatformUiScale() * (name_px / base_font));
-        if (name_font == nullptr) name_font = ImGui::GetFont();
-        const float name_size = Scaled(name_px);
-        const std::string name = EllipsizeFont(name_font, name_size,
-            plugin.name.empty() ? plugin.id : plugin.name, text_width);
-        draw_list->AddText(name_font, name_size, Offset(origin, text_x, pad * 0.75f),
-            ImGui::ColorConvertFloat4ToU32(ThemeColor(theme.text)), name.c_str());
-
-        const float body_scale = 0.82f;
-        const float small_px = base_font * body_scale + kPluginTypeBoost;
-        ImFont* small_font = ue5mem::PlatformUiFontForScale(
-            PlatformUiScale() * (small_px / base_font));
-        if (small_font == nullptr) small_font = ImGui::GetFont();
-        const float small_size = Scaled(small_px);
-        std::string metadata;
-        if (!plugin.author.empty()) metadata = plugin.author;
-        if (!plugin.version.empty()) {
-            if (!metadata.empty()) metadata += "  ";
-            metadata += "v" + plugin.version;
+        auto& cached_tile = tile_text_cache_[plugin.id];
+        if (!cached_tile.valid || std::abs(cached_tile.text_width - text_width) > 0.5f) {
+            cached_tile.name = EllipsizeFont(metrics.name_font, metrics.name_size,
+                plugin.name.empty() ? plugin.id : plugin.name, text_width);
+            cached_tile.metadata.clear();
+            if (!plugin.author.empty() || !plugin.version.empty()) {
+                std::string metadata;
+                if (!plugin.author.empty()) metadata = plugin.author;
+                if (!plugin.version.empty()) {
+                    if (!metadata.empty()) metadata += "  ";
+                    metadata += "v";
+                    metadata += plugin.version;
+                }
+                cached_tile.metadata = EllipsizeFont(
+                    metrics.small_font, metrics.small_size, metadata, text_width);
+            }
+            cached_tile.text_width = text_width;
+            cached_tile.valid = true;
         }
-        if (!metadata.empty()) {
-            draw_list->AddText(small_font, small_size,
-                Offset(origin, text_x, pad * 0.75f + name_size + Scaled(2.0f) * switch_scale),
+        draw_list->AddText(metrics.name_font, metrics.name_size,
+            Offset(origin, text_x, pad * 0.75f),
+            ImGui::ColorConvertFloat4ToU32(ThemeColor(theme.text)),
+            cached_tile.name.data(), cached_tile.name.data() + cached_tile.name.size());
+
+        if (!cached_tile.metadata.empty()) {
+            draw_list->AddText(metrics.small_font, metrics.small_size,
+                Offset(origin, text_x, pad * 0.75f + metrics.name_size + Scaled(2.0f) * switch_scale),
                 ImGui::ColorConvertFloat4ToU32(ThemeColor(theme.text_muted)),
-                EllipsizeFont(small_font, small_size, metadata, text_width).c_str());
+                cached_tile.metadata.data(),
+                cached_tile.metadata.data() + cached_tile.metadata.size());
         }
 
         const bool favorite = IsPluginFavorite(plugin);
@@ -5252,15 +5296,14 @@ private:
             const ImVec2 mark_position(
                 star_min.x - Scaled(6.0f) - state_extent.x,
                 star_min.y + (star_size - state_extent.y) * 0.5f);
-            draw_list->AddText(glyph_font != nullptr ? glyph_font : ImGui::GetFont(),
+            draw_list->AddText(metrics.glyph_font,
                 star_size, mark_position,
                 ImGui::ColorConvertFloat4ToU32(PluginStateColor(tile_state)),
                 state_glyph);
-            const ImVec2 pointer = ImGui::GetIO().MousePos;
-            if (pointer.x >= mark_position.x &&
-                pointer.x <= mark_position.x + state_extent.x &&
-                pointer.y >= mark_position.y &&
-                pointer.y <= mark_position.y + state_extent.y) {
+            if (mouse.x >= mark_position.x &&
+                mouse.x <= mark_position.x + state_extent.x &&
+                mouse.y >= mark_position.y &&
+                mouse.y <= mark_position.y + state_extent.y) {
                 ImGui::SetTooltip("%s", DisplayPluginState(tile_state));
             }
         }
@@ -5271,9 +5314,12 @@ private:
             draw_list->PushClipRect(
                 ImVec2(origin.x + pad, origin.y + body_top),
                 ImVec2(maximum.x - pad, maximum.y - pad * 0.6f), true);
-            draw_list->AddText(small_font, small_size, Offset(origin, pad, body_top),
+            draw_list->AddText(metrics.small_font, metrics.small_size,
+                Offset(origin, pad, body_top),
                 ImGui::ColorConvertFloat4ToU32(ThemeColor(theme.text)),
-                plugin.description.c_str(), nullptr, description_width);
+                plugin.description.data(),
+                plugin.description.data() + plugin.description.size(),
+                description_width);
             draw_list->PopClipRect();
         }
 
@@ -5288,10 +5334,7 @@ private:
         // bookkeeping there must not be able to swallow the toggle.
         // A window drawn above the shell owns the pointer: geometric hits must not
         // fire through it.
-        const bool shell_owns_pointer = PointerOverShell();
         const bool toggle_hovered = pointer_on_switch && shell_owns_pointer;
-        if (pointer_on_switch && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
-        }
         // Pressing the switch starts a drag of its own: the reel must not page while
         // the pointer is on the knob, and the release decides on/off.
         if (pointer_on_switch && shell_owns_pointer && toggle_allowed &&
@@ -5522,9 +5565,6 @@ private:
         const float minimum_width = Scaled(240.0f);
         const float pager_height = Scaled(26.0f);
         BeginShellBodyChild("PlatformPluginGrid", {}, false);
-    if (anomaly::glass::Active()) {
-        anomaly::glass::CaptureBackdrop(ImGui::GetWindowDrawList(), true, false);
-    }
         const ImVec2 area = ImGui::GetContentRegionAvail();
         const int fitting = static_cast<int>((area.x + gap) / (minimum_width + gap));
         const int columns = (std::clamp)(fitting, 1, 3);
@@ -5537,8 +5577,7 @@ private:
         {
             const ImGuiWindow* const shell = ImGui::GetCurrentWindow()->RootWindow;
             const ImRect strip(shell->Pos,
-                ImVec2(shell->Pos.x + shell->Size.x,
-                    shell->Pos.y + Scaled(kPlatformHeaderHeight) + Scaled(78.0f)));
+                ImVec2(shell->Pos.x + shell->Size.x, ImGui::GetWindowPos().y));
             if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
                 plugin_press_in_strip_ = strip.Contains(io.MouseClickedPos[0]);
             }
@@ -5637,6 +5676,79 @@ private:
         const ImVec2 tile((std::max)(minimum_width, width), height);
         const ImVec2 start = ImGui::GetCursorScreenPos();
         const float pitch_y = tile.y + gap;
+
+        // Precompute per-frame tile metrics and fonts once for the entire visible grid.
+        const auto& theme = anomaly::PlatformUiTheme();
+        const float ui_scale = PlatformUiScale();
+        const float base_font = ue5mem::PlatformUiBaseFontSize();
+        constexpr float kPluginTypeBoost = 4.0f;
+        constexpr float kBodyScale = 0.82f;
+        PluginTileFrameMetrics metrics;
+        metrics.scale_factor = (std::clamp)(tile.y / Scaled(kPluginTileHeight), 1.0f, 2.4f);
+        metrics.icon_scale = 1.0f + (metrics.scale_factor - 1.0f) * 0.55f;
+        metrics.switch_scale = 1.0f + (metrics.scale_factor - 1.0f) * 0.35f;
+        metrics.pad = Scaled(10.0f) * (1.0f + (metrics.scale_factor - 1.0f) * 0.45f);
+        metrics.switch_size = ImVec2(
+            Scaled(38.0f) * metrics.switch_scale, Scaled(22.0f) * metrics.switch_scale);
+        metrics.star_size = Scaled(15.0f);
+        metrics.rounding = Scaled(12.0f) * (std::min)(1.0f, metrics.scale_factor * 0.75f);
+        metrics.icon_size = Scaled(30.0f) * metrics.icon_scale;
+        const float name_px = base_font + kPluginTypeBoost;
+        const float small_px = base_font * kBodyScale + kPluginTypeBoost;
+        metrics.name_size = Scaled(name_px);
+        metrics.small_size = Scaled(small_px);
+        metrics.glyph_font = ue5mem::PlatformUiFontForScale(
+            ui_scale * (metrics.star_size / base_font));
+        if (metrics.glyph_font == nullptr) metrics.glyph_font = ImGui::GetFont();
+        metrics.name_font = ue5mem::PlatformUiFontForScale(ui_scale * (name_px / base_font));
+        if (metrics.name_font == nullptr) metrics.name_font = ImGui::GetFont();
+        metrics.small_font = ue5mem::PlatformUiFontForScale(ui_scale * (small_px / base_font));
+        if (metrics.small_font == nullptr) metrics.small_font = ImGui::GetFont();
+        metrics.glass_active = anomaly::glass::Active();
+        metrics.dark_appearance = anomaly::glass::DarkAppearance();
+        metrics.glass_frost_color = ImGui::ColorConvertFloat4ToU32(ThemeColorWithAlpha(
+            theme.child_background, metrics.dark_appearance ? 0.16f : 0.30f));
+
+        const std::uint64_t snapshot_rev = model_.Snapshot().revision;
+        if (tile_text_cache_revision_ != snapshot_rev ||
+            std::abs(tile_text_cache_name_size_ - metrics.name_size) > 0.01f ||
+            std::abs(tile_text_cache_small_size_ - metrics.small_size) > 0.01f) {
+            tile_text_cache_.clear();
+            tile_text_cache_revision_ = snapshot_rev;
+            tile_text_cache_name_size_ = metrics.name_size;
+            tile_text_cache_small_size_ = metrics.small_size;
+        }
+
+        if (metrics.glass_active) {
+            // Capture once and emit every visible card's glass backing consecutively so
+            // BoundFrameCaptures reuses the glass pipeline state across cards and elides
+            // redundant ResetRenderState callbacks between tiles.
+            ImDrawList* const grid_draw_list = ImGui::GetWindowDrawList();
+            anomaly::glass::CaptureBackdrop(grid_draw_list, true, false);
+            anomaly::glass::SurfaceOptions surface_options;
+            surface_options.variant = anomaly::glass::Variant::Regular;
+            surface_options.rounding = metrics.rounding;
+            surface_options.scale = ui_scale;
+            surface_options.shadow = false;
+            surface_options.tint_strength = metrics.dark_appearance ? 0.30f : 0.16f;
+            for (int page = 0; page < page_count; ++page) {
+                const float page_x = static_cast<float>(page) * pitch + plugin_scroll_px_;
+                if (page_x + area.x < -Scaled(4.0f) || page_x > area.x + Scaled(4.0f)) continue;
+                const std::size_t page_first = static_cast<std::size_t>(page) * per_page;
+                const std::size_t page_last = (std::min)(visible.size(), page_first + per_page);
+                for (std::size_t index = page_first; index < page_last; ++index) {
+                    const std::size_t slot = index - page_first;
+                    const std::size_t column = slot % static_cast<std::size_t>(columns);
+                    const std::size_t row = slot / static_cast<std::size_t>(columns);
+                    const ImVec2 tile_origin = Offset(start,
+                        page_x + static_cast<float>(column) * (tile.x + gap),
+                        static_cast<float>(row) * pitch_y);
+                    anomaly::glass::DrawSurface(grid_draw_list, tile_origin,
+                        Offset(tile_origin, tile.x, tile.y), surface_options);
+                }
+            }
+        }
+
         ImGui::SetCursorScreenPos(start);
         ImGui::InvisibleButton("##plugin-reel-surface",
             ImVec2((std::max)(area.x, Scaled(1.0f)),
@@ -5653,7 +5765,7 @@ private:
                 ImGui::SetCursorScreenPos(Offset(start,
                     page_x + static_cast<float>(column) * (tile.x + gap),
                     static_cast<float>(row) * pitch_y));
-                DrawPluginTile(visible[index], tile);
+                DrawPluginTile(visible[index], tile, metrics);
             }
         }
         const float grid_bottom = static_cast<float>(rows) * pitch_y - gap;
@@ -6433,16 +6545,35 @@ private:
             logs_follow_live_ = !logs_follow_live_;
         }
 
-        const auto events = plugins_.Events();
+        const std::uint64_t events_revision = plugins_.EventsRevision();
         const std::string_view text_filter(log_filter_.data());
         const std::string_view plugin_filter(model_.State().diagnostics_plugin_id);
-        std::vector<std::size_t> filtered;
-        filtered.reserve(events.size());
-        for (std::size_t index = 0; index < events.size(); ++index) {
-            if (!text_filter.empty() && events[index].find(text_filter) == std::string::npos) continue;
-            if (!plugin_filter.empty() && events[index].find(plugin_filter) == std::string::npos) continue;
-            filtered.push_back(index);
+        const bool events_changed = !logs_cache_valid_ || logs_cache_revision_ != events_revision;
+        if (events_changed) {
+            cached_log_events_ = plugins_.Events();
+            logs_cache_revision_ = events_revision;
         }
+        if (events_changed || logs_cache_text_filter_ != text_filter ||
+            logs_cache_plugin_filter_ != plugin_filter) {
+            cached_log_filtered_.clear();
+            cached_log_filtered_.reserve(cached_log_events_.size());
+            for (std::size_t index = 0; index < cached_log_events_.size(); ++index) {
+                if (!text_filter.empty() &&
+                    cached_log_events_[index].find(text_filter) == std::string::npos) {
+                    continue;
+                }
+                if (!plugin_filter.empty() &&
+                    cached_log_events_[index].find(plugin_filter) == std::string::npos) {
+                    continue;
+                }
+                cached_log_filtered_.push_back(index);
+            }
+            logs_cache_text_filter_.assign(text_filter);
+            logs_cache_plugin_filter_.assign(plugin_filter);
+            logs_cache_valid_ = true;
+        }
+        const auto& events = cached_log_events_;
+        const auto& filtered = cached_log_filtered_;
         ImGui::SameLine();
         if (DrawShellCommandButton("diagnostics-copy-filtered",
                 Text(anomaly::MessageId::DiagnosticsCopyFiltered), ShellGlyph::Copy, false,
@@ -7997,7 +8128,15 @@ private:
         surface.deep_backdrop = true;
         anomaly::glass::RegisterWindowSurface(surface);
         ImGui::PushStyleColor(ImGuiCol_Text, kNoticeInk);
-        const float footer_height = Scaled(104.0f);
+        ImFont* const footer_font = ue5mem::PlatformUiFontForScale(PlatformUiScale() * 1.12f);
+        const bool footer_pushed = footer_font != nullptr;
+        if (footer_pushed) ImGui::PushFont(footer_font);
+        const float button_height = std::max(Scaled(40.0f), ImGui::GetFrameHeight());
+        const float agree_height = std::max(ImGui::GetFrameHeight(), anomaly::glass::SwitchSize().y);
+        if (footer_pushed) ImGui::PopFont();
+        // Reserve the actual footer rows and leave ten logical pixels below the buttons.
+        const float footer_height = agree_height + button_height +
+            ImGui::GetStyle().ItemSpacing.y * 3.0f + Scaled(10.0f) - ImGui::GetStyle().WindowPadding.y;
         const float body_height = std::max(
             Scaled(110.0f), ImGui::GetContentRegionAvail().y - footer_height);
         ImGui::BeginChild("FirstRunNoticeBody", ImVec2(0.0f, body_height), false);
@@ -8015,9 +8154,6 @@ private:
         ImGui::PushStyleColor(ImGuiCol_Separator, ImVec4(0.0f, 0.0f, 0.0f, 0.14f));
         ImGui::Separator();
         ImGui::PopStyleColor();
-        ImFont* const footer_font =
-            ue5mem::PlatformUiFontForScale(PlatformUiScale() * 1.12f);
-        const bool footer_pushed = footer_font != nullptr;
         if (footer_pushed) ImGui::PushFont(footer_font);
         const std::string agree = StableLabel(
             anomaly::MessageId::NoticeAgree, "first-run-notice-agree");
@@ -8026,35 +8162,69 @@ private:
             StableLabel(anomaly::MessageId::NoticeExit, "first-run-notice-exit");
         const std::string confirm_label =
             StableLabel(anomaly::MessageId::NoticeConfirm, "first-run-notice-confirm");
-        const float button_height = Scaled(32.0f);
         const float frame_padding = ImGui::GetStyle().FramePadding.x * 2.0f;
-        const float exit_width = ImGui::CalcTextSize(exit_label.c_str()).x + frame_padding;
-        const float confirm_width = ImGui::CalcTextSize(confirm_label.c_str()).x + frame_padding;
-        const float footer_width =
-            exit_width + ImGui::GetStyle().ItemSpacing.x + confirm_width;
-        ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX(),
-            ImGui::GetWindowContentRegionMax().x - footer_width));
-        // A secondary button needs a fill of its own: the themed button ink is a
-        // dark low-alpha wash tuned for the shell's own veil, which the deep blur
-        // of this pane eats.
-        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.0f, 0.0f, 0.0f, 0.07f));
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.0f, 0.0f, 0.0f, 0.12f));
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.0f, 0.0f, 0.0f, 0.18f));
-        if (ImGui::Button(exit_label.c_str(), ImVec2(exit_width, button_height))) {
+        const float button_width = std::max({Scaled(160.0f),
+            ImGui::CalcTextSize(exit_label.c_str(), nullptr, true).x + frame_padding,
+            ImGui::CalcTextSize(confirm_label.c_str(), nullptr, true).x + frame_padding});
+        const ImVec2 button_size(button_width, button_height);
+        const float spacing = Scaled(20.0f);
+        const float footer_width = button_width * 2.0f + spacing;
+        ImGui::SetCursorPosX(ImGui::GetCursorPosX() +
+            std::max(0.0f, (ImGui::GetContentRegionAvail().x - footer_width) * 0.5f));
+        ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, CapsuleRounding(button_size));
+        const auto notice_button = [&](const std::string& label, const bool primary) {
+            const auto& theme = ue5mem::PlatformUiTheme();
+            ImGui::PushStyleColor(ImGuiCol_Button,
+                primary ? AccentColor() : ImVec4(0.0f, 0.0f, 0.0f, 0.07f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered,
+                primary ? AccentColor() : ImVec4(0.0f, 0.0f, 0.0f, 0.12f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonActive,
+                primary ? ThemeColor(theme.accent_active) : ImVec4(0.0f, 0.0f, 0.0f, 0.18f));
+            ImGui::PushStyleColor(ImGuiCol_Text, kClear);
+            const bool pressed = ImGui::Button(label.c_str(), button_size);
+            ImGui::PopStyleColor(4);
+            // Centre the visible glyphs rather than the font's ascent/descent box.
+            ImFont* const font = ImGui::GetFont();
+            const float font_size = ImGui::GetFontSize();
+            const float font_scale = font_size / font->FontSize;
+            const char* const text_end = ImGui::FindRenderedTextEnd(label.c_str());
+            ImVec2 ink_min(FLT_MAX, FLT_MAX), ink_max(-FLT_MAX, -FLT_MAX);
+            float advance = 0.0f;
+            for (const char* text = label.c_str(); text < text_end;) {
+                unsigned int codepoint{};
+                text += ImTextCharFromUtf8(&codepoint, text, text_end);
+                const ImFontGlyph* const glyph = font->FindGlyph(static_cast<ImWchar>(codepoint));
+                if (glyph->Visible) {
+                    ink_min.x = std::min(ink_min.x, advance + glyph->X0 * font_scale);
+                    ink_min.y = std::min(ink_min.y, glyph->Y0 * font_scale);
+                    ink_max.x = std::max(ink_max.x, advance + glyph->X1 * font_scale);
+                    ink_max.y = std::max(ink_max.y, glyph->Y1 * font_scale);
+                }
+                advance += glyph->AdvanceX * font_scale;
+            }
+            const ImVec2 min = ImGui::GetItemRectMin(), max = ImGui::GetItemRectMax();
+            ImGui::GetWindowDrawList()->AddText(font, font_size,
+                ImVec2((min.x + max.x - ink_min.x - ink_max.x) * 0.5f,
+                    (min.y + max.y - ink_min.y - ink_max.y) * 0.5f),
+                ImGui::GetColorU32(primary ? ThemeColor(theme.inverse_text) : kNoticeInk),
+                label.c_str(), text_end);
+            return pressed;
+        };
+        if (notice_button(exit_label, false)) {
             notice_agreed_ = false;
             notice_popup_opened_ = false;
             ImGui::CloseCurrentPopup();
             CloseManagementShell();
         }
-        ImGui::PopStyleColor(3);
-        ImGui::SameLine();
+        ImGui::SameLine(0.0f, spacing);
         ImGui::BeginDisabled(!notice_agreed_);
-        if (PrimaryButton(confirm_label.c_str(), ImVec2(confirm_width, button_height))) {
+        if (notice_button(confirm_label, true)) {
             AcceptNotice();
             notice_popup_opened_ = false;
             ImGui::CloseCurrentPopup();
         }
         ImGui::EndDisabled();
+        ImGui::PopStyleVar();
         if (footer_pushed) ImGui::PopFont();
         ImGui::PopStyleColor();
         ImGui::EndPopup();
@@ -9589,6 +9759,12 @@ private:
     std::optional<ContactInformation> contact_;
     anomaly::PlatformUiModel model_;
     std::uint64_t revision_{};
+    ULONGLONG last_snapshot_refresh_ms_{};
+    bool last_snapshot_collapsed_{};
+    bool last_snapshot_full_diagnostics_{};
+    std::uint64_t last_snapshot_plugins_gen_{};
+    std::uint64_t last_snapshot_window_vis_gen_{};
+    ImVec2 last_reported_window_size_{};
     mutable std::mutex catalog_mutex_;
     mutable std::mutex submission_mutex_;
     mutable std::recursive_mutex operation_mutex_;
@@ -9667,6 +9843,44 @@ private:
     float plugin_zoom_grow_{};
     std::string performance_selected_plugin_id_;
     std::size_t selected_log_index_{};
+    std::uint64_t favorites_revision_{1};
+    bool visible_plugins_cache_valid_{};
+    std::uint64_t visible_plugins_cache_revision_{};
+    std::string visible_plugins_cache_search_;
+    anomaly::PlatformUiPluginFilter visible_plugins_cache_filter_{
+        anomaly::PlatformUiPluginFilter::All};
+    anomaly::PlatformUiPluginSort visible_plugins_cache_sort_{
+        anomaly::PlatformUiPluginSort::Name};
+    bool visible_plugins_cache_developer_mode_{};
+    std::uint64_t visible_plugins_cache_favorites_revision_{};
+    std::vector<anomaly::InstalledPluginView> visible_plugins_cache_;
+    struct CachedPluginRowText {
+        bool valid{};
+        bool favorite{};
+        float text_width{};
+        float name_width{};
+        std::string name;
+        std::string metadata;
+    };
+    std::uint64_t row_text_cache_revision_{};
+    float row_text_cache_font_size_{};
+    std::unordered_map<std::string, CachedPluginRowText> row_text_cache_;
+    struct CachedPluginTileText {
+        bool valid{};
+        float text_width{};
+        std::string name;
+        std::string metadata;
+    };
+    std::uint64_t tile_text_cache_revision_{};
+    float tile_text_cache_name_size_{};
+    float tile_text_cache_small_size_{};
+    std::unordered_map<std::string, CachedPluginTileText> tile_text_cache_;
+    bool logs_cache_valid_{};
+    std::uint64_t logs_cache_revision_{};
+    std::string logs_cache_text_filter_;
+    std::string logs_cache_plugin_filter_;
+    std::vector<std::string> cached_log_events_;
+    std::vector<std::size_t> cached_log_filtered_;
     int performance_callback_filter_{};
     int performance_state_filter_{};
     int performance_sort_{};
@@ -9873,10 +10087,12 @@ void PreparePlatformUiResources() noexcept {
 }
 
 void DrawPlatformUi() {
+    g_platform_shell_root = nullptr;
+    g_platform_shell_visible = false;
     // A frame that never ran the plugin sync (minimized host, suppressed route,
     // embedded loop skipped) must not keep occluding the shell with old rects.
-    if (!g_plugin_window_rects.empty() && g_plugin_window_rects_stamp >= 0.0 &&
-        PlatformMonotonicSeconds() - g_plugin_window_rects_stamp > 2.0) {
+    if (!g_plugin_window_rects.empty() && g_plugin_window_rects_stamp_ms != 0 &&
+        GetTickCount64() - g_plugin_window_rects_stamp_ms > 2000ULL) {
         g_plugin_window_rects.clear();
     }
     if (anomaly::HostUiAllHidden()) return;
@@ -9903,9 +10119,9 @@ bool PlatformUiCapturingHotkey() noexcept {
 
 // Called from the embedded frame loop right after plugins.Draw(): the shell's
 // occlusion rectangles must describe the plugin windows drawn this frame, and a
-// suppressed draw must clear them so stale rectangles cannot outlive the windows.
+// suppressed draw or hidden/collapsed shell clears them without scanning windows.
 void SyncPlatformPluginWindowRects(const bool plugins_drawn) {
-    if (!plugins_drawn) {
+    if (!plugins_drawn || !g_platform_shell_visible) {
         g_plugin_window_rects.clear();
         return;
     }
@@ -10291,8 +10507,7 @@ void RunPlatform(
         const auto game_pump = diagnostics.game_pump;
         adapter->SetTickCallback([plugin_mutex, &plugins, game_pump](double delta_seconds) {
             if (game_pump) static_cast<void>(game_pump());
-            std::scoped_lock lock(*plugin_mutex);
-            plugins.GameUpdate(delta_seconds);
+            anomaly::TryGameUpdate(*plugin_mutex, [&] { plugins.GameUpdate(delta_seconds); });
         });
     }
     ui_initialized = InitializePlatformUi(plugins, std::move(diagnostics), plugin_owner);
@@ -10371,13 +10586,10 @@ void RunPlatform(
         const auto now = std::chrono::steady_clock::now();
         const double delta = std::chrono::duration<double>(now - previous).count();
         previous = now;
-        {
-            std::scoped_lock lock(*plugin_mutex);
-            if (!plugins.PluginLoadStepInProgress()) {
-                static_cast<void>(plugins.MaintenancePluginState());
-                if (adapter == nullptr) plugins.GameUpdate(delta);
-            }
-        }
+        plugins.RunLifecycleOperation(*plugin_mutex, [&] {
+            static_cast<void>(plugins.MaintenancePluginState());
+            if (adapter == nullptr) plugins.GameUpdate(delta);
+        });
         plugins.PersistUiWindowState();
         if (host.attached && !IsWindow(host.target)) running = false;
         if (host.visible && host.attached && !IsIconic(host.target)) PlaceAttachedWindow(host);
@@ -10410,15 +10622,15 @@ void RunPlatform(
             std::scoped_lock lock(*plugin_mutex);
             DrawPlatformUi();
             // No plugin draw before the notice is accepted.
-            if (!anomaly::HostUiPluginDrawSuppressed()) {
+            const bool plugin_draw_suppressed = anomaly::HostUiPluginDrawSuppressed();
+            if (!plugin_draw_suppressed) {
                 plugins.Draw(ImGui::GetCurrentContext());
-        RecordPluginWindowRects();
             }
+            SyncPlatformPluginWindowRects(!plugin_draw_suppressed);
             // Plugin windows always sit above the framework shell: clicking the
             // shell must not raise it over them, so the shell goes to the display
             // back every frame, children first after their root.
-            if (g_platform_shell_root != nullptr &&
-                !anomaly::HostUiPluginDrawSuppressed()) {
+            if (g_platform_shell_root != nullptr && !plugin_draw_suppressed) {
                 ImGui::BringWindowToDisplayBack(g_platform_shell_root);
             }
         }
