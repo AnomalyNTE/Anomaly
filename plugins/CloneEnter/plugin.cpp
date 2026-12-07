@@ -7067,24 +7067,29 @@ void ANOMALY_CALL Update(void* plugin_context, const double /*delta_seconds*/) {
             static_cast<void>(LoadEntries(context));
         } else if (!context.cache_validated) {
             context.cache_validated = true;
-            if (!context.entries.empty()) {
-                const std::string name =
-                    RenderFName(context, context.entries[0].contain_fname);
-                if (name != context.entries[0].contain_id) {
-                    std::FILE* dfp = std::fopen("D:\\cache-diag.txt", "a");
-                    if (dfp != nullptr) {
-                        std::fprintf(dfp,
-                                     "lazy cache mismatch: resolved='%s' stored='%s' cmp=%u number=%u\n",
-                                     name.c_str(),
-                                     context.entries[0].contain_id.c_str(),
-                                     context.entries[0].contain_fname.cmp,
-                                     context.entries[0].contain_fname.number);
-                        std::fclose(dfp);
-                    }
-                    context.entries.clear();
-                    context.entries_loaded = false;
-                    static_cast<void>(LoadEntries(context));
+            // The cache stores FName ids, which are only meaningful inside the session that
+            // wrote them. Comparing one entry's resolved name against its own stored string
+            // always matched, so an id from an earlier session went through and the request
+            // carried another dungeon's id. Resolve every id and rebuild when one no longer
+            // names what it named.
+            bool stale = false;
+            for (const auto& entry : context.entries) {
+                if (RenderFName(context, entry.contain_fname) != entry.contain_id) {
+                    stale = true;
+                    break;
                 }
+                for (const auto& sub : entry.sub_ids) {
+                    if (RenderFName(context, sub).empty()) {
+                        stale = true;
+                        break;
+                    }
+                }
+                if (stale) break;
+            }
+            if (stale) {
+                context.entries.clear();
+                context.entries_loaded = false;
+                static_cast<void>(LoadEntries(context));
             }
         }
         std::string target;
