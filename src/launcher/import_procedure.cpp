@@ -108,6 +108,7 @@ FARPROC ImportProcedureResolver::Resolve(HMODULE module, const char* name) {
                 throw;
             }
         }
+        if (forwarded == module) return nullptr;
         module = forwarded;
         name = forwarder->data() + separator + 1;
         if (*name == '#') {

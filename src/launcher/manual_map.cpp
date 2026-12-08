@@ -1039,9 +1039,22 @@ std::filesystem::path DependencyCopy(
     return {};
 }
 
+bool IsApiSetModuleName(std::wstring_view name) {
+    const std::wstring folded = Fold(std::wstring(name));
+    return folded.starts_with(L"api-ms-") || folded.starts_with(L"ext-ms-");
+}
+
 LocalModule LoadLocalDependency(
     const std::filesystem::path& image_directory, std::wstring_view name,
     const std::filesystem::path& target_directory) {
+    // ApiSet virtual DLLs (api-ms-*, ext-ms-*) must be loaded by bare name so
+    // the Windows loader redirects them via ApiSetSchema to the real host DLL.
+    // Passing a full path bypasses ApiSet redirection and can load physical
+    // downlevel stub DLLs in System32 or the game directory.
+    if (IsApiSetModuleName(name)) {
+        return LocalModule(LoadLibraryExW(
+            std::wstring(name).c_str(), nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32));
+    }
     const auto adjacent =
         DependencyCopy(target_directory, image_directory, name);
     std::error_code error;
@@ -1254,13 +1267,16 @@ std::chrono::milliseconds ImportSettleBudget(std::chrono::milliseconds timeout) 
 }
 
 bool ResolveOneImport(
-    HANDLE process, HMODULE local_module,
+    HANDLE process, HMODULE local_module, std::string_view module_name,
     const IMAGE_THUNK_DATA64& source, IMAGE_THUNK_DATA64& destination,
     RemoteModuleMap& modules, ManualMapDelivery delivery, std::string& failure,
     const std::vector<std::byte>& image, ImportOverride* import_override,
     ImportProcedureResolver& resolver) {
+    std::string symbol_label;
     FARPROC procedure{};
     if (IMAGE_SNAP_BY_ORDINAL64(source.u1.Ordinal)) {
+        const auto ordinal = static_cast<WORD>(IMAGE_ORDINAL64(source.u1.Ordinal));
+        symbol_label = "#" + std::to_string(ordinal);
         procedure = resolver.Resolve(
             local_module,
             reinterpret_cast<const char*>(IMAGE_ORDINAL64(source.u1.Ordinal)));
@@ -1283,12 +1299,14 @@ bool ResolveOneImport(
             import_override->applied = true;
             return true;
         }
+        symbol_label = reinterpret_cast<const char*>(import->Name);
         procedure = resolver.Resolve(
             local_module, reinterpret_cast<const char*>(import->Name));
     }
     const auto owner = OwningModule(procedure);
     if (!owner) {
-        failure = "imported procedure could not be resolved";
+        failure = "imported procedure could not be resolved: " +
+            std::string(module_name) + "!" + symbol_label;
         return false;
     }
     if (!EnsureRemoteModule(process, owner->second, modules, delivery, failure)) {
@@ -1296,7 +1314,8 @@ bool ResolveOneImport(
     }
     const auto remote = RemoteAddressForLocalProcedure(procedure, modules);
     if (!remote) {
-        failure = "remote imported procedure address could not be resolved";
+        failure = "remote imported procedure address could not be resolved: " +
+            std::string(module_name) + "!" + symbol_label;
         return false;
     }
     destination.u1.Function = *remote;
@@ -1305,7 +1324,7 @@ bool ResolveOneImport(
 
 bool ResolveThunkTable(
     HANDLE process, std::vector<std::byte>& image, HMODULE local_module,
-    DWORD source_rva, DWORD destination_rva,
+    std::string_view module_name, DWORD source_rva, DWORD destination_rva,
     RemoteModuleMap& modules, ManualMapDelivery delivery, std::string& failure,
     ImportOverride* import_override) {
     ImportProcedureResolver resolver;
@@ -1322,7 +1341,7 @@ bool ResolveThunkTable(
         if (source->u1.AddressOfData == 0) return true;
         const IMAGE_THUNK_DATA64 source_value = *source;
         if (!ResolveOneImport(
-                process, local_module, source_value, *destination,
+                process, local_module, module_name, source_value, *destination,
                 modules, delivery, failure, image, import_override, resolver)) {
             return false;
         }
@@ -1369,11 +1388,14 @@ bool ResolveImports(
                 return false;
             }
             const std::wstring wide_name(name, name + std::strlen(name));
-            const auto preferred = DependencyCopy(target_directory, image_directory, wide_name);
-            std::error_code error;
+            const bool api_set = IsApiSetModuleName(wide_name);
+            const auto preferred = api_set
+                ? std::filesystem::path{}
+                : DependencyCopy(target_directory, image_directory, wide_name);
             LocalModule local = LoadLocalDependency(image_directory, wide_name, target_directory);
             if (local.Get() == nullptr) {
-                failure = "local dependency could not be loaded for import resolution";
+                failure = "local dependency could not be loaded for import resolution: " +
+                    std::string(name);
                 return false;
             }
             const auto remote_request = !preferred.empty()
@@ -1385,7 +1407,7 @@ bool ResolveImports(
             const DWORD source = descriptor->OriginalFirstThunk != 0
                 ? descriptor->OriginalFirstThunk : descriptor->FirstThunk;
             if (!ResolveThunkTable(
-                    process, parsed.mapped, local.Get(),
+                    process, parsed.mapped, local.Get(), name,
                     source, descriptor->FirstThunk, modules, delivery, failure,
                     import_override)) {
                 return false;
@@ -1430,15 +1452,17 @@ bool ResolveImports(
         std::error_code error;
         LocalModule local = LoadLocalDependency(image_directory, wide_name, target_directory);
         if (local.Get() == nullptr) {
-            failure = "delay import dependency could not be loaded";
+            failure = "delay import dependency could not be loaded: " + std::string(name);
             return false;
         }
-        const auto remote_request = std::filesystem::is_regular_file(adjacent, error) && !error
+        const auto remote_request =
+            !IsApiSetModuleName(wide_name) &&
+            std::filesystem::is_regular_file(adjacent, error) && !error
             ? std::filesystem::absolute(adjacent) : LocalModulePath(local.Get());
         if (remote_request.empty() || !EnsureRemoteModule(
                 process, remote_request, modules, delivery, failure) ||
             !ResolveThunkTable(
-                process, parsed.mapped, local.Get(),
+                process, parsed.mapped, local.Get(), name,
                 descriptor->import_name_table, descriptor->import_address_table,
                 modules, delivery, failure, import_override)) {
             if (failure.empty()) failure = "delay import dependency could not be resolved";
