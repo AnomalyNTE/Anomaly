@@ -72,6 +72,7 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
     };
     const auto send = [&](Action action,std::uint64_t id = 0) {
         Command command{action,view->world,s,id,r.pose,r.collision};
+        command.anchor_pose = (action == Action::move || action == Action::duplicate) && view->selected_ids.size() == 1;
         if (action == Action::select_item && (r.input.modifiers&ANOMALY_INPUT_MODIFIER_V1_CONTROL)) command.selection_mode = SelectionMode::toggle;
         Request(c,std::move(command));
     };
@@ -79,7 +80,11 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
         s.asset = asset.path; std::fill(std::begin(r.asset),std::end(r.asset),'\0'); std::copy(asset.path.begin(),asset.path.end(),r.asset);
     };
     bool changed{};
-    const auto select_item = [&](const LiveItem& item) { r.selected = item.id; r.pose = item.item.pose; r.collision = item.item.collision; };
+    const auto select_item = [&](const LiveItem& item) {
+        r.selected = item.id; r.pose = item.item.pose;
+        if (Finite(item.anchor)) r.pose.position = item.anchor;
+        r.collision = item.item.collision;
+    };
     if (view->focus != r.last_focus || (!r.drag.Active() && view->edit_revision != r.last_edit_revision)) {
         r.selected = view->focus;
         r.last_focus = view->focus; r.last_edit_revision = view->edit_revision;
@@ -216,11 +221,16 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                             }
                             if (ui.frame_state && (ui.frame_state(ui.user)&ANOMALY_UI_FRAME_V1_ITEM_HOVERED) && r.left_pressed) {
                                 choose(asset); changed = true; r.dragging_asset = asset.path;
+                                r.dragging_start = {r.input.mouse_x,r.input.mouse_y}; r.dragging_live = false;
                             }
                             if (clicked) { choose(asset); changed = true; }
                             ui.set_cursor_pos_x(ui.user,cell.cursor_x+(cell.available_width-card_width)/2);
                             const auto caption = FitLabel(ui,asset.name.label,card_width-2*space.frame_padding_x);
                             if (selected_button(caption+"###asset-name-"+asset.path,s.asset == asset.path,card_width,true,space.frame_height)) { choose(asset); changed = true; }
+                            if (ui.frame_state && (ui.frame_state(ui.user)&ANOMALY_UI_FRAME_V1_ITEM_HOVERED) && r.left_pressed) {
+                                choose(asset); changed = true; r.dragging_asset = asset.path;
+                                r.dragging_start = {r.input.mouse_x,r.input.mouse_y}; r.dragging_live = false;
+                            }
                         }
                     }
                     if (r.filtered.empty()) wrapped(TextLocalized("browser.empty","No matching models. Change the filter or refresh the asset catalog."));
@@ -433,7 +443,11 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                             check(TextLocalized("label.collision","Enable collision"),r.collision);
                         }
                         if (button(TextLocalized("action.apply","Apply transform"),editable && view->selection_ready && r.pose.Valid(),-1)) send(Action::move,r.selected);
-                        if (button(TextLocalized("action.snap","Snap to grid"),editable && view->selection_ready && r.pose.Valid() && Valid(s),-1)) { Snap(r.pose,s.grid,s.angle_step); send(Action::move,r.selected); }
+                        if (button(TextLocalized("action.snap","Snap to grid"),editable && view->selection_ready && r.pose.Valid() && Valid(s),-1)) {
+                            Snap(r.pose,s.grid,s.angle_step);
+                            if (view->ground_anchor_z) r.pose.position[2] = *view->ground_anchor_z;
+                            send(Action::move,r.selected);
+                        }
                     }
                 } else if (properties.visible) text(TextLocalized("selection.none","No object selected"));
             }

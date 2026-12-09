@@ -13,6 +13,7 @@
 #include <type_traits>
 #include <optional>
 #include <span>
+#include <unordered_map>
 
 namespace creative_mode {
 using Address = std::uintptr_t;
@@ -108,6 +109,8 @@ struct LiveItem {
     Item item;
     Handle actor{};
     Vector center{}, extent{};
+    Vector local_anchor{}, anchor{};
+    bool has_local_anchor{};
     bool has_collision_data{};
     std::array<Vector,8> corners{};
 };
@@ -728,7 +731,7 @@ public:
         if (!Finite(bounds.origin) || !Finite(bounds.extent)) LocalizedStatus("error.preview_bounds","The model has invalid bounds");
         return ModelPreviewPose(bounds,stage);
     }
-    LiveItem Spawn(const Item& item, std::uint64_t id, bool preview) {
+    LiveItem Spawn(const Item& item, std::uint64_t id, bool preview, bool probe_anchor = true) {
         if (!item.pose.Valid()) LocalizedStatus("error.pose", "Position, angles and positive scale must be valid numbers");
         Preflight();
         const auto mesh = LoadedMesh(item.asset);
@@ -772,6 +775,7 @@ public:
             record.has_collision_data = has_collision_data;
             Set(actor, "Actor:SetLifeSpan", "InLifespan", lease_seconds_);
             Move(record, item.pose);
+            if (probe_anchor && !skeletal && has_collision_data) ApplySurfaceAnchor(actor, body, record);
             Collision(actor, body, item.collision && !preview);
             return record;
         } catch (...) {
@@ -840,6 +844,7 @@ public:
             for (const auto& point : item.corners) { low = std::min(low,point[axis]); high = std::max(high,point[axis]); }
             item.center[axis] = (low+high)/2; item.extent[axis] = (high-low)/2;
         }
+        item.anchor = item.has_local_anchor ? editor::TransformPoint(actual, item.local_anchor) : item.center;
     }
     void SetCollision(LiveItem& item, bool enabled) {
         const auto actor = Resolve(item.actor);
@@ -896,6 +901,116 @@ private:
         Set(body, "PrimitiveComponent:SetCollisionEnabled", "NewType", std::uint8_t(enabled ? 3 : 0));
         Set(actor, "Actor:SetActorEnableCollision", "bNewActorEnableCollision", enabled);
     }
+    bool TryBindOptional(std::int8_t& state, const std::string& path, std::initializer_list<FieldSpec> specs) {
+        if (state < 0) return false;
+        try { Bind(path, specs); state = 1; return true; }
+        catch (...) { state = -1; return false; }
+    }
+    static Vector WorldToLocal(const Transform& actual, const Vector& world) {
+        const editor::Quaternion inv{-actual.rotation[0], -actual.rotation[1], -actual.rotation[2], actual.rotation[3]};
+        auto local = editor::Rotated(inv, editor::geometry::Sub(world, actual.translation));
+        for (std::size_t axis = 0; axis < 3; ++axis) local[axis] /= actual.scale[axis];
+        return local;
+    }
+    std::optional<Vector> ProbeSurfaceAnchor(Address body, const LiveItem& record) {
+        const auto actual = NativeTransform(record.item.pose);
+        if (TryBindOptional(closest_point_state_, "/Script/Engine.PrimitiveComponent:GetClosestPointOnCollision", {
+            {"Point", "StructProperty", sizeof(Vector), "Vector"},
+            {"OutPointOnBody", "StructProperty", sizeof(Vector), "Vector"},
+            {"BoneName", "NameProperty", sizeof(NativeName)},
+            {"ReturnValue", "FloatProperty", sizeof(float)}
+        })) {
+            const auto result = Call("/Script/Engine.PrimitiveComponent:GetClosestPointOnCollision", body, [&](Parameters& p) {
+                p.Put("Point", record.center); p.Put("BoneName", NativeName{});
+            });
+            const auto distance = result.Get<float>("ReturnValue");
+            const auto point = result.Get<Vector>("OutPointOnBody");
+            if (std::isfinite(distance) && distance >= 0.0f && Finite(point)) {
+                if (distance <= 1.0f) return std::nullopt;
+                return WorldToLocal(actual, point);
+            }
+        }
+        if (!TryBindOptional(line_trace_component_state_, "/Script/Engine.PrimitiveComponent:K2_LineTraceComponent", {
+            {"TraceStart", "StructProperty", sizeof(Vector), "Vector"},
+            {"TraceEnd", "StructProperty", sizeof(Vector), "Vector"},
+            {"bTraceComplex", "BoolProperty", 1},
+            {"bShowTrace", "BoolProperty", 1},
+            {"bPersistentShowTrace", "BoolProperty", 1},
+            {"HitLocation", "StructProperty", sizeof(Vector), "Vector"},
+            {"HitNormal", "StructProperty", sizeof(Vector), "Vector"},
+            {"BoneName", "NameProperty", sizeof(NativeName)},
+            {"OutHit", "StructProperty", 264, "HitResult"},
+            {"ReturnValue", "BoolProperty", 1}
+        })) return std::nullopt;
+        const auto local = Call("/Script/Engine.StaticMeshComponent:GetLocalBounds", body);
+        const auto minimum = local.Get<Vector>("Min"), maximum = local.Get<Vector>("Max");
+        Vector local_center{}, local_half{};
+        for (std::size_t a = 0; a < 3; ++a) {
+            local_center[a] = (minimum[a] + maximum[a]) / 2;
+            local_half[a] = (maximum[a] - minimum[a]) / 2;
+        }
+        const auto trace_local = [&](const Vector& a, const Vector& b) -> std::optional<Vector> {
+            const auto start = editor::TransformPoint(actual, a), end = editor::TransformPoint(actual, b);
+            const auto res = Call("/Script/Engine.PrimitiveComponent:K2_LineTraceComponent", body, [&](Parameters& p) {
+                p.Put("TraceStart", start); p.Put("TraceEnd", end);
+                p.Put("bTraceComplex", true); p.Put("bShowTrace", false); p.Put("bPersistentShowTrace", false);
+            });
+            if (!res.Get<bool>("ReturnValue")) return std::nullopt;
+            const auto hit = res.Get<Vector>("HitLocation");
+            return Finite(hit) ? std::optional<Vector>{hit} : std::nullopt;
+        };
+        const double z_pad = std::max(10.0, local_half[2] * 0.1);
+        const Vector top_c{local_center[0], local_center[1], maximum[2] + z_pad};
+        const Vector bot_c{local_center[0], local_center[1], minimum[2] - z_pad};
+        if (trace_local(top_c, bot_c)) return std::nullopt;
+        double best_dist = std::numeric_limits<double>::max();
+        std::optional<Vector> best_hit;
+        const auto consider = [&](const std::optional<Vector>& hit) {
+            if (!hit) return;
+            const auto d = editor::geometry::Length(editor::geometry::Sub(*hit, record.center));
+            if (d < best_dist) { best_dist = d; best_hit = *hit; }
+        };
+        constexpr std::array<double, 7> steps{0.0, -0.3, 0.3, -0.6, 0.6, -0.92, 0.92};
+        for (const double u : steps) for (const double v : steps) {
+            if (u == 0.0 && v == 0.0) continue;
+            const double x = local_center[0] + u * local_half[0], y = local_center[1] + v * local_half[1];
+            consider(trace_local({x, y, maximum[2] + z_pad}, {x, y, minimum[2] - z_pad}));
+        }
+        if (!best_hit) {
+            constexpr std::array<std::array<double, 2>, 8> dirs{{{1,0},{-1,0},{0,1},{0,-1},{1,1},{1,-1},{-1,1},{-1,-1}}};
+            for (const auto& dir : dirs) {
+                const Vector edge{
+                    local_center[0] + dir[0] * std::max(10.0, local_half[0] * 1.1),
+                    local_center[1] + dir[1] * std::max(10.0, local_half[1] * 1.1),
+                    local_center[2]
+                };
+                consider(trace_local(local_center, edge));
+            }
+        }
+        return best_hit ? std::optional<Vector>{WorldToLocal(actual, *best_hit)} : std::nullopt;
+    }
+    void ApplySurfaceAnchor(Address actor, Address body, LiveItem& record) {
+        if (const auto found = surface_anchors_.find(record.item.asset); found != surface_anchors_.end()) {
+            if (found->second) {
+                record.local_anchor = *found->second;
+                record.has_local_anchor = true;
+                record.anchor = editor::TransformPoint(NativeTransform(record.item.pose), record.local_anchor);
+            }
+            return;
+        }
+        std::optional<Vector> local;
+        try {
+            Set(body, "PrimitiveComponent:SetCollisionEnabled", "NewType", std::uint8_t{1});
+            Set(actor, "Actor:SetActorEnableCollision", "bNewActorEnableCollision", true);
+            local = ProbeSurfaceAnchor(body, record);
+        } catch (...) { local.reset(); }
+        surface_anchors_.emplace(record.item.asset, local);
+        if (local) {
+            record.local_anchor = *local;
+            record.has_local_anchor = true;
+            record.anchor = editor::TransformPoint(NativeTransform(record.item.pose), record.local_anchor);
+        }
+    }
     const AnomalyCoreServiceV1& core_;
     const AnomalyUe5ObjectsServiceV1& objects_;
     const AnomalyUe5NamesServiceV1& names_;
@@ -908,6 +1023,8 @@ private:
     Field level_world_{};
     Handle active_world_{};
     bool faulted_{};
+    std::int8_t closest_point_state_{}, line_trace_component_state_{};
+    std::unordered_map<std::string, std::optional<Vector>> surface_anchors_;
     std::map<std::string, Function, std::less<>> functions_;
 };
 }

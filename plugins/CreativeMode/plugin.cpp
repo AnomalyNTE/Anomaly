@@ -124,6 +124,7 @@ struct Command {
     SelectionMode selection_mode{};
     editor::Point cursor_end{};
     bool combine{true};
+    bool anchor_pose{};
     std::string group_name;
 };
 struct View {
@@ -147,6 +148,7 @@ struct View {
     std::string blueprint_error;
     std::vector<std::uint64_t> selected_ids;
     Pose selection_pose;
+    std::optional<double> ground_anchor_z;
     bool selection_ready{true};
     std::size_t clipboard_count{};
     bool can_undo{},can_redo{},history_busy{};
@@ -194,6 +196,16 @@ struct RenderState {
     editor::Point orbit_mouse{};
     std::uint64_t viewer_input_sequence{},next_viewer_capture{};
     std::string dragging_asset;
+    editor::Point dragging_start{};
+    bool dragging_live{};
+    struct PendingDrop {
+        std::string asset;
+        editor::Point cursor{};
+        Handle world{};
+        bool snap{};
+        bool had_live_preview{};
+    };
+    std::optional<PendingDrop> pending_drop;
     AnomalyInputSnapshotV1 input{sizeof(input)};
     bool left_pressed{},left_released{};
     bool selecting{};
@@ -203,6 +215,13 @@ struct RenderState {
     std::vector<std::size_t> filtered;
     std::string filtered_text,filtered_folder;
     std::uint32_t filtered_category{99};
+};
+struct DropPreviewIntent {
+    Handle world{};
+    std::string asset;
+    editor::Point cursor{};
+    Settings settings;
+    bool snap{};
 };
 class CreativeMcp;
 struct Context {
@@ -230,6 +249,7 @@ struct Context {
     std::atomic<std::shared_ptr<const Settings>> editor_settings;
     std::atomic<bool> snap_input{},snap_grid_requested{},editor_interactive{};
     std::atomic<std::shared_ptr<const editor::TransformIntent>> drag_intent;
+    std::atomic<std::shared_ptr<const DropPreviewIntent>> drop_preview_intent;
     std::atomic<std::shared_ptr<const BrowserRequests>> browser_requests;
     std::atomic<std::shared_ptr<const GpuCapture>> gpu_capture;
     std::atomic<std::uint64_t> gpu_ack{};
@@ -272,6 +292,14 @@ struct Context {
     Settings preview_settings;
     AnomalyNteCameraSnapshotV1 camera{sizeof(camera)};
     std::uint64_t next_id{1}, focus{}, edit_revision{}, scene_revision{};
+    struct {
+        Handle world{};
+        std::uint64_t id{};
+        bool preview{};
+        double x{}, y{}, bottom_offset{};
+        bool valid{};
+    } ground_cache;
+    std::optional<double> ground_anchor_z;
     double renew_in{};
     bool active{}, prepared{}, bindings_valid{}, scanning{}, ready{}, camera_valid{}, preview_follow{};
 };
@@ -421,6 +449,60 @@ std::string SelectionLabel(const anomaly::sdk::Localizer& localizer,const Select
     const auto groups = std::to_string(info.groups),objects = std::to_string(info.independent); const std::array args{std::string_view(groups),std::string_view(objects)};
     return localizer.Format("selection.mixed","{0} groups · {1} individual objects",args);
 }
+void UpdateGroundSnap(Context& c, Handle pawn) {
+    std::uint64_t id{};
+    bool preview{};
+    Vector anchor{};
+    std::array<Vector,8> corners{};
+    std::vector<Address> ignored;
+    const auto add_ignored = [&](Handle handle) {
+        if (const auto address = c.engine->Resolve(handle)) ignored.push_back(address);
+    };
+    add_ignored(pawn);
+    if (c.blueprint_preview) {
+        const auto& group = *c.blueprint_preview;
+        if (group.placing || group.items.empty()) { c.ground_cache = {}; c.ground_anchor_z.reset(); return; }
+        id = group.root.id; preview = true; anchor = group.root.item.pose.position; corners = group.Corners();
+        add_ignored(group.root.actor);
+        for (const auto& item : group.items) add_ignored(item.actor);
+    } else if (c.preview) {
+        id = 0; preview = true;
+        anchor = Finite(c.preview->anchor) ? c.preview->anchor : c.preview->item.pose.position;
+        corners = c.preview->corners;
+        add_ignored(c.preview->actor);
+    } else if (c.selected_ids.size() > 1 && SelectionReady(c)) {
+        const auto& assembly = *c.selection_assembly;
+        id = assembly.root.id; preview = false; anchor = assembly.root.item.pose.position; corners = assembly.Corners();
+        add_ignored(assembly.root.actor);
+        for (const auto& member : assembly.members) add_ignored(member.object.actor);
+    } else if (c.selected_ids.size() == 1) {
+        const auto found = std::find_if(c.items.begin(), c.items.end(), [&](const LiveItem& item) { return item.id == c.selected_ids.front(); });
+        if (found == c.items.end()) { c.ground_cache = {}; c.ground_anchor_z.reset(); return; }
+        id = found->id; preview = false;
+        anchor = Finite(found->anchor) ? found->anchor : found->item.pose.position;
+        corners = found->corners;
+        add_ignored(found->actor);
+    } else {
+        c.ground_cache = {}; c.ground_anchor_z.reset(); return;
+    }
+    double bottom_z = corners[0][2], top_z = corners[0][2];
+    for (const auto& point : corners) {
+        bottom_z = std::min(bottom_z, point[2]);
+        top_z = std::max(top_z, point[2]);
+    }
+    const double bottom_offset = anchor[2] - bottom_z;
+    if (c.ground_cache.valid && Same(c.ground_cache.world, c.world) && c.ground_cache.id == id &&
+        c.ground_cache.preview == preview && std::abs(c.ground_cache.x - anchor[0]) < 1e-3 &&
+        std::abs(c.ground_cache.y - anchor[1]) < 1e-3 && std::abs(c.ground_cache.bottom_offset - bottom_offset) < 1e-3) return;
+    try {
+        const Vector start{anchor[0], anchor[1], top_z + 20.0};
+        const Vector end{anchor[0], anchor[1], bottom_z - 10000.0};
+        const auto hit = c.engine->TraceRay(start, end, ignored);
+        if (hit && Finite(hit->first)) c.ground_anchor_z = hit->first[2] + bottom_offset;
+        else c.ground_anchor_z.reset();
+    } catch (...) { c.ground_anchor_z.reset(); }
+    c.ground_cache = {c.world, id, preview, anchor[0], anchor[1], bottom_offset, true};
+}
 void Publish(Context& c) {
     const auto previous = c.view.load();
     auto v = std::make_shared<View>();
@@ -436,7 +518,7 @@ void Publish(Context& c) {
     v->saved = {c.saved.world,c.saved.items.size()};
     v->camera_valid = c.camera_valid;
     v->edit_revision = c.edit_revision; v->preview_follow = c.preview_follow;
-    v->selected_ids = c.selected_ids; v->selection_pose = SelectionPose(c); v->selection_ready = SelectionReady(c);
+    v->selected_ids = c.selected_ids; v->selection_pose = SelectionPose(c); v->ground_anchor_z = c.ground_anchor_z; v->selection_ready = SelectionReady(c);
     v->clipboard_count = c.clipboard ? c.clipboard->items.size() : 0;
     v->group_names = c.published_names;
     v->selection_info = previous->edit_revision == c.edit_revision ? previous->selection_info : InspectSelection(c.items,c.selected_ids);
@@ -466,6 +548,13 @@ Pose Placement(Context& c, const Settings& settings) {
     if (settings.snap) Snap(pose, settings.grid, settings.angle_step);
     return pose;
 }
+void CenterAt(Engine& engine, LiveItem& item, const Vector& target) {
+    const auto offset = editor::geometry::Sub(item.anchor, item.item.pose.position);
+    if (editor::geometry::Length(offset) <= 1e-3) return;
+    auto pose = item.item.pose;
+    pose.position = editor::geometry::Sub(target, offset);
+    engine.Move(item, pose);
+}
 std::optional<Pose> PreviewFollowPose(Context& c) {
     if ((!c.preview && !c.blueprint_preview) || !c.camera_valid || !c.preview_follow || (c.blueprint_preview && c.blueprint_preview->placing)) return {};
     auto settings = c.preview_settings;
@@ -475,6 +564,10 @@ std::optional<Pose> PreviewFollowPose(Context& c) {
     auto pose = Placement(c,settings);
     const auto& current = c.blueprint_preview ? c.blueprint_preview->root.item.pose : c.preview->item.pose;
     pose.rotation = current.rotation; pose.scale = current.scale;
+    if (!c.blueprint_preview) {
+        const auto offset = editor::geometry::Sub(c.preview->anchor, c.preview->item.pose.position);
+        pose.position = editor::geometry::Sub(pose.position, offset);
+    }
     return pose;
 }
 Pose BlueprintPlacement(Context& c,const Blueprint& blueprint,const Settings& settings) {
@@ -508,15 +601,38 @@ void ApplyTransformIntent(Context& c,const editor::TransformIntent& edit) {
         if (edit.complete) FinishEdit(c);
     }
 }
-std::pair<Vector,Vector> DropSurface(Context& c,const Command& command) {
-    if (command.has_surface) return {command.pose.position,command.surface_normal};
-    if (!Valid(command.settings) || !c.player ||
+std::pair<Vector,Vector> DropSurfaceAt(Context& c, const Settings& settings, editor::Point cursor) {
+    if (!Valid(settings) || !c.player ||
         c.player->struct_size < offsetof(AnomalyNtePlayerServiceV1,get_object_handles)+sizeof(c.player->get_object_handles) || !c.player->get_object_handles)
         throw std::runtime_error(c.localizer.Text("error.drop","The cursor could not be projected into the current world"));
     Handle pawn{},controller{};
     if (c.player->get_object_handles(c.player->user,&pawn,&controller).code != 0)
         throw std::runtime_error(c.localizer.Text("error.drop","The cursor could not be projected into the current world"));
-    return c.engine->DropPoint(controller,pawn,command.cursor,command.settings.distance);
+    return c.engine->DropPoint(controller,pawn,cursor,settings.distance);
+}
+std::pair<Vector,Vector> DropSurface(Context& c,const Command& command) {
+    if (command.has_surface) return {command.pose.position,command.surface_normal};
+    return DropSurfaceAt(c, command.settings, command.cursor);
+}
+Pose DropTargetPose(const Vector& point, const Vector& normal, const Settings& settings, bool snap) {
+    Pose pose; pose.position = point; pose.rotation = settings.rotation; pose.scale = settings.scale;
+    if (snap) {
+        Snap(pose, settings.grid, settings.angle_step);
+        const auto drift = editor::geometry::Dot(editor::geometry::Sub(pose.position, point), normal);
+        pose.position = editor::geometry::Sub(pose.position, editor::geometry::Scale(normal, drift));
+    }
+    return pose;
+}
+void PositionOnSurface(Engine& engine, LiveItem& item, const Pose& target, const Vector& normal) {
+    auto pose = item.item.pose;
+    pose.rotation = target.rotation;
+    pose.scale = target.scale;
+    if (!SamePose(pose, item.item.pose)) engine.Move(item, pose);
+    const auto delta = editor::DropOffset(item.anchor, item.corners, target.position, normal);
+    if (editor::geometry::Length(delta) > 1e-3) {
+        pose.position = editor::geometry::Add(pose.position, delta);
+        engine.Move(item, pose);
+    }
 }
 LiveItem& Selected(Context& c, std::uint64_t id) {
     const auto found = std::find_if(c.items.begin(), c.items.end(), [&](const LiveItem& item) { return item.id == id; });
@@ -554,6 +670,25 @@ std::uint64_t Add(Context& c, const Item& item) {
 }
 void ClearSelection(Context& c) {
     c.pending_pick.reset(); c.pending_rect_end.reset(); SetSelection(c,{});
+}
+void ApplyDropPreview(Context& c, const DropPreviewIntent& intent) {
+    if (!Same(intent.world, c.world) || HistoryBatch(c) || c.history_replay) return;
+    if (!EnsureWorldAsset(c, intent.asset)) return;
+    const auto [point, normal] = DropSurfaceAt(c, intent.settings, intent.cursor);
+    const auto target = DropTargetPose(point, normal, intent.settings, intent.snap);
+    if (!c.preview || c.preview->item.asset != intent.asset) {
+        CancelPreview(c); ClearSelection(c);
+        c.preview_settings = intent.settings;
+        auto preview = c.engine->Spawn({intent.asset, target, false}, 0, true);
+        try { PositionOnSurface(*c.engine, preview, target, normal); }
+        catch (...) { try { c.engine->Destroy(preview); } catch (...) {} throw; }
+        c.preview = std::move(preview);
+        SetPreviewFollow(c, false);
+    } else {
+        c.preview_settings = intent.settings;
+        SetPreviewFollow(c, false);
+        PositionOnSurface(*c.engine, *c.preview, target, normal);
+    }
 }
 void BeginHistoryReplay(Context& c,bool redo) {
     if (c.history_replay) return;
@@ -618,13 +753,18 @@ void ExecuteAction(Context& c, const Command& command) {
     case Action::refresh:
         c.assets.Refresh(); c.scanning = true;
         break;
-    case Action::preview:
+    case Action::preview: {
         if (!c.restore_queue.empty()) break;
         CancelPreview(c); ClearSelection(c);
         c.preview_settings = command.settings;
-        c.preview = c.engine->Spawn({command.settings.asset, Placement(c, command.settings), command.settings.collision}, 0, true);
+        const auto target = Placement(c, command.settings);
+        auto preview = c.engine->Spawn({command.settings.asset, target, command.settings.collision}, 0, true);
+        try { CenterAt(*c.engine, preview, target.position); }
+        catch (...) { try { c.engine->Destroy(preview); } catch (...) {} throw; }
+        c.preview = std::move(preview);
         SetPreviewFollow(c,command.settings.follow_player);
         break;
+    }
     case Action::preview_blueprint: {
         if (!c.restore_queue.empty() || !command.blueprint) break;
         Pose pose;
@@ -670,7 +810,19 @@ void ExecuteAction(Context& c, const Command& command) {
             c.preview->id = c.next_id++;
             c.items.push_back(std::move(*c.preview)); c.preview.reset();
             const std::array hits{c.items.back().id}; Select(c,hits,SelectionMode::replace,hits.front());
-        } else Add(c, {command.settings.asset, Placement(c, command.settings), command.settings.collision});
+        } else {
+            if (c.items.size() >= SceneLimit(c))
+                throw std::runtime_error(c.localizer.Text("error.limit", "The scene object limit has been reached"));
+            const auto target = Placement(c, command.settings);
+            c.items.reserve(c.items.size() + 1);
+            auto item = c.engine->Spawn({command.settings.asset, target, false}, c.next_id++, true);
+            try {
+                CenterAt(*c.engine, item, target.position);
+                c.engine->SetCollision(item, command.settings.collision);
+            } catch (...) { try { c.engine->Destroy(item); } catch (...) {} throw; }
+            const auto id = item.id; c.items.push_back(std::move(item)); ++c.edit_revision; ++c.scene_revision;
+            const std::array hits{id}; Select(c, hits, SelectionMode::replace, id);
+        }
         Status(c, c.localizer.Text("status.placed", "Object placed in the current world"));
         break;
     case Action::cancel: CancelPreview(c); break;
@@ -682,7 +834,12 @@ void ExecuteAction(Context& c, const Command& command) {
         break;
     case Action::move: {
         if (command.id != c.focus || !SelectionReady(c)) break;
-        MoveSelection(c,command.pose);
+        auto pose = command.pose;
+        if (command.anchor_pose && c.selected_ids.size() == 1) {
+            const auto& item = Selected(c, c.selected_ids.front());
+            if (Finite(item.anchor)) pose = editor::PoseFromAnchor(item.item.pose, item.anchor, command.pose);
+        }
+        MoveSelection(c, pose);
         if (c.selected_ids.size() == 1) c.engine->SetCollision(Selected(c,c.selected_ids.front()),command.collision);
         Status(c, c.localizer.Text("status.updated", "Placement updated"));
         break;
@@ -694,10 +851,15 @@ void ExecuteAction(Context& c, const Command& command) {
         std::vector<Item> source; for (const auto& item : copies) source.push_back(item.item);
         const auto groups = PlacementGroups(c.items,source,false,c.group_names);
         c.group_names.insert(groups.names.begin(),groups.names.end());
-        auto origin = SelectionPose(c).position[0]; auto delta = command.settings.move_step;
+        auto origin = (copies.size() == 1 && Finite(copies.front().anchor)) ? copies.front().anchor[0] : SelectionPose(c).position[0];
+        auto delta = command.settings.move_step;
         if (command.settings.snap) delta = std::round((origin+delta)/command.settings.grid)*command.settings.grid-origin;
         for (std::size_t i = 0; i < source.size(); ++i) {
-            if (source.size() == 1) source[i].pose = command.pose;
+            if (source.size() == 1) {
+                source[i].pose = (command.anchor_pose && Finite(copies.front().anchor))
+                    ? editor::PoseFromAnchor(copies.front().item.pose, copies.front().anchor, command.pose)
+                    : command.pose;
+            }
             source[i].pose.position[0] += delta; source[i].group = groups.ids[i]; source[i].subgroups = groups.subgroups[i]; c.restore_queue.push_back(std::move(source[i]));
         }
         c.spawn_selection.clear(); c.select_spawned = true;
@@ -803,19 +965,28 @@ void ExecuteAction(Context& c, const Command& command) {
         break;
     case Action::drop_asset: {
         if (c.items.size() >= SceneLimit(c)) throw std::runtime_error(c.localizer.Text("error.limit","The scene object limit has been reached"));
-        CancelPreview(c);
         const auto [point,normal] = DropSurface(c,command);
-        Pose pose; pose.position = point; pose.rotation = command.settings.rotation; pose.scale = command.settings.scale;
-        if (command.settings.snap) Snap(pose,command.settings.grid,command.settings.angle_step);
+        const auto target = DropTargetPose(point, normal, command.settings, command.settings.snap);
         c.items.reserve(c.items.size()+1);
-        auto item = c.engine->Spawn({command.settings.asset,pose,false},c.next_id++,true);
-        try {
-            double support = std::numeric_limits<double>::max();
-            for (const auto& corner : item.corners) support = std::min(support,editor::geometry::Dot(editor::geometry::Sub(corner,point),normal));
-            pose.position = editor::geometry::Add(pose.position,editor::geometry::Scale(normal,-support));
-            c.engine->Move(item,pose); c.engine->SetCollision(item,command.settings.collision);
-            const auto id = item.id; c.items.push_back(std::move(item)); const std::array hits{id}; Select(c,hits,SelectionMode::replace,id);
-        } catch (...) { try { c.engine->Destroy(item); } catch (...) {} throw; }
+        if (c.preview && c.preview->item.asset == command.settings.asset) {
+            auto item = std::move(*c.preview); c.preview.reset();
+            try {
+                PositionOnSurface(*c.engine, item, target, normal);
+                c.engine->SetCollision(item, command.settings.collision);
+                item.id = c.next_id++;
+                const auto id = item.id; c.items.push_back(std::move(item)); ++c.edit_revision; ++c.scene_revision;
+                const std::array hits{id}; Select(c,hits,SelectionMode::replace,id);
+            } catch (...) { try { c.engine->Destroy(item); } catch (...) {} throw; }
+        } else {
+            CancelPreview(c);
+            auto item = c.engine->Spawn({command.settings.asset,target,false},c.next_id++,true);
+            try {
+                PositionOnSurface(*c.engine, item, target, normal);
+                c.engine->SetCollision(item,command.settings.collision);
+                const auto id = item.id; c.items.push_back(std::move(item)); ++c.edit_revision; ++c.scene_revision;
+                const std::array hits{id}; Select(c,hits,SelectionMode::replace,id);
+            } catch (...) { try { c.engine->Destroy(item); } catch (...) {} throw; }
+        }
         Status(c,c.localizer.Text("status.dropped","Asset placed on the surface under the cursor"));
         break;
     }
@@ -891,7 +1062,7 @@ void ShowEditorToolbar(Context& c) {
     if (c.toolbar_handle.id) static_cast<void>(c.window->set_open(c.window->user,c.toolbar_handle,1));
 }
 void Request(Context& c, Command command) {
-    command.settings.snap = command.settings.snap && c.snap_input.load();
+    if (command.action != Action::drop_asset) command.settings.snap = command.settings.snap && c.snap_input.load();
     if (command.action == Action::preview || command.action == Action::preview_blueprint || command.action == Action::paste || command.action == Action::select_item || command.action == Action::select_all) ShowEditorToolbar(c);
     std::scoped_lock lock(c.requests_mutex); c.requests.push_back(std::move(command));
 }
@@ -998,7 +1169,7 @@ AnomalyStatusV1 ANOMALY_CALL Stop(void* raw, std::uint32_t) noexcept {
     if (c.ahud && c.ahud_subscription.id) {
         static_cast<void>(c.ahud->unsubscribe(c.ahud->user,c.ahud_subscription)); c.ahud_subscription = {};
     }
-    c.editor_frame.store({}); c.drag_intent.store({});
+    c.editor_frame.store({}); c.drag_intent.store({}); c.drop_preview_intent.store({});
     c.gpu_capture.store({});
     c.assets.Stop();
     // Game/Render and scope-owned Worker callbacks have already drained.
@@ -1030,8 +1201,8 @@ void ANOMALY_CALL Update(void* raw, double delta) noexcept {
             c.history.Clear(); c.history_replay.reset(); c.edit_feedback.clear(); c.feedback_until = 0;
             c.group_names.clear();
             c.load_anchor = {}; c.loading_path.clear(); c.world = world; c.world_path.clear();
-            c.focus = 0; c.highlight = 0; c.scanning = false; c.prepared = false; c.bindings_valid = false;
-            c.pending_pick.reset(); c.pending_rect_end.reset(); c.editor_frame.store({}); c.drag_intent.store({}); ++c.edit_revision; ++c.scene_revision;
+            c.focus = 0; c.highlight = 0; c.ground_cache = {}; c.ground_anchor_z.reset(); c.scanning = false; c.prepared = false; c.bindings_valid = false;
+            c.pending_pick.reset(); c.pending_rect_end.reset(); c.editor_frame.store({}); c.drag_intent.store({}); c.drop_preview_intent.store({}); ++c.edit_revision; ++c.scene_revision;
             c.model_preview.ResetWorld(); c.gpu_capture.store({}); c.gpu_ack = 0;
             std::scoped_lock lock(c.requests_mutex); c.requests.clear();
         }
@@ -1115,6 +1286,7 @@ void ANOMALY_CALL Update(void* raw, double delta) noexcept {
             }
         }
         if (const auto edit = c.drag_intent.exchange({})) ApplyTransformIntent(c,*edit);
+        if (const auto drop_preview = c.drop_preview_intent.load()) ApplyDropPreview(c,*drop_preview);
         if (const auto pose = PreviewFollowPose(c)) MovePreview(c,*pose);
         std::optional<Command> command;
         { std::scoped_lock lock(c.requests_mutex); if (!c.requests.empty() &&
@@ -1161,7 +1333,8 @@ void ANOMALY_CALL Update(void* raw, double delta) noexcept {
             if (std::chrono::steady_clock::now() >= cleanup_deadline) break;
         }
         const bool blueprint_loading = c.blueprint_preview && c.blueprint_preview->items.size() < c.blueprint_preview->blueprint->items.size();
-        if (!c.waiting_command && c.restore_queue.empty() && !blueprint_loading && !c.history_replay && c.load_anchor.actor.id) {
+        const bool drop_loading = c.drop_preview_intent.load() != nullptr;
+        if (!c.waiting_command && !drop_loading && c.restore_queue.empty() && !blueprint_loading && !c.history_replay && c.load_anchor.actor.id) {
             c.engine->Destroy(c.load_anchor); c.load_anchor = {}; c.loading_path.clear();
         }
         if (const auto browser = c.browser_requests.load()) {
@@ -1175,6 +1348,7 @@ void ANOMALY_CALL Update(void* raw, double delta) noexcept {
             }
             c.gpu_capture.store(image);
         }
+        UpdateGroundSnap(c, pawn);
         Publish(c);
     } catch (const std::exception& error) {
         if (c.engine->Faulted()) { c.bindings_valid = false; c.ready = false; c.restore_queue.clear(); }

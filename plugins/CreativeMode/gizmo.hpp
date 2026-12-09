@@ -48,6 +48,38 @@ inline Pose RotatedPose(Pose pose, const Vector& axis, double angle) {
     pose.rotation = Euler(Multiply({axis[0]*sine, axis[1]*sine, axis[2]*sine, std::cos(angle/2)}, NativeTransform(pose).rotation));
     return pose;
 }
+inline Pose RotatedAround(Pose pose, const Vector& anchor, const Vector& axis, double angle) {
+    const auto sine = std::sin(angle/2);
+    const Quaternion dq{axis[0]*sine, axis[1]*sine, axis[2]*sine, std::cos(angle/2)};
+    pose.rotation = Euler(Multiply(dq, NativeTransform(pose).rotation));
+    pose.position = geometry::Add(anchor, Rotated(dq, geometry::Sub(pose.position, anchor)));
+    return pose;
+}
+inline Pose ScaledAround(Pose pose, const Vector& anchor, const Vector& new_scale) {
+    const auto q = NativeTransform(pose).rotation;
+    const Quaternion inv{-q[0], -q[1], -q[2], q[3]};
+    auto local = Rotated(inv, geometry::Sub(anchor, pose.position));
+    for (std::size_t i = 0; i < 3; ++i) local[i] *= new_scale[i] / pose.scale[i];
+    pose.position = geometry::Sub(anchor, Rotated(q, local));
+    pose.scale = new_scale;
+    return pose;
+}
+inline Pose PoseFromAnchor(const Pose& current, const Vector& current_anchor, const Pose& target_anchor_pose) {
+    const auto q0 = NativeTransform(current).rotation;
+    const Quaternion inv{-q0[0], -q0[1], -q0[2], q0[3]};
+    auto local = Rotated(inv, geometry::Sub(current_anchor, current.position));
+    for (std::size_t i = 0; i < 3; ++i) local[i] *= target_anchor_pose.scale[i] / current.scale[i];
+    Pose result = target_anchor_pose;
+    result.position = geometry::Sub(target_anchor_pose.position, Rotated(NativeTransform(target_anchor_pose).rotation, local));
+    return result;
+}
+inline Vector DropOffset(const Vector& center, const std::array<Vector,8>& corners, const Vector& target, const Vector& normal) {
+    const auto offset = geometry::Sub(center, target);
+    const auto tangential = geometry::Sub(offset, geometry::Scale(normal, geometry::Dot(offset, normal)));
+    double support = std::numeric_limits<double>::max();
+    for (const auto& corner : corners) support = std::min(support, geometry::Dot(geometry::Sub(corner, target), normal));
+    return geometry::Sub(geometry::Scale(normal, -support), tangential);
+}
 struct Box {
     std::array<Point, 8> points{};
     std::array<bool, 8> visible{};
@@ -94,13 +126,13 @@ struct Gizmo {
     double length{};
     bool visible{};
 };
-inline Gizmo BuildGizmo(const AnomalyUe5AhudFrameV1& frame, const Pose& pose, Mode mode) {
+inline Gizmo BuildGizmo(const AnomalyUe5AhudFrameV1& frame, const Pose& pose, const Vector& anchor, Mode mode) {
     Gizmo gizmo;
-    if (!Project(frame, pose.position, gizmo.origin)) return gizmo;
+    if (!Project(frame, anchor, gizmo.origin)) return gizmo;
     Vector dx{}, dy{};
     double largest{};
     for (std::size_t i = 0; i < 3; ++i) {
-        auto point = pose.position; point[i] += 10;
+        auto point = anchor; point[i] += 10;
         Point probe{};
         if (!Project(frame, point, probe)) return gizmo;
         dx[i] = (probe[0]-gizmo.origin[0])/10; dy[i] = (probe[1]-gizmo.origin[1])/10;
@@ -114,22 +146,29 @@ inline Gizmo BuildGizmo(const AnomalyUe5AhudFrameV1& frame, const Pose& pose, Mo
         Vector axis{}; axis[i] = 1;
         gizmo.axes[i] = mode == Mode::Move ? axis : Rotated(rotation, axis);
         auto& arrow = gizmo.arrows[i]; arrow.base = gizmo.origin;
-        arrow.visible = Project(frame, geometry::Add(pose.position, geometry::Scale(gizmo.axes[i],gizmo.length)), arrow.tip);
+        arrow.visible = Project(frame, geometry::Add(anchor, geometry::Scale(gizmo.axes[i],gizmo.length)), arrow.tip);
         if (mode != Mode::Rotate) continue;
         auto& ring = gizmo.rings[i];
-        const auto points = geometry::RingPoints(pose.position, gizmo.axes[i], gizmo.length);
+        const auto points = geometry::RingPoints(anchor, gizmo.axes[i], gizmo.length);
         for (std::size_t sample = 0; sample < points.size(); sample += 2) {
             const auto& world = points[sample];
             Point p{}; ring.visible.push_back(Project(frame,world,p) ? 1 : 0); ring.points.push_back(p);
-            ring.front.push_back(geometry::FacesCamera(world,pose.position,gizmo.toward) ? 1 : 0);
+            ring.front.push_back(geometry::FacesCamera(world,anchor,gizmo.toward) ? 1 : 0);
         }
     }
     gizmo.visible = true; return gizmo;
+}
+inline double SnapAxisAmount(double start_value, double raw_amount, double grid, std::optional<double> reference = std::nullopt) {
+    if (std::abs(raw_amount) <= 1e-8) return raw_amount;
+    if (reference) return *reference + std::round((start_value + raw_amount - *reference) / grid) * grid - start_value;
+    return std::round((start_value + raw_amount) / grid) * grid - start_value;
 }
 struct Frame {
     AnomalyGenerationHandleV1 world{};
     std::uint64_t id{};
     Pose pose;
+    Vector anchor{};
+    std::optional<double> ground_z;
     bool preview{}, selected{},uniform_scale_only{};
     std::uint32_t width{}, height{};
     Box selected_box, preview_box;
@@ -142,7 +181,7 @@ struct Frame {
 inline void BuildHandles(Frame& result,const AnomalyUe5AhudFrameV1& native,const Settings& settings) {
     const std::array shown{settings.move_handles,settings.rotate_handles,settings.scale_handles};
     for (std::size_t i = 0; i < shown.size(); ++i)
-        result.gizmos[i] = shown[i] ? BuildGizmo(native,result.pose,static_cast<Mode>(i)) : Gizmo{};
+        result.gizmos[i] = shown[i] ? BuildGizmo(native,result.pose,result.anchor,static_cast<Mode>(i)) : Gizmo{};
 }
 struct PickedHandle { Mode mode{}; int axis{-1}; };
 inline PickedHandle PickHandle(const Frame& frame,Point mouse) {
@@ -214,8 +253,10 @@ struct Drag {
         const auto factor = fine ? 0.1 : 1.0;
         if (mode == Mode::Move) {
             auto amount = geometry::ArrowTravel(g.arrows[axis].base,g.arrows[axis].tip,g.length,cursor,mouse)*factor;
-            if (snap && std::abs(amount) > 1e-8)
-                amount = std::round((pose.position[axis]+amount)/settings.grid)*settings.grid-pose.position[axis];
+            if (snap) {
+                const auto reference = axis == 2 ? std::optional<double>{start->ground_z.value_or(start->anchor[2])} : std::nullopt;
+                amount = SnapAxisAmount(start->anchor[axis], amount, settings.grid, reference);
+            }
             for (std::size_t i = 0; i < 3; ++i) pose.position[i] += g.axes[axis][i]*amount;
         } else if (mode == Mode::Scale) {
             double travel{};
@@ -227,15 +268,17 @@ struct Drag {
             } else travel = geometry::ArrowTravel(g.arrows[axis].base,g.arrows[axis].tip,1,cursor,mouse);
             auto ratio = std::max(0.01, 1+travel*factor);
             if (snap) ratio = std::max(0.1, std::round(ratio*10)/10);
-            if (axis == 3) ScaleUniformly(pose.scale,ratio);
-            else pose.scale[axis] = std::clamp(start->pose.scale[axis]*ratio,0.01,1000.0);
+            auto scaled = start->pose.scale;
+            if (axis == 3) ScaleUniformly(scaled,ratio);
+            else scaled[axis] = std::clamp(start->pose.scale[axis]*ratio,0.01,1000.0);
+            pose = ScaledAround(pose,start->anchor,scaled);
         } else {
             auto angle = geometry::DragAngle(ring,mouse)*factor;
             if (snap) {
                 const auto step = settings.angle_step*std::numbers::pi/180;
                 angle = std::round(angle/step)*step;
             }
-            pose = RotatedPose(pose,g.axes[axis],angle);
+            pose = RotatedAround(pose,start->anchor,g.axes[axis],angle);
         }
         last_pose = pose; return Intent(pose);
     }

@@ -142,13 +142,14 @@ struct SelectionAssembly {
             const auto entry = index.find(item.id); if (entry == index.end()) continue;
             const auto& member = members[entry->second];
             item.item.pose = unchanged ? member.object.item.pose : BlueprintItemPose(root.item.pose,member.local);
-            if (unchanged) { item.corners = member.object.corners; item.center = member.object.center; item.extent = member.object.extent; continue; }
+            if (unchanged) { item.corners = member.object.corners; item.center = member.object.center; item.extent = member.object.extent; item.anchor = member.object.anchor; continue; }
             for (std::size_t n = 0; n < 8; ++n) item.corners[n] = editor::TransformPoint(transform,member.corners[n]);
             for (std::size_t a = 0; a < 3; ++a) {
                 auto low = item.corners[0][a],high = low;
                 for (const auto& point : item.corners) { low = std::min(low,point[a]); high = std::max(high,point[a]); }
                 item.center[a] = std::midpoint(low,high); item.extent[a] = (high-low)/2;
             }
+            item.anchor = item.has_local_anchor ? editor::TransformPoint(NativeTransform(item.item.pose),item.local_anchor) : item.center;
         }
     }
 };
