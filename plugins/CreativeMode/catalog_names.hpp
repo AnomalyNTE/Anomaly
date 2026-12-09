@@ -116,9 +116,14 @@ public:
         terms_.push_back({"yellow",localizer.Text("asset.yellow","Yellow"),C::All});
         generic_ = localizer.Text("asset.generic", "Scene prop");
     }
-    AssetName Name(std::string_view path) const {
+    static std::string_view ShortName(std::string_view path) noexcept {
         const auto dot = path.rfind('.');
-        const auto raw = path.substr(dot == std::string_view::npos ? path.rfind('/')+1 : dot+1);
+        if (dot != std::string_view::npos && dot + 1 < path.size()) return path.substr(dot + 1);
+        const auto slash = path.rfind('/');
+        return slash == std::string_view::npos ? path : path.substr(slash + 1);
+    }
+    AssetName Name(std::string_view path) const {
+        const auto raw = ShortName(path);
         const auto words = Words(raw);
         AssetName result;
         std::vector<std::string> names;

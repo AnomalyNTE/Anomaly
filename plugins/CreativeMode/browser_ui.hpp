@@ -80,6 +80,7 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
         s.asset = asset.path; std::fill(std::begin(r.asset),std::end(r.asset),'\0'); std::copy(asset.path.begin(),asset.path.end(),r.asset);
     };
     bool changed{};
+    std::string_view hovered_asset_path;
     const auto select_item = [&](const LiveItem& item) {
         r.selected = item.id; r.pose = item.item.pose;
         if (Finite(item.anchor)) r.pose.position = item.anchor;
@@ -219,7 +220,9 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                                 const auto card_label = (loading ? (image.active ? TextLocalized("browser.thumbnail_loading","Loading") : TextLocalized("browser.thumbnail_queued","Queued")) : TextLocalized("browser.thumbnail_failed","No preview"))+"###asset-preview-"+asset.path;
                                 clicked = selected_button(card_label,false,card_width,true,card_width);
                             }
-                            if (ui.frame_state && (ui.frame_state(ui.user)&ANOMALY_UI_FRAME_V1_ITEM_HOVERED) && r.left_pressed) {
+                            const bool thumb_hovered = ui.frame_state && (ui.frame_state(ui.user)&ANOMALY_UI_FRAME_V1_ITEM_HOVERED);
+                            if (thumb_hovered) hovered_asset_path = asset.path;
+                            if (thumb_hovered && r.left_pressed) {
                                 choose(asset); changed = true; r.dragging_asset = asset.path;
                                 r.dragging_start = {r.input.mouse_x,r.input.mouse_y}; r.dragging_live = false;
                             }
@@ -227,7 +230,9 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                             ui.set_cursor_pos_x(ui.user,cell.cursor_x+(cell.available_width-card_width)/2);
                             const auto caption = FitLabel(ui,asset.name.label,card_width-2*space.frame_padding_x);
                             if (selected_button(caption+"###asset-name-"+asset.path,s.asset == asset.path,card_width,true,space.frame_height)) { choose(asset); changed = true; }
-                            if (ui.frame_state && (ui.frame_state(ui.user)&ANOMALY_UI_FRAME_V1_ITEM_HOVERED) && r.left_pressed) {
+                            const bool name_hovered = ui.frame_state && (ui.frame_state(ui.user)&ANOMALY_UI_FRAME_V1_ITEM_HOVERED);
+                            if (name_hovered) hovered_asset_path = asset.path;
+                            if (name_hovered && r.left_pressed) {
                                 choose(asset); changed = true; r.dragging_asset = asset.path;
                                 r.dragging_start = {r.input.mouse_x,r.input.mouse_y}; r.dragging_live = false;
                             }
@@ -242,10 +247,17 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                 if (inspector.visible) {
                     const auto name = c.names->Name(s.asset);
                     wrapped(name.label);
+                    const auto short_name = CatalogNames::ShortName(s.asset);
+                    if (!short_name.empty() && short_name != name.label) wrapped(std::string(short_name));
                     const auto now = GetTickCount64();
                     auto& detail = r.textures.Detail(s.asset,s.preview_yaw,s.preview_elevation,s.preview_zoom,now >= r.next_viewer_capture);
                     if (now >= r.next_viewer_capture) r.next_viewer_capture = now+33;
-                    const auto detail_size = Layout(ui).available_width;
+                    const auto preview_space = Layout(ui);
+                    const float max_preview_height = std::max(120.0f, preview_space.available_height * 0.48f);
+                    const auto detail_size = std::min(preview_space.available_width, max_preview_height);
+                    if (detail_size < preview_space.available_width) {
+                        ui.set_cursor_pos_x(ui.user, preview_space.cursor_x + (preview_space.available_width - detail_size) / 2);
+                    }
                     const bool drawn = r.textures.Draw(detail,detail_size,c.localizer);
                     const bool hovered = drawn && ui.frame_state && (ui.frame_state(ui.user)&ANOMALY_UI_FRAME_V1_ITEM_HOVERED);
                     if (!drawn) selected_button(((r.textures.Available() && view->ready && detail.error.empty()) ? TextLocalized("browser.rendering","Rendering model...") : TextLocalized("browser.preview_failed","Preview unavailable"))+"###detail-preview",false,detail_size,false,detail_size);
@@ -269,33 +281,37 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                     }
                     r.viewer_input_sequence = r.input.sequence;
                     wrapped(TextLocalized("browser.orbit_help","Right drag: rotate · Wheel: zoom"));
-                    if (selected_button(TextLocalized("browser.start_placement","Place"),false,detail_size,view->ready && view->camera_valid && view->items.size() < s.object_limit && Valid(s))) send(Action::preview);
-                    if (selected_button(TextLocalized("editor.show_tools","Controls"),false,detail_size)) ShowEditorToolbar(c);
-                    if (selected_button(TextLocalized("browser.reset_view","Reset preview view"),false,detail_size)) { s.preview_yaw = 35; s.preview_elevation = 20; s.preview_zoom = 1; r.next_viewer_capture = 0; changed = true; }
-                    if (selected_button(TextLocalized("browser.render_again","Refresh images"),false,detail_size,r.textures.Available())) r.textures.Refresh();
-                    changed |= check(TextLocalized("label.collision","Enable collision"),s.collision);
-                    ui.separator(ui.user);
-                    changed |= check(TextLocalized("browser.details","Fine adjustment"),s.fine_tune);
-                    if (s.fine_tune) {
-                        wrapped(TextLocalized("label.asset","Mesh asset path"));
-                        if (set_width) set_width(ui.user,-1);
-                        if (ui.input_text(ui.user,StringView("##mesh-asset-path"),r.asset,sizeof(r.asset),0) && AssetPath(r.asset)) { s.asset = r.asset; changed = true; }
-                        changed |= number(TextLocalized("label.distance","View distance (cm)"),s.distance,50);
-                        changed |= number(TextLocalized("label.height","Vertical offset (cm)"),s.height,10);
-                        changed |= number(TextLocalized("label.pitch","Pitch (degrees)"),s.rotation[0],s.angle_step);
-                        changed |= number(TextLocalized("label.yaw","Yaw (degrees)"),s.rotation[1],s.angle_step);
-                        changed |= number(TextLocalized("label.roll","Roll (degrees)"),s.rotation[2],s.angle_step);
-                        auto scale = view->preview ? view->preview->item.pose.scale : s.scale;
-                        bool scale_changed = uniform_scale(scale);
-                        scale_changed |= number(TextLocalized("label.scale_x","Scale X"),scale[0],0.1);
-                        scale_changed |= number(TextLocalized("label.scale_y","Scale Y"),scale[1],0.1);
-                        scale_changed |= number(TextLocalized("label.scale_z","Scale Z"),scale[2],0.1);
-                        if (scale_changed) {
-                            s.scale = scale; changed = true;
-                            if (view->preview) {
-                                s.follow_player = false;
-                                auto pose = view->preview->item.pose; pose.scale = scale;
-                                if (pose.Valid()) c.drag_intent.store(std::make_shared<const editor::TransformIntent>(editor::TransformIntent{view->world,0,true,pose}));
+                    ChildPanel controls{ui,"asset-inspector-controls",0,-preview_space.item_spacing_y};
+                    if (controls.visible) {
+                        const auto control_width = Layout(ui).available_width;
+                        if (selected_button(TextLocalized("browser.start_placement","Place"),false,control_width,view->ready && view->camera_valid && view->items.size() < s.object_limit && Valid(s))) send(Action::preview);
+                        if (selected_button(TextLocalized("editor.show_tools","Controls"),false,control_width)) ShowEditorToolbar(c);
+                        if (selected_button(TextLocalized("browser.reset_view","Reset preview view"),false,control_width)) { s.preview_yaw = 35; s.preview_elevation = 20; s.preview_zoom = 1; r.next_viewer_capture = 0; changed = true; }
+                        if (selected_button(TextLocalized("browser.render_again","Refresh images"),false,control_width,r.textures.Available())) r.textures.Refresh();
+                        changed |= check(TextLocalized("label.collision","Enable collision"),s.collision);
+                        ui.separator(ui.user);
+                        changed |= check(TextLocalized("browser.details","Fine adjustment"),s.fine_tune);
+                        if (s.fine_tune) {
+                            wrapped(TextLocalized("label.asset","Mesh asset path"));
+                            if (set_width) set_width(ui.user,-1);
+                            if (ui.input_text(ui.user,StringView("##mesh-asset-path"),r.asset,sizeof(r.asset),0) && AssetPath(r.asset)) { s.asset = r.asset; changed = true; }
+                            changed |= number(TextLocalized("label.distance","View distance (cm)"),s.distance,50);
+                            changed |= number(TextLocalized("label.height","Vertical offset (cm)"),s.height,10);
+                            changed |= number(TextLocalized("label.pitch","Pitch (degrees)"),s.rotation[0],s.angle_step);
+                            changed |= number(TextLocalized("label.yaw","Yaw (degrees)"),s.rotation[1],s.angle_step);
+                            changed |= number(TextLocalized("label.roll","Roll (degrees)"),s.rotation[2],s.angle_step);
+                            auto scale = view->preview ? view->preview->item.pose.scale : s.scale;
+                            bool scale_changed = uniform_scale(scale);
+                            scale_changed |= number(TextLocalized("label.scale_x","Scale X"),scale[0],0.1);
+                            scale_changed |= number(TextLocalized("label.scale_y","Scale Y"),scale[1],0.1);
+                            scale_changed |= number(TextLocalized("label.scale_z","Scale Z"),scale[2],0.1);
+                            if (scale_changed) {
+                                s.scale = scale; changed = true;
+                                if (view->preview) {
+                                    s.follow_player = false;
+                                    auto pose = view->preview->item.pose; pose.scale = scale;
+                                    if (pose.Valid()) c.drag_intent.store(std::make_shared<const editor::TransformIntent>(editor::TransformIntent{view->world,0,true,pose}));
+                                }
                             }
                         }
                     }
@@ -378,6 +394,9 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                             if (selected_button(row_label,Contains(view->selected_ids,item.id),row_space.available_width,!view->history_busy,row_space.frame_height)) {
                                 select_item(item); send(Action::select_item,item.id); selected = &item;
                             }
+                            if (!item.item.group && ui.frame_state && (ui.frame_state(ui.user)&ANOMALY_UI_FRAME_V1_ITEM_HOVERED)) {
+                                hovered_asset_path = item.item.asset;
+                            }
                         }
                     }
                 }
@@ -402,7 +421,12 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                             Command rename{Action::rename_group,view->world,s}; rename.group_name = r.group_name; Request(c,std::move(rename));
                         }
                     }
-                    if (count == 1) wrapped(c.names->Name(selected->item.asset).label);
+                    if (count == 1) {
+                        const auto selected_name = c.names->Name(selected->item.asset);
+                        wrapped(selected_name.label);
+                        const auto short_name = CatalogNames::ShortName(selected->item.asset);
+                        if (!short_name.empty() && short_name != selected_name.label) wrapped(std::string(short_name));
+                    }
                     if (!view->selection_ready) text(TextLocalized("selection.preparing","Preparing selection"));
                     const bool editable = view->ready && !view->has_preview && !view->restoring;
                     if (TablePanel table{ui,"selection-actions",2}; table.visible) {
@@ -420,6 +444,10 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                     ui.separator(ui.user);
                     changed |= check(TextLocalized("browser.details","Details and fine adjustment"),s.fine_tune);
                     if (s.fine_tune) {
+                        if (count == 1) {
+                            wrapped(TextLocalized("label.asset","Mesh asset path"));
+                            wrapped(selected->item.asset);
+                        }
                         if (TablePanel table{ui,"position-fields",3}; table.visible) {
                             ui.table_next_row(ui.user); ui.table_next_column(ui.user); number(TextLocalized("label.x","X (cm)"),r.pose.position[0],s.move_step,false);
                             ui.table_next_column(ui.user); number(TextLocalized("label.y","Y (cm)"),r.pose.position[1],s.move_step,false);
@@ -578,4 +606,30 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
     }
     if (changed && Valid(s)) c.persistence.SettingsChanged(s);
     if (!Valid(s)) wrapped(TextLocalized("error.settings","Enter valid distances, steps and positive scale values before placing objects"));
+    constexpr std::uint64_t HoverTooltipDelayMs = 500;
+    if (hovered_asset_path.empty() || r.dragging_live) {
+        r.hovered_asset.clear();
+        r.hovered_asset_since = 0;
+    } else {
+        const auto now = GetTickCount64();
+        if (r.hovered_asset != hovered_asset_path) {
+            r.hovered_asset.assign(hovered_asset_path);
+            r.hovered_asset_since = now;
+        }
+        const auto hovered_asset_name = CatalogNames::ShortName(hovered_asset_path);
+        if (!hovered_asset_name.empty() && now - r.hovered_asset_since >= HoverTooltipDelayMs &&
+            ui.overlay_rect_filled && ui.overlay_text && ui.overlay_measure_text) {
+            float tw{}, th{};
+            ui.overlay_measure_text(ui.user, StringView(hovered_asset_name), 0, &tw, &th);
+            float px = r.input.mouse_x + 14.0f, py = r.input.mouse_y + 18.0f;
+            if (ui.overlay_viewport_size) {
+                float vw{}, vh{};
+                ui.overlay_viewport_size(ui.user, &vw, &vh);
+                if (vw > 0 && px + tw + 16.0f > vw) px = std::max(8.0f, vw - tw - 16.0f);
+                if (vh > 0 && py + th + 10.0f > vh) py = std::max(8.0f, r.input.mouse_y - th - 14.0f);
+            }
+            ui.overlay_rect_filled(ui.user, px - 8.0f, py - 5.0f, tw + 16.0f, th + 10.0f, ANOMALY_RGBA_V1(18, 22, 28, 232), 6.0f);
+            ui.overlay_text(ui.user, px, py, StringView(hovered_asset_name), ANOMALY_RGBA_V1(245, 248, 255, 255), 0);
+        }
+    }
 }

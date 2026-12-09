@@ -198,6 +198,8 @@ struct RenderState {
     std::string dragging_asset;
     editor::Point dragging_start{};
     bool dragging_live{};
+    std::string hovered_asset;
+    std::uint64_t hovered_asset_since{};
     struct PendingDrop {
         std::string asset;
         editor::Point cursor{};
