@@ -245,6 +245,16 @@ struct DropPreviewIntent {
     bool snap{};
 };
 class CreativeMcp;
+enum class SpawnMode : std::uint8_t { raw, anchor, surface };
+struct QueuedSpawn {
+    Item item;
+    SpawnMode mode{SpawnMode::raw};
+    bool align_surface{};
+    bool ignore_placed{};
+    QueuedSpawn() = default;
+    QueuedSpawn(Item value, SpawnMode m = SpawnMode::raw, bool align = false, bool ignore = false)
+        : item(std::move(value)), mode(m), align_surface(align), ignore_placed(ignore) {}
+};
 struct Context {
     const AnomalyHostApiV1* host{};
     anomaly::sdk::Localizer localizer;
@@ -277,7 +287,7 @@ struct Context {
     ModelPreview model_preview;
     std::mutex requests_mutex;
     std::deque<Command> requests;
-    std::deque<Item> restore_queue;
+    std::deque<QueuedSpawn> restore_queue;
     Handle world{};
     std::string world_path, status;
     SavedLayout saved;
@@ -808,6 +818,43 @@ std::uint64_t Add(Context& c, const Item& item) {
     c.items.push_back(c.engine->Spawn(item, c.next_id++, false));
     const auto id = c.items.back().id; ++c.edit_revision; ++c.scene_revision;
     if (c.restore_queue.empty()) { const std::array hits{id}; Select(c,hits,SelectionMode::replace,id); }
+    return id;
+}
+std::uint64_t AddQueued(Context& c, const QueuedSpawn& entry, Handle pawn) {
+    if (entry.mode == SpawnMode::raw) return Add(c, entry.item);
+    const auto limit = SceneLimit(c);
+    if (c.items.size() >= limit)
+        throw std::runtime_error(c.localizer.Text("error.limit", "The scene object limit has been reached"));
+    if (c.items.size() == c.items.capacity()) c.items.reserve(std::min(limit, std::max(std::size_t{16}, c.items.size() * 2)));
+    if (entry.mode == SpawnMode::anchor) {
+        auto live = c.engine->Spawn({entry.item.asset, entry.item.pose, false, entry.item.group, entry.item.subgroups}, c.next_id++, true);
+        try {
+            CenterAt(*c.engine, live, entry.item.pose.position);
+            c.engine->SetCollision(live, entry.item.collision);
+        } catch (...) { try { c.engine->Destroy(live); } catch (...) {} throw; }
+        const auto id = live.id;
+        c.items.push_back(std::move(live)); ++c.edit_revision; ++c.scene_revision;
+        return id;
+    }
+    std::vector<Address> ignored;
+    if (const auto actor = c.engine->Resolve(pawn)) ignored.push_back(actor);
+    if (entry.ignore_placed) {
+        for (const auto& existing : c.items) if (const auto actor = c.engine->Resolve(existing.actor)) ignored.push_back(actor);
+    }
+    const Vector pos = entry.item.pose.position;
+    const auto hit = c.engine->TraceRay({pos[0], pos[1], pos[2] + 200.0}, {pos[0], pos[1], pos[2] - 2000.0}, ignored);
+    const Vector point = (hit && Finite(hit->first)) ? hit->first : pos;
+    const Vector normal = (hit && Finite(hit->second)) ? hit->second : Vector{0.0, 0.0, 1.0};
+    Pose target = entry.item.pose;
+    target.position = point;
+    if (entry.align_surface) target.rotation = editor::AlignRotationToNormal(target.rotation, normal);
+    auto live = c.engine->Spawn({entry.item.asset, target, false, entry.item.group, entry.item.subgroups}, c.next_id++, true);
+    try {
+        PositionOnSurface(*c.engine, live, target, normal);
+        c.engine->SetCollision(live, entry.item.collision);
+    } catch (...) { try { c.engine->Destroy(live); } catch (...) {} throw; }
+    const auto id = live.id;
+    c.items.push_back(std::move(live)); ++c.edit_revision; ++c.scene_revision;
     return id;
 }
 void ClearSelection(Context& c) {
@@ -1591,8 +1638,8 @@ void ANOMALY_CALL Update(void* raw, double delta) noexcept {
                 auto completed = std::move(*c.waiting_command); c.waiting_command.reset(); Execute(c,completed);
             }
         } else if (!command && !c.restore_queue.empty()) {
-            const auto item = c.restore_queue.front();
-            try { if (EnsureWorldAsset(c,item.asset)) { const auto id = Add(c,item); if (c.select_spawned) c.spawn_selection.push_back(id); c.restore_queue.pop_front(); } }
+            const auto entry = c.restore_queue.front();
+            try { if (EnsureWorldAsset(c,entry.item.asset)) { const auto id = AddQueued(c,entry,pawn); if (c.select_spawned) c.spawn_selection.push_back(id); c.restore_queue.pop_front(); } }
             catch (...) { c.restore_queue.clear(); c.duplicate_chain = {}; throw; }
             if (c.restore_queue.empty()) {
                 if (c.select_spawned) {

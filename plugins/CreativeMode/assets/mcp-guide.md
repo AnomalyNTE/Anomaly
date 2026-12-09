@@ -29,6 +29,9 @@ rebuild the game's original buildings, furniture or roads.
 - Scale is `[x, y, z]` in multipliers; `1` means 100 percent
 - Group transforms should use uniform scale to preserve the arrangement
 - Object bounds have a world-space center and axis-aligned half extents
+- Each `scene.list` item also reports `anchor` (its compensated visual/surface pivot for off-center meshes such as road segments) and `locked` (whether the object is protected from edits)
+- `objects.spawn` items accept optional `placement`: `"raw"` (default actor pose), `"anchor"` (place `anchor` at `pose.position`), or `"surface"` (raycast downward and rest flush on terrain or placed collision surfaces, with optional `align_surface: true` to tilt onto slopes and `ignore_placed: true` to ignore existing placed objects)
+- `selection.set` and `selection.transform` accept `expand_group: false` to select or transform individual members inside a group without ungrouping; `selection.transform` also accepts `anchor: true` to pivot a single off-center object around its `anchor`
 - A blueprint pose positions its combined root, not its first object
 - Stable object IDs belong to the current loaded editing session
 - After a world change, plugin reload or blueprint reimport, list objects again
@@ -159,9 +162,10 @@ not call a scene accepted while the latest images still show a known defect.
 | `scene.capture` | Inline PNG from independent `position` and `look_at`; optional `fov`, `width`, `height` |
 | `scene.trace` | One collision ray from `start` to `end`; `ignore_placed` defaults to true |
 | `scene.check_collision` | Native intersection report for planned `boxes` or owned `ids`; omitted arguments check all owned objects |
-| `selection.set` | Set `ids`; `mode` is `replace`, `add` or `toggle`; an empty list clears selection |
-| `objects.spawn` | Place `items` containing `asset`, world `pose` and optional `collision` |
-| `selection.transform` | Set a selection root `pose`; optional `ids`; `delta` adds position/angles and multiplies scale |
+| `selection.set` | Set `ids`; `mode` is `replace`, `add` or `toggle`; `expand_group: false` selects individual members inside groups; an empty list clears selection |
+| `objects.spawn` | Place `items` containing `asset`, world `pose`, optional `collision`, `placement` (`raw`/`anchor`/`surface`), `align_surface` and `ignore_placed` |
+| `selection.transform` | Set a selection root `pose`; optional `ids`, `expand_group`, `anchor` (single-object visual pivot), `delta` |
+| `objects.lock` | Lock or unlock `ids` (or current selection) via `locked: true/false`; optional `expand_group` |
 | `objects.delete` | Delete selected objects or `ids`; complete selected outer groups are affected |
 | `selection.copy` | Copy the current selection with group structure and names |
 | `selection.paste` | Paste clipboard contents; optional root `pose` is applied before placement |
