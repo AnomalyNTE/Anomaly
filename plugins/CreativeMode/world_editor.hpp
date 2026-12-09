@@ -20,8 +20,10 @@ void ANOMALY_CALL DrawAhud(void* raw, const AnomalyUe5AhudFrameV1* native) noexc
             std::vector<std::uint64_t> hits;
             // Project full geometry only on a click, rather than projecting all
             // placed objects on every frame. Original world props are excluded.
+            const auto locked_groups = (end || c.pending_expand_group) ? LockedGroups(c) : std::unordered_set<std::uint32_t>{};
             for (const auto& item : c.items) {
                 if (c.locked_ids.contains(item.id)) continue;
+                if ((end || c.pending_expand_group) && item.item.group && locked_groups.contains(item.item.group)) continue;
                 const auto box = editor::ProjectBox(*native,item.corners);
                 if (end) { if (RectHits(box,mouse,*end)) hits.push_back(item.id); }
                 else if (editor::HitBox(box,mouse) && box.depth < closest) { chosen = item.id; closest = box.depth; }

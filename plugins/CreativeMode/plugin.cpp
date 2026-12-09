@@ -642,6 +642,14 @@ void SetPreviewFollow(Context& c,bool enabled) {
 bool AnyLocked(const Context& c, std::span<const std::uint64_t> ids) {
     return std::any_of(ids.begin(), ids.end(), [&](std::uint64_t id) { return c.locked_ids.contains(id); });
 }
+std::unordered_set<std::uint32_t> LockedGroups(const Context& c) {
+    std::unordered_set<std::uint32_t> result;
+    if (c.locked_ids.empty()) return result;
+    for (const auto& item : c.items) {
+        if (item.item.group && c.locked_ids.contains(item.id)) result.insert(item.item.group);
+    }
+    return result;
+}
 LiveItem& Selected(Context& c, std::uint64_t id);
 void ApplyTransformIntent(Context& c,const editor::TransformIntent& edit) {
     if (c.history_replay || !Same(edit.world,c.world)) return;
@@ -1174,8 +1182,12 @@ void ExecuteAction(Context& c, const Command& command) {
         break;
     case Action::select_all: {
         if (c.preview || c.blueprint_preview) break;
+        const auto locked_groups = LockedGroups(c);
         std::vector<std::uint64_t> ids;
-        for (const auto& item : c.items) if (!c.locked_ids.contains(item.id)) ids.push_back(item.id);
+        for (const auto& item : c.items) {
+            if (c.locked_ids.contains(item.id) || (item.item.group && locked_groups.contains(item.item.group))) continue;
+            ids.push_back(item.id);
+        }
         SetSelection(c,std::move(ids));
         break;
     }
