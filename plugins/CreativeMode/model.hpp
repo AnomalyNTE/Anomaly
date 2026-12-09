@@ -93,6 +93,7 @@ struct Item {
     bool collision{true};
     std::uint32_t group{};
     std::vector<std::uint32_t> subgroups;
+    bool locked{};
 };
 struct Settings {
     std::string filter, scene_filter, asset{"/Engine/BasicShapes/Cube.Cube"}, folder;
@@ -152,11 +153,13 @@ inline void to_json(nlohmann::json& j, const Item& i) {
     j = {{"asset", i.asset}, {"pose", i.pose}, {"collision", i.collision}};
     if (i.group) j["group"] = i.group;
     if (!i.subgroups.empty()) j["subgroups"] = i.subgroups;
+    if (i.locked) j["locked"] = true;
 }
 inline void from_json(const nlohmann::json& j, Item& i) {
     j.at("asset").get_to(i.asset); j.at("pose").get_to(i.pose); j.at("collision").get_to(i.collision);
     i.group = j.value("group",0u);
     i.subgroups = j.value("subgroups",std::vector<std::uint32_t>{});
+    i.locked = j.value("locked",false);
     if (!AssetPath(i.asset) || i.subgroups.size() > Limits::HierarchyDepth ||
         std::any_of(i.subgroups.begin(),i.subgroups.end(),[](auto id) { return !id || id > MaximumGroups; })) throw std::runtime_error("Invalid placement asset path or group");
 }

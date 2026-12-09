@@ -457,10 +457,9 @@ private:
                 : c_.selected_ids;
             Check(!target_ids.empty(),"mcp.error_ids","Invalid or missing object IDs");
             const bool lock = args.at("locked").get<bool>();
-            for (const auto id : target_ids) {
-                if (lock) c_.locked_ids.insert(id);
-                else c_.locked_ids.erase(id);
-            }
+            BeginEdit(c_, EditKind::lock);
+            SetItemsLocked(c_, target_ids, lock);
+            FinishEdit(c_);
             ++c_.edit_revision; ++c_.scene_revision;
             return StatusInfo();
         }

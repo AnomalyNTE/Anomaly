@@ -109,7 +109,7 @@ template<class T> const T* Query(const AnomalyHostApiV1* host, const char* id, s
 }
 enum class Action { refresh, preview, place, cancel, move, duplicate, remove, clear, save, restore,
                     select_aim, select_screen, freeze_preview, drop_asset, stop_restore, select_item, deselect, follow_preview, preview_blueprint, blueprint_mode,
-                    select_rect,select_all,copy,paste,group,ungroup,undo,redo,rename_group,toggle_lock,snap_selection };
+                    select_rect,select_all,copy,paste,group,ungroup,undo,redo,rename_group,toggle_lock,snap_selection,replace_asset };
 struct Command {
     Action action{};
     Handle world;
@@ -236,6 +236,8 @@ struct RenderState {
     std::string filtered_text,filtered_folder;
     std::uint32_t filtered_category{99};
     std::uint64_t filtered_revision{},filtered_built_revision{};
+    bool focus_browse_tab{};
+    std::string pending_locate_asset;
 };
 struct DropPreviewIntent {
     Handle world{};
@@ -481,6 +483,8 @@ std::string EditName(const anomaly::sdk::Localizer& localizer,EditKind kind) {
     case EditKind::restore: return localizer.Text("history.restore","layout restoration");
     case EditKind::clear: return localizer.Text("history.clear","removing all objects");
     case EditKind::rename: return localizer.Text("history.rename","group renaming");
+    case EditKind::lock: return localizer.Text("history.lock","lock change");
+    case EditKind::replace: return localizer.Text("history.replace","mesh replacement");
     }
     return {};
 }
@@ -660,6 +664,15 @@ std::unordered_set<std::uint32_t> LockedGroups(const Context& c) {
     }
     return result;
 }
+void SetItemsLocked(Context& c, std::span<const std::uint64_t> ids, bool locked) {
+    const std::unordered_set<std::uint64_t> targets(ids.begin(), ids.end());
+    for (auto& item : c.items) {
+        if (!targets.contains(item.id)) continue;
+        item.item.locked = locked;
+        if (locked) c.locked_ids.insert(item.id);
+        else c.locked_ids.erase(item.id);
+    }
+}
 LiveItem& Selected(Context& c, std::uint64_t id);
 void ApplyTransformIntent(Context& c,const editor::TransformIntent& edit) {
     if (c.history_replay || !Same(edit.world,c.world)) return;
@@ -816,7 +829,9 @@ std::uint64_t Add(Context& c, const Item& item) {
     // Reserve first so a vector allocation cannot lose an engine-owned actor.
     if (c.items.size() == c.items.capacity()) c.items.reserve(std::min(limit, std::max(std::size_t{16}, c.items.size() * 2)));
     c.items.push_back(c.engine->Spawn(item, c.next_id++, false));
-    const auto id = c.items.back().id; ++c.edit_revision; ++c.scene_revision;
+    const auto id = c.items.back().id;
+    if (c.items.back().item.locked) c.locked_ids.insert(id);
+    ++c.edit_revision; ++c.scene_revision;
     if (c.restore_queue.empty()) { const std::array hits{id}; Select(c,hits,SelectionMode::replace,id); }
     return id;
 }
@@ -827,12 +842,13 @@ std::uint64_t AddQueued(Context& c, const QueuedSpawn& entry, Handle pawn) {
         throw std::runtime_error(c.localizer.Text("error.limit", "The scene object limit has been reached"));
     if (c.items.size() == c.items.capacity()) c.items.reserve(std::min(limit, std::max(std::size_t{16}, c.items.size() * 2)));
     if (entry.mode == SpawnMode::anchor) {
-        auto live = c.engine->Spawn({entry.item.asset, entry.item.pose, false, entry.item.group, entry.item.subgroups}, c.next_id++, true);
+        auto live = c.engine->Spawn({entry.item.asset, entry.item.pose, false, entry.item.group, entry.item.subgroups, entry.item.locked}, c.next_id++, true);
         try {
             CenterAt(*c.engine, live, entry.item.pose.position);
             c.engine->SetCollision(live, entry.item.collision);
         } catch (...) { try { c.engine->Destroy(live); } catch (...) {} throw; }
         const auto id = live.id;
+        if (live.item.locked) c.locked_ids.insert(id);
         c.items.push_back(std::move(live)); ++c.edit_revision; ++c.scene_revision;
         return id;
     }
@@ -848,12 +864,13 @@ std::uint64_t AddQueued(Context& c, const QueuedSpawn& entry, Handle pawn) {
     Pose target = entry.item.pose;
     target.position = point;
     if (entry.align_surface) target.rotation = editor::AlignRotationToNormal(target.rotation, normal);
-    auto live = c.engine->Spawn({entry.item.asset, target, false, entry.item.group, entry.item.subgroups}, c.next_id++, true);
+    auto live = c.engine->Spawn({entry.item.asset, target, false, entry.item.group, entry.item.subgroups, entry.item.locked}, c.next_id++, true);
     try {
         PositionOnSurface(*c.engine, live, target, normal);
         c.engine->SetCollision(live, entry.item.collision);
     } catch (...) { try { c.engine->Destroy(live); } catch (...) {} throw; }
     const auto id = live.id;
+    if (live.item.locked) c.locked_ids.insert(id);
     c.items.push_back(std::move(live)); ++c.edit_revision; ++c.scene_revision;
     return id;
 }
@@ -912,15 +929,27 @@ void TickHistory(Context& c) {
             const auto& change = replay.entry.changes[replay.cursor]; const auto& target = replay.redo ? change.after : change.before;
             const auto found = std::find_if(c.items.begin(),c.items.end(),[&](const auto& item) { return item.id == change.id; });
             if (!target) {
-                if (found != c.items.end()) { c.discarded_previews.push_back(*found); c.items.erase(found); }
+                if (found != c.items.end()) { c.locked_ids.erase(change.id); c.discarded_previews.push_back(*found); c.items.erase(found); }
             } else if (found == c.items.end()) {
                 if (!EnsureWorldAsset(c,target->asset)) return;
                 c.items.reserve(c.items.size()+1); c.items.push_back(c.engine->Spawn(*target,change.id,false));
+                if (target->locked) c.locked_ids.insert(change.id);
+                else c.locked_ids.erase(change.id);
+            } else if (found->item.asset != target->asset) {
+                if (!EnsureWorldAsset(c,target->asset)) return;
+                auto live = c.engine->Spawn(*target,change.id,false);
+                c.discarded_previews.push_back(std::move(*found));
+                *found = std::move(live);
+                if (target->locked) c.locked_ids.insert(change.id);
+                else c.locked_ids.erase(change.id);
             } else {
                 if (!SamePose(found->item.pose,target->pose)) c.engine->Move(*found,target->pose);
                 if (found->item.collision != target->collision) c.engine->SetCollision(*found,target->collision);
                 found->item.group = target->group;
                 found->item.subgroups = target->subgroups;
+                found->item.locked = target->locked;
+                if (target->locked) c.locked_ids.insert(change.id);
+                else c.locked_ids.erase(change.id);
             }
             ++replay.cursor; ++c.scene_revision;
             if (!replay.metadata_only && (count == 3 || std::chrono::steady_clock::now() >= deadline)) break;
@@ -1033,14 +1062,65 @@ void ExecuteAction(Context& c, const Command& command) {
     case Action::toggle_lock: {
         if (c.selected_ids.empty() || c.preview || c.blueprint_preview) break;
         const bool any_locked = AnyLocked(c, c.selected_ids);
-        for (const auto id : c.selected_ids) {
-            if (any_locked) c.locked_ids.erase(id);
-            else c.locked_ids.insert(id);
-        }
+        SetItemsLocked(c, c.selected_ids, !any_locked);
         ++c.edit_revision; ++c.scene_revision;
         Status(c, any_locked
             ? c.localizer.Text("status.unlocked", "Selected objects unlocked")
             : c.localizer.Text("status.locked_now", "Selected objects locked"));
+        break;
+    }
+    case Action::replace_asset: {
+        if (c.selected_ids.empty() || !SelectionReady(c) || c.preview || c.blueprint_preview) break;
+        if (AnyLocked(c, c.selected_ids)) {
+            Status(c, c.localizer.Text("status.locked", "Selected objects are locked; unlock them first"));
+            break;
+        }
+        const auto& new_asset = command.settings.asset;
+        if (!AssetPath(new_asset)) break;
+        const std::unordered_set<std::uint64_t> targets(c.selected_ids.begin(), c.selected_ids.end());
+        const bool any_different = std::any_of(c.items.begin(), c.items.end(), [&](const LiveItem& item) {
+            return targets.contains(item.id) && item.item.asset != new_asset;
+        });
+        if (!any_different) break;
+        if (c.selection_assembly) {
+            auto& assembly = *c.selection_assembly;
+            for (std::size_t i = assembly.detached; i < assembly.attached; ++i) {
+                if (c.engine->Alive(assembly.members[i].object)) c.engine->Detach(assembly.members[i].object);
+            }
+            c.engine->Destroy(assembly.root);
+            c.selection_assembly.reset();
+        }
+        std::size_t replaced{};
+        for (auto& item : c.items) {
+            if (!targets.contains(item.id) || item.item.asset == new_asset) continue;
+            const Vector old_anchor = Finite(item.anchor) ? item.anchor : item.item.pose.position;
+            double old_bottom_z = item.corners[0][2];
+            for (const auto& pt : item.corners) old_bottom_z = std::min(old_bottom_z, pt[2]);
+            Item next = item.item;
+            next.asset = new_asset;
+            next.collision = false;
+            auto live = c.engine->Spawn(next, item.id, true);
+            try {
+                const Vector new_anchor = Finite(live.anchor) ? live.anchor : live.item.pose.position;
+                double new_bottom_z = live.corners[0][2];
+                for (const auto& pt : live.corners) new_bottom_z = std::min(new_bottom_z, pt[2]);
+                const Vector target_anchor{old_anchor[0], old_anchor[1], old_bottom_z + (new_anchor[2] - new_bottom_z)};
+                CenterAt(*c.engine, live, target_anchor);
+                c.engine->SetCollision(live, item.item.collision);
+            } catch (...) { try { c.engine->Destroy(live); } catch (...) {} throw; }
+            c.discarded_previews.push_back(std::move(item));
+            item = std::move(live);
+            ++replaced;
+        }
+        if (replaced) {
+            c.duplicate_chain = {};
+            c.drag_intent.store({});
+            c.editor_frame.store({});
+            ++c.edit_revision; ++c.scene_revision;
+            const auto count_str = std::to_string(replaced);
+            const std::array args{std::string_view(count_str)};
+            Status(c, c.localizer.Format("status.replaced", "Replaced mesh on {0} object(s)", args));
+        }
         break;
     }
     case Action::snap_selection: {
@@ -1114,7 +1194,7 @@ void ExecuteAction(Context& c, const Command& command) {
         if (!c.restore_queue.empty() || c.preview || c.blueprint_preview) break;
         auto copies = SelectedItems(c); if (copies.empty()) break;
         if (c.items.size()+copies.size() > SceneLimit(c)) throw std::runtime_error(c.localizer.Text("error.limit","The scene object limit has been reached"));
-        std::vector<Item> source; for (const auto& item : copies) source.push_back(item.item);
+        std::vector<Item> source; for (const auto& item : copies) { auto copy = item.item; copy.locked = false; source.push_back(std::move(copy)); }
         const auto groups = PlacementGroups(c.items,source,false,c.group_names);
         c.group_names.insert(groups.names.begin(),groups.names.end());
         const bool single = copies.size() == 1;
@@ -1240,7 +1320,11 @@ void ExecuteAction(Context& c, const Command& command) {
     }
     case Action::copy: {
         auto items = SelectedItems(c);
-        if (!items.empty()) c.clipboard = std::make_shared<const Blueprint>(CaptureBlueprint(items,c.world_path,c.group_names));
+        if (!items.empty()) {
+            auto copied = CaptureBlueprint(items,c.world_path,c.group_names);
+            for (auto& item : copied.items) item.locked = false;
+            c.clipboard = std::make_shared<const Blueprint>(std::move(copied));
+        }
         break;
     }
     case Action::paste:
@@ -1334,6 +1418,8 @@ void Execute(Context& c,const Command& command) {
     case Action::group: kind = EditKind::group; break;
     case Action::ungroup: kind = EditKind::ungroup; break;
     case Action::rename_group: kind = EditKind::rename; break;
+    case Action::toggle_lock: kind = EditKind::lock; break;
+    case Action::replace_asset: kind = EditKind::replace; break;
     default: break;
     }
     if (HistoryBatch(c) && (kind || command.action == Action::preview || command.action == Action::preview_blueprint || command.action == Action::paste)) return;
@@ -1353,7 +1439,10 @@ bool AdvanceBlueprint(Context& c) {
             if (c.items.size() >= SceneLimit(c)) throw std::runtime_error(c.localizer.Text("error.limit","The scene object limit has been reached"));
             if (!group.keep_root) c.engine->Detach(item);
             c.engine->SetCollision(item,group.blueprint->items[group.committed].collision);
-            item.id = c.next_id++; item.item.group = group.placement_groups[group.committed]; item.item.subgroups = group.placement_subgroups[group.committed]; group.placed_ids.push_back(item.id);
+            item.id = c.next_id++; item.item.group = group.placement_groups[group.committed]; item.item.subgroups = group.placement_subgroups[group.committed];
+            item.item.locked = group.blueprint->items[group.committed].locked;
+            if (item.item.locked) c.locked_ids.insert(item.id);
+            group.placed_ids.push_back(item.id);
             c.items.push_back(std::move(item)); ++group.committed; ++c.edit_revision; ++c.scene_revision;
             if (group.committed == group.items.size()) {
                 if (group.keep_root && group.placed_ids.size() > 1) AdoptSelection(c,std::move(group.root),std::move(group.placed_ids));
@@ -1620,6 +1709,7 @@ void ANOMALY_CALL Update(void* raw, double delta) noexcept {
             if (command->action == Action::cancel || command->action == Action::clear) c.waiting_command.reset();
             if ((command->action == Action::preview || command->action == Action::drop_asset) && c.blueprint_preview) CancelPreview(c);
             const bool needs_asset = command->action == Action::preview || command->action == Action::drop_asset ||
+                command->action == Action::replace_asset ||
                 (command->action == Action::place && !c.preview && !c.blueprint_preview);
             if (needs_asset) {
                 c.waiting_command.reset();

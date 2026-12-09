@@ -358,6 +358,7 @@ struct TransformIntent {
     bool clone{};
     bool cancel{};
 };
+enum class SnapKind { none, grid, ground, slope, edge, angle, scale };
 struct Drag {
     std::shared_ptr<const Frame> start;
     Point cursor{};
@@ -367,8 +368,11 @@ struct Drag {
     Pose last_pose;
     std::uint64_t gesture{};
     bool clone{};
+    double last_delta{};
+    SnapKind last_snap{SnapKind::none};
+    bool last_fine{};
     bool Active() const { return start != nullptr; }
-    void Clear() { start.reset(); axis = -1; gesture = 0; clone = false; }
+    void Clear() { start.reset(); axis = -1; gesture = 0; clone = false; last_delta = 0; last_snap = SnapKind::none; last_fine = false; }
     bool Begin(std::shared_ptr<const Frame> frame, Point mouse) {
         const auto pick = PickHandle(*frame,mouse); axis = pick.axis; mode = pick.mode;
         if (axis < 0) return false;
@@ -387,7 +391,7 @@ struct Drag {
             ring.openness = geometry::Openness(ring.axis,g.toward);
             geometry::BeginDrag(ring,mouse,circle.points[best],circle.points[best+1]);
         }
-        cursor = mouse; start = std::move(frame); last_pose = start->pose; return true;
+        cursor = mouse; start = std::move(frame); last_pose = start->pose; last_delta = mode == Mode::Scale ? 1.0 : 0.0; last_snap = SnapKind::none; last_fine = false; return true;
     }
     TransformIntent Intent(const Pose& pose,bool complete = false,bool cancel = false) const {
         return {start->world,start->id,start->preview,pose,gesture,complete,clone,cancel};
@@ -396,6 +400,8 @@ struct Drag {
         auto pose = start->pose;
         const auto& g = start->gizmos[static_cast<std::size_t>(mode)];
         const auto factor = fine ? 0.1 : 1.0;
+        last_fine = fine;
+        last_snap = SnapKind::none;
         if (mode == Mode::Move) {
             auto amount = geometry::ArrowTravel(g.arrows[axis].base,g.arrows[axis].tip,g.length,cursor,mouse)*factor;
             bool snapped_to_ground{};
@@ -404,12 +410,18 @@ struct Drag {
                     ? SnapEdgeAmount(start->active_corners, start->snap_targets, clone, g.axes[axis], amount, settings.grid)
                     : std::nullopt) {
                     amount = *edge;
+                    last_snap = SnapKind::edge;
                 } else {
                     amount = SnapMoveAmount(start->anchor, start->ground_z, start->local_move, g.axes[axis], axis, amount, settings.grid);
-                    if (settings.align_surface && start->ground_z && start->ground_point && start->ground_normal &&
-                        start->has_active_corners && axis == 2 && std::abs(g.axes[axis][2]) > 0.25 &&
-                        std::abs(start->anchor[2] + g.axes[axis][2] * amount - *start->ground_z) <= 1e-3) {
+                    const bool hit_ground = start->ground_z && axis == 2 && std::abs(g.axes[axis][2]) > 0.25 &&
+                        std::abs(start->anchor[2] + g.axes[axis][2] * amount - *start->ground_z) <= 1e-3;
+                    if (hit_ground && settings.align_surface && start->ground_point && start->ground_normal && start->has_active_corners) {
                         snapped_to_ground = true;
+                        last_snap = SnapKind::slope;
+                    } else if (hit_ground) {
+                        last_snap = SnapKind::ground;
+                    } else {
+                        last_snap = SnapKind::grid;
                     }
                 }
             }
@@ -418,6 +430,7 @@ struct Drag {
             } else {
                 for (std::size_t i = 0; i < 3; ++i) pose.position[i] += g.axes[axis][i]*amount;
             }
+            last_delta = amount;
         } else if (mode == Mode::Scale) {
             double travel{};
             if (axis == 3) {
@@ -427,18 +440,24 @@ struct Drag {
                 travel = length_squared >= 64 ? (dx*x+dy*y)/length_squared : (dx-dy)/120;
             } else travel = geometry::ArrowTravel(g.arrows[axis].base,g.arrows[axis].tip,1,cursor,mouse);
             auto ratio = std::max(0.01, 1+travel*factor);
-            if (snap) ratio = std::max(0.1, std::round(ratio*10)/10);
+            if (snap) {
+                ratio = std::max(0.1, std::round(ratio*10)/10);
+                last_snap = SnapKind::scale;
+            }
             auto scaled = start->pose.scale;
             if (axis == 3) ScaleUniformly(scaled,ratio);
             else scaled[axis] = std::clamp(start->pose.scale[axis]*ratio,0.01,1000.0);
             pose = ScaledAround(pose,start->anchor,scaled);
+            last_delta = ratio;
         } else {
             auto angle = geometry::DragAngle(ring,mouse)*factor;
             if (snap) {
                 const auto step = settings.angle_step*std::numbers::pi/180;
                 angle = std::round(angle/step)*step;
+                last_snap = SnapKind::angle;
             }
             pose = RotatedAround(pose,start->anchor,g.axes[axis],angle);
+            last_delta = angle * 180.0 / std::numbers::pi;
         }
         last_pose = pose; return Intent(pose);
     }

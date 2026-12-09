@@ -135,7 +135,9 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
     if (!tabs.open) return;
     {
         const auto label = TextLocalized("browser.assets","Asset browser");
-        Tab tab{&ui,ui.begin_tab_item(ui.user,StringView(label),nullptr,0,1) != 0};
+        const std::uint32_t tab_flags = r.focus_browse_tab ? ANOMALY_UI_TAB_ITEM_V1_SET_SELECTED : ANOMALY_UI_TAB_ITEM_V1_NONE;
+        r.focus_browse_tab = false;
+        Tab tab{&ui,ui.begin_tab_item(ui.user,StringView(label),nullptr,tab_flags,1) != 0};
         if (tab.open) {
             if (r.textures.Available() && view->ready) r.textures.Active();
             const auto body = Layout(ui);
@@ -251,6 +253,15 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                     if (r.catalog_page_size != page_size) {
                         r.catalog_page = r.catalog_page*r.catalog_page_size/page_size;
                         r.catalog_page_size = page_size;
+                    }
+                    if (!r.pending_locate_asset.empty()) {
+                        for (std::size_t idx = 0; idx < r.filtered.size(); ++idx) {
+                            if ((*view->catalog)[r.filtered[idx]].path == r.pending_locate_asset) {
+                                r.catalog_page = idx / page_size;
+                                break;
+                            }
+                        }
+                        r.pending_locate_asset.clear();
                     }
                     const auto pages = (r.filtered.size()+page_size-1)/page_size;
                     if (r.catalog_page >= pages) r.catalog_page = pages ? pages-1 : 0;
@@ -521,6 +532,10 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                     if (!view->selection_ready) text(TextLocalized("selection.preparing","Preparing selection"));
                     const bool any_locked = view->locked_ids && std::any_of(view->selected_ids.begin(), view->selected_ids.end(), [&](std::uint64_t id) { return view->locked_ids->contains(id); });
                     const bool editable = view->ready && !view->has_preview && !view->restoring;
+                    const bool can_replace = editable && !any_locked && !view->selected_ids.empty() && AssetPath(s.asset) &&
+                        std::any_of(view->items.begin(), view->items.end(), [&](const LiveItem& item) {
+                            return Contains(view->selected_ids, item.id) && item.item.asset != s.asset;
+                        });
                     if (TablePanel table{ui,"selection-actions",2}; table.visible) {
                         ui.table_next_row(ui.user); ui.table_next_column(ui.user);
                         if (button(TextLocalized("selection.copy","Copy"),editable,-1)) send(Action::copy);
@@ -534,6 +549,23 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                         if (selected_button(any_locked ? TextLocalized("selection.unlock","Unlock") : TextLocalized("selection.lock","Lock"), any_locked, -1, editable && !view->selected_ids.empty())) send(Action::toggle_lock);
                         ui.table_next_column(ui.user);
                         if (button(TextLocalized("action.remove","Delete selected"),editable && !any_locked,-1)) send(Action::remove,r.selected);
+                        ui.table_next_row(ui.user); ui.table_next_column(ui.user);
+                        if (button(TextLocalized("selection.locate_asset","Locate in catalog"),count == 1,-1)) {
+                            changed |= LocateAssetInCatalog(c, selected->item.asset);
+                        }
+                        ui.table_next_column(ui.user);
+                        if (button(TextLocalized("selection.replace_asset","Replace mesh"),can_replace,-1)) {
+                            if (RecordRecentAsset(s, s.asset)) { ++r.filtered_revision; changed = true; }
+                            send(Action::replace_asset,r.selected);
+                        }
+                    }
+                    if (AssetPath(s.asset)) {
+                        const auto target_name = c.names->Name(s.asset).label;
+                        const auto target_short = CatalogNames::ShortName(s.asset);
+                        const auto display = (!target_short.empty() && target_short != target_name)
+                            ? (target_name + " (" + std::string(target_short) + ")") : target_name;
+                        const std::array replace_args{std::string_view(display)};
+                        wrapped(c.localizer.Format("selection.replace_target","Replace target: {0}",replace_args));
                     }
                     ui.separator(ui.user);
                     changed |= check(TextLocalized("browser.details","Details and fine adjustment"),s.fine_tune);
@@ -602,6 +634,19 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                     ui.table_next_column(ui.user);
                     if (selected_button(TextLocalized("blueprint.export","Export placed objects"),false,-1,!file->busy && !picking && !s.blueprint_file.empty() && !view->items.empty() && !view->restoring && !view->blueprint_placing))
                         c.blueprint_files.Export(s.blueprint_file,std::vector<LiveItem>(view->items.begin(),view->items.end()),view->world_path,*view->group_names);
+                    ui.table_next_row(ui.user); ui.table_next_column(ui.user);
+                    const auto sel_count = std::to_string(view->selected_ids.size());
+                    const std::array sel_args{std::string_view(sel_count)};
+                    const auto export_selected_label = view->selected_ids.empty()
+                        ? TextLocalized("blueprint.export_selected","Export selected")
+                        : c.localizer.Format("blueprint.export_selected_count","Export selected ({0})",sel_args);
+                    if (selected_button(export_selected_label,false,-1,!file->busy && !picking && !s.blueprint_file.empty() && !view->selected_ids.empty() && !view->restoring && !view->blueprint_placing)) {
+                        std::vector<LiveItem> chosen;
+                        chosen.reserve(view->selected_ids.size());
+                        for (const auto& item : view->items) if (Contains(view->selected_ids, item.id)) chosen.push_back(item);
+                        if (!chosen.empty()) c.blueprint_files.Export(s.blueprint_file,std::move(chosen),view->world_path,*view->group_names);
+                    }
+                    ui.table_next_column(ui.user);
                 }
                 if (!r.blueprint_picker_error.empty()) wrapped(r.blueprint_picker_error);
                 const auto mode = [&](const char* key,const char* fallback,bool relative) {

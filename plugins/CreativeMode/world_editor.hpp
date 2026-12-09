@@ -148,6 +148,26 @@ void ANOMALY_CALL DrawAhud(void* raw, const AnomalyUe5AhudFrameV1* native) noexc
         c.editor_frame.store(std::move(frame));
     } catch (...) { c.editor_frame.store({}); }
 }
+bool LocateAssetInCatalog(Context& c, std::string_view asset_path) {
+    if (!AssetPath(asset_path)) return false;
+    auto& r = c.render;
+    auto& s = r.settings;
+    s.asset.assign(asset_path.begin(), asset_path.end());
+    std::fill(std::begin(r.asset), std::end(r.asset), '\0');
+    std::copy(s.asset.begin(), s.asset.end(), r.asset);
+    s.filter.clear();
+    r.filter[0] = '\0';
+    s.folder.clear();
+    s.category = 0;
+    r.catalog_page = 0;
+    ++r.filtered_revision;
+    r.pending_locate_asset = s.asset;
+    r.focus_browse_tab = true;
+    if (c.window && c.window->set_open && c.window_handle.id) {
+        static_cast<void>(c.window->set_open(c.window->user, c.window_handle, 1));
+    }
+    return true;
+}
 bool SceneInput(Context& c, const AnomalyUiServiceV1& ui) {
     if (!c.input || !c.input->snapshot) { c.snap_input = false; c.snap_grid_requested = false; return false; }
     auto& r = c.render;
@@ -312,6 +332,15 @@ bool SceneInput(Context& c, const AnomalyUiServiceV1& ui) {
         if (!control && edge('R')) { r.settings.scale_handles = !r.settings.scale_handles; changed = true; }
         if (!control && edge('X')) { r.settings.local_move = !r.settings.local_move; changed = true; }
         if (!control && edge('L') && !view->selected_ids.empty() && !frame->preview) send(Action::toggle_lock);
+        if (!control && edge('I') && view->selected_ids.size() == 1 && !frame->preview) {
+            const auto target_id = view->selected_ids.front();
+            for (const auto& item : view->items) {
+                if (item.id == target_id) {
+                    changed |= LocateAssetInCatalog(c, item.item.asset);
+                    break;
+                }
+            }
+        }
         if (edge(VK_RETURN) && frame->preview) send(Action::place);
         if (edge(VK_ESCAPE)) {
             if (frame->preview) send(Action::cancel);
@@ -430,6 +459,52 @@ void DrawSceneEditor(Context& c, const AnomalyUiServiceV1& ui) {
         }
         ui.overlay_rect_filled(ui.user, px - 8.0f, py - 5.0f, tw + 16.0f, th + 10.0f, ANOMALY_RGBA_V1(18, 22, 28, 220), 6.0f);
         ui.overlay_text(ui.user, px, py, StringView(label), ANOMALY_RGBA_V1(245, 248, 255, 255), 0);
+    } else if (c.render.drag.Active() && ui.overlay_rect_filled && ui.overlay_text && ui.overlay_measure_text) {
+        const auto& drag = c.render.drag;
+        const std::array axis_names{
+            c.localizer.Text("editor.axis_x","X"),
+            c.localizer.Text("editor.axis_y","Y"),
+            c.localizer.Text("editor.axis_z","Z")
+        };
+        std::string label;
+        char value[48]{};
+        if (drag.mode == editor::Mode::Move) {
+            if (drag.start && drag.start->local_move) label = c.localizer.Text("editor.hud_local","Local") + " ";
+            if (drag.axis >= 0 && drag.axis < 3) label += axis_names[static_cast<std::size_t>(drag.axis)];
+            std::snprintf(value, sizeof(value), " %+.1f cm", drag.last_delta);
+            label += value;
+        } else if (drag.mode == editor::Mode::Rotate) {
+            if (drag.axis >= 0 && drag.axis < 3) label = axis_names[static_cast<std::size_t>(drag.axis)];
+            std::snprintf(value, sizeof(value), " %+.1f°", drag.last_delta);
+            label += value;
+        } else {
+            if (drag.axis == 3) label = c.localizer.Text("editor.hud_uniform","Uniform");
+            else if (drag.axis >= 0 && drag.axis < 3) label = axis_names[static_cast<std::size_t>(drag.axis)];
+            std::snprintf(value, sizeof(value), " %.2fx", drag.last_delta);
+            label += value;
+        }
+        if (drag.clone) label += " · " + c.localizer.Text("editor.hud_copy","Copy");
+        if (drag.last_fine) label += " · " + c.localizer.Text("editor.hud_fine","Fine");
+        switch (drag.last_snap) {
+        case editor::SnapKind::grid: label += " · " + c.localizer.Text("editor.hud_snap_grid","Grid"); break;
+        case editor::SnapKind::ground: label += " · " + c.localizer.Text("editor.hud_snap_ground","Ground"); break;
+        case editor::SnapKind::slope: label += " · " + c.localizer.Text("editor.hud_snap_slope","Slope"); break;
+        case editor::SnapKind::edge: label += " · " + c.localizer.Text("editor.hud_snap_edge","Edge"); break;
+        case editor::SnapKind::angle: label += " · " + c.localizer.Text("editor.hud_snap_angle","Angle snap"); break;
+        case editor::SnapKind::scale: label += " · " + c.localizer.Text("editor.hud_snap_scale","Scale snap"); break;
+        default: break;
+        }
+        float tw{}, th{};
+        ui.overlay_measure_text(ui.user, StringView(label), 0, &tw, &th);
+        float px = c.render.input.mouse_x + 16.0f, py = c.render.input.mouse_y + 14.0f;
+        if (ui.overlay_viewport_size) {
+            float vw{}, vh{};
+            ui.overlay_viewport_size(ui.user, &vw, &vh);
+            if (vw > 0 && px + tw + 16.0f > vw) px = std::max(8.0f, vw - tw - 16.0f);
+            if (vh > 0 && py + th + 10.0f > vh) py = std::max(8.0f, c.render.input.mouse_y - th - 14.0f);
+        }
+        ui.overlay_rect_filled(ui.user, px - 8.0f, py - 5.0f, tw + 16.0f, th + 10.0f, ANOMALY_RGBA_V1(18, 22, 28, 220), 6.0f);
+        ui.overlay_text(ui.user, px, py, StringView(label), ANOMALY_RGBA_V1(245, 248, 255, 255), 0);
     }
 }
 bool DrawEditorToolbar(Context& c, const AnomalyUiServiceV1& ui) {
@@ -502,21 +577,44 @@ bool DrawEditorToolbar(Context& c, const AnomalyUiServiceV1& ui) {
     const auto remaining = Layout(ui);
     if (remaining.available_height >= remaining.font_size+remaining.item_spacing_y)
         hint(c.localizer.Text("editor.gestures","Drag arrows: move · Rings: rotate · Corners: uniform scale · Alt+drag: duplicate & transform"));
-    ui.set_next_window_size(ui.user,std::clamp(remaining.font_size*32,460.0f,680.0f),0,0);
-    if (ui.begin_popup_modal(ui.user,StringView(help),nullptr,0)) {
-        hint(c.localizer.Text("editor.gestures","Drag arrows: move · Rings: rotate · Corners: uniform scale · Alt+drag: duplicate & transform"));
-        hint(c.localizer.Text("editor.selection_shortcuts","Click / box drag: select · Double-click: select group member · Ctrl+click/drag: multi-select · Drag card to ground: live preview (Q/E or Alt+wheel: rotate · Wheel: scale · R: reset)"));
-        hint(c.localizer.Text("editor.shortcuts","W/E/R: toggle handles · X: local/world move axes · Shift: fine · Hold Ctrl: snap (grid / ground / object edges) · Enter: place · Esc: cancel / deselect · Right click: cancel drag"));
-        hint(c.localizer.Text("editor.edit_shortcuts","Ctrl+C / V: copy / paste · Ctrl+D: duplicate (repeats last move/rotate) · Ctrl+A: select all · Ctrl+G / Ctrl+Shift+G: group / ungroup · L: lock / unlock"));
-        hint(c.localizer.Text("editor.history_shortcuts","Ctrl+Z / Y: undo / redo · Backspace / Delete: delete selected"));
-        hint(c.localizer.Text("editor.follow_help","Follow moves the placement preview with the player · Align slope tilts dragged assets to match ramps or walls"));
-        if (s.snap) {
-            char grid[32]{},angle[32]{};
-            std::snprintf(grid,sizeof(grid),"%.6g",s.grid); std::snprintf(angle,sizeof(angle),"%.6g",s.angle_step);
-            const std::array args{std::string_view(grid),std::string_view(angle)};
-            hint(c.localizer.Format("editor.snap_steps","Grid {0} cm · Angle {1}°",args));
+    float vw = 1280.0f, vh = 720.0f;
+    if (ui.overlay_viewport_size) {
+        float w{}, h{};
+        ui.overlay_viewport_size(ui.user, &w, &h);
+        if (w > 0.0f) vw = w;
+        if (h > 0.0f) vh = h;
+    }
+    const float max_w = std::clamp(vw * 0.85f, 480.0f, 920.0f);
+    const float max_h = std::clamp(vh * 0.80f, 320.0f, 760.0f);
+    const float init_w = std::clamp(remaining.font_size * 38.0f, 540.0f, max_w);
+    const float init_h = std::clamp(remaining.font_size * 22.0f, 360.0f, max_h);
+    if (ui.struct_size >= offsetof(AnomalyUiServiceV1, set_next_window_size_constraints) + sizeof(ui.set_next_window_size_constraints) &&
+        ui.set_next_window_size_constraints) {
+        ui.set_next_window_size_constraints(ui.user, 420.0f, 240.0f, max_w, max_h);
+    }
+    // ImGuiCond_Appearing (8): reset to a clean initial size on open without locking user resize.
+    ui.set_next_window_size(ui.user, init_w, init_h, 8u);
+    int help_open = 1;
+    if (ui.begin_popup_modal(ui.user,StringView(help),&help_open,0)) {
+        const auto modal = Layout(ui);
+        {
+            ChildPanel body{ui,"editor-help-body",0.0f,-(modal.frame_height + modal.item_spacing_y * 2.0f)};
+            if (body.visible) {
+                hint(c.localizer.Text("editor.gestures","Drag arrows: move · Rings: rotate · Corners: uniform scale · Alt+drag: duplicate & transform"));
+                hint(c.localizer.Text("editor.selection_shortcuts","Click / box drag: select · Double-click: select group member · Ctrl+click/drag: multi-select · Drag card to ground: live preview (Q/E or Alt+wheel: rotate · Wheel: scale · R: reset)"));
+                hint(c.localizer.Text("editor.shortcuts","W/E/R: toggle handles · X: local/world move axes · Shift: fine · Hold Ctrl: snap (grid / ground / object edges) · Enter: place · Esc: cancel / deselect · Right click: cancel drag"));
+                hint(c.localizer.Text("editor.edit_shortcuts","Ctrl+C / V: copy / paste · Ctrl+D: duplicate (repeats last move/rotate) · Ctrl+A: select all · Ctrl+G / Ctrl+Shift+G: group / ungroup · L: lock / unlock · I: locate asset in catalog"));
+                hint(c.localizer.Text("editor.history_shortcuts","Ctrl+Z / Y: undo / redo · Backspace / Delete: delete selected"));
+                hint(c.localizer.Text("editor.follow_help","Follow moves the placement preview with the player · Align slope tilts dragged assets to match ramps or walls"));
+                if (s.snap) {
+                    char grid[32]{},angle[32]{};
+                    std::snprintf(grid,sizeof(grid),"%.6g",s.grid); std::snprintf(angle,sizeof(angle),"%.6g",s.angle_step);
+                    const std::array args{std::string_view(grid),std::string_view(angle)};
+                    hint(c.localizer.Format("editor.snap_steps","Grid {0} cm · Angle {1}°",args));
+                }
+            }
         }
-        if (ui.button(ui.user,StringView(c.localizer.Text("editor.close_help","Close")),0,0)) ui.close_current_popup(ui.user);
+        if (ui.button(ui.user,StringView(c.localizer.Text("editor.close_help","Close")),0,0) || !help_open) ui.close_current_popup(ui.user);
         ui.end_popup(ui.user);
     }
     return changed;

@@ -8,8 +8,8 @@
 
 namespace creative_mode {
 inline bool SamePose(const Pose& a,const Pose& b) { return a.position == b.position && a.rotation == b.rotation && a.scale == b.scale; }
-inline bool SameItem(const Item& a,const Item& b) { return a.asset == b.asset && SamePose(a.pose,b.pose) && a.collision == b.collision && a.group == b.group && a.subgroups == b.subgroups; }
-enum class EditKind { place,remove,transform,duplicate,group,ungroup,restore,clear,rename };
+inline bool SameItem(const Item& a,const Item& b) { return a.asset == b.asset && SamePose(a.pose,b.pose) && a.collision == b.collision && a.group == b.group && a.subgroups == b.subgroups && a.locked == b.locked; }
+enum class EditKind { place,remove,transform,duplicate,group,ungroup,restore,clear,rename,lock,replace };
 struct HistoryObject { std::uint64_t id{}; Item item; };
 struct HistoryRoot { std::uint64_t id{}; Pose pose; };
 struct HistoryState {
