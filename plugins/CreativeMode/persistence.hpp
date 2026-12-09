@@ -81,7 +81,7 @@ class Persistence {
     "category": {
       "type": "integer",
       "minimum": 0,
-      "maximum": 7
+      "maximum": 9
     },
     "editorEnabled": {
       "type": "boolean"
@@ -115,6 +115,22 @@ class Persistence {
       "type": "number",
       "minimum": 0.25,
       "maximum": 4
+    },
+    "favorites": {
+      "type": "array",
+      "maxItems": 128,
+      "items": {
+        "type": "string",
+        "maxLength": 512
+      }
+    },
+    "recentAssets": {
+      "type": "array",
+      "maxItems": 32,
+      "items": {
+        "type": "string",
+        "maxLength": 512
+      }
     },
     "snap": {
       "type": "boolean"

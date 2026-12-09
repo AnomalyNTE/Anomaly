@@ -21,12 +21,19 @@ void ANOMALY_CALL DrawAhud(void* raw, const AnomalyUe5AhudFrameV1* native) noexc
             // Project full geometry only on a click, rather than projecting all
             // placed objects on every frame. Original world props are excluded.
             for (const auto& item : c.items) {
+                if (c.locked_ids.contains(item.id)) continue;
                 const auto box = editor::ProjectBox(*native,item.corners);
                 if (end) { if (RectHits(box,mouse,*end)) hits.push_back(item.id); }
                 else if (editor::HitBox(box,mouse) && box.depth < closest) { chosen = item.id; closest = box.depth; }
             }
             if (!end && chosen) hits.push_back(chosen);
-            Select(c,hits,mode,chosen);
+            if (!end && !c.pending_expand_group) {
+                if (chosen) SetSelection(c,{chosen},chosen);
+                else ClearSelection(c);
+            } else {
+                Select(c,hits,mode,chosen);
+            }
+            c.pending_expand_group = true;
         }
         auto frame = std::make_shared<editor::Frame>(); frame->world = c.world;
         frame->width = native->viewport_width; frame->height = native->viewport_height;
@@ -63,8 +70,10 @@ void ANOMALY_CALL DrawAhud(void* raw, const AnomalyUe5AhudFrameV1* native) noexc
             frame->ground_normal = c.ground_normal;
             frame->local_move = controls->local_move;
             frame->active_corners = active_corners; frame->has_active_corners = has_active_corners;
-            frame->handle_visibility = {controls->move_handles,controls->rotate_handles,controls->scale_handles};
-            frame->snap_guides = controls->move_handles && c.snap_grid_requested.load(); frame->grid_step = controls->grid;
+            const bool selection_locked = !frame->preview && AnyLocked(c, c.selected_ids);
+            frame->handle_visibility = selection_locked ? std::array<bool,3>{false,false,false}
+                : std::array<bool,3>{controls->move_handles,controls->rotate_handles,controls->scale_handles};
+            frame->snap_guides = !selection_locked && controls->move_handles && c.snap_grid_requested.load(); frame->grid_step = controls->grid;
             const auto previous = c.editor_frame.load();
             const auto same_box = [](const editor::Box& a,const editor::Box& b) {
                 return a.points == b.points && a.visible == b.visible && a.depth == b.depth && a.complete == b.complete;
@@ -95,7 +104,7 @@ void ANOMALY_CALL DrawAhud(void* raw, const AnomalyUe5AhudFrameV1* native) noexc
                 frame->snap_targets.reserve(candidates.size());
                 for (const auto& [dist, index] : candidates) frame->snap_targets.push_back(c.items[index].corners);
             }
-            editor::BuildHandles(*frame,*native,*controls);
+            if (!selection_locked) editor::BuildHandles(*frame,*native,*controls);
             if (frame->snap_guides) {
                 const auto step = controls->grid;
                 if (frame->local_move) {
@@ -156,6 +165,10 @@ bool SceneInput(Context& c, const AnomalyUiServiceV1& ui) {
     if (r.pending_drop) {
         auto drop = std::move(*r.pending_drop); r.pending_drop.reset();
         if (frame && Same(frame->world,view->world) && Same(drop.world,view->world) && captured && !over_ui) {
+            if (RecordRecentAsset(r.settings, drop.asset)) {
+                ++r.filtered_revision;
+                if (Valid(r.settings)) c.persistence.SettingsChanged(r.settings);
+            }
             Command command{Action::drop_asset,drop.world,apply_drag_transform(r.settings,drop.yaw_delta,drop.scale_ratio)};
             command.settings.asset = std::move(drop.asset);
             command.settings.snap = drop.snap;
@@ -231,8 +244,19 @@ bool SceneInput(Context& c, const AnomalyUiServiceV1& ui) {
             r.selecting = false;
             if (!over_ui && !typing && r.left_released) {
                 const bool rectangle = std::hypot(r.selection_end[0]-r.selection_start[0],r.selection_end[1]-r.selection_start[1]) > 4;
+                const auto now = GetTickCount64();
+                const bool double_click = !rectangle && !r.selection_additive &&
+                    r.last_pick_time != 0 && (now - r.last_pick_time) <= 350 &&
+                    std::hypot(r.selection_end[0]-r.last_pick_pos[0], r.selection_end[1]-r.last_pick_pos[1]) <= 6.0;
+                if (!rectangle && !r.selection_additive) {
+                    r.last_pick_time = double_click ? 0 : now;
+                    r.last_pick_pos = r.selection_end;
+                } else {
+                    r.last_pick_time = 0;
+                }
                 Command command{rectangle ? Action::select_rect : Action::select_screen,frame->world,r.settings};
                 command.cursor = r.selection_start; command.cursor_end = r.selection_end;
+                command.expand_group = !double_click;
                 command.selection_mode = r.selection_additive ? (rectangle ? SelectionMode::add : SelectionMode::toggle) : SelectionMode::replace;
                 Request(c,std::move(command));
             }
@@ -272,6 +296,7 @@ bool SceneInput(Context& c, const AnomalyUiServiceV1& ui) {
         if (!control && edge('E')) { r.settings.rotate_handles = !r.settings.rotate_handles; changed = true; }
         if (!control && edge('R')) { r.settings.scale_handles = !r.settings.scale_handles; changed = true; }
         if (!control && edge('X')) { r.settings.local_move = !r.settings.local_move; changed = true; }
+        if (!control && edge('L') && !view->selected_ids.empty() && !frame->preview) send(Action::toggle_lock);
         if (edge(VK_RETURN) && frame->preview) send(Action::place);
         if (edge(VK_ESCAPE)) {
             if (frame->preview) send(Action::cancel);
@@ -429,11 +454,29 @@ bool DrawEditorToolbar(Context& c, const AnomalyUiServiceV1& ui) {
         if (ui.button(ui.user,StringView(c.localizer.Text("action.cancel","Cancel preview")),0,0)) Request(c,{Action::cancel,v->world,s});
         ui.same_line(ui.user,0,-1);
     }
+    const bool editable = v->ready && !v->has_preview && !v->restoring;
+    const bool has_selection = !v->selected_ids.empty();
+    const bool any_locked = has_selection && v->locked_ids && std::any_of(v->selected_ids.begin(), v->selected_ids.end(), [&](std::uint64_t id) { return v->locked_ids->contains(id); });
+    const bool is_single_group = v->selection_info.single_group != 0;
     if (ui.button_enabled(ui.user,StringView(c.localizer.Text("history.undo","Undo")),0,0,v->ready && v->can_undo && !v->history_busy)) Request(c,{Action::undo,v->world,s});
     ui.same_line(ui.user,0,-1);
     if (ui.button_enabled(ui.user,StringView(c.localizer.Text("history.redo","Redo")),0,0,v->ready && v->can_redo && !v->history_busy)) Request(c,{Action::redo,v->world,s});
     ui.same_line(ui.user,0,-1);
-    if (ui.button_enabled(ui.user,StringView(c.localizer.Text("editor.delete","Delete")),0,0,v->ready && !v->has_preview && !v->restoring && !v->selected_ids.empty()))
+    if (is_single_group) {
+        if (ui.button_enabled(ui.user,StringView(c.localizer.Text("selection.ungroup","Ungroup")),0,0,editable))
+            Request(c,{Action::ungroup,v->world,s});
+    } else {
+        if (ui.button_enabled(ui.user,StringView(c.localizer.Text("selection.group","Group")),0,0,editable && v->selected_ids.size() > 1))
+            Request(c,{Action::group,v->world,s});
+    }
+    ui.same_line(ui.user,0,-1);
+    if (ui.button_enabled(ui.user,StringView(any_locked ? c.localizer.Text("selection.unlock","Unlock") : c.localizer.Text("selection.lock","Lock")),0,0,editable && has_selection))
+        Request(c,{Action::toggle_lock,v->world,s});
+    ui.same_line(ui.user,0,-1);
+    if (ui.button_enabled(ui.user,StringView(c.localizer.Text("action.snap","Snap to grid")),0,0,editable && !any_locked && has_selection && v->selection_ready && Valid(s)))
+        Request(c,{Action::snap_selection,v->world,s});
+    ui.same_line(ui.user,0,-1);
+    if (ui.button_enabled(ui.user,StringView(c.localizer.Text("editor.delete","Delete")),0,0,editable && !any_locked && has_selection))
         Request(c,{Action::remove,v->world,s});
     const auto help = c.localizer.Text("editor.help","Help");
     ui.same_line(ui.user,0,-1);
@@ -447,9 +490,9 @@ bool DrawEditorToolbar(Context& c, const AnomalyUiServiceV1& ui) {
     ui.set_next_window_size(ui.user,std::clamp(remaining.font_size*32,460.0f,680.0f),0,0);
     if (ui.begin_popup_modal(ui.user,StringView(help),nullptr,0)) {
         hint(c.localizer.Text("editor.gestures","Drag arrows: move · Rings: rotate · Corners: uniform scale · Alt+drag: duplicate & transform"));
-        hint(c.localizer.Text("editor.selection_shortcuts","Click / box drag: select · Ctrl+click/drag: multi-select · Drag card to ground: live preview & drop (Q/E or Alt+wheel: rotate · Wheel: scale · R: reset)"));
+        hint(c.localizer.Text("editor.selection_shortcuts","Click / box drag: select · Double-click: select group member · Ctrl+click/drag: multi-select · Drag card to ground: live preview (Q/E or Alt+wheel: rotate · Wheel: scale · R: reset)"));
         hint(c.localizer.Text("editor.shortcuts","W/E/R: toggle handles · X: local/world move axes · Shift: fine · Hold Ctrl: snap (grid / ground / object edges) · Enter: place · Esc: cancel / deselect · Right click: cancel drag"));
-        hint(c.localizer.Text("editor.edit_shortcuts","Ctrl+C / V: copy / paste · Ctrl+D: duplicate (repeats last move/rotate) · Ctrl+A: select all · Ctrl+G / Ctrl+Shift+G: group / ungroup"));
+        hint(c.localizer.Text("editor.edit_shortcuts","Ctrl+C / V: copy / paste · Ctrl+D: duplicate (repeats last move/rotate) · Ctrl+A: select all · Ctrl+G / Ctrl+Shift+G: group / ungroup · L: lock / unlock"));
         hint(c.localizer.Text("editor.history_shortcuts","Ctrl+Z / Y: undo / redo · Backspace / Delete: delete selected"));
         hint(c.localizer.Text("editor.follow_help","Follow moves the placement preview with the player · Align slope tilts dragged assets to match ramps or walls"));
         if (s.snap) {

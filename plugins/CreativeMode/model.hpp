@@ -106,15 +106,38 @@ struct Settings {
     bool editor_enabled{true}, fine_tune{};
     bool move_handles{true},rotate_handles{true},scale_handles{true},local_move{},align_surface{};
     double preview_yaw{35},preview_elevation{20},preview_zoom{1};
+    std::vector<std::string> favorites,recent_assets;
 };
 inline bool Valid(const Settings& s) {
     const auto range = [](double n, double low, double high) { return std::isfinite(n) && n >= low && n <= high; };
+    const auto valid_paths = [](const std::vector<std::string>& list, std::size_t limit) {
+        return list.size() <= limit && std::all_of(list.begin(), list.end(), [](const std::string& p) { return AssetPath(p); });
+    };
     return s.filter.size() <= 128 && s.scene_filter.size() <= 128 && s.blueprint_file.size() <= 4096 && AssetPath(s.asset) && range(s.distance, 10, 100000) &&
         range(s.height, -100000, 100000) && range(s.move_step, 0.1, 10000) &&
         range(s.angle_step, 0.1, 180) && range(s.grid, 0.1, 10000) &&
-        Pose{{}, s.rotation, s.scale}.Valid() && s.category <= 7 && s.object_limit > 0 && s.folder.size() <= 512 &&
+        Pose{{}, s.rotation, s.scale}.Valid() && s.category <= 9 && s.object_limit > 0 && s.folder.size() <= 512 &&
         (s.folder.empty() || s.folder.starts_with("/Game/") || s.folder.starts_with("/Engine/")) &&
-        std::isfinite(s.preview_yaw) && range(s.preview_elevation,-85,85) && range(s.preview_zoom,0.25,4);
+        std::isfinite(s.preview_yaw) && range(s.preview_elevation,-85,85) && range(s.preview_zoom,0.25,4) &&
+        valid_paths(s.favorites, 128) && valid_paths(s.recent_assets, 32);
+}
+inline bool RecordRecentAsset(Settings& s, std::string_view path) {
+    if (!AssetPath(path)) return false;
+    if (!s.recent_assets.empty() && s.recent_assets.front() == path) return false;
+    std::erase(s.recent_assets, path);
+    s.recent_assets.insert(s.recent_assets.begin(), std::string(path));
+    if (s.recent_assets.size() > 24) s.recent_assets.resize(24);
+    return true;
+}
+inline bool ToggleFavoriteAsset(Settings& s, std::string_view path) {
+    if (!AssetPath(path)) return false;
+    if (const auto it = std::find(s.favorites.begin(), s.favorites.end(), path); it != s.favorites.end()) {
+        s.favorites.erase(it);
+        return true;
+    }
+    if (s.favorites.size() >= 128) return false;
+    s.favorites.insert(s.favorites.begin(), std::string(path));
+    return true;
 }
 struct SavedLayout { std::string world; std::vector<Item> items; GroupNames group_names; };
 struct Document { Settings settings; SavedLayout saved; };
@@ -144,7 +167,8 @@ inline nlohmann::json EncodeSettings(const Settings& s) {
         {"fineTune",s.fine_tune},{"category",s.category},{"objectLimit",s.object_limit},{"followPlayer",s.follow_player},
         {"moveHandles",s.move_handles},{"rotateHandles",s.rotate_handles},{"scaleHandles",s.scale_handles},{"localMove",s.local_move},{"alignSurface",s.align_surface},
         {"folder",s.folder},{"blueprintFile",s.blueprint_file},{"blueprintRelative",s.blueprint_relative},
-        {"previewYaw",s.preview_yaw},{"previewElevation",s.preview_elevation},{"previewZoom",s.preview_zoom}};
+        {"previewYaw",s.preview_yaw},{"previewElevation",s.preview_elevation},{"previewZoom",s.preview_zoom},
+        {"favorites",s.favorites},{"recentAssets",s.recent_assets}};
 }
 inline Settings DecodeSettings(const nlohmann::json& s) {
     Settings result;
@@ -163,6 +187,21 @@ inline Settings DecodeSettings(const nlohmann::json& s) {
     result.folder = s.value("folder",std::string{}); result.blueprint_file = s.value("blueprintFile",std::string{"blueprint.anobp"});
     result.blueprint_relative = s.value("blueprintRelative",false);
     result.preview_yaw = s.value("previewYaw",35.0); result.preview_elevation = s.value("previewElevation",20.0); result.preview_zoom = s.value("previewZoom",1.0);
+    const auto decode_paths = [&](const char* key, std::size_t limit) {
+        std::vector<std::string> out;
+        if (const auto it = s.find(key); it != s.end() && it->is_array()) {
+            for (const auto& entry : *it) {
+                if (out.size() >= limit) break;
+                if (entry.is_string()) {
+                    const auto path = entry.get<std::string>();
+                    if (AssetPath(path) && std::find(out.begin(), out.end(), path) == out.end()) out.push_back(path);
+                }
+            }
+        }
+        return out;
+    };
+    result.favorites = decode_paths("favorites", 128);
+    result.recent_assets = decode_paths("recentAssets", 32);
     if (!Valid(result)) throw std::runtime_error("Invalid CreativeMode settings");
     return result;
 }

@@ -1,14 +1,23 @@
 #pragma once
 void UpdateSceneRows(Context& c,const View& view,const AnomalyUiServiceV1& ui) {
     auto& r = c.render;
-    if (r.scene_snapshot == view.scene && r.scene_query == r.settings.scene_filter) return;
-    r.scene_snapshot = view.scene; r.scene_query = r.settings.scene_filter;
+    if (r.scene_snapshot == view.scene && r.scene_locked_snapshot == view.locked_ids &&
+        r.scene_query == r.settings.scene_filter && r.scene_built_expanded_revision == r.scene_expanded_revision) return;
+    r.scene_snapshot = view.scene; r.scene_locked_snapshot = view.locked_ids;
+    r.scene_query = r.settings.scene_filter; r.scene_built_expanded_revision = r.scene_expanded_revision;
     r.scene_rows.clear(); r.scene_matches.clear();
     struct ModelName { std::string label; bool matches{}; };
     std::unordered_map<std::string,ModelName> models;
-    std::unordered_map<std::uint32_t,std::size_t> groups;
+    struct GroupBucket { std::size_t first_index{}; std::vector<std::size_t> members; bool member_matches{}, any_locked{}; };
+    std::unordered_map<std::uint32_t,std::size_t> group_pos;
+    std::vector<std::pair<std::uint32_t,GroupBucket>> ordered_entries; // group==0 => standalone at first_index
     const auto matches = [&](const std::string& text) {
         return ui.filter_match(ui.user,StringView(r.scene_query),StringView(text)) != 0;
+    };
+    const auto is_locked = [&](std::uint64_t id) { return view.locked_ids && view.locked_ids->contains(id); };
+    const auto lock_tag = c.localizer.Text("scene.locked_tag","[Locked]");
+    const auto decorate = [&](std::string label, bool locked) {
+        return locked ? (lock_tag + " " + label) : label;
     };
     for (std::size_t i = 0; i < view.items.size(); ++i) {
         const auto& item = view.items[i];
@@ -17,24 +26,54 @@ void UpdateSceneRows(Context& c,const View& view,const AnomalyUiServiceV1& ui) {
             model->second.label = c.names->Name(item.item.asset).label;
             model->second.matches = matches(model->second.label+" "+item.item.asset);
         }
-        auto row = r.scene_rows.size();
-        if (item.item.group) {
-            const auto [found,first] = groups.try_emplace(item.item.group,row);
-            if (!first) row = found->second;
-        }
-        if (row == r.scene_rows.size()) r.scene_rows.push_back({i});
-        auto& entry = r.scene_rows[row]; ++entry.count;
         const auto id = std::to_string(item.id);
-        entry.matches |= model->second.matches || matches("#"+id);
-        if (!item.item.group) {
-            const std::array args{std::string_view(id),std::string_view(model->second.label)};
-            entry.label = c.localizer.Format("text.item","#{0} {1}",args);
+        const bool item_match = model->second.matches || matches("#"+id);
+        const bool item_locked = is_locked(item.id);
+        if (item.item.group) {
+            auto [found,first] = group_pos.try_emplace(item.item.group, ordered_entries.size());
+            if (first) ordered_entries.push_back({item.item.group, GroupBucket{i,{},false,false}});
+            auto& bucket = ordered_entries[found->second].second;
+            bucket.members.push_back(i);
+            bucket.member_matches |= item_match;
+            bucket.any_locked |= item_locked;
+        } else {
+            ordered_entries.push_back({0u, GroupBucket{i,{i},item_match,item_locked}});
         }
     }
-    for (std::size_t i = 0; i < r.scene_rows.size(); ++i) {
-        auto& row = r.scene_rows[i]; const auto& item = view.items[row.index];
-        if (item.item.group) row.label = GroupLabel(c.localizer,item.item.group,row.count,*view.group_names);
-        if (row.matches || matches(row.label)) r.scene_matches.push_back(i);
+    const bool has_query = !r.scene_query.empty();
+    for (const auto& [gid, bucket] : ordered_entries) {
+        if (!gid) {
+            const auto& item = view.items[bucket.first_index];
+            const auto id = std::to_string(item.id);
+            const auto& m = models[item.item.asset];
+            const std::array args{std::string_view(id),std::string_view(m.label)};
+            auto label = decorate(c.localizer.Format("text.item","#{0} {1}",args), bucket.any_locked);
+            const bool matched = bucket.member_matches || matches(label);
+            const auto row_idx = r.scene_rows.size();
+            r.scene_rows.push_back({bucket.first_index, 1, 0, false, bucket.any_locked, std::move(label), matched});
+            if (matched) r.scene_matches.push_back(row_idx);
+        } else {
+            auto label = decorate(GroupLabel(c.localizer, gid, bucket.members.size(), *view.group_names), bucket.any_locked);
+            const bool header_matched = bucket.member_matches || matches(label);
+            const auto header_idx = r.scene_rows.size();
+            r.scene_rows.push_back({bucket.first_index, bucket.members.size(), gid, false, bucket.any_locked, std::move(label), header_matched});
+            if (header_matched) r.scene_matches.push_back(header_idx);
+            const bool show_members = r.expanded_groups.contains(gid) || (has_query && bucket.member_matches);
+            if (show_members) {
+                for (const auto mem_idx : bucket.members) {
+                    const auto& mem = view.items[mem_idx];
+                    const auto id = std::to_string(mem.id);
+                    const auto& m = models[mem.item.asset];
+                    const bool mem_locked = is_locked(mem.id);
+                    const std::array args{std::string_view(id),std::string_view(m.label)};
+                    auto mem_label = "  " + decorate(c.localizer.Format("text.item","#{0} {1}",args), mem_locked);
+                    const bool mem_matched = !has_query || m.matches || matches("#"+id) || matches(mem_label);
+                    const auto row_idx = r.scene_rows.size();
+                    r.scene_rows.push_back({mem_idx, 1, gid, true, mem_locked, std::move(mem_label), mem_matched});
+                    if (mem_matched) r.scene_matches.push_back(row_idx);
+                }
+            }
+        }
     }
 }
 void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
@@ -122,7 +161,10 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                 ChildPanel sidebar{ui,"asset-sidebar",sidebar_width,pane_height};
                 if (sidebar.visible) {
                     text(TextLocalized("browser.categories","Categories"));
-                    for (std::size_t i = 0; i < categories.size(); ++i) {
+                    if (selected_button(categories[0]+"###category-0",s.category == 0)) { s.category = 0; r.catalog_page = 0; changed = true; }
+                    if (selected_button(TextLocalized("category.favorites","Favorites")+"###category-8",s.category == 8)) { s.category = 8; r.catalog_page = 0; changed = true; }
+                    if (selected_button(TextLocalized("category.recent","Recent")+"###category-9",s.category == 9)) { s.category = 9; r.catalog_page = 0; changed = true; }
+                    for (std::size_t i = 1; i < categories.size(); ++i) {
                         const auto category_label = categories[i]+"###category-"+std::to_string(i);
                         if (selected_button(category_label,s.category == i)) { s.category = static_cast<std::uint32_t>(i); r.catalog_page = 0; changed = true; }
                     }
@@ -167,13 +209,29 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                 if (assets.visible) {
                     if (!view->ready) wrapped(view->status);
                     if (!view->catalog_error.empty()) wrapped(view->catalog_error);
-                    if (r.filtered_catalog != view->catalog || r.filtered_text != s.filter || r.filtered_folder != s.folder || r.filtered_category != s.category) {
-                        r.filtered_catalog = view->catalog; r.filtered_text = s.filter; r.filtered_folder = s.folder; r.filtered_category = s.category; r.filtered.clear();
+                    if (r.filtered_catalog != view->catalog || r.filtered_text != s.filter || r.filtered_folder != s.folder ||
+                        r.filtered_category != s.category || r.filtered_built_revision != r.filtered_revision) {
+                        r.filtered_catalog = view->catalog; r.filtered_text = s.filter; r.filtered_folder = s.folder;
+                        r.filtered_category = s.category; r.filtered_built_revision = r.filtered_revision; r.filtered.clear();
                         const AssetFilter filter(s.filter);
-                        for (std::size_t i = 0; i < view->catalog->size(); ++i) {
-                            const auto& asset = (*view->catalog)[i];
-                            if ((!s.folder.empty() && !asset.path.starts_with(s.folder)) || (s.category && static_cast<std::uint32_t>(asset.name.category) != s.category)) continue;
-                            if (filter.Match(asset)) r.filtered.push_back(i);
+                        if (s.category == 8 || s.category == 9) {
+                            std::unordered_map<std::string_view, std::size_t> by_path;
+                            by_path.reserve(view->catalog->size());
+                            for (std::size_t i = 0; i < view->catalog->size(); ++i) by_path.emplace((*view->catalog)[i].path, i);
+                            const auto& source = s.category == 8 ? s.favorites : s.recent_assets;
+                            for (const auto& path : source) {
+                                const auto found = by_path.find(path);
+                                if (found == by_path.end()) continue;
+                                const auto& asset = (*view->catalog)[found->second];
+                                if (!s.folder.empty() && !asset.path.starts_with(s.folder)) continue;
+                                if (filter.Match(asset)) r.filtered.push_back(found->second);
+                            }
+                        } else {
+                            for (std::size_t i = 0; i < view->catalog->size(); ++i) {
+                                const auto& asset = (*view->catalog)[i];
+                                if ((!s.folder.empty() && !asset.path.starts_with(s.folder)) || (s.category && static_cast<std::uint32_t>(asset.name.category) != s.category)) continue;
+                                if (filter.Match(asset)) r.filtered.push_back(i);
+                            }
                         }
                     }
                     const auto count = std::to_string(r.filtered.size()); const std::array args{std::string_view(count)};
@@ -286,7 +344,14 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                     ChildPanel controls{ui,"asset-inspector-controls",0,-preview_space.item_spacing_y};
                     if (controls.visible) {
                         const auto control_width = Layout(ui).available_width;
-                        if (selected_button(TextLocalized("browser.start_placement","Place"),false,control_width,view->ready && view->camera_valid && view->items.size() < s.object_limit && Valid(s))) send(Action::preview);
+                        if (selected_button(TextLocalized("browser.start_placement","Place"),false,control_width,view->ready && view->camera_valid && view->items.size() < s.object_limit && Valid(s))) {
+                            if (RecordRecentAsset(s, s.asset)) { ++r.filtered_revision; changed = true; }
+                            send(Action::preview);
+                        }
+                        const bool favorited = std::find(s.favorites.begin(), s.favorites.end(), s.asset) != s.favorites.end();
+                        if (selected_button(favorited ? TextLocalized("browser.favorited","Favorited") : TextLocalized("browser.favorite","Add to favorites"), favorited, control_width, AssetPath(s.asset))) {
+                            if (ToggleFavoriteAsset(s, s.asset)) { ++r.filtered_revision; changed = true; }
+                        }
                         if (selected_button(TextLocalized("editor.show_tools","Controls"),false,control_width)) ShowEditorToolbar(c);
                         if (selected_button(TextLocalized("browser.reset_view","Reset preview view"),false,control_width)) { s.preview_yaw = 35; s.preview_elevation = 20; s.preview_zoom = 1; r.next_viewer_capture = 0; changed = true; }
                         if (selected_button(TextLocalized("browser.render_again","Refresh images"),false,control_width,r.textures.Available())) r.textures.Refresh();
@@ -392,11 +457,32 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                         for (std::size_t i = r.item_page*page_size; i < std::min(r.scene_matches.size(),(r.item_page+1)*page_size); ++i) {
                             const auto& row = r.scene_rows[r.scene_matches[i]]; const auto& item = view->items[row.index];
                             const auto row_space = Layout(ui);
-                            const auto row_label = FitLabel(ui,row.label,row_space.available_width-2*row_space.frame_padding_x)+"###scene-object-"+std::to_string(item.id);
-                            if (selected_button(row_label,Contains(view->selected_ids,item.id),row_space.available_width,!view->history_busy,row_space.frame_height)) {
-                                select_item(item); send(Action::select_item,item.id); selected = &item;
+                            float button_width = row_space.available_width;
+                            if (row.group && !row.member) {
+                                const bool expanded = r.expanded_groups.contains(row.group);
+                                const std::string toggle_id = std::string(expanded ? "-" : "+") + "###group-expand-" + std::to_string(row.group);
+                                if (selected_button(toggle_id, expanded, row_space.frame_height, true, row_space.frame_height)) {
+                                    if (expanded) r.expanded_groups.erase(row.group);
+                                    else r.expanded_groups.insert(row.group);
+                                    ++r.scene_expanded_revision;
+                                }
+                                line();
+                                button_width = std::max(24.0f, row_space.available_width - row_space.frame_height - row_space.item_spacing_x);
                             }
-                            if (!item.item.group && ui.frame_state && (ui.frame_state(ui.user)&ANOMALY_UI_FRAME_V1_ITEM_HOVERED)) {
+                            const auto suffix = row.member ? ("###scene-member-" + std::to_string(item.id)) : ("###scene-object-" + std::to_string(item.id));
+                            const auto row_label = FitLabel(ui,row.label,button_width-2*row_space.frame_padding_x)+suffix;
+                            const bool row_selected = row.member
+                                ? (view->selected_ids.size() == 1 && view->selected_ids.front() == item.id) || (Contains(view->selected_ids,item.id) && view->selection_info.single_group != row.group)
+                                : Contains(view->selected_ids,item.id);
+                            if (selected_button(row_label,row_selected,button_width,!view->history_busy,row_space.frame_height)) {
+                                select_item(item);
+                                Command cmd{Action::select_item,view->world,s,item.id,r.pose,r.collision};
+                                cmd.expand_group = !row.member;
+                                if (r.input.modifiers&ANOMALY_INPUT_MODIFIER_V1_CONTROL) cmd.selection_mode = SelectionMode::toggle;
+                                Request(c,std::move(cmd));
+                                selected = &item;
+                            }
+                            if ((!row.group || row.member) && ui.frame_state && (ui.frame_state(ui.user)&ANOMALY_UI_FRAME_V1_ITEM_HOVERED)) {
                                 hovered_asset_path = item.item.asset;
                             }
                         }
@@ -428,8 +514,12 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                         wrapped(selected_name.label);
                         const auto short_name = CatalogNames::ShortName(selected->item.asset);
                         if (!short_name.empty() && short_name != selected_name.label) wrapped(std::string(short_name));
+                        auto& thumb = r.textures.Need(selected->item.asset);
+                        const float thumb_size = std::min(128.0f, Layout(ui).available_width);
+                        static_cast<void>(r.textures.Draw(thumb, thumb_size, c.localizer));
                     }
                     if (!view->selection_ready) text(TextLocalized("selection.preparing","Preparing selection"));
+                    const bool any_locked = view->locked_ids && std::any_of(view->selected_ids.begin(), view->selected_ids.end(), [&](std::uint64_t id) { return view->locked_ids->contains(id); });
                     const bool editable = view->ready && !view->has_preview && !view->restoring;
                     if (TablePanel table{ui,"selection-actions",2}; table.visible) {
                         ui.table_next_row(ui.user); ui.table_next_column(ui.user);
@@ -440,9 +530,11 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                         if (button(TextLocalized("selection.group","Group"),editable && count > 1 && !info.single_group,-1)) send(Action::group);
                         ui.table_next_column(ui.user);
                         if (button(TextLocalized("selection.ungroup","Ungroup"),editable && info.groups,-1)) send(Action::ungroup);
-
+                        ui.table_next_row(ui.user); ui.table_next_column(ui.user);
+                        if (selected_button(any_locked ? TextLocalized("selection.unlock","Unlock") : TextLocalized("selection.lock","Lock"), any_locked, -1, editable && !view->selected_ids.empty())) send(Action::toggle_lock);
+                        ui.table_next_column(ui.user);
+                        if (button(TextLocalized("action.remove","Delete selected"),editable && !any_locked,-1)) send(Action::remove,r.selected);
                     }
-                    if (button(TextLocalized("action.remove","Delete selected"),editable,-1)) send(Action::remove,r.selected);
                     ui.separator(ui.user);
                     changed |= check(TextLocalized("browser.details","Details and fine adjustment"),s.fine_tune);
                     if (s.fine_tune) {
@@ -472,14 +564,9 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                             }
                             check(TextLocalized("label.collision","Enable collision"),r.collision);
                         }
-                        if (button(TextLocalized("action.apply","Apply transform"),editable && view->selection_ready && r.pose.Valid(),-1)) send(Action::move,r.selected);
-                        if (button(TextLocalized("action.snap","Snap to grid"),editable && view->selection_ready && r.pose.Valid() && Valid(s),-1)) {
-                            Snap(r.pose,s.grid,s.angle_step);
-                            if (view->ground_anchor_z) r.pose.position[2] = *view->ground_anchor_z;
-                            Command command{Action::move,view->world,s,r.selected,r.pose,r.collision};
-                            command.anchor_pose = view->selected_ids.size() == 1;
-                            command.align_to_ground = s.align_surface;
-                            Request(c,std::move(command));
+                        if (button(TextLocalized("action.apply","Apply transform"),editable && !any_locked && view->selection_ready && r.pose.Valid(),-1)) send(Action::move,r.selected);
+                        if (button(TextLocalized("action.snap","Snap to grid"),editable && !any_locked && view->selection_ready && r.pose.Valid() && Valid(s),-1)) {
+                            Request(c,{Action::snap_selection,view->world,s});
                         }
                     }
                 } else if (properties.visible) text(TextLocalized("selection.none","No object selected"));

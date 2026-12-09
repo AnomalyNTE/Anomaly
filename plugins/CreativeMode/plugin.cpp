@@ -109,7 +109,7 @@ template<class T> const T* Query(const AnomalyHostApiV1* host, const char* id, s
 }
 enum class Action { refresh, preview, place, cancel, move, duplicate, remove, clear, save, restore,
                     select_aim, select_screen, freeze_preview, drop_asset, stop_restore, select_item, deselect, follow_preview, preview_blueprint, blueprint_mode,
-                    select_rect,select_all,copy,paste,group,ungroup,undo,redo,rename_group };
+                    select_rect,select_all,copy,paste,group,ungroup,undo,redo,rename_group,toggle_lock,snap_selection };
 struct Command {
     Action action{};
     Handle world;
@@ -127,6 +127,7 @@ struct Command {
     bool anchor_pose{};
     bool repeat_duplicate{true};
     bool align_to_ground{};
+    bool expand_group{true};
     std::string group_name;
 };
 struct View {
@@ -156,10 +157,14 @@ struct View {
     bool can_undo{},can_redo{},history_busy{};
     std::string edit_feedback;
     std::shared_ptr<const GroupNames> group_names{std::make_shared<const GroupNames>()};
+    std::shared_ptr<const std::unordered_set<std::uint64_t>> locked_ids{std::make_shared<const std::unordered_set<std::uint64_t>>()};
     SelectionInfo selection_info;
 };
 struct SceneRow {
     std::size_t index{},count{};
+    std::uint32_t group{};
+    bool member{};
+    bool locked{};
     std::string label;
     bool matches{};
 };
@@ -168,6 +173,10 @@ struct RenderState {
     char filter[129]{}, asset[513]{};
     char scene_filter[129]{};
     std::shared_ptr<const std::vector<LiveItem>> scene_snapshot;
+    std::shared_ptr<const std::unordered_set<std::uint64_t>> scene_locked_snapshot;
+    std::unordered_set<std::uint32_t> expanded_groups;
+    std::uint64_t scene_expanded_revision{};
+    std::uint64_t scene_built_expanded_revision{};
     std::string scene_query;
     std::vector<SceneRow> scene_rows;
     std::vector<std::size_t> scene_matches;
@@ -220,10 +229,13 @@ struct RenderState {
     bool selecting{};
     editor::Point selection_start{},selection_end{};
     bool selection_additive{};
+    ULONGLONG last_pick_time{};
+    editor::Point last_pick_pos{};
     std::shared_ptr<const std::vector<Asset>> filtered_catalog;
     std::vector<std::size_t> filtered;
     std::string filtered_text,filtered_folder;
     std::uint32_t filtered_category{99};
+    std::uint64_t filtered_revision{},filtered_built_revision{};
 };
 struct DropPreviewIntent {
     Handle world{};
@@ -273,6 +285,8 @@ struct Context {
     std::vector<LiveItem> items;
     std::shared_ptr<const std::vector<LiveItem>> published_items;
     std::shared_ptr<const GroupNames> published_names;
+    std::shared_ptr<const std::unordered_set<std::uint64_t>> published_locked{std::make_shared<const std::unordered_set<std::uint64_t>>()};
+    std::unordered_set<std::uint64_t> locked_ids;
     std::uint64_t published_revision{UINT64_MAX};
     ULONGLONG published_at{};
     std::size_t renewal_cursor{};
@@ -310,6 +324,7 @@ struct Context {
     std::optional<editor::Point> pending_pick;
     std::optional<editor::Point> pending_rect_end;
     SelectionMode pending_selection_mode{};
+    bool pending_expand_group{true};
     LiveItem load_anchor;
     std::optional<Command> waiting_command;
     std::string loading_path;
@@ -544,7 +559,9 @@ void Publish(Context& c) {
     if (!c.published_items || (c.published_revision != c.scene_revision &&
         ((!HistoryBatch(c) && !c.history_replay) || GetTickCount64()-c.published_at >= 100))) {
         c.published_items = std::make_shared<const std::vector<LiveItem>>(c.items);
-        c.published_names = std::make_shared<const GroupNames>(c.group_names); c.published_revision = c.scene_revision; c.published_at = GetTickCount64();
+        c.published_names = std::make_shared<const GroupNames>(c.group_names);
+        c.published_locked = std::make_shared<const std::unordered_set<std::uint64_t>>(c.locked_ids);
+        c.published_revision = c.scene_revision; c.published_at = GetTickCount64();
     }
     v->scene = c.published_items; v->items = *v->scene;
     v->catalog = c.catalog; v->preview = c.preview; v->has_preview = c.preview.has_value() || c.blueprint_preview.has_value();
@@ -555,6 +572,7 @@ void Publish(Context& c) {
     v->selected_ids = c.selected_ids; v->selection_pose = SelectionPose(c); v->ground_anchor_z = c.ground_anchor_z; v->selection_ready = SelectionReady(c);
     v->clipboard_count = c.clipboard ? c.clipboard->items.size() : 0;
     v->group_names = c.published_names;
+    v->locked_ids = c.published_locked;
     v->selection_info = previous->edit_revision == c.edit_revision ? previous->selection_info : InspectSelection(c.items,c.selected_ids);
     v->history_busy = c.history_replay.has_value(); v->can_undo = c.history.UndoCount() || c.history.Current(); v->can_redo = c.history.RedoCount() != 0;
     if (c.history_replay) {
@@ -621,12 +639,16 @@ void SetPreviewFollow(Context& c,bool enabled) {
     if (c.waiting_command && c.waiting_command->action == Action::preview)
         c.waiting_command->settings.follow_player = enabled;
 }
+bool AnyLocked(const Context& c, std::span<const std::uint64_t> ids) {
+    return std::any_of(ids.begin(), ids.end(), [&](std::uint64_t id) { return c.locked_ids.contains(id); });
+}
 LiveItem& Selected(Context& c, std::uint64_t id);
 void ApplyTransformIntent(Context& c,const editor::TransformIntent& edit) {
     if (c.history_replay || !Same(edit.world,c.world)) return;
     if (edit.preview && (c.preview || (c.blueprint_preview && edit.id == c.blueprint_preview->root.id))) {
         SetPreviewFollow(c,false); MovePreview(c,edit.pose);
     } else if (!edit.preview && !HistoryBatch(c) && SelectionReady(c) && !c.selected_ids.empty()) {
+        if (AnyLocked(c, c.selected_ids)) return;
         const auto id = c.selection_assembly ? c.selection_assembly->root.id : c.focus;
         if (edit.id != id) return;
         const auto destroy_left_clones = [&] {
@@ -941,11 +963,73 @@ void ExecuteAction(Context& c, const Command& command) {
     case Action::deselect: ClearSelection(c); break;
     case Action::select_item:
         if (std::any_of(c.items.begin(),c.items.end(),[&](const LiveItem& item) { return item.id == command.id; })) {
-            const std::array hits{command.id}; Select(c,hits,command.selection_mode,command.id);
+            if (command.expand_group) {
+                const std::array hits{command.id}; Select(c,hits,command.selection_mode,command.id);
+            } else if (command.selection_mode == SelectionMode::toggle) {
+                auto ids = c.selected_ids;
+                if (Contains(ids, command.id)) std::erase(ids, command.id);
+                else ids.push_back(command.id);
+                SetSelection(c, std::move(ids), command.id);
+            } else {
+                SetSelection(c, {command.id}, command.id);
+            }
         }
         break;
+    case Action::toggle_lock: {
+        if (c.selected_ids.empty() || c.preview || c.blueprint_preview) break;
+        const bool any_locked = AnyLocked(c, c.selected_ids);
+        for (const auto id : c.selected_ids) {
+            if (any_locked) c.locked_ids.erase(id);
+            else c.locked_ids.insert(id);
+        }
+        ++c.edit_revision; ++c.scene_revision;
+        Status(c, any_locked
+            ? c.localizer.Text("status.unlocked", "Selected objects unlocked")
+            : c.localizer.Text("status.locked_now", "Selected objects locked"));
+        break;
+    }
+    case Action::snap_selection: {
+        if (c.selected_ids.empty() || !SelectionReady(c) || c.preview || c.blueprint_preview) break;
+        if (AnyLocked(c, c.selected_ids)) {
+            Status(c, c.localizer.Text("status.locked", "Selected objects are locked; unlock them first"));
+            break;
+        }
+        const bool single = c.selected_ids.size() == 1;
+        Pose pose = single ? Selected(c, c.selected_ids.front()).item.pose : SelectionPose(c);
+        if (single) {
+            const auto& item = Selected(c, c.selected_ids.front());
+            if (Finite(item.anchor)) pose.position = item.anchor;
+        }
+        Snap(pose, command.settings.grid, command.settings.angle_step);
+        if (c.ground_anchor_z) pose.position[2] = *c.ground_anchor_z;
+        if (single) {
+            const auto& item = Selected(c, c.selected_ids.front());
+            if (Finite(item.anchor)) pose = editor::PoseFromAnchor(item.item.pose, item.anchor, pose);
+        }
+        MoveSelection(c, pose);
+        if (command.settings.align_surface) {
+            Handle pawn{}, controller{};
+            if (c.player && c.player->struct_size >= offsetof(AnomalyNtePlayerServiceV1, get_object_handles) + sizeof(c.player->get_object_handles) && c.player->get_object_handles)
+                static_cast<void>(c.player->get_object_handles(c.player->user, &pawn, &controller));
+            c.ground_cache = {};
+            UpdateGroundSnap(c, pawn);
+            if (c.ground_point && c.ground_normal) {
+                const auto& active = single ? Selected(c, c.selected_ids.front()) : c.selection_assembly->root;
+                const Vector anchor = (single && Finite(active.anchor)) ? active.anchor : active.item.pose.position;
+                const auto corners = single ? active.corners : c.selection_assembly->Corners();
+                const auto aligned = editor::AlignPoseToSurface(active.item.pose, anchor, corners, *c.ground_point, *c.ground_normal, active.item.pose.rotation[1]);
+                MoveSelection(c, aligned);
+            }
+        }
+        Status(c, c.localizer.Text("status.updated", "Placement updated"));
+        break;
+    }
     case Action::move: {
         if (command.id != c.focus || !SelectionReady(c)) break;
+        if (AnyLocked(c, c.selected_ids)) {
+            Status(c, c.localizer.Text("status.locked", "Selected objects are locked; unlock them first"));
+            break;
+        }
         auto pose = command.pose;
         if (command.anchor_pose && c.selected_ids.size() == 1) {
             const auto& item = Selected(c, c.selected_ids.front());
@@ -1036,9 +1120,14 @@ void ExecuteAction(Context& c, const Command& command) {
         break;
     }
     case Action::remove: {
+        if (AnyLocked(c, c.selected_ids)) {
+            Status(c, c.localizer.Text("status.locked", "Selected objects are locked; unlock them first"));
+            break;
+        }
         const std::unordered_set<std::uint64_t> removing(c.selected_ids.begin(),c.selected_ids.end());
         std::erase_if(c.items,[&](const LiveItem& item) {
             if (!removing.contains(item.id)) return false;
+            c.locked_ids.erase(item.id);
             c.discarded_previews.push_back(item); return true;
         });
         ClearSelection(c);
@@ -1049,6 +1138,7 @@ void ExecuteAction(Context& c, const Command& command) {
         c.restore_queue.clear(); c.spawn_selection.clear(); c.select_spawned = false; CancelPreview(c);
         for (const auto& item : c.items) c.discarded_previews.push_back(item);
         c.items.clear();
+        c.locked_ids.clear();
         c.group_names.clear();
         ClearSelection(c);
         Status(c, c.localizer.Text("status.cleared", "All objects created by this plugin have been removed"));
@@ -1076,13 +1166,17 @@ void ExecuteAction(Context& c, const Command& command) {
         break;
     case Action::select_screen:
         c.pending_pick = command.cursor; c.pending_rect_end.reset(); c.pending_selection_mode = command.selection_mode;
+        c.pending_expand_group = command.expand_group;
         break;
     case Action::select_rect:
         c.pending_pick = command.cursor; c.pending_rect_end = command.cursor_end; c.pending_selection_mode = command.selection_mode;
+        c.pending_expand_group = true;
         break;
     case Action::select_all: {
         if (c.preview || c.blueprint_preview) break;
-        std::vector<std::uint64_t> ids; for (const auto& item : c.items) ids.push_back(item.id); SetSelection(c,std::move(ids));
+        std::vector<std::uint64_t> ids;
+        for (const auto& item : c.items) if (!c.locked_ids.contains(item.id)) ids.push_back(item.id);
+        SetSelection(c,std::move(ids));
         break;
     }
     case Action::copy: {
@@ -1123,7 +1217,7 @@ void ExecuteAction(Context& c, const Command& command) {
         break;
     case Action::select_aim: {
         const auto frame = c.editor_frame.load();
-        if (frame && Same(frame->world,c.world)) { c.pending_pick = editor::Point{frame->width/2.0f,frame->height/2.0f}; c.pending_rect_end.reset(); c.pending_selection_mode = SelectionMode::replace; }
+        if (frame && Same(frame->world,c.world)) { c.pending_pick = editor::Point{frame->width/2.0f,frame->height/2.0f}; c.pending_rect_end.reset(); c.pending_selection_mode = SelectionMode::replace; c.pending_expand_group = true; }
         break;
     }
     case Action::freeze_preview:
@@ -1173,7 +1267,7 @@ void Execute(Context& c,const Command& command) {
     std::optional<EditKind> kind;
     switch (command.action) {
     case Action::place: case Action::drop_asset: kind = EditKind::place; break;
-    case Action::move: kind = EditKind::transform; break;
+    case Action::move: case Action::snap_selection: kind = EditKind::transform; break;
     case Action::duplicate: kind = EditKind::duplicate; break;
     case Action::remove: kind = EditKind::remove; break;
     case Action::clear: kind = EditKind::clear; break;
@@ -1369,7 +1463,7 @@ void ANOMALY_CALL Update(void* raw, double delta) noexcept {
             c.blueprint_preview.reset(); c.discarded_previews.clear(); c.blueprint_error.clear();
             c.selection_assembly.reset(); c.selected_ids.clear(); c.spawn_selection.clear(); c.select_spawned = false; c.duplicate_chain = {}; c.drag_clone = {};
             c.history.Clear(); c.history_replay.reset(); c.edit_feedback.clear(); c.feedback_until = 0;
-            c.group_names.clear();
+            c.group_names.clear(); c.locked_ids.clear();
             c.load_anchor = {}; c.loading_path.clear(); c.world = world; c.world_path.clear();
             c.focus = 0; c.highlight = 0; c.ground_cache = {}; c.ground_anchor_z.reset(); c.ground_point.reset(); c.ground_normal.reset(); c.scanning = false; c.prepared = false; c.bindings_valid = false;
             c.pending_pick.reset(); c.pending_rect_end.reset(); c.editor_frame.store({}); c.drag_intent.store({}); c.drop_preview_intent.store({}); ++c.edit_revision; ++c.scene_revision;
@@ -1417,7 +1511,7 @@ void ANOMALY_CALL Update(void* raw, double delta) noexcept {
                 else {
                     const auto id = item.id;
                     if (c.renewal_cursor+1 != c.items.size()) c.items[c.renewal_cursor] = std::move(c.items.back());
-                    c.items.pop_back(); ++c.edit_revision; ++c.scene_revision;
+                    c.items.pop_back(); c.locked_ids.erase(id); ++c.edit_revision; ++c.scene_revision;
                     if (Contains(c.selected_ids,id)) { auto ids = c.selected_ids; std::erase(ids,id); SetSelection(c,std::move(ids)); }
                 }
                 if (std::chrono::steady_clock::now() >= deadline) break;
