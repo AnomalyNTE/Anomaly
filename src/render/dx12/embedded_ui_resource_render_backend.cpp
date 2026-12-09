@@ -7,6 +7,7 @@
 #include "anomaly/ui_resource_render_backend.hpp"
 
 #include <imgui.h>
+#include <imgui_internal.h>
 #include <backends/imgui_impl_dx11.h>
 #include <backends/imgui_impl_dx12.h>
 
@@ -245,6 +246,23 @@ public:
                 texture_id,
                 ImVec2(resolved_width, resolved_height), ImVec2(0.0F, 0.0F),
                 ImVec2(1.0F, 1.0F), ImVec4(0.0F, 0.0F, 0.0F, 0.0F), tint);
+            // Claim an interactive item ID over plugin textures so dragging a
+            // thumbnail does not trigger ImGui's empty-space window move while
+            // leaving empty window areas draggable.
+            if (ImGuiWindow* const window = ImGui::GetCurrentWindow();
+                window != nullptr && !window->SkipItems && window->RootWindow != nullptr &&
+                (window->RootWindow->Flags & ImGuiWindowFlags_NoMove) == 0) {
+                const ImRect bb(ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
+                const ImGuiID id = window->GetID(
+                    reinterpret_cast<const void*>(static_cast<std::uintptr_t>(resource->resource_id)));
+                if (ImGui::ItemAdd(bb, id)) {
+                    bool hovered{};
+                    bool held{};
+                    ImGui::ButtonBehavior(
+                        bb, id, &hovered, &held,
+                        ImGuiButtonFlags_NoNavFocus | ImGuiButtonFlags_PressedOnClick);
+                }
+            }
             return true;
         } catch (...) {
             return false;
