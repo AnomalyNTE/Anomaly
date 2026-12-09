@@ -21,13 +21,26 @@ void ANOMALY_CALL DrawAhud(void* raw, const AnomalyUe5AhudFrameV1* native) noexc
             // Project full geometry only on a click, rather than projecting all
             // placed objects on every frame. Original world props are excluded.
             const auto locked_groups = (end || c.pending_expand_group) ? LockedGroups(c) : std::unordered_set<std::uint32_t>{};
+            const auto is_locked_pick = [&](const LiveItem& item) {
+                return c.locked_ids.contains(item.id) ||
+                    ((end || c.pending_expand_group) && item.item.group && locked_groups.contains(item.item.group));
+            };
+            double locked_closest = std::numeric_limits<double>::max();
+            std::uint64_t locked_chosen{};
             for (const auto& item : c.items) {
-                if (c.locked_ids.contains(item.id)) continue;
-                if ((end || c.pending_expand_group) && item.item.group && locked_groups.contains(item.item.group)) continue;
+                const bool locked_item = is_locked_pick(item);
+                if (locked_item && (end || mode != SelectionMode::replace)) continue;
                 const auto box = editor::ProjectBox(*native,item.corners);
                 if (end) { if (RectHits(box,mouse,*end)) hits.push_back(item.id); }
-                else if (editor::HitBox(box,mouse) && box.depth < closest) { chosen = item.id; closest = box.depth; }
+                else if (editor::HitBox(box,mouse)) {
+                    if (locked_item) {
+                        if (box.depth < locked_closest) { locked_chosen = item.id; locked_closest = box.depth; }
+                    } else if (box.depth < closest) {
+                        chosen = item.id; closest = box.depth;
+                    }
+                }
             }
+            if (!end && !chosen && locked_chosen) chosen = locked_chosen;
             if (!end && chosen) hits.push_back(chosen);
             if (!end && !c.pending_expand_group) {
                 if (chosen) SetSelection(c,{chosen},chosen);
