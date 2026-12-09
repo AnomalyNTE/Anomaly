@@ -104,7 +104,7 @@ struct Settings {
     std::uint32_t category{};
     std::uint32_t object_limit{Limits::DefaultSceneItems};
     bool editor_enabled{true}, fine_tune{};
-    bool move_handles{true},rotate_handles{true},scale_handles{true};
+    bool move_handles{true},rotate_handles{true},scale_handles{true},local_move{},align_surface{};
     double preview_yaw{35},preview_elevation{20},preview_zoom{1};
 };
 inline bool Valid(const Settings& s) {
@@ -142,7 +142,7 @@ inline nlohmann::json EncodeSettings(const Settings& s) {
         {"height",s.height},{"moveStep",s.move_step},{"angleStep",s.angle_step},{"grid",s.grid},{"snap",s.snap},
         {"collision",s.collision},{"rotation",s.rotation},{"scale",s.scale},{"editorEnabled",s.editor_enabled},
         {"fineTune",s.fine_tune},{"category",s.category},{"objectLimit",s.object_limit},{"followPlayer",s.follow_player},
-        {"moveHandles",s.move_handles},{"rotateHandles",s.rotate_handles},{"scaleHandles",s.scale_handles},
+        {"moveHandles",s.move_handles},{"rotateHandles",s.rotate_handles},{"scaleHandles",s.scale_handles},{"localMove",s.local_move},{"alignSurface",s.align_surface},
         {"folder",s.folder},{"blueprintFile",s.blueprint_file},{"blueprintRelative",s.blueprint_relative},
         {"previewYaw",s.preview_yaw},{"previewElevation",s.preview_elevation},{"previewZoom",s.preview_zoom}};
 }
@@ -155,7 +155,7 @@ inline Settings DecodeSettings(const nlohmann::json& s) {
     s.at("collision").get_to(result.collision); s.at("rotation").get_to(result.rotation); s.at("scale").get_to(result.scale);
     result.scene_filter = s.value("sceneFilter",std::string{});
     result.editor_enabled = s.value("editorEnabled",true); result.follow_player = s.value("followPlayer",false);
-    result.move_handles = s.value("moveHandles",true); result.rotate_handles = s.value("rotateHandles",true); result.scale_handles = s.value("scaleHandles",true);
+    result.move_handles = s.value("moveHandles",true); result.rotate_handles = s.value("rotateHandles",true); result.scale_handles = s.value("scaleHandles",true); result.local_move = s.value("localMove",false); result.align_surface = s.value("alignSurface",false);
     result.fine_tune = s.value("fineTune",false); result.category = s.value("category",0u);
     const auto object_limit = s.value("objectLimit",std::uint64_t{Limits::DefaultSceneItems});
     if (!object_limit || object_limit > Limits::MaximumSceneItems) throw std::runtime_error("Invalid CreativeMode object limit");

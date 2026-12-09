@@ -72,6 +72,12 @@ class Persistence {
     "scaleHandles": {
       "type": "boolean"
     },
+    "localMove": {
+      "type": "boolean"
+    },
+    "alignSurface": {
+      "type": "boolean"
+    },
     "category": {
       "type": "integer",
       "minimum": 0,

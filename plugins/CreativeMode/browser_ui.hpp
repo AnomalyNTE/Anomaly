@@ -225,6 +225,7 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                             if (thumb_hovered && r.left_pressed) {
                                 choose(asset); changed = true; r.dragging_asset = asset.path;
                                 r.dragging_start = {r.input.mouse_x,r.input.mouse_y}; r.dragging_live = false;
+                                r.dragging_yaw_delta = 0; r.dragging_scale_ratio = 1; r.dragging_wheel_sequence = r.input.sequence;
                             }
                             if (clicked) { choose(asset); changed = true; }
                             ui.set_cursor_pos_x(ui.user,cell.cursor_x+(cell.available_width-card_width)/2);
@@ -235,6 +236,7 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                             if (name_hovered && r.left_pressed) {
                                 choose(asset); changed = true; r.dragging_asset = asset.path;
                                 r.dragging_start = {r.input.mouse_x,r.input.mouse_y}; r.dragging_live = false;
+                                r.dragging_yaw_delta = 0; r.dragging_scale_ratio = 1; r.dragging_wheel_sequence = r.input.sequence;
                             }
                         }
                     }
@@ -474,7 +476,10 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                         if (button(TextLocalized("action.snap","Snap to grid"),editable && view->selection_ready && r.pose.Valid() && Valid(s),-1)) {
                             Snap(r.pose,s.grid,s.angle_step);
                             if (view->ground_anchor_z) r.pose.position[2] = *view->ground_anchor_z;
-                            send(Action::move,r.selected);
+                            Command command{Action::move,view->world,s,r.selected,r.pose,r.collision};
+                            command.anchor_pose = view->selected_ids.size() == 1;
+                            command.align_to_ground = s.align_surface;
+                            Request(c,std::move(command));
                         }
                     }
                 } else if (properties.visible) text(TextLocalized("selection.none","No object selected"));

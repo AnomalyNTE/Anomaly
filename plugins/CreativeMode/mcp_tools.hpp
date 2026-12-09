@@ -450,7 +450,7 @@ private:
         else if (name == "layout.restore") action = Action::restore;
         else throw std::invalid_argument("Unknown MCP tool");
         Command command{action,c_.world,SettingsNow(),c_.focus,SelectionPose(c_)};
-        if (action == Action::duplicate) { command.settings.move_step = args.value("distance",50.0); command.settings.snap = false; Check(Valid(command.settings),"mcp.error_arguments","Invalid tool arguments"); }
+        if (action == Action::duplicate) { command.settings.move_step = args.value("distance",50.0); command.settings.snap = false; command.repeat_duplicate = false; Check(Valid(command.settings),"mcp.error_arguments","Invalid tool arguments"); }
         if (action == Action::group) { command.group_name = args.value("name",std::string{}); Check(command.group_name.size() <= 128,"mcp.error_arguments","Invalid tool arguments"); }
         if (action == Action::paste && args.contains("pose")) static_cast<void>(Patch({},args.at("pose"),false));
         const auto initial = c_.items.size(); Execute(c_,command);
