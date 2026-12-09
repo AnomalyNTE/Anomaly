@@ -35,6 +35,18 @@ inline bool AssetPath(std::string_view path) {
         path.find_first_of(":\\\"'\r\n\t ") == std::string_view::npos &&
         path.find('\0') == std::string_view::npos;
 }
+inline bool FolderPath(std::string_view path) {
+    if (path.size() < 6 || path.size() > 512 || !(path.starts_with("/Game/") || path.starts_with("/Engine/")) || !path.ends_with('/')) return false;
+    return path.find("..") == std::string_view::npos && path.find("//") == std::string_view::npos &&
+        path.find_first_of(":\\\"'\r\n\t ") == std::string_view::npos && path.find('\0') == std::string_view::npos;
+}
+inline std::string AssetFolder(std::string_view asset_path) {
+    if (!AssetPath(asset_path)) return {};
+    const auto slash = asset_path.rfind('/');
+    if (slash == std::string_view::npos || slash == 0) return {};
+    const auto folder = asset_path.substr(0, slash + 1);
+    return FolderPath(folder) ? std::string(folder) : std::string{};
+}
 struct Pose {
     Vector position{};
     Vector rotation{}; // UE pitch, yaw, roll in degrees.
@@ -107,20 +119,24 @@ struct Settings {
     bool editor_enabled{true}, fine_tune{};
     bool move_handles{true},rotate_handles{true},scale_handles{true},local_move{},align_surface{};
     double preview_yaw{35},preview_elevation{20},preview_zoom{1};
-    std::vector<std::string> favorites,recent_assets;
+    std::vector<std::string> favorites,recent_assets,favorite_folders;
+    bool folder_sort_by_count{true};
 };
 inline bool Valid(const Settings& s) {
     const auto range = [](double n, double low, double high) { return std::isfinite(n) && n >= low && n <= high; };
     const auto valid_paths = [](const std::vector<std::string>& list, std::size_t limit) {
         return list.size() <= limit && std::all_of(list.begin(), list.end(), [](const std::string& p) { return AssetPath(p); });
     };
+    const auto valid_folders = [](const std::vector<std::string>& list, std::size_t limit) {
+        return list.size() <= limit && std::all_of(list.begin(), list.end(), [](const std::string& p) { return FolderPath(p); });
+    };
     return s.filter.size() <= 128 && s.scene_filter.size() <= 128 && s.blueprint_file.size() <= 4096 && AssetPath(s.asset) && range(s.distance, 10, 100000) &&
         range(s.height, -100000, 100000) && range(s.move_step, 0.1, 10000) &&
         range(s.angle_step, 0.1, 180) && range(s.grid, 0.1, 10000) &&
         Pose{{}, s.rotation, s.scale}.Valid() && s.category <= 9 && s.object_limit > 0 && s.folder.size() <= 512 &&
-        (s.folder.empty() || s.folder.starts_with("/Game/") || s.folder.starts_with("/Engine/")) &&
+        (s.folder.empty() || FolderPath(s.folder)) &&
         std::isfinite(s.preview_yaw) && range(s.preview_elevation,-85,85) && range(s.preview_zoom,0.25,4) &&
-        valid_paths(s.favorites, 128) && valid_paths(s.recent_assets, 32);
+        valid_paths(s.favorites, 128) && valid_paths(s.recent_assets, 32) && valid_folders(s.favorite_folders, 32);
 }
 inline bool RecordRecentAsset(Settings& s, std::string_view path) {
     if (!AssetPath(path)) return false;
@@ -138,6 +154,16 @@ inline bool ToggleFavoriteAsset(Settings& s, std::string_view path) {
     }
     if (s.favorites.size() >= 128) return false;
     s.favorites.insert(s.favorites.begin(), std::string(path));
+    return true;
+}
+inline bool ToggleFavoriteFolder(Settings& s, std::string_view folder) {
+    if (!FolderPath(folder)) return false;
+    if (const auto it = std::find(s.favorite_folders.begin(), s.favorite_folders.end(), folder); it != s.favorite_folders.end()) {
+        s.favorite_folders.erase(it);
+        return true;
+    }
+    if (s.favorite_folders.size() >= 32) return false;
+    s.favorite_folders.insert(s.favorite_folders.begin(), std::string(folder));
     return true;
 }
 struct SavedLayout { std::string world; std::vector<Item> items; GroupNames group_names; };
@@ -171,7 +197,8 @@ inline nlohmann::json EncodeSettings(const Settings& s) {
         {"moveHandles",s.move_handles},{"rotateHandles",s.rotate_handles},{"scaleHandles",s.scale_handles},{"localMove",s.local_move},{"alignSurface",s.align_surface},
         {"folder",s.folder},{"blueprintFile",s.blueprint_file},{"blueprintRelative",s.blueprint_relative},
         {"previewYaw",s.preview_yaw},{"previewElevation",s.preview_elevation},{"previewZoom",s.preview_zoom},
-        {"favorites",s.favorites},{"recentAssets",s.recent_assets}};
+        {"favorites",s.favorites},{"recentAssets",s.recent_assets},{"favoriteFolders",s.favorite_folders},
+        {"folderSortByCount",s.folder_sort_by_count}};
 }
 inline Settings DecodeSettings(const nlohmann::json& s) {
     Settings result;
@@ -205,6 +232,17 @@ inline Settings DecodeSettings(const nlohmann::json& s) {
     };
     result.favorites = decode_paths("favorites", 128);
     result.recent_assets = decode_paths("recentAssets", 32);
+    if (const auto it = s.find("favoriteFolders"); it != s.end() && it->is_array()) {
+        for (const auto& entry : *it) {
+            if (result.favorite_folders.size() >= 32) break;
+            if (entry.is_string()) {
+                const auto path = entry.get<std::string>();
+                if (FolderPath(path) && std::find(result.favorite_folders.begin(), result.favorite_folders.end(), path) == result.favorite_folders.end())
+                    result.favorite_folders.push_back(path);
+            }
+        }
+    }
+    result.folder_sort_by_count = s.value("folderSortByCount", true);
     if (!Valid(result)) throw std::runtime_error("Invalid CreativeMode settings");
     return result;
 }

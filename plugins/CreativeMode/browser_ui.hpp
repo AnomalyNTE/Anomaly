@@ -119,7 +119,7 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
         s.asset = asset.path; std::fill(std::begin(r.asset),std::end(r.asset),'\0'); std::copy(asset.path.begin(),asset.path.end(),r.asset);
     };
     bool changed{};
-    std::string_view hovered_asset_path;
+    std::string hovered_tooltip;
     const auto select_item = [&](const LiveItem& item) {
         r.selected = item.id; r.pose = item.item.pose;
         if (Finite(item.anchor)) r.pose.position = item.anchor;
@@ -151,58 +151,164 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                 text(TextLocalized("status.catalog_work","Preparing the versioned asset catalog in the background..."));
             }
             const auto panes = Layout(ui);
-            const auto sidebar_width = std::clamp(panes.available_width*0.16f,128.0f,208.0f);
+            const auto sidebar_width = std::clamp(panes.available_width*0.21f,184.0f,268.0f);
             const auto inspector_width = std::clamp(panes.available_width*0.24f,180.0f,256.0f);
             const auto pane_height = -panes.item_spacing_y-std::ceil(panes.tab_bar_trailing_height);
-            const auto middle_width = panes.available_width-sidebar_width-inspector_width-2*panes.item_spacing_x;
+            const auto middle_width = std::max(180.0f, panes.available_width-sidebar_width-inspector_width-2*panes.item_spacing_x);
             const std::array categories{TextLocalized("category.all","All assets"),TextLocalized("category.shapes","Basic shapes"),
                 TextLocalized("category.furniture","Furniture"),TextLocalized("category.roads","Roads"),
                 TextLocalized("category.vehicles","Vehicles"),TextLocalized("category.buildings","Architecture"),
                 TextLocalized("category.nature","Nature"),TextLocalized("category.props","Props")};
+            const std::uint32_t tree_category = (s.category == 8 || s.category == 9) ? 0u : s.category;
+            if (r.folder_tree_catalog != view->catalog || r.folder_tree_category != tree_category ||
+                r.folder_tree_search != s.filter || r.folder_tree_sort_by_count != s.folder_sort_by_count) {
+                r.folder_tree_catalog = view->catalog;
+                r.folder_tree_category = tree_category;
+                r.folder_tree_search = s.filter;
+                r.folder_tree_sort_by_count = s.folder_sort_by_count;
+                const AssetFilter tree_filter(s.filter);
+                std::vector<std::string_view> matching_paths;
+                matching_paths.reserve(view->catalog->size());
+                for (const auto& asset : *view->catalog) {
+                    if (tree_category && static_cast<std::uint32_t>(asset.name.category) != tree_category) continue;
+                    if (!tree_filter.Match(asset)) continue;
+                    matching_paths.push_back(asset.path);
+                }
+                r.folder_tree.Build(matching_paths.begin(), matching_paths.end(), [](std::string_view p) { return p; }, s.folder_sort_by_count);
+                ++r.folder_tree_revision;
+            }
+            const std::string_view folder_query_view(r.folder_filter);
+            if (r.folder_rows_revision != r.folder_tree_revision || r.folder_rows_filter != folder_query_view) {
+                r.folder_rows_revision = r.folder_tree_revision;
+                r.folder_rows_filter.assign(folder_query_view);
+                r.folder_rows = r.folder_tree.Flatten(r.expanded_folders, folder_query_view);
+            }
+            const auto select_folder = [&](const std::string& path) {
+                s.folder = path;
+                if (s.category == 8 || s.category == 9) s.category = 0;
+                if (!path.empty()) {
+                    ExpandFolderAncestors(r.expanded_folders, path);
+                    ++r.folder_tree_revision;
+                }
+                r.catalog_page = 0;
+                changed = true;
+            };
+            const auto select_category = [&](std::uint32_t next_cat) {
+                s.category = next_cat;
+                r.catalog_page = 0;
+                changed = true;
+            };
             {
                 ChildPanel sidebar{ui,"asset-sidebar",sidebar_width,pane_height};
                 if (sidebar.visible) {
-                    text(TextLocalized("browser.categories","Categories"));
-                    if (selected_button(categories[0]+"###category-0",s.category == 0)) { s.category = 0; r.catalog_page = 0; changed = true; }
-                    if (selected_button(TextLocalized("category.favorites","Favorites")+"###category-8",s.category == 8)) { s.category = 8; r.catalog_page = 0; changed = true; }
-                    if (selected_button(TextLocalized("category.recent","Recent")+"###category-9",s.category == 9)) { s.category = 9; r.catalog_page = 0; changed = true; }
-                    for (std::size_t i = 1; i < categories.size(); ++i) {
-                        const auto category_label = categories[i]+"###category-"+std::to_string(i);
-                        if (selected_button(category_label,s.category == i)) { s.category = static_cast<std::uint32_t>(i); r.catalog_page = 0; changed = true; }
-                    }
-                    ui.separator(ui.user); text(TextLocalized("browser.folders","Folders"));
-                    const auto folder = [&](const std::string& path,std::string_view name) {
-                        if (selected_button(std::string(name)+"##folder-"+path,s.folder == path)) { s.folder = path; r.catalog_page = 0; changed = true; }
+                    const auto section_toggle = [&](const char* id, std::string_view title, bool& open) {
+                        const std::string label = std::string(open ? "[-] " : "[+] ") + std::string(title) + "###sec-" + id;
+                        if (selected_button(label, false)) open = !open;
                     };
-                    folder({},TextLocalized("browser.all_folders","All folders"));
-                    if (s.folder.empty()) {
-                        folder("/Game/",TextLocalized("browser.game_content","Game content"));
-                        folder("/Engine/",TextLocalized("browser.engine_content","Engine content"));
-                    } else {
-                        auto parent = s.folder.substr(0,s.folder.size()-1); const auto slash = parent.rfind('/');
-                        parent = slash > 0 ? parent.substr(0,slash+1) : std::string{};
-                        folder(parent,TextLocalized("browser.parent",".. Parent folder"));
-                        if (r.folder_catalog != view->catalog || r.folder_query != s.folder) {
-                            std::set<std::string> children;
-                        for (const auto& asset : *view->catalog) if (asset.path.starts_with(s.folder)) {
-                            const auto slash_at = asset.path.find('/',s.folder.size());
-                            if (slash_at != std::string::npos) children.insert(asset.path.substr(0,slash_at+1));
+                    if (TablePanel shortcuts{ui,"asset-shortcuts",2}; shortcuts.visible) {
+                        ui.table_next_row(ui.user); ui.table_next_column(ui.user);
+                        if (selected_button(TextLocalized("category.favorites","Favorites")+"###category-8", s.category == 8, -1.0f))
+                            select_category(s.category == 8 ? 0u : 8u);
+                        ui.table_next_column(ui.user);
+                        if (selected_button(TextLocalized("category.recent","Recent")+"###category-9", s.category == 9, -1.0f))
+                            select_category(s.category == 9 ? 0u : 9u);
+                    }
+                    if (!s.favorite_folders.empty()) {
+                        ui.separator(ui.user);
+                        section_toggle("bookmarks", TextLocalized("browser.favorite_folders","Bookmarked folders"), r.bookmarks_open);
+                        if (r.bookmarks_open) {
+                            std::string remove_bookmark;
+                            for (const auto& path : s.favorite_folders) {
+                                const auto row_space = Layout(ui);
+                                const float remove_w = row_space.frame_height;
+                                const float btn_w = std::max(40.0f, row_space.available_width - remove_w - row_space.item_spacing_x);
+                                const auto count_str = " (" + std::to_string(r.folder_tree.CountOf(path)) + ")";
+                                const auto short_label = FolderShortLabel(path);
+                                const float text_budget = std::max(24.0f, btn_w - 2.0f * row_space.frame_padding_x - static_cast<float>(count_str.size()) * row_space.font_size * 0.55f);
+                                const std::string bookmark_label = FitLabel(ui, short_label, text_budget) + count_str + "###fav-folder-" + path;
+                                if (selected_button(bookmark_label, s.category < 8 && s.folder == path, btn_w)) select_folder(path);
+                                if (ui.frame_state && (ui.frame_state(ui.user)&ANOMALY_UI_FRAME_V1_ITEM_HOVERED)) hovered_tooltip = path;
+                                line();
+                                if (selected_button("x###unfav-folder-"+path, false, remove_w, true, row_space.frame_height)) remove_bookmark = path;
+                            }
+                            if (!remove_bookmark.empty() && ToggleFavoriteFolder(s, remove_bookmark)) changed = true;
                         }
-                            r.child_folders.assign(children.begin(),children.end()); r.folder_catalog = view->catalog; r.folder_query = s.folder;
+                    }
+                    ui.separator(ui.user);
+                    section_toggle("categories", TextLocalized("browser.categories","Categories"), r.categories_open);
+                    if (r.categories_open) {
+                        for (std::size_t i = 0; i < categories.size(); ++i) {
+                            const auto category_label = categories[i]+"###category-"+std::to_string(i);
+                            if (selected_button(category_label,s.category == i)) select_category(static_cast<std::uint32_t>(i));
                         }
-                        for (const auto& path : r.child_folders) {
-                            // Folder paths are engine identifiers; moving or translating them would break asset lookup.
-                            auto name = path.substr(s.folder.size()); if (!name.empty()) name.pop_back(); folder(path,name);
+                    }
+                    ui.separator(ui.user);
+                    section_toggle("folders", TextLocalized("browser.folders","Folders"), r.folders_open);
+                    if (r.folders_open) {
+                        const auto ctrl_space = Layout(ui);
+                        const auto sort_label = s.folder_sort_by_count
+                            ? TextLocalized("browser.sort_count","Sort: Count")
+                            : TextLocalized("browser.sort_name","Sort: Name");
+                        if (selected_button(sort_label+"###folder-sort", false, -1.0f)) {
+                            s.folder_sort_by_count = !s.folder_sort_by_count;
+                            changed = true;
                         }
+                        text(TextLocalized("browser.filter_folders","Filter folders"));
+                        const bool has_folder_filter = r.folder_filter[0] != '\0';
+                        const float clear_w = has_folder_filter ? ctrl_space.frame_height : 0.0f;
+                        if (set_width) set_width(ui.user, has_folder_filter ? std::max(40.0f, ctrl_space.available_width - clear_w - ctrl_space.item_spacing_x) : -1.0f);
+                        static_cast<void>(ui.input_text(ui.user, StringView("##folder-filter"), r.folder_filter, sizeof(r.folder_filter), 0));
+                        if (has_folder_filter) {
+                            line();
+                            if (selected_button("x###clear-folder-filter", false, clear_w, true, ctrl_space.frame_height)) r.folder_filter[0] = '\0';
+                        }
+                        const auto all_count = std::to_string(r.folder_tree.Total());
+                        const std::array all_args{std::string_view(all_count)};
+                        const auto all_label = c.localizer.Format("browser.all_folders_count","All folders ({0})",all_args);
+                        if (selected_button(all_label+"###folder-all", s.category < 8 && s.folder.empty())) select_folder({});
+                        const bool flat_search = r.folder_filter[0] != '\0';
+                        for (const auto& row : r.folder_rows) {
+                            const auto row_space = Layout(ui);
+                            const float indent = flat_search ? 0.0f : static_cast<float>(std::min(row.depth, 5)) * 10.0f;
+                            const float toggle_w = flat_search ? 0.0f : row_space.frame_height;
+                            if (indent > 0.0f) ui.set_cursor_pos_x(ui.user, row_space.cursor_x + indent);
+                            if (!flat_search) {
+                                if (row.has_children) {
+                                    const std::string exp_label = std::string(row.expanded ? "-" : "+") + "###folder-exp-" + row.path;
+                                    if (selected_button(exp_label, row.expanded, toggle_w, true, row_space.frame_height)) {
+                                        if (row.expanded) r.expanded_folders.erase(row.path);
+                                        else r.expanded_folders.insert(row.path);
+                                        ++r.folder_tree_revision;
+                                    }
+                                    line();
+                                } else {
+                                    ui.set_cursor_pos_x(ui.user, row_space.cursor_x + indent + toggle_w + row_space.item_spacing_x);
+                                }
+                            }
+                            const float used_w = indent + (flat_search ? 0.0f : (toggle_w + row_space.item_spacing_x));
+                            const float btn_w = std::max(40.0f, row_space.available_width - used_w);
+                            const auto count_str = " (" + std::to_string(row.count) + ")";
+                            const float text_budget = std::max(24.0f, btn_w - 2.0f * row_space.frame_padding_x - static_cast<float>(count_str.size()) * row_space.font_size * 0.55f);
+                            const std::string btn_label = FitLabel(ui, row.label, text_budget) + count_str + "###folder-" + row.path;
+                            if (selected_button(btn_label, s.category < 8 && row.Matches(s.folder), btn_w, true, row_space.frame_height)) select_folder(row.path);
+                            if (ui.frame_state && (ui.frame_state(ui.user)&ANOMALY_UI_FRAME_V1_ITEM_HOVERED)) hovered_tooltip = row.path;
+                        }
+                        if (r.folder_rows.empty()) wrapped(TextLocalized("browser.folders_empty","No matching folders"));
                     }
                     ui.separator(ui.user); text(TextLocalized("browser.quick_shapes","Quick shapes"));
                     const auto shape = [&](const char* key,const char* fallback,const char* path) {
-                        if (selected_button(c.localizer.Text(key,fallback),s.asset == path)) { choose(Asset{path}); changed = true; }
+                        if (selected_button(c.localizer.Text(key,fallback),s.asset == path,-1.0f)) { choose(Asset{path}); changed = true; }
                     };
-                    shape("primitive.cube","Cube","/Engine/BasicShapes/Cube.Cube");
-                    shape("primitive.sphere","Sphere","/Engine/BasicShapes/Sphere.Sphere");
-                    shape("primitive.cylinder","Cylinder","/Engine/BasicShapes/Cylinder.Cylinder");
-                    shape("primitive.cone","Cone","/Engine/BasicShapes/Cone.Cone");
+                    if (TablePanel shapes{ui,"quick-shapes-grid",2}; shapes.visible) {
+                        ui.table_next_row(ui.user); ui.table_next_column(ui.user);
+                        shape("primitive.cube","Cube","/Engine/BasicShapes/Cube.Cube");
+                        ui.table_next_column(ui.user);
+                        shape("primitive.sphere","Sphere","/Engine/BasicShapes/Sphere.Sphere");
+                        ui.table_next_row(ui.user); ui.table_next_column(ui.user);
+                        shape("primitive.cylinder","Cylinder","/Engine/BasicShapes/Cylinder.Cylinder");
+                        ui.table_next_column(ui.user);
+                        shape("primitive.cone","Cone","/Engine/BasicShapes/Cone.Cone");
+                    }
                 }
             }
             line();
@@ -225,7 +331,6 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                                 const auto found = by_path.find(path);
                                 if (found == by_path.end()) continue;
                                 const auto& asset = (*view->catalog)[found->second];
-                                if (!s.folder.empty() && !asset.path.starts_with(s.folder)) continue;
                                 if (filter.Match(asset)) r.filtered.push_back(found->second);
                             }
                         } else {
@@ -238,7 +343,50 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                     }
                     const auto count = std::to_string(r.filtered.size()); const std::array args{std::string_view(count)};
                     text(c.localizer.Format("browser.results","{0} matching assets",args));
-                    if (!s.folder.empty()) text(s.folder);
+                    if (s.category < 8 && !s.folder.empty()) {
+                        const auto crumbs = FolderBreadcrumbs(s.folder);
+                        const auto bar_space = Layout(ui);
+                        const auto measure_btn = [&](std::string_view label) {
+                            float tw{}, th{};
+                            if (ui.overlay_measure_text) ui.overlay_measure_text(ui.user, StringView(label), 0, &tw, &th);
+                            else tw = static_cast<float>(label.size()) * bar_space.font_size * 0.55f;
+                            return tw + 2.0f * bar_space.frame_padding_x + 8.0f;
+                        };
+                        float row_used = 0.0f;
+                        const auto place_inline = [&](float item_w) {
+                            if (row_used > 0.0f && row_used + bar_space.item_spacing_x + item_w <= bar_space.available_width) {
+                                line();
+                                row_used += bar_space.item_spacing_x + item_w;
+                            } else {
+                                row_used = item_w;
+                            }
+                        };
+                        const auto all_crumb = TextLocalized("browser.breadcrumb_all","All");
+                        const float all_w = measure_btn(all_crumb);
+                        place_inline(all_w);
+                        if (selected_button(all_crumb+"###crumb-all", false, all_w, true, bar_space.frame_height)) select_folder({});
+                        for (std::size_t ci = 0; ci < crumbs.size(); ++ci) {
+                            const auto& crumb = crumbs[ci];
+                            const std::string seg = "/" + crumb.name;
+                            const float seg_w = measure_btn(seg);
+                            place_inline(seg_w);
+                            const bool active = ci + 1 == crumbs.size();
+                            if (selected_button(seg+"###crumb-"+crumb.path, active, seg_w, true, bar_space.frame_height)) select_folder(crumb.path);
+                            if (ui.frame_state && (ui.frame_state(ui.user)&ANOMALY_UI_FRAME_V1_ITEM_HOVERED)) hovered_tooltip = crumb.path;
+                        }
+                        const bool folder_starred = std::find(s.favorite_folders.begin(), s.favorite_folders.end(), s.folder) != s.favorite_folders.end();
+                        const auto star_label = folder_starred
+                            ? TextLocalized("browser.favorited_folder","Bookmarked")
+                            : TextLocalized("browser.favorite_folder","Bookmark");
+                        const float star_w = measure_btn(star_label);
+                        place_inline(star_w);
+                        if (selected_button(star_label+"###crumb-star", folder_starred, star_w, true, bar_space.frame_height)) {
+                            if (ToggleFavoriteFolder(s, s.folder)) changed = true;
+                        }
+                        const float clear_w = measure_btn("x");
+                        place_inline(clear_w);
+                        if (selected_button("x###crumb-clear", false, clear_w, true, bar_space.frame_height)) select_folder({});
+                    }
                     const auto space = Layout(ui);
                     const auto grid_height = space.available_height-space.frame_height-2*space.item_spacing_y;
                     const auto row_spacing = space.item_spacing_y+space.frame_height+2*space.cell_padding_y;
@@ -290,7 +438,7 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                                 clicked = selected_button(card_label,false,card_width,true,card_width);
                             }
                             const bool thumb_hovered = ui.frame_state && (ui.frame_state(ui.user)&ANOMALY_UI_FRAME_V1_ITEM_HOVERED);
-                            if (thumb_hovered) hovered_asset_path = asset.path;
+                            if (thumb_hovered) hovered_tooltip = std::string(CatalogNames::ShortName(asset.path));
                             if (thumb_hovered && r.left_pressed) {
                                 choose(asset); changed = true; r.dragging_asset = asset.path;
                                 r.dragging_start = {r.input.mouse_x,r.input.mouse_y}; r.dragging_live = false;
@@ -301,7 +449,7 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                             const auto caption = FitLabel(ui,asset.name.label,card_width-2*space.frame_padding_x);
                             if (selected_button(caption+"###asset-name-"+asset.path,s.asset == asset.path,card_width,true,space.frame_height)) { choose(asset); changed = true; }
                             const bool name_hovered = ui.frame_state && (ui.frame_state(ui.user)&ANOMALY_UI_FRAME_V1_ITEM_HOVERED);
-                            if (name_hovered) hovered_asset_path = asset.path;
+                            if (name_hovered) hovered_tooltip = std::string(CatalogNames::ShortName(asset.path));
                             if (name_hovered && r.left_pressed) {
                                 choose(asset); changed = true; r.dragging_asset = asset.path;
                                 r.dragging_start = {r.input.mouse_x,r.input.mouse_y}; r.dragging_live = false;
@@ -362,6 +510,9 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                         const bool favorited = std::find(s.favorites.begin(), s.favorites.end(), s.asset) != s.favorites.end();
                         if (selected_button(favorited ? TextLocalized("browser.favorited","Favorited") : TextLocalized("browser.favorite","Add to favorites"), favorited, control_width, AssetPath(s.asset))) {
                             if (ToggleFavoriteAsset(s, s.asset)) { ++r.filtered_revision; changed = true; }
+                        }
+                        if (selected_button(TextLocalized("browser.open_folder","Open containing folder"), false, control_width, !AssetFolder(s.asset).empty())) {
+                            changed |= OpenAssetFolder(c, s.asset);
                         }
                         if (selected_button(TextLocalized("editor.show_tools","Controls"),false,control_width)) ShowEditorToolbar(c);
                         if (selected_button(TextLocalized("browser.reset_view","Reset preview view"),false,control_width)) { s.preview_yaw = 35; s.preview_elevation = 20; s.preview_zoom = 1; r.next_viewer_capture = 0; changed = true; }
@@ -494,7 +645,7 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                                 selected = &item;
                             }
                             if ((!row.group || row.member) && ui.frame_state && (ui.frame_state(ui.user)&ANOMALY_UI_FRAME_V1_ITEM_HOVERED)) {
-                                hovered_asset_path = item.item.asset;
+                                hovered_tooltip = std::string(CatalogNames::ShortName(item.item.asset));
                             }
                         }
                     }
@@ -554,10 +705,15 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                             changed |= LocateAssetInCatalog(c, selected->item.asset);
                         }
                         ui.table_next_column(ui.user);
+                        if (button(TextLocalized("selection.open_folder","Open folder"),count == 1 && !AssetFolder(selected->item.asset).empty(),-1)) {
+                            changed |= OpenAssetFolder(c, selected->item.asset);
+                        }
+                        ui.table_next_row(ui.user); ui.table_next_column(ui.user);
                         if (button(TextLocalized("selection.replace_asset","Replace mesh"),can_replace,-1)) {
                             if (RecordRecentAsset(s, s.asset)) { ++r.filtered_revision; changed = true; }
                             send(Action::replace_asset,r.selected);
                         }
+                        ui.table_next_column(ui.user);
                     }
                     if (AssetPath(s.asset)) {
                         const auto target_name = c.names->Name(s.asset).label;
@@ -744,20 +900,19 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
     if (changed && Valid(s)) c.persistence.SettingsChanged(s);
     if (!Valid(s)) wrapped(TextLocalized("error.settings","Enter valid distances, steps and positive scale values before placing objects"));
     constexpr std::uint64_t HoverTooltipDelayMs = 500;
-    if (hovered_asset_path.empty() || r.dragging_live) {
+    if (hovered_tooltip.empty() || r.dragging_live) {
         r.hovered_asset.clear();
         r.hovered_asset_since = 0;
     } else {
         const auto now = GetTickCount64();
-        if (r.hovered_asset != hovered_asset_path) {
-            r.hovered_asset.assign(hovered_asset_path);
+        if (r.hovered_asset != hovered_tooltip) {
+            r.hovered_asset = hovered_tooltip;
             r.hovered_asset_since = now;
         }
-        const auto hovered_asset_name = CatalogNames::ShortName(hovered_asset_path);
-        if (!hovered_asset_name.empty() && now - r.hovered_asset_since >= HoverTooltipDelayMs &&
+        if (now - r.hovered_asset_since >= HoverTooltipDelayMs &&
             ui.overlay_rect_filled && ui.overlay_text && ui.overlay_measure_text) {
             float tw{}, th{};
-            ui.overlay_measure_text(ui.user, StringView(hovered_asset_name), 0, &tw, &th);
+            ui.overlay_measure_text(ui.user, StringView(hovered_tooltip), 0, &tw, &th);
             float px = r.input.mouse_x + 14.0f, py = r.input.mouse_y + 18.0f;
             if (ui.overlay_viewport_size) {
                 float vw{}, vh{};
@@ -766,7 +921,7 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                 if (vh > 0 && py + th + 10.0f > vh) py = std::max(8.0f, r.input.mouse_y - th - 14.0f);
             }
             ui.overlay_rect_filled(ui.user, px - 8.0f, py - 5.0f, tw + 16.0f, th + 10.0f, ANOMALY_RGBA_V1(18, 22, 28, 232), 6.0f);
-            ui.overlay_text(ui.user, px, py, StringView(hovered_asset_name), ANOMALY_RGBA_V1(245, 248, 255, 255), 0);
+            ui.overlay_text(ui.user, px, py, StringView(hovered_tooltip), ANOMALY_RGBA_V1(245, 248, 255, 255), 0);
         }
     }
 }

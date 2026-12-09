@@ -168,6 +168,30 @@ bool LocateAssetInCatalog(Context& c, std::string_view asset_path) {
     }
     return true;
 }
+bool OpenAssetFolder(Context& c, std::string_view asset_path) {
+    const auto folder = AssetFolder(asset_path);
+    if (folder.empty()) return LocateAssetInCatalog(c, asset_path);
+    auto& r = c.render;
+    auto& s = r.settings;
+    s.asset.assign(asset_path.begin(), asset_path.end());
+    std::fill(std::begin(r.asset), std::end(r.asset), '\0');
+    std::copy(s.asset.begin(), s.asset.end(), r.asset);
+    s.filter.clear();
+    r.filter[0] = '\0';
+    r.folder_filter[0] = '\0';
+    s.folder = folder;
+    s.category = 0;
+    r.catalog_page = 0;
+    ExpandFolderAncestors(r.expanded_folders, folder);
+    ++r.folder_tree_revision;
+    ++r.filtered_revision;
+    r.pending_locate_asset = s.asset;
+    r.focus_browse_tab = true;
+    if (c.window && c.window->set_open && c.window_handle.id) {
+        static_cast<void>(c.window->set_open(c.window->user, c.window_handle, 1));
+    }
+    return true;
+}
 bool SceneInput(Context& c, const AnomalyUiServiceV1& ui) {
     if (!c.input || !c.input->snapshot) { c.snap_input = false; c.snap_grid_requested = false; return false; }
     auto& r = c.render;

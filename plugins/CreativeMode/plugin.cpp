@@ -8,6 +8,7 @@
 #include "selection.hpp"
 #include "history.hpp"
 #include "capture_image.hpp"
+#include "folder_tree.hpp"
 #include "ui_layout.hpp"
 #include <Windows.h>
 #include <d3d12.h>
@@ -182,9 +183,17 @@ struct RenderState {
     std::vector<std::size_t> scene_matches;
     std::uint64_t scene_focus{};
     bool scene_properties{};
-    std::shared_ptr<const std::vector<Asset>> folder_catalog;
-    std::string folder_query;
-    std::vector<std::string> child_folders;
+    FolderTree folder_tree;
+    std::shared_ptr<const std::vector<Asset>> folder_tree_catalog;
+    std::uint32_t folder_tree_category{99};
+    std::string folder_tree_search;
+    bool folder_tree_sort_by_count{true};
+    std::unordered_set<std::string> expanded_folders{"/Game/"};
+    char folder_filter[129]{};
+    std::string folder_rows_filter;
+    std::uint64_t folder_tree_revision{}, folder_rows_revision{};
+    std::vector<FolderTreeRow> folder_rows;
+    bool categories_open{true}, bookmarks_open{true}, folders_open{true};
     char blueprint_file[4097]{};
     std::string blueprint_picker_error;
     Pose pose;
@@ -1552,6 +1561,7 @@ AnomalyStatusV1 ANOMALY_CALL Start(void* raw) noexcept {
         std::copy(document.settings.scene_filter.begin(),document.settings.scene_filter.end(),c.render.scene_filter);
         std::copy(document.settings.asset.begin(), document.settings.asset.end(), c.render.asset);
         std::copy(document.settings.blueprint_file.begin(),document.settings.blueprint_file.end(),c.render.blueprint_file);
+        ExpandFolderAncestors(c.render.expanded_folders, document.settings.folder);
         c.window = Query<AnomalyWindowServiceV1>(c.host, ANOMALY_WINDOW_SERVICE_V1_ID);
         if (c.window && c.window->register_window && c.window->set_open && c.window->begin && c.window->end && c.window->state) {
             AnomalyWindowSpecV1 spec{sizeof(spec)};

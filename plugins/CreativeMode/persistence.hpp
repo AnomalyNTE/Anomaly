@@ -132,6 +132,17 @@ class Persistence {
         "maxLength": 512
       }
     },
+    "favoriteFolders": {
+      "type": "array",
+      "maxItems": 32,
+      "items": {
+        "type": "string",
+        "maxLength": 512
+      }
+    },
+    "folderSortByCount": {
+      "type": "boolean"
+    },
     "snap": {
       "type": "boolean"
     },
