@@ -103,6 +103,9 @@ class Persistence {
     "blueprintRelative": {
       "type": "boolean"
     },
+    "blueprintCombine": {
+      "type": "boolean"
+    },
     "previewYaw": {
       "type": "number"
     },

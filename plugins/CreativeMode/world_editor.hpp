@@ -895,86 +895,114 @@ bool DrawEditorToolbar(Context& c, const AnomalyUiServiceV1& ui) {
         if (toggle("editor.follow_player","Follow",s.follow_player)) Request(c,{Action::follow_preview,v->world,s});
         ui.table_next_column(ui.user); toggle("editor.align_surface","Align slope",s.align_surface);
     }
+    const auto flow_metrics = Layout(ui);
+    const float flow_budget = std::max(160.0f, flow_metrics.available_width);
+    const bool can_measure_btn = ui.struct_size >= offsetof(AnomalyUiServiceV1, overlay_measure_text) + sizeof(ui.overlay_measure_text) && ui.overlay_measure_text;
+    const auto estimate_btn_width = [&](std::string_view label) {
+        const auto hash = label.find("##");
+        const auto visible_text = (hash == std::string_view::npos) ? label : label.substr(0, hash);
+        float tw{};
+        if (can_measure_btn) {
+            float th{};
+            ui.overlay_measure_text(ui.user, StringView(visible_text), 0.0f, &tw, &th);
+        } else {
+            for (std::size_t i = 0; i < visible_text.size();) {
+                const auto ch = static_cast<unsigned char>(visible_text[i]);
+                const std::size_t step = (ch < 0x80u) ? 1u : ((ch & 0xE0u) == 0xC0u ? 2u : ((ch & 0xF0u) == 0xE0u ? 3u : 4u));
+                tw += (step > 1u ? 1.0f : 0.55f) * flow_metrics.font_size;
+                i += std::min(step, visible_text.size() - i);
+            }
+        }
+        return tw + 2.0f * flow_metrics.frame_padding_x + 8.0f;
+    };
+    float row_used = 0.0f;
+    const auto place_next = [&](std::string_view label) {
+        const float w = estimate_btn_width(label);
+        if (row_used > 0.0f) {
+            if (row_used + flow_metrics.item_spacing_x + w <= flow_budget) {
+                ui.same_line(ui.user, 0, -1);
+                row_used += flow_metrics.item_spacing_x + w;
+            } else {
+                row_used = w;
+            }
+        } else {
+            row_used = w;
+        }
+    };
+    const auto flow_button = [&](const std::string& label, bool enabled) {
+        place_next(label);
+        return ui.button_enabled(ui.user, StringView(label), 0, 0, enabled) != 0;
+    };
+    const bool brush_styled = ui.struct_size >= offsetof(AnomalyUiServiceV1,button_selected)+sizeof(ui.button_selected) && ui.button_selected;
+    const auto flow_toggle = [&](const std::string& label, bool active, bool enabled) {
+        place_next(label);
+        return brush_styled
+            ? ui.button_selected(ui.user, StringView(label), 0, 0, active, enabled) != 0
+            : ui.button_enabled(ui.user, StringView(label), 0, 0, enabled) != 0;
+    };
     if (v->has_preview && !c.render.brush_mode) {
         const bool complete = (!v->blueprint_preview || (!v->blueprint_placing && v->blueprint_ready == v->blueprint_total)) &&
             v->items.size()+(v->blueprint_preview ? v->blueprint_total : 1) <= s.object_limit;
-        if (ui.button_enabled(ui.user,StringView(c.localizer.Text("action.place","Place here")),0,0,v->ready && complete))
+        if (flow_button(c.localizer.Text("action.place","Place here"), v->ready && complete))
             Request(c,{Action::place,v->world,s});
-        ui.same_line(ui.user,0,-1);
-        if (ui.button_enabled(ui.user,StringView(c.localizer.Text("blueprint.snap_ground","Snap to ground")),0,0,v->ready && (!v->blueprint_preview || !v->blueprint_placing)))
+        if (flow_button(c.localizer.Text("blueprint.snap_ground","Snap to ground"), v->ready && (!v->blueprint_preview || !v->blueprint_placing)))
             Request(c,{Action::snap_preview,v->world,s});
-        ui.same_line(ui.user,0,-1);
-        if (ui.button(ui.user,StringView(c.localizer.Text("action.cancel","Cancel preview")),0,0)) Request(c,{Action::cancel,v->world,s});
-        ui.same_line(ui.user,0,-1);
+        if (flow_button(c.localizer.Text("action.cancel","Cancel preview"), true))
+            Request(c,{Action::cancel,v->world,s});
     }
-    const bool brush_styled = ui.struct_size >= offsetof(AnomalyUiServiceV1,button_selected)+sizeof(ui.button_selected) && ui.button_selected;
-    const auto free_cam_label = c.localizer.Text("editor.free_cam","Free cam");
     const bool free_cam_enabled = v->ready && (c.render.free_cam_active || v->camera_valid);
-    const bool free_cam_clicked = brush_styled
-        ? ui.button_selected(ui.user,StringView(free_cam_label),0,0,c.render.free_cam_active,free_cam_enabled) != 0
-        : ui.button_enabled(ui.user,StringView(free_cam_label),0,0,free_cam_enabled) != 0;
-    if (free_cam_clicked) {
+    if (flow_toggle(c.localizer.Text("editor.free_cam","Free cam"), c.render.free_cam_active, free_cam_enabled)) {
         if (c.render.free_cam_active) ExitFreeCam(c);
         else EnterFreeCam(c);
     }
-    ui.same_line(ui.user,0,-1);
-    const auto brush_label = c.localizer.Text("editor.brush_mode","Brush");
     const bool brush_enabled = v->ready && !v->blueprint_preview && AssetPath(s.asset);
-    const bool brush_clicked = brush_styled
-        ? ui.button_selected(ui.user,StringView(brush_label),0,0,c.render.brush_mode,brush_enabled) != 0
-        : ui.button_enabled(ui.user,StringView(brush_label),0,0,brush_enabled) != 0;
-    if (brush_clicked) {
+    if (flow_toggle(c.localizer.Text("editor.brush_mode","Brush"), c.render.brush_mode, brush_enabled)) {
         if (c.render.brush_mode) ExitBrushMode(c);
         else EnterBrushMode(c);
     }
-    ui.same_line(ui.user,0,-1);
     const bool editable = v->ready && !v->has_preview && !v->restoring;
     const bool has_selection = !v->selected_ids.empty();
     const bool any_locked = has_selection && v->locked_ids && std::any_of(v->selected_ids.begin(), v->selected_ids.end(), [&](std::uint64_t id) { return v->locked_ids->contains(id); });
     const bool any_hidden = has_selection && v->hidden_ids && std::any_of(v->selected_ids.begin(), v->selected_ids.end(), [&](std::uint64_t id) { return v->hidden_ids->contains(id); });
     const std::size_t hidden_total = v->hidden_ids ? v->hidden_ids->size() : 0;
     const bool is_single_group = v->selection_info.single_group != 0;
-    if (ui.button_enabled(ui.user,StringView(c.localizer.Text("history.undo","Undo")),0,0,v->ready && v->can_undo && !v->history_busy)) Request(c,{Action::undo,v->world,s});
-    ui.same_line(ui.user,0,-1);
-    if (ui.button_enabled(ui.user,StringView(c.localizer.Text("history.redo","Redo")),0,0,v->ready && v->can_redo && !v->history_busy)) Request(c,{Action::redo,v->world,s});
-    ui.same_line(ui.user,0,-1);
+    if (flow_button(c.localizer.Text("history.undo","Undo"), v->ready && v->can_undo && !v->history_busy)) Request(c,{Action::undo,v->world,s});
+    if (flow_button(c.localizer.Text("history.redo","Redo"), v->ready && v->can_redo && !v->history_busy)) Request(c,{Action::redo,v->world,s});
     if (is_single_group) {
-        if (ui.button_enabled(ui.user,StringView(c.localizer.Text("selection.ungroup","Ungroup")),0,0,editable))
+        if (flow_button(c.localizer.Text("selection.ungroup","Ungroup"), editable))
             Request(c,{Action::ungroup,v->world,s});
     } else {
-        if (ui.button_enabled(ui.user,StringView(c.localizer.Text("selection.group","Group")),0,0,editable && v->selected_ids.size() > 1))
+        if (flow_button(c.localizer.Text("selection.group","Group"), editable && v->selected_ids.size() > 1))
             Request(c,{Action::group,v->world,s});
     }
-    ui.same_line(ui.user,0,-1);
-    if (ui.button_enabled(ui.user,StringView(any_locked ? c.localizer.Text("selection.unlock","Unlock") : c.localizer.Text("selection.lock","Lock")),0,0,editable && has_selection))
+    if (flow_button(any_locked ? c.localizer.Text("selection.unlock","Unlock") : c.localizer.Text("selection.lock","Lock"), editable && has_selection))
         Request(c,{Action::toggle_lock,v->world,s});
-    ui.same_line(ui.user,0,-1);
-    if (ui.button_enabled(ui.user,StringView(any_hidden ? c.localizer.Text("selection.unhide","Show") : c.localizer.Text("selection.hide","Hide")),0,0,editable && has_selection))
+    if (flow_button(any_hidden ? c.localizer.Text("selection.unhide","Show") : c.localizer.Text("selection.hide","Hide"), editable && has_selection))
         Request(c,{Action::toggle_hide,v->world,s});
     if (hidden_total > 0) {
-        ui.same_line(ui.user,0,-1);
         const auto h_str = std::to_string(hidden_total);
         const std::array h_args{std::string_view(h_str)};
-        if (ui.button_enabled(ui.user,StringView(c.localizer.Format("selection.unhide_all_count","Show all ({0})",h_args)),0,0,editable))
+        if (flow_button(c.localizer.Format("selection.unhide_all_count","Show all ({0})",h_args), editable))
             Request(c,{Action::unhide_all,v->world,s});
     }
-    ui.same_line(ui.user,0,-1);
-    if (ui.button_enabled(ui.user,StringView(c.localizer.Text("action.snap","Snap to grid")),0,0,editable && !any_locked && has_selection && v->selection_ready && Valid(s)))
+    const auto ground_label = v->selected_ids.size() > 1
+        ? c.localizer.Text("selection.naturalize_ground","Snap ground")
+        : c.localizer.Text("editor.snap_ground","Ground");
+    if (flow_button(ground_label, editable && !any_locked && has_selection))
+        Request(c,{Action::naturalize_ground,v->world,s});
+    if (flow_button(c.localizer.Text("action.snap","Snap to grid"), editable && !any_locked && has_selection && v->selection_ready && Valid(s)))
         Request(c,{Action::snap_selection,v->world,s});
-    ui.same_line(ui.user,0,-1);
-    if (ui.button_enabled(ui.user,StringView(c.localizer.Text("editor.delete","Delete")),0,0,editable && !any_locked && has_selection))
+    if (flow_button(c.localizer.Text("editor.delete","Delete"), editable && !any_locked && has_selection))
         Request(c,{Action::remove,v->world,s});
     const auto help = c.localizer.Text("editor.help","Help");
-    ui.same_line(ui.user,0,-1);
-    if (ui.button(ui.user,StringView(help),0,0)) ui.open_popup(ui.user,StringView(help));
+    if (flow_button(help, true)) ui.open_popup(ui.user,StringView(help));
     const auto hint = [&](std::string_view text) {
         DrawWrappedText(ui, text);
     };
     const auto remaining = Layout(ui);
-    if (remaining.available_height >= remaining.font_size+remaining.item_spacing_y)
-        hint(c.render.free_cam_active
-            ? c.localizer.Text("editor.free_cam_hint","Free cam active (all shortcuts swallowed from game): Right drag look · Middle / Shift+Right drag pan · Alt+Right orbit · Wheel fly · F focus")
-            : c.localizer.Text("editor.gestures","Drag arrows: move · Rings: rotate · Corners: uniform scale · Alt+drag: duplicate & transform"));
+    hint(c.render.free_cam_active
+        ? c.localizer.Text("editor.free_cam_hint","Free cam active (all shortcuts swallowed from game): Right drag look · Middle / Shift+Right drag pan · Alt+Right orbit · Wheel fly · F focus")
+        : c.localizer.Text("editor.gestures","Drag arrows: move · Rings: rotate · Corners: uniform scale · Alt+drag: duplicate & transform"));
     float vw = 1280.0f, vh = 720.0f;
     if (ui.overlay_viewport_size) {
         float w{}, h{};

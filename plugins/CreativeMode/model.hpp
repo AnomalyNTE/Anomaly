@@ -148,6 +148,7 @@ struct Settings {
     std::string filter, scene_filter, asset{"/Engine/BasicShapes/Cube.Cube"}, folder;
     std::string blueprint_file{"blueprint.anobp"};
     bool blueprint_relative{};
+    bool blueprint_combine{};
     double distance{500}, height{}, move_step{50}, angle_step{15}, grid{50};
     bool snap{true}, collision{true}, follow_player{};
     Vector rotation{}, scale{1, 1, 1};
@@ -262,7 +263,7 @@ inline nlohmann::json EncodeSettings(const Settings& s) {
         {"collision",s.collision},{"rotation",s.rotation},{"scale",s.scale},{"editorEnabled",s.editor_enabled},
         {"fineTune",s.fine_tune},{"category",s.category},{"objectLimit",s.object_limit},{"followPlayer",s.follow_player},
         {"moveHandles",s.move_handles},{"rotateHandles",s.rotate_handles},{"scaleHandles",s.scale_handles},{"localMove",s.local_move},{"alignSurface",s.align_surface},
-        {"folder",s.folder},{"blueprintFile",s.blueprint_file},{"blueprintRelative",s.blueprint_relative},
+        {"folder",s.folder},{"blueprintFile",s.blueprint_file},{"blueprintRelative",s.blueprint_relative},{"blueprintCombine",s.blueprint_combine},
         {"previewYaw",s.preview_yaw},{"previewElevation",s.preview_elevation},{"previewZoom",s.preview_zoom},
         {"favorites",s.favorites},{"recentAssets",s.recent_assets},{"favoriteFolders",s.favorite_folders},
         {"recentBlueprints",s.recent_blueprints},{"folderSortByCount",s.folder_sort_by_count},
@@ -285,6 +286,7 @@ inline Settings DecodeSettings(const nlohmann::json& s) {
     result.object_limit = static_cast<std::uint32_t>(object_limit);
     result.folder = s.value("folder",std::string{}); result.blueprint_file = s.value("blueprintFile",std::string{"blueprint.anobp"});
     result.blueprint_relative = s.value("blueprintRelative",false);
+    result.blueprint_combine = s.value("blueprintCombine",false);
     result.preview_yaw = s.value("previewYaw",35.0); result.preview_elevation = s.value("previewElevation",20.0); result.preview_zoom = s.value("previewZoom",1.0);
     const auto decode_paths = [&](const char* key, std::size_t limit) {
         std::vector<std::string> out;

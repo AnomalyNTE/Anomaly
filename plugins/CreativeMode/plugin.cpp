@@ -110,8 +110,8 @@ template<class T> const T* Query(const AnomalyHostApiV1* host, const char* id, s
 }
 enum class Action { refresh, preview, place, cancel, move, duplicate, remove, clear, save, restore,
                     select_aim, select_screen, freeze_preview, drop_asset, stop_restore, select_item, deselect, follow_preview, preview_blueprint, blueprint_mode,
-                    select_rect,select_all,copy,paste,group,ungroup,undo,redo,rename_group,toggle_lock,snap_selection,replace_asset,set_collision,snap_preview,
-                    toggle_hide,unhide_all };
+                    select_rect,select_all,select_same_asset,copy,paste,group,ungroup,undo,redo,rename_group,toggle_lock,snap_selection,replace_asset,set_collision,snap_preview,
+                    toggle_hide,unhide_all,naturalize_ground,naturalize_yaw,naturalize_scale };
 struct Command {
     Action action{};
     Handle world;
@@ -184,6 +184,9 @@ struct RenderState {
     std::unordered_set<std::uint32_t> expanded_groups;
     std::uint64_t scene_expanded_revision{};
     std::uint64_t scene_built_expanded_revision{};
+    enum class SceneFilter : std::uint8_t { all, hidden, locked, no_collision };
+    SceneFilter scene_status_filter{SceneFilter::all};
+    SceneFilter scene_built_status_filter{SceneFilter::all};
     std::string scene_query;
     std::vector<SceneRow> scene_rows;
     std::vector<std::size_t> scene_matches;
@@ -206,6 +209,7 @@ struct RenderState {
     std::uint64_t seen_blueprint_revision{};
     std::string auto_preview_blueprint_path;
     std::string last_scanned_blueprint_dir;
+    std::size_t last_scanned_recent_count{SIZE_MAX};
     bool ui_blueprint_pending{};
     Pose pose;
     bool collision{true};
@@ -391,6 +395,7 @@ struct Context {
     Settings preview_settings;
     AnomalyNteCameraSnapshotV1 camera{sizeof(camera)};
     std::uint64_t next_id{1}, focus{}, edit_revision{}, scene_revision{};
+    std::uint64_t naturalize_rng{0x9e3779b97f4a7c15ull};
     struct {
         Handle world{};
         std::uint64_t id{};
@@ -1092,7 +1097,12 @@ void ExecuteAction(Context& c, const Command& command) {
     case Action::blueprint_mode:
         if (c.blueprint_preview && !c.blueprint_preview->placing) {
             try {
-                const auto pose = BlueprintPlacement(c,*c.blueprint_preview->blueprint,command.settings);
+                auto& group = *c.blueprint_preview;
+                auto placement = PlacementGroups(c.items, group.blueprint->items, command.combine, group.blueprint->group_names);
+                group.placement_groups = std::move(placement.ids);
+                group.placement_subgroups = std::move(placement.subgroups);
+                group.placement_names = std::move(placement.names);
+                const auto pose = BlueprintPlacement(c,*group.blueprint,command.settings);
                 MovePreview(c,pose); c.preview_settings = command.settings;
                 SetPreviewFollow(c,command.settings.blueprint_relative && command.settings.follow_player); c.blueprint_error.clear();
             } catch (const std::exception& error) { c.blueprint_error = error.what(); }
@@ -1493,6 +1503,126 @@ void ExecuteAction(Context& c, const Command& command) {
         SetSelection(c,std::move(ids));
         break;
     }
+    case Action::select_same_asset: {
+        if (c.preview || c.blueprint_preview) break;
+        std::string target_asset;
+        const auto source_id = command.id ? command.id : (c.selected_ids.empty() ? std::uint64_t{} : c.selected_ids.front());
+        if (source_id) {
+            for (const auto& item : c.items) if (item.id == source_id) { target_asset = item.item.asset; break; }
+        } else if (AssetPath(command.settings.asset)) {
+            target_asset = command.settings.asset;
+        }
+        if (target_asset.empty()) break;
+        std::vector<std::uint64_t> ids;
+        for (const auto& item : c.items) {
+            if (item.item.asset == target_asset) ids.push_back(item.id);
+        }
+        if (!ids.empty()) {
+            const auto count_str = std::to_string(ids.size());
+            const std::array args{std::string_view(count_str)};
+            SetSelection(c, std::move(ids), source_id);
+            EditFeedback(c, c.localizer.Format("selection.same_asset_feedback", "Selected all matching objects ({0})", args));
+        }
+        break;
+    }
+    case Action::naturalize_ground:
+    case Action::naturalize_yaw:
+    case Action::naturalize_scale: {
+        if (c.preview || c.blueprint_preview || c.selected_ids.empty()) break;
+        if (AnyLocked(c, c.selected_ids)) {
+            Status(c, c.localizer.Text("status.locked", "Selected objects are locked; unlock them first"));
+            break;
+        }
+        if (c.selection_assembly) {
+            auto& assembly = *c.selection_assembly;
+            for (std::size_t i = assembly.detached; i < assembly.attached; ++i) {
+                if (c.engine->Alive(assembly.members[i].object)) c.engine->Detach(assembly.members[i].object);
+            }
+            if (c.engine->Alive(assembly.root)) c.engine->Destroy(assembly.root);
+            c.selection_assembly.reset();
+        }
+        const std::unordered_set<std::uint64_t> sel(c.selected_ids.begin(), c.selected_ids.end());
+        std::vector<Address> ignored;
+        if (command.action == Action::naturalize_ground) {
+            if (c.player && c.player->get_object_handles) {
+                Handle pawn{}, controller{};
+                if (c.player->get_object_handles(c.player->user, &pawn, &controller).code == 0) {
+                    if (const auto actor = c.engine->Resolve(pawn)) ignored.push_back(actor);
+                }
+            }
+            for (const auto& item : c.items) {
+                if (sel.contains(item.id)) {
+                    if (const auto actor = c.engine->Resolve(item.actor)) ignored.push_back(actor);
+                }
+            }
+        }
+        c.naturalize_rng ^= GetTickCount64() * 0x9e3779b97f4a7c15ull;
+        if (!c.naturalize_rng) c.naturalize_rng = 0x9e3779b97f4a7c15ull;
+        const auto next_unit = [&]() -> double {
+            c.naturalize_rng ^= c.naturalize_rng >> 12;
+            c.naturalize_rng ^= c.naturalize_rng << 25;
+            c.naturalize_rng ^= c.naturalize_rng >> 27;
+            const auto value = c.naturalize_rng * 2685821657736338717ull;
+            return static_cast<double>(value >> 11) * (1.0 / 9007199254740992.0);
+        };
+        std::size_t modified{};
+        for (auto& item : c.items) {
+            if (!sel.contains(item.id) || !c.engine->Alive(item)) continue;
+            const Vector anchor = Finite(item.anchor) ? item.anchor : item.item.pose.position;
+            if (command.action == Action::naturalize_ground) {
+                double top_z = item.corners[0][2], bottom_z = item.corners[0][2];
+                for (const auto& pt : item.corners) {
+                    top_z = std::max(top_z, pt[2]);
+                    bottom_z = std::min(bottom_z, pt[2]);
+                }
+                const auto hit = c.engine->TraceRay({anchor[0], anchor[1], top_z + 20.0}, {anchor[0], anchor[1], bottom_z - 10000.0}, ignored);
+                if (!hit || !Finite(hit->first) || !Finite(hit->second)) continue;
+                Pose target = item.item.pose;
+                if (command.settings.align_surface) {
+                    target = editor::AlignPoseToSurface(item.item.pose, anchor, item.corners, hit->first, hit->second, item.item.pose.rotation[1]);
+                } else {
+                    target.position[2] += hit->first[2] - bottom_z;
+                }
+                if (target.Valid() && !SamePose(target, item.item.pose)) {
+                    c.engine->Move(item, target);
+                    ++modified;
+                }
+            } else if (command.action == Action::naturalize_yaw) {
+                const double angle_rad = (next_unit() * 360.0 - 180.0) * std::numbers::pi / 180.0;
+                const auto rotated = editor::RotatedAround(item.item.pose, anchor, {0.0, 0.0, 1.0}, angle_rad);
+                if (rotated.Valid()) {
+                    c.engine->Move(item, rotated);
+                    ++modified;
+                }
+            } else if (command.action == Action::naturalize_scale) {
+                double bottom_z = item.corners[0][2];
+                for (const auto& pt : item.corners) bottom_z = std::min(bottom_z, pt[2]);
+                const Vector pivot{anchor[0], anchor[1], bottom_z};
+                const double ratio = 0.85 + next_unit() * 0.30;
+                Vector target_scale = item.item.pose.scale;
+                ScaleUniformly(target_scale, ratio);
+                const auto scaled = editor::ScaledAround(item.item.pose, pivot, target_scale);
+                if (scaled.Valid()) {
+                    c.engine->Move(item, scaled);
+                    ++modified;
+                }
+            }
+        }
+        if (modified > 0) {
+            c.ground_cache = {};
+            c.editor_frame.store({});
+            ++c.edit_revision; ++c.scene_revision;
+            const auto count_str = std::to_string(modified);
+            const std::array args{std::string_view(count_str)};
+            if (command.action == Action::naturalize_ground)
+                EditFeedback(c, c.localizer.Format("selection.naturalize_ground_feedback", "Snapped {0} objects to ground", args));
+            else if (command.action == Action::naturalize_yaw)
+                EditFeedback(c, c.localizer.Format("selection.naturalize_yaw_feedback", "Randomized yaw for {0} objects", args));
+            else
+                EditFeedback(c, c.localizer.Format("selection.naturalize_scale_feedback", "Randomized scale for {0} objects", args));
+        }
+        break;
+    }
     case Action::copy: {
         auto items = SelectedItems(c);
         if (!items.empty()) {
@@ -1592,7 +1722,9 @@ void Execute(Context& c,const Command& command) {
     std::optional<EditKind> kind;
     switch (command.action) {
     case Action::place: case Action::drop_asset: kind = EditKind::place; break;
-    case Action::move: case Action::snap_selection: kind = EditKind::transform; break;
+    case Action::move: case Action::snap_selection:
+    case Action::naturalize_ground: case Action::naturalize_yaw: case Action::naturalize_scale:
+        kind = EditKind::transform; break;
     case Action::duplicate: kind = EditKind::duplicate; break;
     case Action::remove: kind = EditKind::remove; break;
     case Action::clear: kind = EditKind::clear; break;
@@ -1853,7 +1985,7 @@ AnomalyStatusV1 ANOMALY_CALL Start(void* raw) noexcept {
             static_cast<void>(c.window->register_window(c.window->user, &spec, &c.window_handle));
             const auto tools_title = c.localizer.Text("editor.title","CreativeMode · Object controls");
             spec.id = StringView("creative-mode-tools"); spec.title = StringView(tools_title);
-            spec.initial_width = 760; spec.initial_height = 220; spec.minimum_width = 620; spec.minimum_height = 190;
+            spec.initial_width = 760; spec.initial_height = 250; spec.minimum_width = 520; spec.minimum_height = 230;
             spec.default_open = 0;
             static_cast<void>(c.window->register_window(c.window->user,&spec,&c.toolbar_handle));
         }
