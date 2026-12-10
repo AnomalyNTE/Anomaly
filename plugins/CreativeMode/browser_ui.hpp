@@ -89,7 +89,7 @@ void UpdateSceneRows(Context& c,const View& view,const AnomalyUiServiceV1& ui) {
                     const bool mem_hidden = is_hidden(mem.id);
                     const bool mem_status = matches_status(mem, mem_locked, mem_hidden);
                     const std::array args{std::string_view(id),std::string_view(m.label)};
-                    auto mem_label = "  " + decorate(c.localizer.Format("text.item","#{0} {1}",args), mem_locked, mem_hidden);
+                    auto mem_label = decorate(c.localizer.Format("text.item","#{0} {1}",args), mem_locked, mem_hidden);
                     const bool mem_matched = mem_status && (!has_query || m.matches || matches("#"+id) || matches(mem_label));
                     const auto row_idx = r.scene_rows.size();
                     r.scene_rows.push_back({mem_idx, 1, gid, true, mem_locked, mem_hidden, std::move(mem_label), mem_matched});
@@ -691,6 +691,10 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                                 }
                                 line();
                                 button_width = std::max(24.0f, row_space.available_width - row_space.frame_height - row_space.item_spacing_x);
+                            } else if (row.member) {
+                                const float indent = row_space.frame_height + row_space.item_spacing_x;
+                                if (ui.set_cursor_pos_x) ui.set_cursor_pos_x(ui.user, row_space.cursor_x + indent);
+                                button_width = std::max(24.0f, row_space.available_width - indent);
                             }
                             const auto suffix = row.member ? ("###scene-member-" + std::to_string(item.id)) : ("###scene-object-" + std::to_string(item.id));
                             const auto row_label = FitLabel(ui,row.label,button_width-2*row_space.frame_padding_x)+suffix;
