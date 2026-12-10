@@ -34,7 +34,7 @@ destroying game actors.
 - Each `scene.list` item also reports `anchor` (its compensated visual/surface pivot for off-center meshes such as road segments), `locked`, `hidden`, and optional `customData` (CustomPrimitiveData color/style variant floats)
 - `objects.spawn` items accept optional `placement`: `"raw"` (default actor pose), `"anchor"` (place `anchor` at `pose.position`), or `"surface"` (raycast downward and rest flush on terrain or placed collision surfaces, with optional `align_surface: true` to tilt onto slopes and `ignore_placed: true` to ignore existing placed objects), plus optional `variant` (`0`-`32`) or `custom_data` float array for color/style variants
 - `objects.set_variant` updates `variant` or `custom_data` on existing placed objects (`0` or `[]` resets to default); changes persist in layouts and v4 blueprints and support undo
-- `native.pick_ray` discovers and tracks editable native world props, foliage instances or FastGeo geometry along a world ray (`start` to `end`), returning their `id`, `asset`, `pose`, `bounds` and `custom_data`; use `native.list`, `native.transform`, `native.hide`, `native.group`, `native.ungroup` and `native.restore` to edit or restore them non-destructively (all undoable)
+- `native.pick_ray` discovers and tracks editable native world props, foliage instances or FastGeo geometry along a world ray (`start` to `end`), and `native.scan_area` scans a sphere (`center` defaults to player/camera, `radius` up to 20000 cm, optional `query` filter and `track: true` / `select: true`) to discover or batch-track native objects; use `native.list`, `native.transform`, `native.hide`, `native.group`, `native.ungroup` and `native.restore` to edit or restore them non-destructively (all undoable)
 - `selection.set` and `selection.transform` accept `expand_group: false` to select or transform individual members inside a group without ungrouping; `selection.transform` also accepts `anchor: true` to pivot a single off-center object around its `anchor`
 - A blueprint pose positions its combined root, not its first object
 - Stable object IDs belong to the current loaded editing session
@@ -181,6 +181,7 @@ not call a scene accepted while the latest images still show a known defect.
 | `groups.rename` | Rename `group_id` to `name`, including a nested group |
 | `native.list` | Page tracked native world edits (StaticMesh, ISM foliage, FastGeo) with `offset` and `limit` |
 | `native.pick_ray` | Pick native world objects along `start` to `end`, track `candidate_index` (default `0`), optional `select` |
+| `native.scan_area` | Scan native world objects within a sphere (`center` defaults to player/camera, `radius` 10-20000 cm, optional `query`, `limit`, `track`, `select`) |
 | `native.transform` | Transform or `snap_ground` tracked native objects (`ids` or selection); optional `pose`, `delta`, `expand_group`, `align_surface` |
 | `native.hide` | Hide or show tracked native objects (`ids`, selection, or `all: true`) via `hidden: true/false`; optional `expand_group` |
 | `native.group` | Group two or more tracked native objects (`ids` or selection) for rigid transforms |

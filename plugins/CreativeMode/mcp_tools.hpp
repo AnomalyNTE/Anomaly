@@ -100,6 +100,7 @@ public:
             add("blueprint.export","mcp.export","Export blueprint","Export all objects or supplied object IDs to an .anobp file asynchronously",{{"path",{{"type","string"},{"maxLength",4096}}},{"ids",ids}},Json::array({"path"}),write);
             add("native.list","mcp.native_list","List native world edits","List tracked native world objects (StaticMesh, ISM foliage and FastGeo) with IDs, poses, groups, hidden state and CustomPrimitiveData variants",page,Json::array(),read);
             add("native.pick_ray","mcp.native_pick","Pick native world object","Pick editable native world props, foliage instances or FastGeo geometry along a world ray (start to end in centimeters), track the chosen candidate and return its ID and candidate list",{{"start",array},{"end",array},{"select",{{"type","boolean"}}},{"candidate_index",{{"type","integer"},{"minimum",0},{"maximum",7}}}},Json::array({"start","end"}),write);
+            add("native.scan_area","mcp.native_scan","Scan native objects in area","Scan editable native world props, ISM foliage instances and FastGeo meshes within a sphere (center defaults to player/camera; radius in cm up to 20000), optional query filter and track/select to add matches into native tracking",{{"center",array},{"radius",{{"type","number"},{"minimum",10},{"maximum",20000}}},{"query",{{"type","string"},{"maxLength",256}}},{"limit",{{"type","integer"},{"minimum",1},{"maximum",128}}},{"track",{{"type","boolean"}}},{"select",{{"type","boolean"}}}},Json::array(),write);
             add("native.transform","mcp.native_transform","Transform native objects","Move, rotate, scale or snap tracked native world objects to ground; multiple objects transform rigidly with uniform scale; supports undo",{{"ids",ids},{"pose",pose},{"delta",{{"type","boolean"}}},{"expand_group",{{"type","boolean"}}},{"snap_ground",{{"type","boolean"}}},{"align_surface",{{"type","boolean"}}}},Json::array(),write);
             add("native.hide","mcp.native_hide","Hide or show native objects","Hide or show tracked native world objects (or all tracked with all=true) without destroying game actors; supports undo",{{"ids",ids},{"hidden",{{"type","boolean"}}},{"expand_group",{{"type","boolean"}}},{"all",{{"type","boolean"}}}},Json::array({"hidden"}),write);
             add("native.group","mcp.native_group","Group native objects","Combine two or more tracked native world objects into a native group for rigid editing and selection; supports undo",{{"ids",ids}},Json::array(),write);
@@ -621,6 +622,67 @@ private:
             }
             return {{"hit", true}, {"hit_fastgeo", pick_res.hit_fastgeo}, {"picked_id", picked_id},
                 {"candidates", std::move(cand_list)}, {"selected_native_ids", c_.selected_native_ids}};
+        }
+        if (name == "native.scan_area") {
+            Vector center{};
+            if (args.contains("center")) {
+                center = args.at("center").get<Vector>();
+                Check(Finite(center), "mcp.error_arguments", "Invalid tool arguments");
+            } else if (c_.player_valid) {
+                center = c_.player_position;
+            } else if (c_.camera_valid) {
+                center = {c_.camera.position[0], c_.camera.position[1], c_.camera.position[2]};
+            } else {
+                Check(false, "mcp.error_arguments", "Invalid tool arguments");
+            }
+            const double radius = args.value("radius", 1500.0);
+            Check(std::isfinite(radius) && radius >= 10.0 && radius <= 20000.0, "mcp.error_arguments", "Invalid tool arguments");
+            const auto query = args.value("query", std::string{});
+            Check(query.size() <= 256, "mcp.error_arguments", "Invalid tool arguments");
+            const auto limit = std::clamp<std::size_t>(args.value("limit", std::size_t{32}), 1, 128);
+            const bool track = args.value("track", false);
+            const bool do_select = track && args.value("select", false);
+            std::vector<Address> ignored;
+            const auto add_ign = [&](Handle h) { if (const auto a = c_.engine->Resolve(h)) ignored.push_back(a); };
+            Handle pawn{}, controller{};
+            if (c_.player && c_.player->get_object_handles && c_.player->get_object_handles(c_.player->user, &pawn, &controller).code == 0) add_ign(pawn);
+            for (const auto& item : c_.items) add_ign(item.actor);
+            if (c_.free_cam_actor.actor.id) add_ign(c_.free_cam_actor.actor);
+            if (c_.load_anchor.actor.id) add_ign(c_.load_anchor.actor);
+            if (c_.selection_assembly) add_ign(c_.selection_assembly->root.actor);
+            auto scan = c_.engine->ScanNativeInArea(center, radius, query, limit, ignored);
+            Json items = Json::array();
+            std::vector<std::uint64_t> tracked_ids;
+            bool added_any{};
+            for (auto& candidate : scan.items) {
+                const auto existing = std::find_if(c_.native_edits.begin(), c_.native_edits.end(), [&](const NativeEdit& e) {
+                    return SameNativeKey(e, candidate);
+                });
+                std::uint64_t id{};
+                if (existing != c_.native_edits.end()) {
+                    id = existing->id;
+                } else if (track) {
+                    candidate.id = c_.next_native_id++;
+                    id = candidate.id;
+                    c_.native_edits.push_back(candidate);
+                    added_any = true;
+                }
+                if (id && track && !Contains(tracked_ids, id)) tracked_ids.push_back(id);
+                const NativeEdit& src = (existing != c_.native_edits.end()) ? *existing : candidate;
+                auto entry = NativeEditJson(src);
+                entry["id"] = id ? Json(id) : Json(nullptr);
+                entry["tracked"] = id != 0;
+                entry["name"] = AssetPath(src.asset) ? c_.names->Name(src.asset).label : src.actor_name;
+                entry["distance"] = editor::geometry::Length(editor::geometry::Sub(src.pose.position, center));
+                items.push_back(std::move(entry));
+            }
+            if (do_select && !tracked_ids.empty()) {
+                SetNativeSelection(c_, tracked_ids);
+            } else if (added_any) {
+                ++c_.edit_revision; ++c_.scene_revision;
+            }
+            return {{"center", center}, {"radius", radius}, {"total_matched", scan.total_matched}, {"truncated", scan.truncated},
+                {"items", std::move(items)}, {"tracked_ids", tracked_ids}, {"selected_native_ids", c_.selected_native_ids}};
         }
         if (name == "native.transform") {
             const bool has_pose = args.contains("pose");

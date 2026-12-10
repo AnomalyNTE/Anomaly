@@ -567,6 +567,8 @@
     "mcp.native_list.description": "分页列出已追踪的大世界原生物体（StaticMesh、ISM 植被实例与 FastGeo）的 ID、变换、编组、隐藏状态与配色变体参数",
     "mcp.native_pick": "射线拾取原生物体",
     "mcp.native_pick.description": "沿世界射线（厘米坐标 start 到 end）拾取可编辑的大世界原生摆件、植被实例或 FastGeo 几何，追踪选中候选并返回 ID 与候选列表",
+    "mcp.native_scan": "范围扫描原生物体",
+    "mcp.native_scan.description": "按球形范围（center 默认取玩家或相机位置，radius 厘米上限 20000）扫描可编辑的大世界原生摆件、ISM 植被实例与 FastGeo 网格，支持按关键词筛选以及 track / select 批量加入追踪",
     "mcp.native_transform": "变换原生物体",
     "mcp.native_transform.description": "对已追踪的原生物体进行平移、旋转、缩放或贴地，多选时保持刚体与等比缩放，支持撤销",
     "mcp.native_hide": "隐藏或显示原生物体",
