@@ -111,7 +111,7 @@ template<class T> const T* Query(const AnomalyHostApiV1* host, const char* id, s
 enum class Action { refresh, preview, place, cancel, move, duplicate, remove, clear, save, restore,
                     select_aim, select_screen, freeze_preview, drop_asset, stop_restore, select_item, deselect, follow_preview, preview_blueprint, blueprint_mode,
                     select_rect,select_all,select_same_asset,copy,paste,group,ungroup,undo,redo,rename_group,toggle_lock,snap_selection,replace_asset,set_collision,snap_preview,
-                    toggle_hide,unhide_all,naturalize_ground,naturalize_yaw,naturalize_scale };
+                    toggle_hide,unhide_all,naturalize_ground,naturalize_yaw,naturalize_scale,teleport_to_camera };
 struct Command {
     Action action{};
     Handle world;
@@ -137,8 +137,10 @@ struct View {
     Handle world;
     std::string world_path, status;
     std::string catalog_error;
-    bool ready{}, scanning{}, has_preview{}, restoring{}, camera_valid{}, free_cam_active{};
+    bool ready{}, scanning{}, has_preview{}, restoring{}, camera_valid{}, free_cam_active{}, player_valid{};
+    bool streaming_available{}, teleport_available{};
     Pose camera_pose;
+    Vector player_position{};
     std::uint32_t scan_index{}, scan_count{};
     std::uint64_t focus{};
     std::shared_ptr<const std::vector<Asset>> catalog = std::make_shared<const std::vector<Asset>>();
@@ -271,6 +273,9 @@ struct RenderState {
     bool free_cam_active{};
     Handle free_cam_world{};
     Pose free_cam_pose{};
+    Pose free_cam_entry_pose{};
+    Handle cam_bookmarks_world{};
+    std::array<std::optional<Pose>, 4> cam_bookmarks{};
     FreeCamDrag free_cam_drag{};
     editor::Point free_cam_drag_start{};
     editor::Point free_cam_last_mouse{};
@@ -281,6 +286,7 @@ struct RenderState {
 struct FreeCamIntent {
     Handle world{};
     bool active{};
+    bool stream{};
     Pose pose;
 };
 struct DropPreviewIntent {
@@ -311,6 +317,8 @@ struct Context {
     const AnomalyWindowServiceV1* window{};
     const AnomalyInputServiceV1* input{};
     const AnomalyUe5AhudServiceV1* ahud{};
+    const AnomalyUe5StreamingSourceServiceV1* streaming_source{};
+    const AnomalyNtePlayerTeleportServiceV1* player_teleport{};
     Handle window_handle{}, toolbar_handle{}, ahud_subscription{};
     std::unique_ptr<CatalogNames> names;
     std::unique_ptr<Engine> engine;
@@ -387,7 +395,10 @@ struct Context {
     LiveItem load_anchor;
     LiveItem free_cam_actor;
     Handle saved_view_target{};
-    bool free_cam_active{}, free_cam_failed{};
+    Handle session_world{};
+    bool free_cam_active{}, free_cam_failed{}, streaming_override_armed{};
+    bool player_valid{};
+    Vector player_position{};
     std::optional<Command> waiting_command;
     std::string loading_path;
     std::uint64_t loading_deadline{};
@@ -637,6 +648,10 @@ void Publish(Context& c) {
     v->saved = {c.saved.world,c.saved.items.size()};
     v->camera_valid = c.camera_valid;
     v->free_cam_active = c.free_cam_active;
+    v->player_valid = c.player_valid;
+    v->player_position = c.player_position;
+    v->streaming_available = c.streaming_source && c.streaming_source->set_override && c.streaming_source->clear_override;
+    v->teleport_available = c.player_teleport && c.player_teleport->teleport && c.player_valid && c.session_world.id != 0;
     if (c.camera_valid) {
         v->camera_pose.position = {c.camera.position[0], c.camera.position[1], c.camera.position[2]};
         v->camera_pose.rotation = {
@@ -1709,6 +1724,40 @@ void ExecuteAction(Context& c, const Command& command) {
         Status(c,c.localizer.Text("status.dropped","Asset placed on the surface under the cursor"));
         break;
     }
+    case Action::teleport_to_camera: {
+        if (!command.pose.Valid() || !c.session_world.id) break;
+        if (!c.player || !c.player->snapshot) {
+            Status(c, c.localizer.Text("error.teleport_unavailable", "Player teleport is unavailable"), true);
+            break;
+        }
+        AnomalyNtePlayerSnapshotV1 ps{sizeof(ps)};
+        if (c.player->snapshot(c.player->user, &ps).code != 0 ||
+            !(ps.flags & ANOMALY_NTE_SNAPSHOT_V1_VALID) || (ps.flags & ANOMALY_NTE_SNAPSHOT_V1_STALE) || !ps.handle.id) {
+            Status(c, c.localizer.Text("error.teleport_unavailable", "Player teleport is unavailable"), true);
+            break;
+        }
+        if (!c.player_teleport || !c.player_teleport->teleport) {
+            c.player_teleport = Query<AnomalyNtePlayerTeleportServiceV1>(c.host, ANOMALY_NTE_PLAYER_TELEPORT_SERVICE_V1_ID,
+                offsetof(AnomalyNtePlayerTeleportServiceV1, teleport) + sizeof(AnomalyNtePlayerTeleportServiceV1::teleport));
+        }
+        if (!c.player_teleport || !c.player_teleport->teleport) {
+            Status(c, c.localizer.Text("error.teleport_unavailable", "Player teleport is unavailable"), true);
+            break;
+        }
+        AnomalyNtePlayerTeleportRequestV1 req{sizeof(req)};
+        req.flags = c.streaming_override_armed ? ANOMALY_NTE_PLAYER_TELEPORT_REQUEST_V1_IMMEDIATE : 0u;
+        req.world = c.session_world;
+        req.player = ps.handle;
+        req.position[0] = command.pose.position[0];
+        req.position[1] = command.pose.position[1];
+        req.position[2] = command.pose.position[2];
+        if (c.player_teleport->teleport(c.player_teleport->user, &req).code == 0) {
+            EditFeedback(c, c.localizer.Text("status.teleported_to_camera", "Teleported player to free camera"));
+        } else {
+            Status(c, c.localizer.Text("error.teleport_failed", "Could not teleport player to free camera"), true);
+        }
+        break;
+    }
     }
 }
 void Execute(Context& c,const Command& command) {
@@ -1871,14 +1920,22 @@ void UpdateReservedEditorKey(Context& c) {
     }
 }
 void SyncFreeCamera(Context& c, Handle controller, Handle pawn) {
+    const auto clear_streaming = [&] {
+        if (!c.streaming_override_armed) return;
+        if (c.streaming_source && c.streaming_source->clear_override) {
+            static_cast<void>(c.streaming_source->clear_override(c.streaming_source->user));
+        }
+        c.streaming_override_armed = false;
+    };
     const auto intent = c.free_cam_intent.load();
     const bool want = intent && intent->active && Same(intent->world, c.world) && c.editor_interactive.load() && intent->pose.Valid();
     if (want) {
-        if (c.free_cam_failed) return;
+        if (c.free_cam_failed) { clear_streaming(); return; }
         try {
             if (!c.free_cam_actor.actor.id || !c.engine->Alive(c.free_cam_actor)) {
                 if (!c.engine->EnsureFreeCamera()) {
                     c.free_cam_failed = true;
+                    clear_streaming();
                     Status(c, c.localizer.Text("error.free_cam", "Free camera could not be initialized in the current world"), true);
                     return;
                 }
@@ -1891,6 +1948,7 @@ void SyncFreeCamera(Context& c, Handle controller, Handle pawn) {
                     c.free_cam_actor = {};
                     c.saved_view_target = {};
                     c.free_cam_failed = true;
+                    clear_streaming();
                     Status(c, c.localizer.Text("error.free_cam", "Free camera could not be initialized in the current world"), true);
                     return;
                 }
@@ -1900,19 +1958,41 @@ void SyncFreeCamera(Context& c, Handle controller, Handle pawn) {
                 const auto current_target = c.engine->GetViewTarget(controller);
                 if (!current_target.id || !Same(current_target, c.free_cam_actor.actor)) c.engine->SetViewTarget(controller, c.free_cam_actor.actor);
             }
+            if (intent->stream) {
+                if (!c.streaming_source || !c.streaming_source->set_override || !c.streaming_source->clear_override) {
+                    c.streaming_source = Query<AnomalyUe5StreamingSourceServiceV1>(c.host, ANOMALY_UE5_STREAMING_SOURCE_SERVICE_V1_ID);
+                }
+                if (c.streaming_source && c.streaming_source->set_override) {
+                    AnomalyUe5StreamingSourceOverrideV1 req{sizeof(req)};
+                    req.flags = ANOMALY_UE5_STREAMING_SOURCE_OVERRIDE_V1_ROTATION;
+                    req.position[0] = intent->pose.position[0];
+                    req.position[1] = intent->pose.position[1];
+                    req.position[2] = intent->pose.position[2];
+                    req.rotation[0] = intent->pose.rotation[0];
+                    req.rotation[1] = intent->pose.rotation[1];
+                    req.rotation[2] = intent->pose.rotation[2];
+                    req.duration_milliseconds = ANOMALY_UE5_STREAMING_SOURCE_DURATION_V1_UNTIL_CLEARED;
+                    c.streaming_override_armed = c.streaming_source->set_override(c.streaming_source->user, &req).code == 0;
+                }
+            } else {
+                clear_streaming();
+            }
         } catch (const std::exception& error) {
             if (c.free_cam_actor.actor.id) { try { c.engine->Destroy(c.free_cam_actor); } catch (...) {} c.free_cam_actor = {}; }
             c.free_cam_active = false;
             c.free_cam_failed = true;
+            clear_streaming();
             Status(c, error.what(), true);
         } catch (...) {
             if (c.free_cam_actor.actor.id) { try { c.engine->Destroy(c.free_cam_actor); } catch (...) {} c.free_cam_actor = {}; }
             c.free_cam_active = false;
             c.free_cam_failed = true;
+            clear_streaming();
             Status(c, c.localizer.Text("error.free_cam", "Free camera could not be initialized in the current world"), true);
         }
         return;
     }
+    clear_streaming();
     c.free_cam_failed = false;
     if (c.free_cam_active || c.free_cam_actor.actor.id) {
         try {
@@ -1937,6 +2017,9 @@ AnomalyStatusV1 ANOMALY_CALL Load(const AnomalyHostApiV1* host, void** output) n
         c->input = Query<AnomalyInputServiceV1>(host, ANOMALY_INPUT_SERVICE_V1_ID);
         c->player = Query<AnomalyNtePlayerServiceV1>(host, ANOMALY_NTE_PLAYER_SERVICE_V1_ID,
             offsetof(AnomalyNtePlayerServiceV1, camera_snapshot) + sizeof(AnomalyNtePlayerServiceV1::camera_snapshot));
+        c->streaming_source = Query<AnomalyUe5StreamingSourceServiceV1>(host, ANOMALY_UE5_STREAMING_SOURCE_SERVICE_V1_ID);
+        c->player_teleport = Query<AnomalyNtePlayerTeleportServiceV1>(host, ANOMALY_NTE_PLAYER_TELEPORT_SERVICE_V1_ID,
+            offsetof(AnomalyNtePlayerTeleportServiceV1, teleport) + sizeof(AnomalyNtePlayerTeleportServiceV1::teleport));
         const auto* objects = Query<AnomalyUe5ObjectsServiceV1>(host, ANOMALY_UE5_OBJECTS_SERVICE_V1_ID);
         const auto* names = Query<AnomalyUe5NamesServiceV1>(host, ANOMALY_UE5_NAMES_SERVICE_V1_ID);
         c->render.textures.SetService(Query<AnomalyTextureServiceV1>(host,ANOMALY_TEXTURE_SERVICE_V1_ID),
@@ -2039,12 +2122,17 @@ void ANOMALY_CALL Update(void* raw, double delta) noexcept {
             c.group_names.clear(); c.locked_ids.clear(); c.hidden_ids.clear();
             c.load_anchor = {}; c.loading_path.clear(); c.world = world; c.world_path.clear();
             c.free_cam_actor = {}; c.saved_view_target = {}; c.free_cam_active = false; c.free_cam_failed = false; c.free_cam_intent.store({});
+            if (c.streaming_override_armed && c.streaming_source && c.streaming_source->clear_override) {
+                static_cast<void>(c.streaming_source->clear_override(c.streaming_source->user));
+            }
+            c.streaming_override_armed = false;
             c.focus = 0; c.highlight = 0; c.ground_cache = {}; c.ground_anchor_z.reset(); c.ground_point.reset(); c.ground_normal.reset(); c.scanning = false; c.prepared = false; c.bindings_valid = false;
             c.pending_pick.reset(); c.pending_rect_end.reset(); c.editor_frame.store({}); c.drag_intent.store({}); c.drop_preview_intent.store({}); ++c.edit_revision; ++c.scene_revision;
             c.model_preview.ResetWorld(); c.gpu_capture.store({}); c.gpu_ack = 0;
             std::scoped_lock lock(c.requests_mutex); c.requests.clear();
         }
-        c.ready = ready && c.bindings_valid; c.camera_valid = false;
+        c.ready = ready && c.bindings_valid; c.camera_valid = false; c.player_valid = false;
+        c.session_world = session_ready ? session.world : Handle{};
         if (!ready) { if (c.mcp) c.mcp->Tick(); Publish(c); return; }
         if (!c.prepared) {
             c.prepared = true;
@@ -2062,6 +2150,20 @@ void ANOMALY_CALL Update(void* raw, double delta) noexcept {
             (c.camera.flags & ANOMALY_NTE_SNAPSHOT_V1_VALID) && !(c.camera.flags & ANOMALY_NTE_SNAPSHOT_V1_STALE) &&
             Finite({c.camera.position[0], c.camera.position[1], c.camera.position[2]}) &&
             Finite({c.camera.rotation[0], c.camera.rotation[1], c.camera.rotation[2]});
+        if (c.player && c.player->snapshot) {
+            AnomalyNtePlayerSnapshotV1 ps{sizeof(ps)};
+            if (c.player->snapshot(c.player->user, &ps).code == 0 &&
+                (ps.flags & ANOMALY_NTE_SNAPSHOT_V1_VALID) && !(ps.flags & ANOMALY_NTE_SNAPSHOT_V1_STALE) &&
+                Finite({ps.position[0], ps.position[1], ps.position[2]})) {
+                c.player_valid = true;
+                c.player_position = {ps.position[0], ps.position[1], ps.position[2]};
+            }
+        }
+        if (!c.streaming_source) c.streaming_source = Query<AnomalyUe5StreamingSourceServiceV1>(c.host, ANOMALY_UE5_STREAMING_SOURCE_SERVICE_V1_ID);
+        if (!c.player_teleport) {
+            c.player_teleport = Query<AnomalyNtePlayerTeleportServiceV1>(c.host, ANOMALY_NTE_PLAYER_TELEPORT_SERVICE_V1_ID,
+                offsetof(AnomalyNtePlayerTeleportServiceV1, teleport) + sizeof(AnomalyNtePlayerTeleportServiceV1::teleport));
+        }
         SyncFreeCamera(c, controller, pawn);
         c.engine->SetSceneSize(c.items.size()+c.restore_queue.size()+(c.blueprint_preview ? c.blueprint_preview->items.size()-c.blueprint_preview->committed : 0));
         if (c.mcp) c.mcp->Tick();

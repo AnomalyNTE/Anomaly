@@ -170,6 +170,9 @@ class Persistence {
       "minimum": 0.05,
       "maximum": 2
     },
+    "freeCamStream": {
+      "type": "boolean"
+    },
     "snap": {
       "type": "boolean"
     },

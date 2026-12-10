@@ -101,6 +101,16 @@
     {
       "id": "anomaly.ue5.build",
       "minVersion": 1
+    },
+    {
+      "id": "anomaly.ue5.streaming-source",
+      "minVersion": 1,
+      "optional": true
+    },
+    {
+      "id": "anomaly.nte.player-teleport",
+      "minVersion": 1,
+      "optional": true
     }
   ],
   "capabilities": [
@@ -123,6 +133,8 @@
     "ui-texture",
     "memory-write",
     "storage",
-    "ue5-build"
+    "ue5-build",
+    "ue5-streaming-source",
+    "nte-player-teleport"
   ]
 }

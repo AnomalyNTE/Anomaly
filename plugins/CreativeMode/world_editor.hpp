@@ -237,7 +237,7 @@ void PublishFreeCam(Context& c) {
     const auto& r = c.render;
     if (r.free_cam_active && r.free_cam_world.id && r.free_cam_pose.Valid()) {
         c.free_cam_intent.store(std::make_shared<const FreeCamIntent>(
-            FreeCamIntent{r.free_cam_world, true, r.free_cam_pose}));
+            FreeCamIntent{r.free_cam_world, true, r.settings.free_cam_stream, r.free_cam_pose}));
     } else {
         c.free_cam_intent.store({});
     }
@@ -249,11 +249,32 @@ void EnterFreeCam(Context& c) {
     r.free_cam_active = true;
     r.free_cam_world = view->world;
     r.free_cam_pose = view->camera_pose;
+    r.free_cam_entry_pose = view->camera_pose;
     r.free_cam_drag = RenderState::FreeCamDrag::none;
     r.free_cam_moved = false;
     r.free_cam_wheel_sequence = r.input.sequence;
     PublishFreeCam(c);
     ShowEditorToolbar(c);
+}
+void ReturnFreeCamToPlayer(Context& c, const View& view) {
+    auto& r = c.render;
+    if (!r.free_cam_active) return;
+    if (view.player_valid) {
+        const auto& p = view.player_position;
+        const auto& entry = r.free_cam_entry_pose.position;
+        const double moved = std::hypot(p[0] - entry[0], p[1] - entry[1], p[2] - entry[2]);
+        if (moved < 800.0 && r.free_cam_entry_pose.Valid()) {
+            r.free_cam_pose = r.free_cam_entry_pose;
+        } else {
+            const auto fwd = Forward(r.free_cam_pose.rotation);
+            r.free_cam_pose.position = {p[0] - fwd[0] * 260.0, p[1] - fwd[1] * 260.0, p[2] + 160.0 - fwd[2] * 260.0};
+            r.free_cam_pose.rotation[2] = 0.0;
+        }
+        PublishFreeCam(c);
+    } else if (r.free_cam_entry_pose.Valid()) {
+        r.free_cam_pose = r.free_cam_entry_pose;
+        PublishFreeCam(c);
+    }
 }
 void ExitFreeCam(Context& c) {
     auto& r = c.render;
@@ -309,6 +330,10 @@ bool SceneInput(Context& c, const AnomalyUiServiceV1& ui) {
     const bool control = (input.modifiers&ANOMALY_INPUT_MODIFIER_V1_CONTROL) != 0;
     const bool fine_input = (input.modifiers&ANOMALY_INPUT_MODIFIER_V1_SHIFT) != 0;
     const bool alt_input = (input.modifiers&ANOMALY_INPUT_MODIFIER_V1_ALT) != 0;
+    if (!Same(r.cam_bookmarks_world, view->world)) {
+        r.cam_bookmarks_world = view->world;
+        for (auto& slot : r.cam_bookmarks) slot.reset();
+    }
     if (r.free_cam_active && (!captured || !view->ready || !Same(r.free_cam_world, view->world))) {
         ExitFreeCam(c);
     }
@@ -610,6 +635,19 @@ bool SceneInput(Context& c, const AnomalyUiServiceV1& ui) {
             }
         }
         if (!control && r.free_cam_active && edge('F')) FocusFreeCam(c, frame.get(), *view);
+        if (r.free_cam_active) {
+            for (std::size_t slot = 0; slot < r.cam_bookmarks.size(); ++slot) {
+                if (edge(static_cast<unsigned>('1' + slot))) {
+                    if (control) {
+                        r.cam_bookmarks[slot] = r.free_cam_pose;
+                    } else if (r.cam_bookmarks[slot]) {
+                        r.free_cam_pose = *r.cam_bookmarks[slot];
+                        PublishFreeCam(c);
+                    }
+                }
+            }
+            if (!control && edge('0')) ReturnFreeCamToPlayer(c, *view);
+        }
         if (edge(VK_ESCAPE)) {
             if (frame->preview) send(Action::cancel);
             else if (frame->selected || !view->selected_ids.empty()) send(Action::deselect);
@@ -996,12 +1034,56 @@ bool DrawEditorToolbar(Context& c, const AnomalyUiServiceV1& ui) {
         Request(c,{Action::remove,v->world,s});
     const auto help = c.localizer.Text("editor.help","Help");
     if (flow_button(help, true)) ui.open_popup(ui.user,StringView(help));
+    if (c.render.free_cam_active) {
+        ui.separator(ui.user);
+        const bool ctrl_down = (c.render.input.modifiers & ANOMALY_INPUT_MODIFIER_V1_CONTROL) != 0;
+        const bool shift_down = (c.render.input.modifiers & ANOMALY_INPUT_MODIFIER_V1_SHIFT) != 0;
+        const auto cam_btn = [&](const std::string& label, bool enabled, bool first = false) {
+            if (!first) ui.same_line(ui.user, 0, -1);
+            return ui.button_enabled(ui.user, StringView(label), 0, 0, enabled) != 0;
+        };
+        const auto cam_toggle = [&](const std::string& label, bool active, bool enabled, bool first = false) {
+            if (!first) ui.same_line(ui.user, 0, -1);
+            return brush_styled
+                ? ui.button_selected(ui.user, StringView(label), 0, 0, active, enabled) != 0
+                : ui.button_enabled(ui.user, StringView(label), 0, 0, enabled) != 0;
+        };
+        for (std::size_t slot = 0; slot < c.render.cam_bookmarks.size(); ++slot) {
+            const auto num = std::to_string(slot + 1);
+            const std::array b_args{std::string_view(num)};
+            const bool saved = c.render.cam_bookmarks[slot].has_value();
+            const auto label = c.localizer.Format("editor.cam_slot", "Cam {0}", b_args) + "###cam-slot-" + num;
+            if (cam_toggle(label, saved, true, slot == 0)) {
+                if (!saved || ctrl_down) {
+                    c.render.cam_bookmarks[slot] = c.render.free_cam_pose;
+                } else if (shift_down) {
+                    c.render.cam_bookmarks[slot].reset();
+                } else {
+                    c.render.free_cam_pose = *c.render.cam_bookmarks[slot];
+                    PublishFreeCam(c);
+                }
+            }
+        }
+        if (cam_btn(c.localizer.Text("editor.cam_return_player", "To player"), true)) {
+            ReturnFreeCamToPlayer(c, *v);
+        }
+        if (cam_btn(c.localizer.Text("editor.cam_teleport_player", "Teleport here"), v->ready && v->teleport_available)) {
+            Command tp{Action::teleport_to_camera, v->world, s};
+            tp.pose = c.render.free_cam_pose;
+            Request(c, std::move(tp));
+        }
+        if (cam_toggle(c.localizer.Text("editor.cam_stream", "Load around cam"), s.free_cam_stream, v->streaming_available)) {
+            s.free_cam_stream = !s.free_cam_stream;
+            changed = true;
+            PublishFreeCam(c);
+        }
+    }
     const auto hint = [&](std::string_view text) {
         DrawWrappedText(ui, text);
     };
     const auto remaining = Layout(ui);
     hint(c.render.free_cam_active
-        ? c.localizer.Text("editor.free_cam_hint","Free cam active (all shortcuts swallowed from game): Right drag look · Middle / Shift+Right drag pan · Alt+Right orbit · Wheel fly · F focus")
+        ? c.localizer.Text("editor.free_cam_hint","Free cam active (all shortcuts swallowed from game): Right drag look · Middle / Shift+Right drag pan · Alt+Right orbit · Wheel fly · F focus · 1-4 / Ctrl+1-4 views (Shift+click clear) · 0 return to player")
         : c.localizer.Text("editor.gestures","Drag arrows: move · Rings: rotate · Corners: uniform scale · Alt+drag: duplicate & transform"));
     float vw = 1280.0f, vh = 720.0f;
     if (ui.overlay_viewport_size) {
@@ -1028,7 +1110,7 @@ bool DrawEditorToolbar(Context& c, const AnomalyUiServiceV1& ui) {
             if (body.visible) {
                 hint(c.localizer.Text("editor.gestures","Drag arrows: move · Rings: rotate · Corners: uniform scale · Alt+drag: duplicate & transform"));
                 ui.separator(ui.user);
-                hint(c.localizer.Text("editor.free_cam_help","Free cam (mouse only, swallows all shortcuts from game): Right drag look · Middle / Shift+Right drag pan · Alt+Right orbit selected · Wheel fly forward/back (Shift boost / Ctrl slow) · F focus selected"));
+                hint(c.localizer.Text("editor.free_cam_help","Free cam (mouse only, swallows all shortcuts from game): Right drag look · Middle / Shift+Right drag pan · Alt+Right orbit selected · Wheel fly forward/back (Shift boost / Ctrl slow) · F focus selected · 1-4 / Ctrl+1-4 camera slots (Ctrl+click overwrite / Shift+click clear) · 0 return to player"));
                 ui.separator(ui.user);
                 hint(c.localizer.Text("editor.selection_shortcuts","Click / box drag: select · Double-click: select group member · Ctrl+click/drag: multi-select · Drag card to ground: live preview (Q/E or Alt+wheel: rotate · Wheel: scale · R: reset)"));
                 ui.separator(ui.user);

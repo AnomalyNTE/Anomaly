@@ -1167,6 +1167,10 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
             changed |= number(TextLocalized("label.angle_step","Angle step (degrees)"),s.angle_step,5);
             changed |= number(TextLocalized("label.free_cam_speed","Free cam move speed"),s.free_cam_speed,0.1);
             changed |= number(TextLocalized("label.free_cam_sensitivity","Free cam look sensitivity"),s.free_cam_sensitivity,0.05);
+            if (check(TextLocalized("label.free_cam_stream","Load world around free camera"),s.free_cam_stream)) {
+                changed = true;
+                if (r.free_cam_active) PublishFreeCam(c);
+            }
             if (TablePanel table{ui,"layout-file-actions",2}; table.visible) {
                 ui.table_next_row(ui.user); ui.table_next_column(ui.user);
                 if (selected_button(TextLocalized("action.save","Save current layout"),false,-1,view->ready && !view->restoring && !view->blueprint_placing)) send(Action::save);

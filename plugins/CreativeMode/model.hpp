@@ -161,6 +161,7 @@ struct Settings {
     bool folder_sort_by_count{true};
     bool brush_random_yaw{},brush_random_scale{};
     double free_cam_speed{1.0}, free_cam_sensitivity{0.25};
+    bool free_cam_stream{};
 };
 inline bool BlueprintFilePath(std::string_view path) {
     if (path.size() < 7 || path.size() > 4096 || path.find('\0') != std::string_view::npos) return false;
@@ -268,7 +269,7 @@ inline nlohmann::json EncodeSettings(const Settings& s) {
         {"favorites",s.favorites},{"recentAssets",s.recent_assets},{"favoriteFolders",s.favorite_folders},
         {"recentBlueprints",s.recent_blueprints},{"folderSortByCount",s.folder_sort_by_count},
         {"brushRandomYaw",s.brush_random_yaw},{"brushRandomScale",s.brush_random_scale},
-        {"freeCamSpeed",s.free_cam_speed},{"freeCamSensitivity",s.free_cam_sensitivity}};
+        {"freeCamSpeed",s.free_cam_speed},{"freeCamSensitivity",s.free_cam_sensitivity},{"freeCamStream",s.free_cam_stream}};
 }
 inline Settings DecodeSettings(const nlohmann::json& s) {
     Settings result;
@@ -328,6 +329,7 @@ inline Settings DecodeSettings(const nlohmann::json& s) {
     result.brush_random_scale = s.value("brushRandomScale", false);
     result.free_cam_speed = s.value("freeCamSpeed", 1.0);
     result.free_cam_sensitivity = s.value("freeCamSensitivity", 0.25);
+    result.free_cam_stream = s.value("freeCamStream", false);
     if (!Valid(result)) throw std::runtime_error("Invalid CreativeMode settings");
     return result;
 }
