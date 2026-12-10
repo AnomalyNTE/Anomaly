@@ -621,12 +621,58 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
             }
             const LiveItem* selected{};
             for (const auto& item : view->items) if (item.id == r.selected) { selected = &item; break; }
+            const NativeEdit* selected_native{};
+            std::size_t native_modified_count{};
+            if (view->native_edits) {
+                for (const auto& edit : *view->native_edits) {
+                    if (edit.id == view->selected_native_id) selected_native = &edit;
+                    if (edit.hidden || !SamePose(edit.pose, edit.original_pose)) ++native_modified_count;
+                }
+            }
             if (!compact || !r.scene_properties) {
                 const auto remaining = Layout(ui);
                 const auto pane_width = compact ? std::min(440.0f,remaining.available_width) : list_width;
                 if (compact) ui.set_cursor_pos_x(ui.user,remaining.cursor_x+(remaining.available_width-pane_width)/2);
                 ChildPanel list{ui,"scene-list-pane",pane_width,-remaining.item_spacing_y};
                 if (list.visible) {
+                    if (view->native_edits && !view->native_edits->empty()) {
+                        const auto nat_count_str = std::to_string(view->native_edits->size());
+                        const std::array nat_args{std::string_view(nat_count_str)};
+                        text(c.localizer.Format("native.list_header","Native scene edits ({0})",nat_args));
+                        if (native_modified_count > 0) {
+                            line();
+                            if (button(TextLocalized("native.restore_all","Restore all") + "###scene-nat-restore-all", view->ready)) {
+                                Request(c, {Action::restore_all_native, view->world, s});
+                            }
+                        }
+                        const float nat_box_h = std::min(160.0f, static_cast<float>(view->native_edits->size()) * (remaining.frame_height + remaining.item_spacing_y) + remaining.item_spacing_y);
+                        ChildPanel nat_rows{ui,"scene-native-rows",0,nat_box_h};
+                        if (nat_rows.visible) {
+                            for (const auto& edit : *view->native_edits) {
+                                const auto row_space = Layout(ui);
+                                const bool modified = edit.hidden || !SamePose(edit.pose, edit.original_pose);
+                                const float restore_w = modified ? std::max(56.0f, row_space.frame_height * 2.2f) : 0.0f;
+                                const float main_w = std::max(24.0f, row_space.available_width - (modified ? (restore_w + row_space.item_spacing_x) : 0.0f));
+                                std::string nat_label = AssetPath(edit.asset) ? c.names->Name(edit.asset).label : edit.actor_name;
+                                if (IsIsmNative(edit.kind)) nat_label += " [#" + std::to_string(edit.instance_index) + "]";
+                                if (edit.hidden) nat_label = TextLocalized("scene.hidden_tag","[Hidden]") + " " + nat_label;
+                                const auto fitted = FitLabel(ui, nat_label, main_w - 2 * row_space.frame_padding_x) + "###scene-nat-" + std::to_string(edit.id);
+                                if (selected_button(fitted, view->selected_native_id == edit.id, main_w, view->ready, row_space.frame_height)) {
+                                    Request(c, {Action::select_native, view->world, s, edit.id});
+                                }
+                                if (AssetPath(edit.asset) && ui.frame_state && (ui.frame_state(ui.user) & ANOMALY_UI_FRAME_V1_ITEM_HOVERED)) {
+                                    hovered_tooltip = std::string(CatalogNames::ShortName(edit.asset));
+                                }
+                                if (modified) {
+                                    line();
+                                    if (selected_button(TextLocalized("native.restore","Restore") + "###scene-nat-rst-" + std::to_string(edit.id), false, restore_w, view->ready, row_space.frame_height)) {
+                                        Request(c, {Action::restore_native, view->world, s, edit.id});
+                                    }
+                                }
+                            }
+                        }
+                        ui.separator(ui.user);
+                    }
                     text(TextLocalized("scene.search","Search objects, groups, IDs or asset paths"));
                     if (set_width) set_width(ui.user,-1);
                     if (ui.input_text(ui.user,StringView("##scene-search"),r.scene_filter,sizeof(r.scene_filter),0)) {
@@ -872,6 +918,53 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                             Request(c,{Action::snap_selection,view->world,s});
                         }
                     }
+                } else if (properties.visible && selected_native) {
+                    const std::string display = AssetPath(selected_native->asset) ? c.names->Name(selected_native->asset).label : selected_native->actor_name;
+                    if (IsIsmNative(selected_native->kind)) {
+                        const auto idx_str = std::to_string(selected_native->instance_index);
+                        const std::array args{std::string_view(display), std::string_view(idx_str)};
+                        wrapped(c.localizer.Format("native.selected_ism", "Native: {0} [ISM #{1}]", args));
+                    } else {
+                        const std::array args{std::string_view(display)};
+                        wrapped(c.localizer.Format("native.selected_mesh", "Native: {0}", args));
+                    }
+                    if (AssetPath(selected_native->asset)) {
+                        const auto short_name = CatalogNames::ShortName(selected_native->asset);
+                        if (!short_name.empty() && short_name != display) wrapped(std::string(short_name));
+                        auto& thumb = r.textures.Need(selected_native->asset);
+                        const float thumb_size = std::min(128.0f, Layout(ui).available_width);
+                        static_cast<void>(r.textures.Draw(thumb, thumb_size, c.localizer));
+                    }
+                    const bool nat_modified = selected_native->hidden || !SamePose(selected_native->pose, selected_native->original_pose);
+                    if (TablePanel table{ui,"native-selection-actions",2}; table.visible) {
+                        ui.table_next_row(ui.user); ui.table_next_column(ui.user);
+                        if (button(TextLocalized("native.locate","Locate mesh"), AssetPath(selected_native->asset), -1)) {
+                            changed |= LocateAssetInCatalog(c, selected_native->asset);
+                        }
+                        ui.table_next_column(ui.user);
+                        if (button(TextLocalized("selection.open_folder","Open folder"), AssetPath(selected_native->asset) && !AssetFolder(selected_native->asset).empty(), -1)) {
+                            changed |= OpenAssetFolder(c, selected_native->asset);
+                        }
+                        ui.table_next_row(ui.user); ui.table_next_column(ui.user);
+                        if (selected_button(selected_native->hidden ? TextLocalized("native.show","Show") : TextLocalized("native.hide","Hide"), selected_native->hidden, -1, view->ready)) {
+                            Request(c, {Action::toggle_native_hide, view->world, s, selected_native->id});
+                        }
+                        ui.table_next_column(ui.user);
+                        if (button(TextLocalized("editor.snap_ground","Ground"), view->ready && !selected_native->hidden, -1)) {
+                            Request(c, {Action::snap_native_ground, view->world, s, selected_native->id});
+                        }
+                        ui.table_next_row(ui.user); ui.table_next_column(ui.user);
+                        if (button(TextLocalized("native.restore","Restore"), view->ready && nat_modified, -1)) {
+                            Request(c, {Action::restore_native, view->world, s, selected_native->id});
+                        }
+                        ui.table_next_column(ui.user);
+                        if (button(TextLocalized("native.restore_all","Restore all"), view->ready && native_modified_count > 0, -1)) {
+                            Request(c, {Action::restore_all_native, view->world, s});
+                        }
+                    }
+                    ui.separator(ui.user);
+                    if (!selected_native->actor_name.empty()) wrapped(selected_native->actor_name);
+                    if (AssetPath(selected_native->asset)) wrapped(selected_native->asset);
                 } else if (properties.visible) text(TextLocalized("selection.none","No object selected"));
             }
         }

@@ -14,6 +14,7 @@
 #include <optional>
 #include <span>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace creative_mode {
 using Address = std::uintptr_t;
@@ -22,6 +23,14 @@ inline bool Same(Handle a, Handle b) { return a.id == b.id && a.generation == b.
 bool InvokeNative(Address entry, Address receiver, Address function, void* parameters,std::uint32_t* fault_code) noexcept;
 bool InvokeAccessor(Address entry, Address receiver, Address* result) noexcept;
 bool InvokeDeferredCapture(Address entry, Address receiver) noexcept;
+bool InvokeVoid1(Address entry, Address receiver) noexcept;
+bool InvokeVoid2(Address entry, Address receiver, Address arg1) noexcept;
+bool WriteNativeBytes(Address destination, const void* source, std::size_t size) noexcept;
+bool CollectObjectsByClassRaw(Address chunks, std::uint32_t count, std::uint32_t chunk_count,
+                              std::uint32_t chunk_size, std::uint32_t item_stride,
+                              std::uint32_t object_offset, std::uint32_t class_offset,
+                              Address target_class, Address* out, std::size_t capacity,
+                              std::size_t* out_count) noexcept;
 bool ExportSharedNative(Address resource, Address* shared_handle) noexcept;
 void CloseSharedNative(Address shared_handle) noexcept;
 struct NativeArray { Address data{}; std::int32_t count{}, capacity{}; };
@@ -114,6 +123,37 @@ struct LiveItem {
     bool has_collision_data{};
     std::array<Vector,8> corners{};
 };
+enum class NativeKind : std::uint8_t { static_mesh, ism_instance, fastgeo_static_mesh, fastgeo_ism_instance };
+inline bool IsFastGeo(NativeKind kind) noexcept {
+    return kind == NativeKind::fastgeo_static_mesh || kind == NativeKind::fastgeo_ism_instance;
+}
+inline bool IsIsmNative(NativeKind kind) noexcept {
+    return kind == NativeKind::ism_instance || kind == NativeKind::fastgeo_ism_instance;
+}
+struct NativeEdit {
+    std::uint64_t id{};
+    NativeKind kind{NativeKind::static_mesh};
+    Handle actor{};
+    Handle component{};
+    Handle container{};
+    Address fastgeo_comp{};
+    bool fastgeo_has_physics{};
+    Transform fastgeo_comp_tf{};
+    editor::Matrix44 original_instance_matrix{};
+    std::int32_t instance_index{-1};
+    std::string asset;
+    std::string actor_name;
+    Pose original_pose;
+    Pose pose;
+    Vector scale_signs{1, 1, 1};
+    bool hidden{};
+    bool mobility_changed{};
+    std::uint8_t original_mobility{};
+    std::uint8_t original_collision{3};
+    Vector local_min{-50, -50, -50}, local_max{50, 50, 50};
+    Vector center{}, extent{}, anchor{};
+    std::array<Vector, 8> corners{};
+};
 
 class Engine {
 public:
@@ -124,7 +164,13 @@ public:
 
     void Initialize(const AnomalyHostApiV1* host) {
         if (!profile_.Load(host, "compatibility.profile.json", {"nte", "HTGame.exe", ".text", "creative-mode-v1"},
-                           {"ue5.ProcessEvent.prologue","ue5.RenderTarget.RhiRef.entry","ue5.RHITexture.NativeResource.entry","ue5.AssetRegistry.Query.entry"})) LocalizedStatus("error.profile", "The compatibility profile could not be loaded");
+                           {"ue5.ProcessEvent.prologue","ue5.RenderTarget.RhiRef.entry","ue5.RHITexture.NativeResource.entry","ue5.AssetRegistry.Query.entry",
+                            "fastgeo.DestroyRenderState.entry","fastgeo.Subobj.CreateRenderState.entry",
+                            "fastgeo.SM.CreatePhysicsState.entry","fastgeo.SM.FinalizeCreatePhysicsState.entry",
+                            "fastgeo.SM.DestroyPhysicsState.entry","fastgeo.FinalizeDestroyPhysicsState.entry",
+                            "fastgeo.ISM.CreatePhysicsState.entry","fastgeo.ISM.FinalizeCreatePhysicsState.entry",
+                            "fastgeo.ISM.DestroyPhysicsState.entry","fastgeo.SM.GetDynProps.entry","fastgeo.ISM.GetDynProps.entry"}))
+            LocalizedStatus("error.profile", "The compatibility profile could not be loaded");
         registry_ = Rip("ue5.GObjects");
         const auto* selected = profile_.Selected("ue5.ProcessEvent");
         if (!selected || !profile_.Address("ue5.ProcessEvent") || selected->values.at("entryOffset") != 5)
@@ -138,6 +184,7 @@ public:
             Offset("objects.objectOffset") + sizeof(Address) > Offset("objects.itemStride") ||
             Offset("objects.serialOffset") + sizeof(std::uint32_t) > Offset("objects.itemStride"))
             LocalizedStatus("error.profile", "The compatibility profile could not be loaded");
+        LoadFastGeoLayout();
     }
     template<class T> T Read(Address address) const {
         T value{};
@@ -923,6 +970,973 @@ public:
         });
         return true;
     }
+    bool EnsureNativeEdit() {
+        const bool ok_break = TryBindOptional(break_hit_state_, "/Script/Engine.GameplayStatics:BreakHitResult", {
+            {"Hit", "StructProperty", 264, "HitResult"},
+            {"bBlockingHit", "BoolProperty", 1},
+            {"bInitialOverlap", "BoolProperty", 1},
+            {"Time", "FloatProperty", 4},
+            {"Distance", "FloatProperty", 4},
+            {"Location", "StructProperty", sizeof(Vector), "Vector"},
+            {"ImpactPoint", "StructProperty", sizeof(Vector), "Vector"},
+            {"Normal", "StructProperty", sizeof(Vector), "Vector"},
+            {"ImpactNormal", "StructProperty", sizeof(Vector), "Vector"},
+            {"PhysMat", "ObjectProperty", 8},
+            {"HitActor", "ObjectProperty", 8},
+            {"HitComponent", "ObjectProperty", 8},
+            {"HitBoneName", "NameProperty", sizeof(NativeName)},
+            {"BoneName", "NameProperty", sizeof(NativeName)},
+            {"HitItem", "IntProperty", 4},
+            {"ElementIndex", "IntProperty", 4},
+            {"FaceIndex", "IntProperty", 4},
+            {"TraceStart", "StructProperty", sizeof(Vector), "Vector"},
+            {"TraceEnd", "StructProperty", sizeof(Vector), "Vector"}
+        });
+        const bool ok_get_tf = TryBindOptional(comp_get_tf_state_, "/Script/Engine.SceneComponent:K2_GetComponentToWorld", {
+            {"ReturnValue", "StructProperty", sizeof(Transform), "Transform"}
+        });
+        const bool ok_set_tf = TryBindOptional(comp_set_tf_state_, "/Script/Engine.SceneComponent:K2_SetWorldTransform", {
+            {"NewTransform", "StructProperty", sizeof(Transform), "Transform"},
+            {"bSweep", "BoolProperty", 1},
+            {"SweepHitResult", "StructProperty", 264, "HitResult"},
+            {"bTeleport", "BoolProperty", 1}
+        });
+        const bool ok_vis = TryBindOptional(visibility_state_, "/Script/Engine.SceneComponent:SetVisibility", {
+            {"bNewVisibility", "BoolProperty", 1},
+            {"bPropagateToChildren", "BoolProperty", 1}
+        });
+        const bool ok_col = TryBindOptional(get_col_state_, "/Script/Engine.PrimitiveComponent:GetCollisionEnabled", {
+            {"ReturnValue", "EnumProperty|ByteProperty", 1}
+        });
+        const bool ok_owner = TryBindOptional(get_owner_state_, "/Script/Engine.ActorComponent:GetOwner", {
+            {"ReturnValue", "ObjectProperty", 8}
+        });
+        TryBindOptional(ism_get_tf_state_, "/Script/Engine.InstancedStaticMeshComponent:GetInstanceTransform", {
+            {"InstanceIndex", "IntProperty", 4},
+            {"OutInstanceTransform", "StructProperty", sizeof(Transform), "Transform"},
+            {"bWorldSpace", "BoolProperty", 1},
+            {"ReturnValue", "BoolProperty", 1}
+        });
+        TryBindOptional(ism_upd_tf_state_, "/Script/Engine.InstancedStaticMeshComponent:UpdateInstanceTransform", {
+            {"InstanceIndex", "IntProperty", 4},
+            {"NewInstanceTransform", "StructProperty", sizeof(Transform), "Transform"},
+            {"bWorldSpace", "BoolProperty", 1},
+            {"bMarkRenderStateDirty", "BoolProperty", 1},
+            {"bTeleport", "BoolProperty", 1},
+            {"ReturnValue", "BoolProperty", 1}
+        });
+        TryBindOptional(trace_objects_state_, "/Script/Engine.KismetSystemLibrary:LineTraceSingleForObjects", {
+            {"WorldContextObject", "ObjectProperty", 8},
+            {"Start", "StructProperty", sizeof(Vector), "Vector"},
+            {"End", "StructProperty", sizeof(Vector), "Vector"},
+            {"ObjectTypes", "ArrayProperty", 16},
+            {"bTraceComplex", "BoolProperty", 1},
+            {"ActorsToIgnore", "ArrayProperty", 16},
+            {"DrawDebugType", "EnumProperty|ByteProperty", 1},
+            {"OutHit", "StructProperty", 264, "HitResult"},
+            {"bIgnoreSelf", "BoolProperty", 1},
+            {"TraceColor", "StructProperty", 16, "LinearColor"},
+            {"TraceHitColor", "StructProperty", 16, "LinearColor"},
+            {"DrawTime", "FloatProperty", 4},
+            {"ReturnValue", "BoolProperty", 1}
+        });
+        TryBindOptional(get_comp_by_class_state_, "/Script/Engine.Actor:GetComponentByClass", {
+            {"ComponentClass", "ClassProperty|ObjectProperty", 8},
+            {"ReturnValue", "ObjectProperty", 8}
+        });
+        TryBindOptional(static_mesh_bounds_state_, "/Script/Engine.StaticMesh:GetBounds", {
+            {"ReturnValue", "StructProperty", sizeof(MeshBounds), "BoxSphereBounds"}
+        });
+        TryBindOptional(is_visible_state_, "/Script/Engine.SceneComponent:IsVisible", {
+            {"ReturnValue", "BoolProperty", 1}
+        });
+        TryBindOptional(actor_owner_state_, "/Script/Engine.Actor:GetOwner", {
+            {"ReturnValue", "ObjectProperty", 8}
+        });
+        TryBindOptional(trace_profile_state_, "/Script/Engine.KismetSystemLibrary:LineTraceSingleByProfile", {
+            {"WorldContextObject", "ObjectProperty", 8},
+            {"Start", "StructProperty", sizeof(Vector), "Vector"},
+            {"End", "StructProperty", sizeof(Vector), "Vector"},
+            {"ProfileName", "NameProperty", sizeof(NativeName)},
+            {"bTraceComplex", "BoolProperty", 1},
+            {"ActorsToIgnore", "ArrayProperty", 16},
+            {"DrawDebugType", "EnumProperty|ByteProperty", 1},
+            {"OutHit", "StructProperty", 264, "HitResult"},
+            {"bIgnoreSelf", "BoolProperty", 1},
+            {"TraceColor", "StructProperty", 16, "LinearColor"},
+            {"TraceHitColor", "StructProperty", 16, "LinearColor"},
+            {"DrawTime", "FloatProperty", 4},
+            {"ReturnValue", "BoolProperty", 1}
+        });
+        TryBindOptional(str_to_name_state_, "/Script/Engine.KismetStringLibrary:Conv_StringToName", {
+            {"InString", "StrProperty", 16},
+            {"ReturnValue", "NameProperty", sizeof(NativeName)}
+        });
+        TryBindOptional(get_all_actors_state_, "/Script/Engine.GameplayStatics:GetAllActorsOfClass", {
+            {"WorldContextObject", "ObjectProperty", 8},
+            {"ActorClass", "ClassProperty|ObjectProperty", 8},
+            {"OutActors", "ArrayProperty", 16}
+        });
+        TryBindOptional(get_comps_by_class_state_, "/Script/Engine.Actor:K2_GetComponentsByClass", {
+            {"ComponentClass", "ClassProperty|ObjectProperty", 8},
+            {"ReturnValue", "ArrayProperty", 16}
+        });
+        TryBindOptional(ism_count_state_, "/Script/Engine.InstancedStaticMeshComponent:GetInstanceCount", {
+            {"ReturnValue", "IntProperty", 4}
+        });
+        TryBindOptional(ism_overlap_sphere_state_, "/Script/Engine.InstancedStaticMeshComponent:GetInstancesOverlappingSphere", {
+            {"Center", "StructProperty", sizeof(Vector), "Vector"},
+            {"Radius", "FloatProperty", 4},
+            {"bSphereInWorldSpace", "BoolProperty", 1},
+            {"ReturnValue", "ArrayProperty", 16}
+        });
+        if (!native_fields_cached_) {
+            native_fields_cached_ = true;
+            try { actor_hidden_field_ = Property(Require("/Script/Engine.Actor"), {"bHidden", "BoolProperty", 1}, false); has_actor_hidden_ = true; } catch (...) {}
+            try { actor_root_field_ = Property(Require("/Script/Engine.Actor"), {"RootComponent", "ObjectProperty", sizeof(Address)}); has_actor_root_ = true; } catch (...) {}
+            try { comp_hidden_field_ = Property(Require("/Script/Engine.SceneComponent"), {"bHiddenInGame", "BoolProperty", 1}, false); has_comp_hidden_ = true; } catch (...) {}
+            try { smc_mesh_field_ = Property(Require("/Script/Engine.StaticMeshComponent"), {"StaticMesh", "ObjectProperty", sizeof(Address)}); has_smc_mesh_ = true; } catch (...) {}
+        }
+        return ok_break && ok_get_tf && ok_set_tf && ok_vis && ok_col && ok_owner;
+    }
+    bool ReadCachedBool(Address object, const Field& field, bool enabled) const {
+        if (!enabled || !object) return false;
+        try { return (Read<std::uint8_t>(object + field.offset + field.bool_byte) & field.bool_mask) != 0; }
+        catch (...) { return false; }
+    }
+    static bool RayIntersectsAABB(const Vector& origin, const Vector& dir, const Vector& lo, const Vector& hi, double max_t, double& out_enter, double& out_exit) {
+        double tmin = -1e30, tmax = max_t;
+        for (std::size_t a = 0; a < 3; ++a) {
+            if (std::abs(dir[a]) < 1e-9) {
+                if (origin[a] < lo[a] || origin[a] > hi[a]) return false;
+            } else {
+                const double inv = 1.0 / dir[a];
+                double t1 = (lo[a] - origin[a]) * inv;
+                double t2 = (hi[a] - origin[a]) * inv;
+                if (t1 > t2) std::swap(t1, t2);
+                tmin = std::max(tmin, t1);
+                tmax = std::min(tmax, t2);
+                if (tmin > tmax) return false;
+            }
+        }
+        if (tmax < 0.0 || tmin > max_t) return false;
+        out_enter = tmin;
+        out_exit = tmax;
+        return true;
+    }
+    static bool RayIntersectsOBB(const Vector& world_start, const Vector& world_dir, const Transform& tf, const Vector& local_min, const Vector& local_max, double max_dist, double& out_enter, double& out_exit) {
+        for (std::size_t a = 0; a < 3; ++a) {
+            if (!std::isfinite(tf.scale[a]) || std::abs(tf.scale[a]) < 1e-5) return false;
+        }
+        constexpr double unit = 1000.0;
+        const Vector local_start = WorldToLocal(tf, world_start);
+        const Vector local_end = WorldToLocal(tf, editor::geometry::Add(world_start, editor::geometry::Scale(world_dir, unit)));
+        const Vector local_dir = editor::geometry::Sub(local_end, local_start);
+        double u_enter{}, u_exit{};
+        if (!RayIntersectsAABB(local_start, local_dir, local_min, local_max, max_dist / unit, u_enter, u_exit)) return false;
+        out_enter = u_enter * unit;
+        out_exit = u_exit * unit;
+        return out_exit > 1.0 && out_enter <= max_dist;
+    }
+    NativeName MakeNativeName(std::wstring_view text) {
+        if (str_to_name_state_ <= 0) return {};
+        const auto lib = Find("/Script/Engine.Default__KismetStringLibrary");
+        if (!lib) return {};
+        std::wstring buf(text);
+        const auto count = static_cast<std::int32_t>(buf.size() + 1);
+        return Call("/Script/Engine.KismetStringLibrary:Conv_StringToName", lib, [&](Parameters& p) {
+            p.Put("InString", NativeArray{reinterpret_cast<Address>(buf.c_str()), count, count});
+        }).Get<NativeName>("ReturnValue");
+    }
+    bool ReadBoolField(Address object, const char* name, bool fallback = false) const {
+        try {
+            const auto field = Property(Class(object), {name, "BoolProperty", 1}, false);
+            return (Read<std::uint8_t>(object + field.offset + field.bool_byte) & field.bool_mask) != 0;
+        } catch (...) { return fallback; }
+    }
+    static bool IsIgnoredNativeMesh(std::string_view mesh_path) {
+        if (mesh_path.starts_with("/Engine/") ||
+            mesh_path.find("/_Generated_/") != std::string_view::npos ||
+            mesh_path.find("HLOD") != std::string_view::npos) return true;
+        const auto lower = SearchText(std::string(mesh_path));
+        for (const std::string_view token : {
+                "/snow/", "onlysnow", "decal", "shadowproxy",
+                "airwall", "onlycollision", "collisionbox", "blockvolume", "roadmark", "roadline", "puddle"}) {
+            if (lower.find(token) != std::string::npos) return true;
+        }
+        return false;
+    }
+    static void RefreshNativeBounds(NativeEdit& edit, const Transform& world_tf) {
+        for (std::size_t i = 0; i < 8; ++i) {
+            Vector local{};
+            for (std::size_t a = 0; a < 3; ++a) local[a] = (i & (std::size_t{1} << a)) ? edit.local_max[a] : edit.local_min[a];
+            edit.corners[i] = editor::TransformPoint(world_tf, local);
+        }
+        for (std::size_t a = 0; a < 3; ++a) {
+            double low = edit.corners[0][a], high = low;
+            for (const auto& pt : edit.corners) { low = std::min(low, pt[a]); high = std::max(high, pt[a]); }
+            edit.center[a] = (low + high) * 0.5;
+            edit.extent[a] = (high - low) * 0.5;
+        }
+        edit.anchor = edit.center;
+    }
+    static Transform NativeWorldTransform(const NativeEdit& edit, const Pose& pose) {
+        Pose signed_pose = pose;
+        for (std::size_t a = 0; a < 3; ++a) signed_pose.scale[a] *= edit.scale_signs[a];
+        return NativeTransform(signed_pose);
+    }
+    bool NativeAlive(const NativeEdit& edit) {
+        if (IsFastGeo(edit.kind)) return FastGeoAliveComp(edit) != 0;
+        const auto comp = Resolve(edit.component);
+        if (!comp) return false;
+        if (edit.actor.id) {
+            const auto actor = Resolve(edit.actor);
+            if (!actor || Call("/Script/Engine.Actor:IsActorBeingDestroyed", actor).Get<bool>("ReturnValue")) return false;
+        }
+        return true;
+    }
+    std::optional<std::pair<Vector, Vector>> TraceGroundForNative(NativeEdit& edit, std::span<Address> extra_ignored) {
+        if (!EnsureNativeEdit() || !NativeAlive(edit)) return std::nullopt;
+        const bool is_fg = IsFastGeo(edit.kind);
+        const auto comp = is_fg ? edit.fastgeo_comp : Resolve(edit.component);
+        if (!comp) return std::nullopt;
+        std::vector<Address> ignored(extra_ignored.begin(), extra_ignored.end());
+        if (edit.kind == NativeKind::static_mesh) {
+            if (const auto actor = Resolve(edit.actor)) ignored.push_back(actor);
+        }
+        struct TempExclude {
+            Engine* engine{};
+            NativeEdit* edit{};
+            Address comp{};
+            bool parked_ism{};
+            bool disabled_col{};
+            bool disabled_fg_phys{};
+            std::uint8_t prev_col{};
+            ~TempExclude() {
+                if (parked_ism) {
+                    try {
+                        const auto tf = NativeWorldTransform(*edit, edit->pose);
+                        engine->Call("/Script/Engine.InstancedStaticMeshComponent:UpdateInstanceTransform", comp, [&](Parameters& p) {
+                            p.Put("InstanceIndex", edit->instance_index);
+                            p.Put("NewInstanceTransform", tf);
+                            p.Put("bWorldSpace", true);
+                            p.Put("bMarkRenderStateDirty", false);
+                            p.Put("bTeleport", true);
+                        });
+                    } catch (...) {}
+                }
+                if (disabled_col) {
+                    try { engine->Set(comp, "PrimitiveComponent:SetCollisionEnabled", "NewType", prev_col); } catch (...) {}
+                }
+                if (disabled_fg_phys) {
+                    try {
+                        if (const auto* vt = engine->ValidateFastGeoVtable(comp)) engine->FastGeoCreatePhysics(comp, *vt);
+                    } catch (...) {}
+                }
+            }
+        } exclude{this, &edit, comp};
+        if (is_fg) {
+            if (edit.fastgeo_has_physics) {
+                if (const auto* vt = ValidateFastGeoVtable(comp); vt && vt->physics_valid &&
+                    Read<std::uint32_t>(comp + fg_.physics_state_offset) == fg_.physics_state_created) {
+                    FastGeoDestroyPhysics(comp, *vt);
+                    exclude.disabled_fg_phys = true;
+                }
+            }
+        } else if (edit.kind == NativeKind::ism_instance && ism_upd_tf_state_ > 0) {
+            Pose parked = edit.pose;
+            parked.position[2] -= 50000.0;
+            parked.scale = {0.0001, 0.0001, 0.0001};
+            Call("/Script/Engine.InstancedStaticMeshComponent:UpdateInstanceTransform", comp, [&](Parameters& p) {
+                p.Put("InstanceIndex", edit.instance_index);
+                p.Put("NewInstanceTransform", NativeTransform(parked));
+                p.Put("bWorldSpace", true);
+                p.Put("bMarkRenderStateDirty", false);
+                p.Put("bTeleport", true);
+            });
+            exclude.parked_ism = true;
+        } else if (edit.kind == NativeKind::static_mesh) {
+            try {
+                exclude.prev_col = Call("/Script/Engine.PrimitiveComponent:GetCollisionEnabled", comp).Get<std::uint8_t>("ReturnValue");
+                if (exclude.prev_col != 0) {
+                    Set(comp, "PrimitiveComponent:SetCollisionEnabled", "NewType", std::uint8_t{0});
+                    exclude.disabled_col = true;
+                }
+            } catch (...) {}
+        }
+        double top_z = edit.corners[0][2], bottom_z = edit.corners[0][2];
+        for (const auto& pt : edit.corners) {
+            top_z = std::max(top_z, pt[2]);
+            bottom_z = std::min(bottom_z, pt[2]);
+        }
+        const double start_z = std::min(top_z + 20.0, bottom_z + 120.0);
+        const Vector start{edit.anchor[0], edit.anchor[1], start_z};
+        const Vector end{edit.anchor[0], edit.anchor[1], bottom_z - 10000.0};
+        const auto kismet = Require("/Script/Engine.Default__KismetSystemLibrary");
+        const auto statics = Require("/Script/Engine.Default__GameplayStatics");
+        for (int hop = 0; hop < 8; ++hop) {
+            const auto trace = Call("/Script/Engine.KismetSystemLibrary:LineTraceSingle", kismet, [&](Parameters& p) {
+                p.Put("WorldContextObject", World()); p.Put("Start", start); p.Put("End", end); p.Put("TraceChannel", std::uint8_t{0});
+                p.Put("bTraceComplex", true);
+                p.Put("ActorsToIgnore", NativeArray{reinterpret_cast<Address>(ignored.data()), static_cast<std::int32_t>(ignored.size()), static_cast<std::int32_t>(ignored.size())});
+                p.Put("DrawDebugType", std::uint8_t{0}); p.Put("bIgnoreSelf", true);
+            });
+            if (!trace.Get<bool>("ReturnValue")) return std::nullopt;
+            const auto raw_hit = trace.Get<std::array<std::uint8_t, 264>>("OutHit");
+            const auto broken = Call("/Script/Engine.GameplayStatics:BreakHitResult", statics, [&](Parameters& p) {
+                p.Put("Hit", raw_hit);
+            });
+            auto actor = broken.Get<Address>("HitActor");
+            const auto hit_comp = broken.Get<Address>("HitComponent");
+            if (!actor && hit_comp) actor = Call("/Script/Engine.ActorComponent:GetOwner", hit_comp).Get<Address>("ReturnValue");
+            bool skip = false;
+            if (actor) {
+                if (IsA(actor, "Pawn") || IsA(actor, "Volume") || IsA(actor, "OnlyCollisionStaticMeshActor") || IsA(actor, "NiagaraActor")) {
+                    skip = true;
+                } else {
+                    const auto cls = Name(Class(actor));
+                    for (const std::string_view blocked : {"NPC", "Vehicle", "Water", "Trigger"}) {
+                        if (cls.find(blocked) != std::string::npos) { skip = true; break; }
+                    }
+                }
+            }
+            if (skip && actor && std::find(ignored.begin(), ignored.end(), actor) == ignored.end()) {
+                ignored.push_back(actor);
+                continue;
+            }
+            const auto point = broken.Get<Vector>("ImpactPoint");
+            const auto normal = broken.Get<Vector>("ImpactNormal");
+            if (Finite(point) && Finite(normal)) return std::pair{point, normal};
+            return std::nullopt;
+        }
+        return std::nullopt;
+    }
+    struct NativePickResult {
+        std::vector<NativeEdit> candidates;
+        bool hit_fastgeo{};
+    };
+    NativePickResult PickNativeAtScreen(Handle controller, editor::Point screen, std::span<Address> ignored) {
+        if (!EnsureNativeEdit()) return {};
+        const auto pc = Resolve(controller);
+        if (!pc) return {};
+        const auto ray = Call("/Script/Engine.PlayerController:DeprojectScreenPositionToWorld", pc, [&](Parameters& p) {
+            p.Put("ScreenX", screen[0]); p.Put("ScreenY", screen[1]);
+        });
+        if (!ray.Get<bool>("ReturnValue")) return {};
+        const auto start = ray.Get<Vector>("WorldLocation"), direction = ray.Get<Vector>("WorldDirection");
+        const auto end = editor::geometry::Add(start, editor::geometry::Scale(direction, 100000.0));
+        const auto kismet = Require("/Script/Engine.Default__KismetSystemLibrary");
+        const auto statics = Require("/Script/Engine.Default__GameplayStatics");
+        const auto smc_class = Find("/Script/Engine.StaticMeshComponent");
+        struct Candidate {
+            Address actor{};
+            Address comp{};
+            std::int32_t hit_item{-1};
+            double enter{1e30};
+            double exit{1e30};
+            double radius{1e30};
+            bool from_physics{};
+        };
+        const auto resolve_editable = [&](Address actor, Address comp, std::int32_t hit_item) -> std::optional<std::tuple<Address, Address, std::int32_t>> {
+            if (!actor || !comp) return std::nullopt;
+            if (IsA(actor, "Pawn") || IsA(actor, "Controller") || IsA(actor, "LandscapeProxy") ||
+                IsA(actor, "Volume") || IsA(actor, "OnlyCollisionStaticMeshActor") || IsA(actor, "NiagaraActor")) return std::nullopt;
+            const auto actor_class = Name(Class(actor));
+            for (const std::string_view blocked : {"NPC", "Vehicle", "Water", "Player", "Monster", "Trigger"}) {
+                if (actor_class.find(blocked) != std::string::npos) return std::nullopt;
+            }
+            if (ReadBoolField(actor, "bHidden", false)) return std::nullopt;
+            if (IsA(comp, "HLODInstancedStaticMeshComponent") || IsA(comp, "SplineMeshComponent")) return std::nullopt;
+            if (!IsA(comp, "StaticMeshComponent")) {
+                Address resolved_comp{};
+                Address resolved_actor = actor;
+                if (get_comp_by_class_state_ > 0 && smc_class) {
+                    resolved_comp = Call("/Script/Engine.Actor:GetComponentByClass", actor, [&](Parameters& p) {
+                        p.Put("ComponentClass", smc_class);
+                    }).Get<Address>("ReturnValue");
+                    if (!resolved_comp && actor_owner_state_ > 0) {
+                        if (const auto owner = Call("/Script/Engine.Actor:GetOwner", actor).Get<Address>("ReturnValue")) {
+                            if (!IsA(owner, "Pawn") && !IsA(owner, "Controller") && !ReadBoolField(owner, "bHidden", false)) {
+                                resolved_comp = Call("/Script/Engine.Actor:GetComponentByClass", owner, [&](Parameters& p) {
+                                    p.Put("ComponentClass", smc_class);
+                                }).Get<Address>("ReturnValue");
+                                if (resolved_comp) resolved_actor = owner;
+                            }
+                        }
+                    }
+                }
+                if (!resolved_comp || !IsA(resolved_comp, "StaticMeshComponent") || IsA(resolved_comp, "HLODInstancedStaticMeshComponent") || IsA(resolved_comp, "InstancedStaticMeshComponent")) {
+                    return std::nullopt;
+                }
+                actor = resolved_actor;
+                comp = resolved_comp;
+                hit_item = -1;
+            }
+            if (ReadBoolField(comp, "bHiddenInGame", false)) return std::nullopt;
+            if (is_visible_state_ > 0) {
+                try {
+                    if (!Call("/Script/Engine.SceneComponent:IsVisible", comp).Get<bool>("ReturnValue")) return std::nullopt;
+                } catch (...) {}
+            }
+            const bool is_ism = IsA(comp, "InstancedStaticMeshComponent");
+            // WorldPartitionHLOD actors named HLOD_Foliage1_* host real per-instance foliage/prop ISMs;
+            // allow non-HLOD ISM components on them while still blocking merged static HLOD proxies.
+            const auto final_class = Name(Class(actor));
+            if (!is_ism && (IsA(actor, "WorldPartitionHLOD") || final_class.find("HLOD") != std::string::npos)) return std::nullopt;
+            if (is_ism && (hit_item < 0 || ism_get_tf_state_ <= 0 || ism_upd_tf_state_ <= 0)) return std::nullopt;
+            const auto mesh = ObjectField(comp, "StaticMesh");
+            if (!mesh) return std::nullopt;
+            const auto mesh_path = Path(mesh);
+            if (IsIgnoredNativeMesh(mesh_path)) return std::nullopt;
+            return std::tuple{actor, comp, hit_item};
+        };
+        std::array<std::uint8_t, 32> prop_object_types{};
+        for (std::uint8_t i = 0; i < 32; ++i) prop_object_types[i] = i;
+        const NativeName pawn_profile = (trace_profile_state_ > 0 && str_to_name_state_ > 0) ? MakeNativeName(L"Pawn") : NativeName{};
+        const NativeName blockall_profile = (trace_profile_state_ > 0 && str_to_name_state_ > 0) ? MakeNativeName(L"BlockAll") : NativeName{};
+        float terrain_limit = 1e30f;
+        float fastgeo_dist = 1e30f;
+        float road_collider_dist = 1e30f;
+        std::vector<Candidate> phys_hits;
+        const auto add_phys_hit = [&](Candidate c) {
+            for (auto& existing : phys_hits) {
+                if (existing.comp == c.comp && existing.hit_item == c.hit_item) {
+                    if (c.enter < existing.enter) { existing.enter = c.enter; existing.exit = c.exit; }
+                    return;
+                }
+            }
+            phys_hits.push_back(c);
+        };
+        const auto run_pass = [&](int mode, bool trace_complex) {
+            if (mode == 2 && trace_objects_state_ <= 0) return;
+            if ((mode == 3 || mode == 4) && (trace_profile_state_ <= 0 || str_to_name_state_ <= 0)) return;
+            std::vector<Address> pass_ignored(ignored.begin(), ignored.end());
+            const int max_hops = (mode == 2) ? 64 : 16;
+            int collected = 0;
+            for (int hop = 0; hop < max_hops && collected < 4; ++hop) {
+                std::array<std::uint8_t, 264> raw_hit{};
+                bool hit_ok{};
+                if (mode == 2) {
+                    const auto trace = Call("/Script/Engine.KismetSystemLibrary:LineTraceSingleForObjects", kismet, [&](Parameters& p) {
+                        p.Put("WorldContextObject", World()); p.Put("Start", start); p.Put("End", end);
+                        p.Put("ObjectTypes", NativeArray{reinterpret_cast<Address>(prop_object_types.data()), static_cast<std::int32_t>(prop_object_types.size()), static_cast<std::int32_t>(prop_object_types.size())});
+                        p.Put("bTraceComplex", trace_complex);
+                        p.Put("ActorsToIgnore", NativeArray{reinterpret_cast<Address>(pass_ignored.data()), static_cast<std::int32_t>(pass_ignored.size()), static_cast<std::int32_t>(pass_ignored.size())});
+                        p.Put("DrawDebugType", std::uint8_t{0}); p.Put("bIgnoreSelf", true);
+                    });
+                    hit_ok = trace.Get<bool>("ReturnValue");
+                    if (hit_ok) raw_hit = trace.Get<std::array<std::uint8_t, 264>>("OutHit");
+                } else if (mode == 3 || mode == 4) {
+                    const auto trace = Call("/Script/Engine.KismetSystemLibrary:LineTraceSingleByProfile", kismet, [&](Parameters& p) {
+                        p.Put("WorldContextObject", World()); p.Put("Start", start); p.Put("End", end);
+                        p.Put("ProfileName", mode == 3 ? pawn_profile : blockall_profile);
+                        p.Put("bTraceComplex", trace_complex);
+                        p.Put("ActorsToIgnore", NativeArray{reinterpret_cast<Address>(pass_ignored.data()), static_cast<std::int32_t>(pass_ignored.size()), static_cast<std::int32_t>(pass_ignored.size())});
+                        p.Put("DrawDebugType", std::uint8_t{0}); p.Put("bIgnoreSelf", true);
+                    });
+                    hit_ok = trace.Get<bool>("ReturnValue");
+                    if (hit_ok) raw_hit = trace.Get<std::array<std::uint8_t, 264>>("OutHit");
+                } else {
+                    const std::uint8_t channel = mode == 1 ? 1 : 0;
+                    const auto trace = Call("/Script/Engine.KismetSystemLibrary:LineTraceSingle", kismet, [&](Parameters& p) {
+                        p.Put("WorldContextObject", World()); p.Put("Start", start); p.Put("End", end); p.Put("TraceChannel", channel);
+                        p.Put("bTraceComplex", trace_complex);
+                        p.Put("ActorsToIgnore", NativeArray{reinterpret_cast<Address>(pass_ignored.data()), static_cast<std::int32_t>(pass_ignored.size()), static_cast<std::int32_t>(pass_ignored.size())});
+                        p.Put("DrawDebugType", std::uint8_t{0}); p.Put("bIgnoreSelf", true);
+                    });
+                    hit_ok = trace.Get<bool>("ReturnValue");
+                    if (hit_ok) raw_hit = trace.Get<std::array<std::uint8_t, 264>>("OutHit");
+                }
+                if (!hit_ok) break;
+                const auto broken = Call("/Script/Engine.GameplayStatics:BreakHitResult", statics, [&](Parameters& p) {
+                    p.Put("Hit", raw_hit);
+                });
+                const auto comp = broken.Get<Address>("HitComponent");
+                auto actor = broken.Get<Address>("HitActor");
+                const auto distance = broken.Get<float>("Distance");
+                if (!actor && comp) actor = Call("/Script/Engine.ActorComponent:GetOwner", comp).Get<Address>("ReturnValue");
+                if (!actor) {
+                    // UE 5.6 FastGeoStreaming static geometry has a Chaos physics body without an AActor/UPrimitiveComponent.
+                    if (!comp && distance > 1.0f) fastgeo_dist = std::min(fastgeo_dist, distance);
+                    break;
+                }
+                const auto hit_item = broken.Get<std::int32_t>("HitItem");
+                if (IsA(actor, "Volume")) {
+                    if (std::find(pass_ignored.begin(), pass_ignored.end(), actor) != pass_ignored.end()) break;
+                    pass_ignored.push_back(actor);
+                    continue;
+                }
+                if (IsA(actor, "OnlyCollisionRoadWorldPartitionActor")) {
+                    if (distance > 1.0f) road_collider_dist = std::min(road_collider_dist, distance);
+                    if (std::find(pass_ignored.begin(), pass_ignored.end(), actor) != pass_ignored.end()) break;
+                    pass_ignored.push_back(actor);
+                    continue;
+                }
+                // Do not punch through terrain to pick buried props behind the ground.
+                if (IsA(actor, "LandscapeProxy")) {
+                    terrain_limit = std::min(terrain_limit, distance);
+                    break;
+                }
+                const bool inside_trigger = distance < 1.0f && comp && !IsA(comp, "StaticMeshComponent");
+                if (!inside_trigger) {
+                    if (const auto resolved = resolve_editable(actor, comp, hit_item)) {
+                        const auto [res_actor, res_comp, res_item] = *resolved;
+                        add_phys_hit(Candidate{res_actor, res_comp, res_item, static_cast<double>(distance), static_cast<double>(distance), 1e12, true});
+                        ++collected;
+                    }
+                }
+                if (std::find(pass_ignored.begin(), pass_ignored.end(), actor) != pass_ignored.end()) break;
+                pass_ignored.push_back(actor);
+            }
+        };
+        // Try both simple collision (meshes without cooked complex TriMesh) and complex collision.
+        for (const auto [mode, complex] : std::array<std::pair<int, bool>, 6>{
+            {{3, false}, {0, false}, {1, false}, {2, false}, {3, true}, {1, true}}}) {
+            run_pass(mode, complex);
+        }
+        std::erase_if(phys_hits, [&](const Candidate& c) { return c.enter > static_cast<double>(terrain_limit) + 20.0; });
+        std::vector<Candidate> regular_hits = phys_hits;
+        const auto add_regular_hit = [&](Candidate c) {
+            for (auto& existing : regular_hits) {
+                if (existing.comp == c.comp && existing.hit_item == c.hit_item) {
+                    if (!existing.from_physics && c.enter < existing.enter) existing = c;
+                    return;
+                }
+            }
+            regular_hits.push_back(c);
+        };
+        // Fallback / overlapping-prop pass for visual StaticMesh/ISM props that have CollisionEnabled == NoCollision
+        // (e.g. decorative furniture, foliage, breakable props, SnappyRoad visual meshes).
+        if (get_all_actors_state_ > 0 && get_comps_by_class_state_ > 0 && smc_class) {
+            const auto actor_class_obj = Find("/Script/Engine.Actor");
+            const auto free_fn = profile_.Address("ue5.FMemory.Free");
+            if (actor_class_obj && free_fn) {
+                struct ArrayGuard {
+                    Address free_fn{};
+                    NativeArray arr{};
+                    ~ArrayGuard() { if (arr.data && free_fn) FreeNativeMemory(free_fn, arr.data); }
+                };
+                const double depth_cap = terrain_limit < 1e20f ? static_cast<double>(terrain_limit) + 40.0 : 15000.0;
+                const double search_limit = std::clamp(depth_cap, 10.0, 15000.0);
+                std::unordered_set<Address> ignored_set(ignored.begin(), ignored.end());
+                // Cache per-UClass classification so IsA + Name(Class) runs once per class (~80) instead of 3000+ times.
+                // 0 = blocked, 1 = normal editable actor class, 2 = HLOD actor class (ISM-only), 3 = SnappyRoad visual actor (only when ray hit road collider).
+                std::unordered_map<Address, std::uint8_t> class_kind;
+                const auto classify_actor_class = [&](Address actor) -> std::uint8_t {
+                    const auto cls = Class(actor);
+                    if (!cls) return 0;
+                    if (const auto it = class_kind.find(cls); it != class_kind.end()) return it->second;
+                    std::uint8_t verdict = 1;
+                    if (IsA(actor, "Pawn") || IsA(actor, "Controller") || IsA(actor, "LandscapeProxy") ||
+                        IsA(actor, "Volume") || IsA(actor, "OnlyCollisionStaticMeshActor") || IsA(actor, "OnlyCollisionRoadWorldPartitionActor") ||
+                        IsA(actor, "NiagaraActor")) {
+                        verdict = 0;
+                    } else if (IsA(actor, "SnappyRoadWorldPartitionActor")) {
+                        verdict = 3;
+                    } else {
+                        const auto acls = Name(cls);
+                        for (const std::string_view blocked : {"NPC", "Vehicle", "Water", "Player", "Monster", "Trigger", "Sound", "Camera", "Start", "SpawnManager", "ProxyMesh"}) {
+                            if (acls.find(blocked) != std::string::npos) { verdict = 0; break; }
+                        }
+                        if (verdict && (IsA(actor, "WorldPartitionHLOD") || acls.find("HLOD") != std::string::npos)) verdict = 2;
+                    }
+                    class_kind.emplace(cls, verdict);
+                    return verdict;
+                };
+                ArrayGuard actors_guard{free_fn};
+                const auto all_res = Call("/Script/Engine.GameplayStatics:GetAllActorsOfClass", statics, [&](Parameters& p) {
+                    p.Put("WorldContextObject", World());
+                    p.Put("ActorClass", actor_class_obj);
+                });
+                actors_guard.arr = all_res.Get<NativeArray>("OutActors");
+                const auto count = std::max<std::int32_t>(0, actors_guard.arr.count);
+                struct ObbHit {
+                    Address actor{}, comp{};
+                    std::int32_t hit_item{-1};
+                    double enter{}, exit{}, radius{};
+                };
+                std::vector<ObbHit> obb_hits;
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
+                for (std::int32_t i = 0; i < count; ++i) {
+                    if ((i & 511) == 0 && i > 0 && std::chrono::steady_clock::now() >= deadline) break;
+                    const auto actor = Read<Address>(actors_guard.arr.data + static_cast<std::size_t>(i) * sizeof(Address));
+                    if (!actor || ignored_set.contains(actor)) continue;
+                    const auto verdict = classify_actor_class(actor);
+                    if (verdict == 0) continue;
+                    const bool is_snappy_road = (verdict == 3);
+                    if (is_snappy_road && road_collider_dist >= 1e20f) continue;
+                    if (ReadCachedBool(actor, actor_hidden_field_, has_actor_hidden_)) continue;
+                    if (has_actor_root_ && !Read<Address>(actor + actor_root_field_.offset)) continue;
+                    Vector origin{}, extent{};
+                    try {
+                        const auto bres = Call("/Script/Engine.Actor:GetActorBounds", actor, [&](Parameters& p) {
+                            p.Put("bOnlyCollidingComponents", false);
+                            p.Put("bIncludeFromChildActors", true);
+                        });
+                        origin = bres.Get<Vector>("Origin");
+                        extent = bres.Get<Vector>("BoxExtent");
+                    } catch (...) { continue; }
+                    if (!Finite(origin) || !Finite(extent) || (extent[0] <= 0.1 && extent[1] <= 0.1 && extent[2] <= 0.1)) continue;
+                    const Vector aabb_lo{origin[0] - extent[0], origin[1] - extent[1], origin[2] - extent[2]};
+                    const Vector aabb_hi{origin[0] + extent[0], origin[1] + extent[1], origin[2] + extent[2]};
+                    double aabb_enter{}, aabb_exit{};
+                    if (!RayIntersectsAABB(start, direction, aabb_lo, aabb_hi, search_limit, aabb_enter, aabb_exit)) continue;
+                    ArrayGuard comps_guard{free_fn};
+                    try {
+                        comps_guard.arr = Call("/Script/Engine.Actor:K2_GetComponentsByClass", actor, [&](Parameters& p) {
+                            p.Put("ComponentClass", smc_class);
+                        }).Get<NativeArray>("ReturnValue");
+                    } catch (...) { continue; }
+                    const auto comp_count = std::max<std::int32_t>(0, comps_guard.arr.count);
+                    const bool is_hlod_actor = (verdict == 2);
+                    for (std::int32_t ci = 0; ci < comp_count; ++ci) {
+                        const auto comp = Read<Address>(comps_guard.arr.data + static_cast<std::size_t>(ci) * sizeof(Address));
+                        if (!comp || IsA(comp, "HLODInstancedStaticMeshComponent") || IsA(comp, "SplineMeshComponent")) continue;
+                        const bool is_ism = IsA(comp, "InstancedStaticMeshComponent");
+                        if (!is_ism && is_hlod_actor) continue;
+                        if (ReadCachedBool(comp, comp_hidden_field_, has_comp_hidden_)) continue;
+                        if (get_col_state_ > 0) {
+                            try {
+                                // Colliding components are already tested accurately by the physics raycast passes;
+                                // skip them in the coarse OBB fallback so clicking empty air inside a curved road or archway doesn't false-hit.
+                                if (Call("/Script/Engine.PrimitiveComponent:GetCollisionEnabled", comp).Get<std::uint8_t>("ReturnValue") != 0) continue;
+                            } catch (...) {}
+                        }
+                        if (is_visible_state_ > 0) {
+                            try { if (!Call("/Script/Engine.SceneComponent:IsVisible", comp).Get<bool>("ReturnValue")) continue; } catch (...) {}
+                        }
+                        const auto mesh = has_smc_mesh_ ? Read<Address>(comp + smc_mesh_field_.offset) : ObjectField(comp, "StaticMesh");
+                        if (!mesh) continue;
+                        const auto mesh_path = Path(mesh);
+                        if (IsIgnoredNativeMesh(mesh_path)) continue;
+                        Vector lmin{-50.0, -50.0, -50.0}, lmax{50.0, 50.0, 50.0};
+                        bool got_bounds{};
+                        if (static_mesh_bounds_state_ > 0) {
+                            try {
+                                const auto mb = Call("/Script/Engine.StaticMesh:GetBounds", mesh).Get<MeshBounds>("ReturnValue");
+                                if (Finite(mb.origin) && Finite(mb.extent) && (mb.extent[0] > 0.0 || mb.extent[1] > 0.0 || mb.extent[2] > 0.0)) {
+                                    for (std::size_t a = 0; a < 3; ++a) { lmin[a] = mb.origin[a] - mb.extent[a]; lmax[a] = mb.origin[a] + mb.extent[a]; }
+                                    got_bounds = true;
+                                }
+                            } catch (...) {}
+                        }
+                        if (!got_bounds) {
+                            try {
+                                const auto loc = Call("/Script/Engine.StaticMeshComponent:GetLocalBounds", comp);
+                                const auto lo = loc.Get<Vector>("Min"), hi = loc.Get<Vector>("Max");
+                                if (Finite(lo) && Finite(hi) && (hi[0] > lo[0] || hi[1] > lo[1] || hi[2] > lo[2])) { lmin = lo; lmax = hi; }
+                            } catch (...) {}
+                        }
+                        const double local_radius = 0.5 * editor::geometry::Length(editor::geometry::Sub(lmax, lmin));
+                        if (is_ism) {
+                            if (ism_count_state_ <= 0 || ism_get_tf_state_ <= 0 || ism_upd_tf_state_ <= 0) continue;
+                            const auto inst_count = Call("/Script/Engine.InstancedStaticMeshComponent:GetInstanceCount", comp).Get<std::int32_t>("ReturnValue");
+                            if (inst_count <= 0) continue;
+                            std::vector<std::int32_t> indices;
+                            if (inst_count <= 64) {
+                                indices.reserve(static_cast<std::size_t>(inst_count));
+                                for (std::int32_t k = 0; k < inst_count; ++k) indices.push_back(k);
+                            } else if (ism_overlap_sphere_state_ > 0) {
+                                const double seg_start = std::max(0.0, aabb_enter);
+                                const double seg_end = std::min(search_limit, aabb_exit);
+                                const double seg_len = std::max(1.0, seg_end - seg_start);
+                                const int steps = std::clamp(static_cast<int>(std::ceil(seg_len / 600.0)), 1, 10);
+                                const double step_len = seg_len / steps;
+                                const float sphere_r = static_cast<float>(std::clamp(step_len * 0.75 + local_radius * 2.0 + 150.0, 200.0, 3000.0));
+                                std::unordered_set<std::int32_t> seen_idx;
+                                for (int s = 0; s < steps; ++s) {
+                                    const double dist_mid = seg_start + (s + 0.5) * step_len;
+                                    const Vector center = editor::geometry::Add(start, editor::geometry::Scale(direction, dist_mid));
+                                    ArrayGuard idx_guard{free_fn};
+                                    try {
+                                        idx_guard.arr = Call("/Script/Engine.InstancedStaticMeshComponent:GetInstancesOverlappingSphere", comp, [&](Parameters& p) {
+                                            p.Put("Center", center);
+                                            p.Put("Radius", sphere_r);
+                                            p.Put("bSphereInWorldSpace", true);
+                                        }).Get<NativeArray>("ReturnValue");
+                                    } catch (...) { continue; }
+                                    const auto ic = std::min<std::int32_t>(std::max<std::int32_t>(0, idx_guard.arr.count), 256);
+                                    for (std::int32_t k = 0; k < ic; ++k) {
+                                        const auto idx = Read<std::int32_t>(idx_guard.arr.data + static_cast<std::size_t>(k) * sizeof(std::int32_t));
+                                        if (idx >= 0 && idx < inst_count && seen_idx.insert(idx).second) indices.push_back(idx);
+                                    }
+                                }
+                            }
+                            if (indices.empty() && inst_count <= 512) {
+                                indices.reserve(static_cast<std::size_t>(inst_count));
+                                for (std::int32_t k = 0; k < inst_count; ++k) indices.push_back(k);
+                            }
+                            for (const auto idx : indices) {
+                                Transform itf{};
+                                try {
+                                    const auto res = Call("/Script/Engine.InstancedStaticMeshComponent:GetInstanceTransform", comp, [&](Parameters& p) {
+                                        p.Put("InstanceIndex", idx); p.Put("bWorldSpace", true);
+                                    });
+                                    if (!res.Get<bool>("ReturnValue")) continue;
+                                    itf = res.Get<Transform>("OutInstanceTransform");
+                                } catch (...) { continue; }
+                                double t_en{}, t_ex{};
+                                if (RayIntersectsOBB(start, direction, itf, lmin, lmax, search_limit, t_en, t_ex) && t_en > 1.0) {
+                                    const double max_s = std::max({std::abs(itf.scale[0]), std::abs(itf.scale[1]), std::abs(itf.scale[2])});
+                                    obb_hits.push_back({actor, comp, idx, t_en, t_ex, local_radius * max_s});
+                                }
+                            }
+                        } else {
+                            Transform ctf{};
+                            try { ctf = Call("/Script/Engine.SceneComponent:K2_GetComponentToWorld", comp).Get<Transform>("ReturnValue"); }
+                            catch (...) { continue; }
+                            double t_en{}, t_ex{};
+                            if (RayIntersectsOBB(start, direction, ctf, lmin, lmax, search_limit, t_en, t_ex) && (is_snappy_road || t_en > 1.0)) {
+                                if (is_snappy_road) {
+                                    if (t_en > static_cast<double>(road_collider_dist) + 50.0 ||
+                                        t_ex < static_cast<double>(road_collider_dist) - 50.0) continue;
+                                    t_en = std::max(1.0, std::max(t_en, static_cast<double>(road_collider_dist) - 5.0));
+                                }
+                                const double max_s = std::max({std::abs(ctf.scale[0]), std::abs(ctf.scale[1]), std::abs(ctf.scale[2])});
+                                obb_hits.push_back({actor, comp, -1, t_en, t_ex, local_radius * max_s});
+                            }
+                        }
+                    }
+                }
+                for (const auto& h : obb_hits) {
+                    add_regular_hit(Candidate{h.actor, h.comp, h.hit_item, h.enter, h.exit, h.radius, false});
+                }
+            }
+        }
+        struct UnifiedHit {
+            bool is_fastgeo{};
+            Candidate regular{};
+            NativeEdit fg_edit{};
+            double enter{1e30};
+            double exit{1e30};
+            double radius{1e30};
+            bool preferred_phys{};
+            Address key_comp{};
+            std::int32_t key_item{-1};
+        };
+        std::vector<UnifiedHit> unified;
+        for (const auto& r : regular_hits) {
+            UnifiedHit u;
+            u.is_fastgeo = false;
+            u.regular = r;
+            u.enter = r.enter;
+            u.exit = r.exit;
+            u.radius = r.radius;
+            u.preferred_phys = r.from_physics;
+            u.key_comp = r.comp;
+            u.key_item = r.hit_item;
+            unified.push_back(std::move(u));
+        }
+        // UE 5.6 FastGeoStreaming pass: pick cooked static meshes & ISM instances inside active UFastGeoContainers.
+        if (fastgeo_ready_) {
+            const double fg_limit = std::clamp(
+                terrain_limit < 1e20f ? static_cast<double>(terrain_limit) + 40.0 : 30000.0, 10.0, 30000.0);
+            const double fg_phys_hint = (fastgeo_dist < terrain_limit + 20.0f && fastgeo_dist < 1e20f)
+                ? static_cast<double>(fastgeo_dist) : -1.0;
+            for (auto& fg : PickFastGeoAtRay(start, direction, fg_limit, fg_phys_hint)) {
+                UnifiedHit u;
+                u.is_fastgeo = true;
+                u.key_comp = fg.edit.fastgeo_comp;
+                u.key_item = fg.edit.instance_index;
+                u.enter = fg.enter;
+                u.exit = fg.exit;
+                u.radius = fg.radius;
+                u.preferred_phys = fg.phys_matched;
+                u.fg_edit = std::move(fg.edit);
+                unified.push_back(std::move(u));
+            }
+        }
+        if (unified.empty()) return {{}, fastgeo_dist < terrain_limit && fastgeo_dist < 1e20f};
+        std::sort(unified.begin(), unified.end(), [](const UnifiedHit& a, const UnifiedHit& b) {
+            if (std::abs(a.enter - b.enter) > 10.0) return a.enter < b.enter;
+            if (a.preferred_phys != b.preferred_phys) return a.preferred_phys;
+            if (std::abs(a.radius - b.radius) > 1.0) return a.radius < b.radius;
+            if (a.key_comp != b.key_comp) return a.key_comp < b.key_comp;
+            return a.key_item < b.key_item;
+        });
+        // Promote the smallest inner object nested inside the front enclosing hit while preserving the outer hit right behind it for click-cycling.
+        if (unified.size() > 1 && !unified[0].preferred_phys) {
+            std::size_t best_idx = 0;
+            for (std::size_t k = 1; k < unified.size(); ++k) {
+                if (unified[k].enter <= unified[best_idx].exit + 5.0 &&
+                    unified[k].radius < unified[best_idx].radius * 0.85) {
+                    best_idx = k;
+                }
+            }
+            if (best_idx != 0) {
+                auto promoted = std::move(unified[best_idx]);
+                unified.erase(unified.begin() + static_cast<std::ptrdiff_t>(best_idx));
+                unified.insert(unified.begin(), std::move(promoted));
+            }
+        }
+        const auto build_regular = [&](const Candidate& cand) -> std::optional<NativeEdit> {
+            const auto actor = cand.actor;
+            const auto comp = cand.comp;
+            const auto hit_item = cand.hit_item;
+            NativeEdit edit;
+            edit.actor = Pin(actor);
+            edit.component = Pin(comp);
+            if (!edit.actor.id || !edit.component.id) return std::nullopt;
+            edit.actor_name = Name(actor);
+            bool have_bounds{};
+            if (const auto mesh = ObjectField(comp, "StaticMesh")) {
+                const auto mesh_path = Path(mesh);
+                if (AssetPath(mesh_path)) edit.asset = mesh_path;
+                if (static_mesh_bounds_state_ > 0) {
+                    try {
+                        const auto mb = Call("/Script/Engine.StaticMesh:GetBounds", mesh).Get<MeshBounds>("ReturnValue");
+                        if (Finite(mb.origin) && Finite(mb.extent) && (mb.extent[0] > 0.0 || mb.extent[1] > 0.0 || mb.extent[2] > 0.0)) {
+                            for (std::size_t a = 0; a < 3; ++a) {
+                                edit.local_min[a] = mb.origin[a] - mb.extent[a];
+                                edit.local_max[a] = mb.origin[a] + mb.extent[a];
+                            }
+                            have_bounds = true;
+                        }
+                    } catch (...) {}
+                }
+            }
+            if (IsA(comp, "InstancedStaticMeshComponent")) {
+                edit.kind = NativeKind::ism_instance;
+                edit.instance_index = hit_item;
+            } else {
+                edit.kind = NativeKind::static_mesh;
+                try {
+                    const auto mob = Property(Class(comp), {"Mobility", "EnumProperty|ByteProperty", 1});
+                    edit.original_mobility = Read<std::uint8_t>(comp + mob.offset);
+                } catch (...) { edit.original_mobility = 0; }
+                try {
+                    edit.original_collision = Call("/Script/Engine.PrimitiveComponent:GetCollisionEnabled", comp).Get<std::uint8_t>("ReturnValue");
+                } catch (...) { edit.original_collision = 3; }
+            }
+            Transform world_tf{};
+            if (edit.kind == NativeKind::ism_instance) {
+                const auto res = Call("/Script/Engine.InstancedStaticMeshComponent:GetInstanceTransform", comp, [&](Parameters& p) {
+                    p.Put("InstanceIndex", edit.instance_index);
+                    p.Put("bWorldSpace", true);
+                });
+                if (!res.Get<bool>("ReturnValue")) return std::nullopt;
+                world_tf = res.Get<Transform>("OutInstanceTransform");
+            } else {
+                world_tf = Call("/Script/Engine.SceneComponent:K2_GetComponentToWorld", comp).Get<Transform>("ReturnValue");
+            }
+            Pose pose;
+            pose.position = world_tf.translation;
+            pose.rotation = editor::Euler(world_tf.rotation);
+            for (std::size_t a = 0; a < 3; ++a) {
+                edit.scale_signs[a] = world_tf.scale[a] < 0.0 ? -1.0 : 1.0;
+                pose.scale[a] = std::clamp(std::abs(world_tf.scale[a]), 0.01, 1000.0);
+            }
+            if (!pose.Valid()) return std::nullopt;
+            edit.original_pose = pose;
+            edit.pose = pose;
+            if (!have_bounds) {
+                try {
+                    const auto local = Call("/Script/Engine.StaticMeshComponent:GetLocalBounds", comp);
+                    const auto lo = local.Get<Vector>("Min"), hi = local.Get<Vector>("Max");
+                    if (Finite(lo) && Finite(hi) && (hi[0] > lo[0] || hi[1] > lo[1] || hi[2] > lo[2])) {
+                        edit.local_min = lo;
+                        edit.local_max = hi;
+                    }
+                } catch (...) {}
+            }
+            RefreshNativeBounds(edit, world_tf);
+            return edit;
+        };
+        NativePickResult result;
+        constexpr std::size_t max_candidates = 8;
+        for (auto& u : unified) {
+            if (result.candidates.size() >= max_candidates) break;
+            if (u.is_fastgeo) {
+                result.candidates.push_back(std::move(u.fg_edit));
+            } else if (auto built = build_regular(u.regular)) {
+                result.candidates.push_back(std::move(*built));
+            }
+        }
+        result.hit_fastgeo = result.candidates.empty() && fastgeo_dist < terrain_limit && fastgeo_dist < 1e20f;
+        return result;
+    }
+    void MoveNative(NativeEdit& edit, const Pose& pose, bool rebuild_physics = true) {
+        if (!pose.Valid() || !EnsureNativeEdit()) return;
+        if (IsFastGeo(edit.kind)) {
+            MoveFastGeoNative(edit, pose, rebuild_physics);
+            return;
+        }
+        const auto comp = Resolve(edit.component);
+        if (!comp) LocalizedStatus("error.stale", "This placed object no longer exists");
+        const auto tf = NativeWorldTransform(edit, pose);
+        if (edit.kind == NativeKind::ism_instance) {
+            if (ism_upd_tf_state_ <= 0) return;
+            Call("/Script/Engine.InstancedStaticMeshComponent:UpdateInstanceTransform", comp, [&](Parameters& p) {
+                p.Put("InstanceIndex", edit.instance_index);
+                p.Put("NewInstanceTransform", tf);
+                p.Put("bWorldSpace", true);
+                p.Put("bMarkRenderStateDirty", true);
+                p.Put("bTeleport", true);
+            });
+        } else {
+            if (!edit.mobility_changed && edit.original_mobility != 2) {
+                Set(comp, "SceneComponent:SetMobility", "NewMobility", std::uint8_t{2});
+                edit.mobility_changed = true;
+            }
+            Call("/Script/Engine.SceneComponent:K2_SetWorldTransform", comp, [&](Parameters& p) {
+                p.Put("NewTransform", tf);
+                p.Put("bSweep", false);
+                p.Put("bTeleport", true);
+            });
+        }
+        edit.pose = pose;
+        RefreshNativeBounds(edit, tf);
+    }
+    void SetNativeHidden(NativeEdit& edit, bool hidden) {
+        if (edit.hidden == hidden || !EnsureNativeEdit()) return;
+        if (IsFastGeo(edit.kind)) {
+            SetFastGeoHidden(edit, hidden);
+            return;
+        }
+        const auto comp = Resolve(edit.component);
+        if (!comp) LocalizedStatus("error.stale", "This placed object no longer exists");
+        if (edit.kind == NativeKind::ism_instance) {
+            if (ism_upd_tf_state_ <= 0) return;
+            Transform tf{};
+            if (hidden) {
+                Pose parked = edit.pose;
+                parked.position[2] -= 50000.0;
+                parked.scale = {0.0001, 0.0001, 0.0001};
+                tf = NativeTransform(parked);
+            } else {
+                tf = NativeWorldTransform(edit, edit.pose);
+            }
+            Call("/Script/Engine.InstancedStaticMeshComponent:UpdateInstanceTransform", comp, [&](Parameters& p) {
+                p.Put("InstanceIndex", edit.instance_index);
+                p.Put("NewInstanceTransform", tf);
+                p.Put("bWorldSpace", true);
+                p.Put("bMarkRenderStateDirty", true);
+                p.Put("bTeleport", true);
+            });
+        } else {
+            Call("/Script/Engine.SceneComponent:SetVisibility", comp, [&](Parameters& p) {
+                p.Put("bNewVisibility", !hidden);
+                p.Put("bPropagateToChildren", false);
+            });
+            Set(comp, "PrimitiveComponent:SetCollisionEnabled", "NewType", hidden ? std::uint8_t{0} : edit.original_collision);
+        }
+        edit.hidden = hidden;
+    }
+    void RestoreNative(NativeEdit& edit) {
+        if (!NativeAlive(edit) || !EnsureNativeEdit()) return;
+        if (IsFastGeo(edit.kind)) {
+            RestoreFastGeoNative(edit);
+            return;
+        }
+        if (edit.hidden) SetNativeHidden(edit, false);
+        MoveNative(edit, edit.original_pose);
+        if (edit.kind == NativeKind::static_mesh && edit.mobility_changed) {
+            if (const auto comp = Resolve(edit.component)) {
+                try { Set(comp, "SceneComponent:SetMobility", "NewMobility", edit.original_mobility); } catch (...) {}
+            }
+            edit.mobility_changed = false;
+        }
+    }
     void Attach(const LiveItem& item,const LiveItem& parent) {
         Bind("/Script/Engine.Actor:K2_AttachToActor",{{"ParentActor","ObjectProperty",8},{"SocketName","NameProperty",sizeof(NativeName)},
             {"LocationRule","EnumProperty|ByteProperty",1},{"RotationRule","EnumProperty|ByteProperty",1},{"ScaleRule","EnumProperty|ByteProperty",1},
@@ -1094,6 +2108,538 @@ private:
             record.anchor = editor::TransformPoint(NativeTransform(record.item.pose), record.local_anchor);
         }
     }
+    struct FastGeoLayout {
+        std::uint32_t render_components_offset{};
+        std::uint32_t physics_components_offset{};
+        std::uint32_t physics_state_offset{};
+        std::uint32_t physics_state_created{};
+        std::uint32_t subobj_offset{};
+        std::uint32_t transform1_offset{};
+        std::uint32_t transform2_offset{};
+        std::uint32_t local_bounds_offset{};
+        std::uint32_t world_bounds_offset{};
+        std::uint32_t scene_proxy_offset{};
+        std::uint32_t create_phys_vtable{};
+        std::uint32_t fin_create_phys_vtable{};
+        std::uint32_t destroy_phys_vtable{};
+        std::uint32_t fin_destroy_phys_vtable{};
+        std::uint32_t destroy_render_vtable{};
+        std::uint32_t get_dyn_props_vtable{};
+        std::uint32_t subobj_create_render_vtable{};
+        std::uint32_t dyn_render_flags_offset{};
+        std::uint32_t dyn_static_mesh_offset{};
+        std::uint32_t ism_instances_offset{};
+        std::uint32_t ism_instance_stride{};
+        std::uint32_t ism_precomputed_bounds_offset{};
+    };
+    struct FastGeoVtable {
+        enum class Kind : std::uint8_t { invalid, static_mesh, ism };
+        Kind kind{Kind::invalid};
+        Address subobj_vtable{};
+        Address get_dyn_props{};
+        Address destroy_render{};
+        Address create_render{};
+        Address create_phys{};
+        Address fin_create_phys{};
+        Address destroy_phys{};
+        Address fin_destroy_phys{};
+        bool render_valid{};
+        bool physics_valid{};
+    };
+    struct NativeBox { Vector min{}, max{}; std::uint8_t is_valid{}; };
+    static_assert(sizeof(NativeBox) == 56 && offsetof(NativeBox, is_valid) == 48);
+    void LoadFastGeoLayout() {
+        fastgeo_ready_ = false;
+        try {
+            FastGeoLayout layout{};
+            layout.render_components_offset = profile_.Value("fastgeo.container.renderComponentsOffset", 4096, 8);
+            layout.physics_components_offset = profile_.Value("fastgeo.container.physicsComponentsOffset", 4096, 8);
+            layout.physics_state_offset = profile_.Value("fastgeo.comp.physicsStateOffset", 4096, 4);
+            layout.physics_state_created = profile_.Value("fastgeo.comp.physicsStateCreated", 255, 1);
+            layout.subobj_offset = profile_.Value("fastgeo.comp.subobjOffset", 4096, 8);
+            layout.transform1_offset = profile_.Value("fastgeo.comp.transform1Offset", 4096, 16);
+            layout.transform2_offset = profile_.Value("fastgeo.comp.transform2Offset", 4096, 16);
+            layout.local_bounds_offset = profile_.Value("fastgeo.comp.localBoundsOffset", 4096, 8);
+            layout.world_bounds_offset = profile_.Value("fastgeo.comp.worldBoundsOffset", 4096, 8);
+            layout.scene_proxy_offset = profile_.Value("fastgeo.comp.sceneProxyOffset", 4096, 8);
+            layout.create_phys_vtable = profile_.Value("fastgeo.comp.createPhysicsVtableOffset", 1024, 8);
+            layout.fin_create_phys_vtable = profile_.Value("fastgeo.comp.finalizeCreatePhysicsVtableOffset", 1024, 8);
+            layout.destroy_phys_vtable = profile_.Value("fastgeo.comp.destroyPhysicsVtableOffset", 1024, 8);
+            layout.fin_destroy_phys_vtable = profile_.Value("fastgeo.comp.finalizeDestroyPhysicsVtableOffset", 1024, 8);
+            layout.destroy_render_vtable = profile_.Value("fastgeo.comp.destroyRenderVtableOffset", 1024, 8);
+            layout.get_dyn_props_vtable = profile_.Value("fastgeo.comp.getDynPropsVtableOffset", 1024, 8);
+            layout.subobj_create_render_vtable = profile_.Value("fastgeo.subobj.createRenderVtableOffset", 1024, 8);
+            layout.dyn_render_flags_offset = profile_.Value("fastgeo.dynProps.renderFlagsOffset", 4096, 4);
+            layout.dyn_static_mesh_offset = profile_.Value("fastgeo.dynProps.staticMeshOffset", 4096, 8);
+            layout.ism_instances_offset = profile_.Value("fastgeo.ism.instancesOffset", 4096, 8);
+            layout.ism_instance_stride = profile_.Value("fastgeo.ism.instanceStride", 1024, 8);
+            layout.ism_precomputed_bounds_offset = profile_.Value("fastgeo.ism.precomputedBoundsOffset", 4096, 8);
+            if (layout.ism_instance_stride != sizeof(editor::Matrix44) ||
+                layout.transform1_offset + sizeof(Transform) > layout.transform2_offset ||
+                layout.local_bounds_offset + sizeof(MeshBounds) > layout.world_bounds_offset) return;
+            fg_ = layout;
+            fastgeo_ready_ = true;
+        } catch (...) {
+            fastgeo_ready_ = false;
+        }
+    }
+    const FastGeoVtable* ValidateFastGeoVtable(Address comp) {
+        if (!fastgeo_ready_ || !comp) return nullptr;
+        Address vtable{}, subobj_vtable{};
+        try {
+            vtable = Read<Address>(comp);
+            subobj_vtable = Read<Address>(comp + fg_.subobj_offset);
+        } catch (...) { return nullptr; }
+        if (!vtable || !subobj_vtable) return nullptr;
+        if (const auto it = fastgeo_vtables_.find(vtable); it != fastgeo_vtables_.end()) {
+            return (it->second.kind != FastGeoVtable::Kind::invalid && it->second.subobj_vtable == subobj_vtable)
+                ? &it->second : nullptr;
+        }
+        FastGeoVtable info{};
+        info.subobj_vtable = subobj_vtable;
+        try {
+            info.get_dyn_props = Read<Address>(vtable + fg_.get_dyn_props_vtable);
+            if (profile_.MatchesEntry(&core_, "fastgeo.SM.GetDynProps.entry", info.get_dyn_props, false)) {
+                info.kind = FastGeoVtable::Kind::static_mesh;
+            } else if (profile_.MatchesEntry(&core_, "fastgeo.ISM.GetDynProps.entry", info.get_dyn_props, false)) {
+                info.kind = FastGeoVtable::Kind::ism;
+            }
+            if (info.kind != FastGeoVtable::Kind::invalid) {
+                info.destroy_render = Read<Address>(vtable + fg_.destroy_render_vtable);
+                info.create_render = Read<Address>(subobj_vtable + fg_.subobj_create_render_vtable);
+                info.render_valid =
+                    profile_.MatchesEntry(&core_, "fastgeo.DestroyRenderState.entry", info.destroy_render, false) &&
+                    profile_.MatchesEntry(&core_, "fastgeo.Subobj.CreateRenderState.entry", info.create_render, false);
+                info.create_phys = Read<Address>(vtable + fg_.create_phys_vtable);
+                info.fin_create_phys = Read<Address>(vtable + fg_.fin_create_phys_vtable);
+                info.destroy_phys = Read<Address>(vtable + fg_.destroy_phys_vtable);
+                info.fin_destroy_phys = Read<Address>(vtable + fg_.fin_destroy_phys_vtable);
+                const bool is_ism = info.kind == FastGeoVtable::Kind::ism;
+                info.physics_valid =
+                    profile_.MatchesEntry(&core_, is_ism ? "fastgeo.ISM.CreatePhysicsState.entry" : "fastgeo.SM.CreatePhysicsState.entry", info.create_phys, false) &&
+                    profile_.MatchesEntry(&core_, is_ism ? "fastgeo.ISM.FinalizeCreatePhysicsState.entry" : "fastgeo.SM.FinalizeCreatePhysicsState.entry", info.fin_create_phys, false) &&
+                    profile_.MatchesEntry(&core_, is_ism ? "fastgeo.ISM.DestroyPhysicsState.entry" : "fastgeo.SM.DestroyPhysicsState.entry", info.destroy_phys, false) &&
+                    profile_.MatchesEntry(&core_, "fastgeo.FinalizeDestroyPhysicsState.entry", info.fin_destroy_phys, false);
+            }
+        } catch (...) { info.kind = FastGeoVtable::Kind::invalid; }
+        const auto [it, inserted] = fastgeo_vtables_.emplace(vtable, info);
+        static_cast<void>(inserted);
+        return it->second.kind != FastGeoVtable::Kind::invalid ? &it->second : nullptr;
+    }
+    Address FastGeoAliveComp(const NativeEdit& edit) {
+        if (!fastgeo_ready_ || !edit.fastgeo_comp) return 0;
+        const auto container = Resolve(edit.container);
+        if (!container) return 0;
+        try {
+            const auto arr = Read<NativeArray>(container + fg_.render_components_offset);
+            if (!arr.data || arr.count <= 0 || arr.count > 65536) return 0;
+            std::vector<Address> entries(static_cast<std::size_t>(arr.count));
+            if (core_.read_memory(core_.user, arr.data, {reinterpret_cast<std::uint8_t*>(entries.data()),
+                    entries.size() * sizeof(Address)}).code != 0) return 0;
+            const Address expected_sub = edit.fastgeo_comp + fg_.subobj_offset;
+            if (std::find(entries.begin(), entries.end(), expected_sub) == entries.end()) return 0;
+            const auto* vt = ValidateFastGeoVtable(edit.fastgeo_comp);
+            if (!vt || !vt->render_valid) return 0;
+            if (edit.kind == NativeKind::fastgeo_ism_instance) {
+                if (vt->kind != FastGeoVtable::Kind::ism) return 0;
+                const auto inst = Read<NativeArray>(edit.fastgeo_comp + fg_.ism_instances_offset);
+                if (!inst.data || edit.instance_index < 0 || edit.instance_index >= inst.count) return 0;
+            } else if (vt->kind != FastGeoVtable::Kind::static_mesh) {
+                return 0;
+            }
+            return edit.fastgeo_comp;
+        } catch (...) { return 0; }
+    }
+    void FastGeoRebuildRender(Address comp, const FastGeoVtable& vt, bool create) {
+        if (!vt.render_valid) return;
+        if (Read<Address>(comp + fg_.scene_proxy_offset) != 0) {
+            InvokeVoid2(vt.destroy_render, comp, 0);
+        }
+        if (create) {
+            InvokeVoid1(vt.create_render, comp + fg_.subobj_offset);
+        }
+    }
+    void FastGeoDestroyPhysics(Address comp, const FastGeoVtable& vt) {
+        if (!vt.physics_valid) return;
+        if (Read<std::uint32_t>(comp + fg_.physics_state_offset) == fg_.physics_state_created) {
+            InvokeVoid1(vt.destroy_phys, comp);
+            InvokeVoid1(vt.fin_destroy_phys, comp);
+        }
+    }
+    void FastGeoCreatePhysics(Address comp, const FastGeoVtable& vt) {
+        if (!vt.physics_valid) return;
+        if (Read<std::uint32_t>(comp + fg_.physics_state_offset) == 0) {
+            InvokeVoid1(vt.create_phys, comp);
+            InvokeVoid1(vt.fin_create_phys, comp);
+        }
+    }
+    void FastGeoUpdateIsmBounds(Address comp, const Transform& comp_tf, const Vector& lmin, const Vector& lmax) {
+        const auto inst = Read<NativeArray>(comp + fg_.ism_instances_offset);
+        if (!inst.data || inst.count <= 0 || inst.count > 8192) return;
+        std::vector<editor::Matrix44> mats(static_cast<std::size_t>(inst.count));
+        if (core_.read_memory(core_.user, inst.data, {reinterpret_cast<std::uint8_t*>(mats.data()),
+                mats.size() * sizeof(editor::Matrix44)}).code != 0) return;
+        const auto m_parent = editor::TransformToMatrix(comp_tf);
+        bool any_visible{};
+        Vector loc_lo{1e30, 1e30, 1e30}, loc_hi{-1e30, -1e30, -1e30};
+        Vector wld_lo{1e30, 1e30, 1e30}, wld_hi{-1e30, -1e30, -1e30};
+        for (const auto& m_local : mats) {
+            const auto ltf = editor::MatrixToTransform(m_local);
+            if (std::abs(ltf.scale[0]) < 1e-3 && std::abs(ltf.scale[1]) < 1e-3 && std::abs(ltf.scale[2]) < 1e-3) continue;
+            const auto m_world = editor::MultiplyMatrix(m_local, m_parent);
+            for (std::size_t c = 0; c < 8; ++c) {
+                const double lx = (c & 1) ? lmax[0] : lmin[0];
+                const double ly = (c & 2) ? lmax[1] : lmin[1];
+                const double lz = (c & 4) ? lmax[2] : lmin[2];
+                const Vector cl{
+                    lx * m_local[0] + ly * m_local[4] + lz * m_local[8] + m_local[12],
+                    lx * m_local[1] + ly * m_local[5] + lz * m_local[9] + m_local[13],
+                    lx * m_local[2] + ly * m_local[6] + lz * m_local[10] + m_local[14]
+                };
+                const Vector wl{
+                    lx * m_world[0] + ly * m_world[4] + lz * m_world[8] + m_world[12],
+                    lx * m_world[1] + ly * m_world[5] + lz * m_world[9] + m_world[13],
+                    lx * m_world[2] + ly * m_world[6] + lz * m_world[10] + m_world[14]
+                };
+                if (!Finite(cl) || !Finite(wl)) continue;
+                for (std::size_t a = 0; a < 3; ++a) {
+                    loc_lo[a] = std::min(loc_lo[a], cl[a]);
+                    loc_hi[a] = std::max(loc_hi[a], cl[a]);
+                    wld_lo[a] = std::min(wld_lo[a], wl[a]);
+                    wld_hi[a] = std::max(wld_hi[a], wl[a]);
+                }
+                any_visible = true;
+            }
+        }
+        if (!any_visible) {
+            loc_lo = {-1.0, -1.0, -1.0}; loc_hi = {1.0, 1.0, 1.0};
+            wld_lo = editor::geometry::Sub(comp_tf.translation, {1.0, 1.0, 1.0});
+            wld_hi = editor::geometry::Add(comp_tf.translation, {1.0, 1.0, 1.0});
+        }
+        const auto make_bounds = [](const Vector& lo, const Vector& hi) {
+            MeshBounds b{};
+            for (std::size_t a = 0; a < 3; ++a) {
+                b.origin[a] = (lo[a] + hi[a]) * 0.5;
+                b.extent[a] = (hi[a] - lo[a]) * 0.5;
+            }
+            b.radius = editor::geometry::Length(b.extent);
+            return b;
+        };
+        const auto lb = make_bounds(loc_lo, loc_hi);
+        const auto wb = make_bounds(wld_lo, wld_hi);
+        const NativeBox precomp{wld_lo, wld_hi, 1};
+        WriteNativeBytes(comp + fg_.local_bounds_offset, &lb, sizeof(lb));
+        WriteNativeBytes(comp + fg_.world_bounds_offset, &wb, sizeof(wb));
+        WriteNativeBytes(comp + fg_.ism_precomputed_bounds_offset, &precomp, 49);
+    }
+    struct FastGeoPickItem {
+        NativeEdit edit;
+        double enter{}, exit{}, radius{};
+        bool phys_matched{};
+    };
+    std::vector<FastGeoPickItem> PickFastGeoAtRay(const Vector& start, const Vector& direction, double max_dist, double phys_hit_dist) {
+        if (!fastgeo_ready_ || !level_world_.size) return {};
+        const auto fg_class = Find("/Script/FastGeoStreaming.FastGeoContainer");
+        if (!fg_class) return {};
+        const auto current_world = World();
+        if (!current_world) return {};
+        const auto total = Member<std::int32_t>(registry_, "objects.countOffset");
+        const auto chunks_count = Member<std::int32_t>(registry_, "objects.numChunksOffset");
+        const auto chunks_ptr = Member<Address>(registry_, "objects.itemsOffset");
+        if (total <= 0 || chunks_count <= 0 || !chunks_ptr) return {};
+        std::vector<Address> containers(4096);
+        std::size_t found_count{};
+        if (!CollectObjectsByClassRaw(chunks_ptr, static_cast<std::uint32_t>(total),
+                static_cast<std::uint32_t>(chunks_count), Offset("objects.chunkSize"),
+                Offset("objects.itemStride"), Offset("objects.objectOffset"), Offset("object.class"),
+                fg_class, containers.data(), containers.size(), &found_count)) return {};
+        containers.resize(found_count);
+        struct FgHit {
+            Address container{};
+            Address comp{};
+            Address mesh{};
+            std::int32_t instance_index{-1};
+            bool is_ism{};
+            bool has_collider{};
+            Transform comp_tf{};
+            Transform world_tf{};
+            editor::Matrix44 local_matrix{};
+            Vector lmin{}, lmax{};
+            double enter{}, exit{}, radius{};
+        };
+        std::vector<FgHit> hits;
+        std::unordered_map<Address, std::pair<Vector, Vector>> mesh_bounds_cache;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(40);
+        for (std::size_t ci = 0; ci < containers.size(); ++ci) {
+            if ((ci & 31) == 0 && ci > 0 && std::chrono::steady_clock::now() >= deadline) break;
+            const auto container = containers[ci];
+            Address outer{};
+            try { outer = Member<Address>(container, "object.outer"); } catch (...) { continue; }
+            if (!outer || (outer != level_ && !IsA(outer, "Level"))) continue;
+            try { if (Read<Address>(outer + level_world_.offset) != current_world) continue; } catch (...) { continue; }
+            NativeArray render_arr{};
+            try { render_arr = Read<NativeArray>(container + fg_.render_components_offset); } catch (...) { continue; }
+            if (!render_arr.data || render_arr.count <= 0 || render_arr.count > 65536) continue;
+            std::vector<Address> subobjs(static_cast<std::size_t>(render_arr.count));
+            if (core_.read_memory(core_.user, render_arr.data, {reinterpret_cast<std::uint8_t*>(subobjs.data()),
+                    subobjs.size() * sizeof(Address)}).code != 0) continue;
+            std::vector<Address> phys_comps;
+            try {
+                const auto phys_arr = Read<NativeArray>(container + fg_.physics_components_offset);
+                if (phys_arr.data && phys_arr.count > 0 && phys_arr.count <= 65536) {
+                    phys_comps.resize(static_cast<std::size_t>(phys_arr.count));
+                    if (core_.read_memory(core_.user, phys_arr.data, {reinterpret_cast<std::uint8_t*>(phys_comps.data()),
+                            phys_comps.size() * sizeof(Address)}).code == 0) {
+                        std::sort(phys_comps.begin(), phys_comps.end());
+                    } else {
+                        phys_comps.clear();
+                    }
+                }
+            } catch (...) { phys_comps.clear(); }
+            for (const auto subobj : subobjs) {
+                if (subobj <= fg_.subobj_offset) continue;
+                const Address comp = subobj - fg_.subobj_offset;
+                try {
+                    if (Read<Address>(comp + fg_.scene_proxy_offset) == 0) continue;
+                    const auto wb = Read<MeshBounds>(comp + fg_.world_bounds_offset);
+                    if (!Finite(wb.origin) || !Finite(wb.extent)) continue;
+                    const Vector aabb_lo = editor::geometry::Sub(wb.origin, wb.extent);
+                    const Vector aabb_hi = editor::geometry::Add(wb.origin, wb.extent);
+                    double aabb_en{}, aabb_ex{};
+                    if (!RayIntersectsAABB(start, direction, aabb_lo, aabb_hi, max_dist, aabb_en, aabb_ex)) continue;
+                    const auto* vt = ValidateFastGeoVtable(comp);
+                    if (!vt || !vt->render_valid) continue;
+                    Address dyn_props{};
+                    if (!InvokeAccessor(vt->get_dyn_props, comp, &dyn_props) || !dyn_props) continue;
+                    const auto render_flags = Read<std::uint32_t>(dyn_props + fg_.dyn_render_flags_offset);
+                    if ((render_flags & 1u) == 0u) continue;
+                    const auto mesh = Read<Address>(dyn_props + fg_.dyn_static_mesh_offset);
+                    if (!mesh || !IsA(mesh, "StaticMesh")) continue;
+                    const auto mesh_path = Path(mesh);
+                    if (IsIgnoredNativeMesh(mesh_path)) continue;
+                    const auto pstate = Read<std::uint32_t>(comp + fg_.physics_state_offset);
+                    const bool has_collider = pstate != 0 && std::binary_search(phys_comps.begin(), phys_comps.end(), comp);
+                    Vector lmin{-50.0, -50.0, -50.0}, lmax{50.0, 50.0, 50.0};
+                    if (const auto mit = mesh_bounds_cache.find(mesh); mit != mesh_bounds_cache.end()) {
+                        lmin = mit->second.first; lmax = mit->second.second;
+                    } else {
+                        bool got{};
+                        if (static_mesh_bounds_state_ > 0) {
+                            try {
+                                const auto mb = Call("/Script/Engine.StaticMesh:GetBounds", mesh).Get<MeshBounds>("ReturnValue");
+                                if (Finite(mb.origin) && Finite(mb.extent) && (mb.extent[0] > 0.0 || mb.extent[1] > 0.0 || mb.extent[2] > 0.0)) {
+                                    lmin = editor::geometry::Sub(mb.origin, mb.extent);
+                                    lmax = editor::geometry::Add(mb.origin, mb.extent);
+                                    got = true;
+                                }
+                            } catch (...) {}
+                        }
+                        if (!got && vt->kind == FastGeoVtable::Kind::static_mesh) {
+                            const auto lb = Read<MeshBounds>(comp + fg_.local_bounds_offset);
+                            if (Finite(lb.origin) && Finite(lb.extent) && (lb.extent[0] > 0.0 || lb.extent[1] > 0.0 || lb.extent[2] > 0.0)) {
+                                lmin = editor::geometry::Sub(lb.origin, lb.extent);
+                                lmax = editor::geometry::Add(lb.origin, lb.extent);
+                            }
+                        }
+                        mesh_bounds_cache.emplace(mesh, std::pair{lmin, lmax});
+                    }
+                    const double local_radius = 0.5 * editor::geometry::Length(editor::geometry::Sub(lmax, lmin));
+                    const auto comp_tf = Read<Transform>(comp + fg_.transform2_offset);
+                    const auto is_flat_overlay_strip = [&](const Transform& tf) {
+                        if (has_collider) return false;
+                        Vector lo{1e30, 1e30, 1e30}, hi{-1e30, -1e30, -1e30};
+                        for (std::size_t c = 0; c < 8; ++c) {
+                            const Vector pt = editor::TransformPoint(tf, {
+                                (c & 1) ? lmax[0] : lmin[0],
+                                (c & 2) ? lmax[1] : lmin[1],
+                                (c & 4) ? lmax[2] : lmin[2]
+                            });
+                            for (std::size_t a = 0; a < 3; ++a) { lo[a] = std::min(lo[a], pt[a]); hi[a] = std::max(hi[a], pt[a]); }
+                        }
+                        const double span_xy = std::max(hi[0] - lo[0], hi[1] - lo[1]);
+                        const double height_z = hi[2] - lo[2];
+                        return span_xy >= 350.0 && height_z <= 75.0 && span_xy >= height_z * 6.0;
+                    };
+                    if (vt->kind == FastGeoVtable::Kind::static_mesh) {
+                        if (is_flat_overlay_strip(comp_tf)) continue;
+                        const double max_s = std::max({std::abs(comp_tf.scale[0]), std::abs(comp_tf.scale[1]), std::abs(comp_tf.scale[2])});
+                        const double world_radius = local_radius * max_s;
+                        double t_en{}, t_ex{};
+                        if (RayIntersectsOBB(start, direction, comp_tf, lmin, lmax, max_dist, t_en, t_ex) && t_en > 1.0) {
+                            hits.push_back({container, comp, mesh, -1, false, has_collider, comp_tf, comp_tf, {}, lmin, lmax, t_en, t_ex, world_radius});
+                        }
+                    } else {
+                        const auto inst = Read<NativeArray>(comp + fg_.ism_instances_offset);
+                        if (!inst.data || inst.count <= 0 || inst.count > 8192) continue;
+                        std::vector<editor::Matrix44> mats(static_cast<std::size_t>(inst.count));
+                        if (core_.read_memory(core_.user, inst.data, {reinterpret_cast<std::uint8_t*>(mats.data()),
+                                mats.size() * sizeof(editor::Matrix44)}).code != 0) continue;
+                        const auto m_parent = editor::TransformToMatrix(comp_tf);
+                        for (std::int32_t idx = 0; idx < inst.count; ++idx) {
+                            const auto& m_local = mats[static_cast<std::size_t>(idx)];
+                            const auto m_world = editor::MultiplyMatrix(m_local, m_parent);
+                            const auto itf = editor::MatrixToTransform(m_world);
+                            if (std::abs(itf.scale[0]) < 1e-3 && std::abs(itf.scale[1]) < 1e-3 && std::abs(itf.scale[2]) < 1e-3) continue;
+                            if (is_flat_overlay_strip(itf)) continue;
+                            const double max_s = std::max({std::abs(itf.scale[0]), std::abs(itf.scale[1]), std::abs(itf.scale[2])});
+                            const double world_radius = local_radius * max_s;
+                            double t_en{}, t_ex{};
+                            if (RayIntersectsOBB(start, direction, itf, lmin, lmax, max_dist, t_en, t_ex) && t_en > 1.0) {
+                                hits.push_back({container, comp, mesh, idx, true, has_collider, comp_tf, itf, m_local, lmin, lmax, t_en, t_ex, world_radius});
+                            }
+                        }
+                    }
+                } catch (...) { continue; }
+            }
+        }
+        if (hits.empty()) return {};
+        // Mark colliding FastGeo hits that contain the physics raycast hit distance; keep all overlapping hits for click-cycling.
+        const auto is_phys_match = [&](const FgHit& h) {
+            return phys_hit_dist > 1.0 && h.has_collider &&
+                h.enter <= phys_hit_dist + 30.0 && h.exit >= phys_hit_dist - 30.0;
+        };
+        std::sort(hits.begin(), hits.end(), [&](const FgHit& a, const FgHit& b) {
+            const bool pa = is_phys_match(a), pb = is_phys_match(b);
+            if (pa != pb) return pa;
+            if (std::abs(a.enter - b.enter) > 10.0) return a.enter < b.enter;
+            if (std::abs(a.radius - b.radius) > 1.0) return a.radius < b.radius;
+            if (a.comp != b.comp) return a.comp < b.comp;
+            return a.instance_index < b.instance_index;
+        });
+        std::vector<FastGeoPickItem> out;
+        constexpr std::size_t max_fg_candidates = 10;
+        for (const auto& chosen : hits) {
+            if (out.size() >= max_fg_candidates) break;
+            NativeEdit edit;
+            edit.kind = chosen.is_ism ? NativeKind::fastgeo_ism_instance : NativeKind::fastgeo_static_mesh;
+            edit.container = Pin(chosen.container);
+            if (!edit.container.id) continue;
+            edit.fastgeo_comp = chosen.comp;
+            edit.instance_index = chosen.instance_index;
+            edit.fastgeo_comp_tf = chosen.comp_tf;
+            edit.original_instance_matrix = chosen.local_matrix;
+            edit.actor_name = Name(chosen.container);
+            edit.fastgeo_has_physics = chosen.has_collider;
+            const auto mesh_path = Path(chosen.mesh);
+            if (AssetPath(mesh_path)) edit.asset = mesh_path;
+            Pose pose;
+            pose.position = chosen.world_tf.translation;
+            pose.rotation = editor::Euler(chosen.world_tf.rotation);
+            for (std::size_t a = 0; a < 3; ++a) {
+                edit.scale_signs[a] = chosen.world_tf.scale[a] < 0.0 ? -1.0 : 1.0;
+                pose.scale[a] = std::clamp(std::abs(chosen.world_tf.scale[a]), 0.01, 1000.0);
+            }
+            if (!pose.Valid()) continue;
+            edit.original_pose = pose;
+            edit.pose = pose;
+            edit.local_min = chosen.lmin;
+            edit.local_max = chosen.lmax;
+            RefreshNativeBounds(edit, chosen.world_tf);
+            const bool pm = is_phys_match(chosen);
+            const double eff_enter = pm ? std::max(1.0, std::max(chosen.enter, phys_hit_dist - 10.0)) : chosen.enter;
+            out.push_back({std::move(edit), eff_enter, chosen.exit, chosen.radius, pm});
+        }
+        return out;
+    }
+    void MoveFastGeoNative(NativeEdit& edit, const Pose& pose, bool rebuild_physics) {
+        const auto comp = FastGeoAliveComp(edit);
+        if (!comp) LocalizedStatus("error.stale", "This placed object no longer exists");
+        const auto* vt = ValidateFastGeoVtable(comp);
+        if (!vt || !vt->render_valid) return;
+        const auto tf = NativeWorldTransform(edit, pose);
+        if (edit.kind == NativeKind::fastgeo_static_mesh) {
+            edit.pose = pose;
+            RefreshNativeBounds(edit, tf);
+            WriteNativeBytes(comp + fg_.transform1_offset, &tf, sizeof(tf));
+            WriteNativeBytes(comp + fg_.transform2_offset, &tf, sizeof(tf));
+            const MeshBounds wb{edit.center, edit.extent, editor::geometry::Length(edit.extent)};
+            WriteNativeBytes(comp + fg_.world_bounds_offset, &wb, sizeof(wb));
+            FastGeoRebuildRender(comp, *vt, !edit.hidden);
+            if (rebuild_physics && edit.fastgeo_has_physics) {
+                FastGeoDestroyPhysics(comp, *vt);
+                if (!edit.hidden) FastGeoCreatePhysics(comp, *vt);
+            }
+        } else {
+            const auto inv_parent = editor::InvertAffineMatrix(editor::TransformToMatrix(edit.fastgeo_comp_tf));
+            if (!inv_parent) return;
+            const auto m_local = editor::MultiplyMatrix(editor::TransformToMatrix(tf), *inv_parent);
+            const auto inst = Read<NativeArray>(comp + fg_.ism_instances_offset);
+            if (!inst.data || edit.instance_index < 0 || edit.instance_index >= inst.count) return;
+            WriteNativeBytes(inst.data + static_cast<std::size_t>(edit.instance_index) * fg_.ism_instance_stride,
+                             &m_local, sizeof(m_local));
+            FastGeoUpdateIsmBounds(comp, edit.fastgeo_comp_tf, edit.local_min, edit.local_max);
+            FastGeoRebuildRender(comp, *vt, true);
+            if (rebuild_physics && edit.fastgeo_has_physics) {
+                FastGeoDestroyPhysics(comp, *vt);
+                FastGeoCreatePhysics(comp, *vt);
+            }
+            edit.pose = pose;
+            RefreshNativeBounds(edit, tf);
+        }
+    }
+    void SetFastGeoHidden(NativeEdit& edit, bool hidden) {
+        const auto comp = FastGeoAliveComp(edit);
+        if (!comp) LocalizedStatus("error.stale", "This placed object no longer exists");
+        const auto* vt = ValidateFastGeoVtable(comp);
+        if (!vt || !vt->render_valid) return;
+        if (edit.kind == NativeKind::fastgeo_static_mesh) {
+            if (hidden) {
+                FastGeoRebuildRender(comp, *vt, false);
+                if (edit.fastgeo_has_physics) FastGeoDestroyPhysics(comp, *vt);
+            } else {
+                FastGeoRebuildRender(comp, *vt, true);
+                if (edit.fastgeo_has_physics) FastGeoCreatePhysics(comp, *vt);
+            }
+            edit.hidden = hidden;
+        } else {
+            const auto inv_parent = editor::InvertAffineMatrix(editor::TransformToMatrix(edit.fastgeo_comp_tf));
+            if (!inv_parent) return;
+            const auto inst = Read<NativeArray>(comp + fg_.ism_instances_offset);
+            if (!inst.data || edit.instance_index < 0 || edit.instance_index >= inst.count) return;
+            editor::Matrix44 m_local{};
+            if (hidden) {
+                Pose parked = edit.pose;
+                parked.position[2] -= 50000.0;
+                parked.scale = {0.0001, 0.0001, 0.0001};
+                m_local = editor::MultiplyMatrix(editor::TransformToMatrix(NativeTransform(parked)), *inv_parent);
+            } else {
+                m_local = editor::MultiplyMatrix(editor::TransformToMatrix(NativeWorldTransform(edit, edit.pose)), *inv_parent);
+            }
+            WriteNativeBytes(inst.data + static_cast<std::size_t>(edit.instance_index) * fg_.ism_instance_stride,
+                             &m_local, sizeof(m_local));
+            FastGeoUpdateIsmBounds(comp, edit.fastgeo_comp_tf, edit.local_min, edit.local_max);
+            FastGeoRebuildRender(comp, *vt, true);
+            if (edit.fastgeo_has_physics) {
+                FastGeoDestroyPhysics(comp, *vt);
+                FastGeoCreatePhysics(comp, *vt);
+            }
+            edit.hidden = hidden;
+        }
+    }
+    void RestoreFastGeoNative(NativeEdit& edit) {
+        if (edit.kind == NativeKind::fastgeo_static_mesh) {
+            if (edit.hidden) SetFastGeoHidden(edit, false);
+            MoveFastGeoNative(edit, edit.original_pose, true);
+            return;
+        }
+        const auto comp = FastGeoAliveComp(edit);
+        if (!comp) return;
+        const auto* vt = ValidateFastGeoVtable(comp);
+        if (!vt || !vt->render_valid) return;
+        const auto inst = Read<NativeArray>(comp + fg_.ism_instances_offset);
+        if (!inst.data || edit.instance_index < 0 || edit.instance_index >= inst.count) return;
+        WriteNativeBytes(inst.data + static_cast<std::size_t>(edit.instance_index) * fg_.ism_instance_stride,
+                         &edit.original_instance_matrix, sizeof(edit.original_instance_matrix));
+        FastGeoUpdateIsmBounds(comp, edit.fastgeo_comp_tf, edit.local_min, edit.local_max);
+        FastGeoRebuildRender(comp, *vt, true);
+        if (edit.fastgeo_has_physics) {
+            FastGeoDestroyPhysics(comp, *vt);
+            FastGeoCreatePhysics(comp, *vt);
+        }
+        edit.hidden = false;
+        edit.pose = edit.original_pose;
+        RefreshNativeBounds(edit, NativeWorldTransform(edit, edit.original_pose));
+    }
     const AnomalyCoreServiceV1& core_;
     const AnomalyUe5ObjectsServiceV1& objects_;
     const AnomalyUe5NamesServiceV1& names_;
@@ -1101,6 +2647,9 @@ private:
     const anomaly::sdk::Localizer& l10n_;
     const CatalogNames& catalog_names_;
     anomaly::sdk::ProfileSnapshot profile_;
+    FastGeoLayout fg_{};
+    bool fastgeo_ready_{};
+    std::unordered_map<Address, FastGeoVtable> fastgeo_vtables_;
     float lease_seconds_{LeaseSeconds};
     Address registry_{}, entry_{}, level_{};
     Field level_world_{};
@@ -1108,6 +2657,11 @@ private:
     bool faulted_{};
     std::int8_t closest_point_state_{}, line_trace_component_state_{}, hidden_state_{}, visibility_state_{};
     std::int8_t view_target_set_state_{}, view_target_get_state_{}, view_target_get_pc_state_{}, set_bool_prop_state_{};
+    std::int8_t break_hit_state_{}, comp_get_tf_state_{}, comp_set_tf_state_{}, get_col_state_{}, get_owner_state_{}, ism_get_tf_state_{}, ism_upd_tf_state_{};
+    std::int8_t trace_objects_state_{}, get_comp_by_class_state_{}, static_mesh_bounds_state_{}, is_visible_state_{}, actor_owner_state_{}, trace_profile_state_{}, str_to_name_state_{};
+    std::int8_t get_all_actors_state_{}, get_comps_by_class_state_{}, ism_count_state_{}, ism_overlap_sphere_state_{};
+    bool native_fields_cached_{}, has_actor_hidden_{}, has_actor_root_{}, has_comp_hidden_{}, has_smc_mesh_{};
+    Field actor_hidden_field_{}, actor_root_field_{}, comp_hidden_field_{}, smc_mesh_field_{};
     std::unordered_map<std::string, std::optional<Vector>> surface_anchors_;
     std::map<std::string, Function, std::less<>> functions_;
 };

@@ -9,6 +9,17 @@
 namespace creative_mode {
 inline bool SamePose(const Pose& a,const Pose& b) { return a.position == b.position && a.rotation == b.rotation && a.scale == b.scale; }
 inline bool SameItem(const Item& a,const Item& b) { return a.asset == b.asset && SamePose(a.pose,b.pose) && a.collision == b.collision && a.group == b.group && a.subgroups == b.subgroups && a.locked == b.locked && a.hidden == b.hidden; }
+inline bool SameNativeKey(const NativeEdit& a,const NativeEdit& b) {
+    if (a.kind != b.kind) return false;
+    if (IsFastGeo(a.kind)) {
+        return a.container.id == b.container.id && a.container.generation == b.container.generation &&
+            a.fastgeo_comp == b.fastgeo_comp && a.instance_index == b.instance_index;
+    }
+    return a.component.id == b.component.id && a.component.generation == b.component.generation && a.instance_index == b.instance_index;
+}
+inline bool SameNativeState(const NativeEdit& a,const NativeEdit& b) {
+    return SamePose(a.pose,b.pose) && a.hidden == b.hidden;
+}
 enum class EditKind { place,remove,transform,duplicate,group,ungroup,restore,clear,rename,lock,replace,collision,hide };
 struct HistoryObject { std::uint64_t id{}; Item item; };
 struct HistoryRoot { std::uint64_t id{}; Pose pose; };
@@ -17,28 +28,35 @@ struct HistoryState {
     std::vector<std::uint64_t> selection;
     HistoryRoot root;
     GroupNames names;
+    std::vector<NativeEdit> native_edits;
+    std::uint64_t native_selection{};
 };
-inline HistoryState CaptureHistory(std::span<const LiveItem> items,std::span<const std::uint64_t> selection,HistoryRoot root = {},const GroupNames& names = {}) {
+inline HistoryState CaptureHistory(std::span<const LiveItem> items,std::span<const std::uint64_t> selection,HistoryRoot root = {},const GroupNames& names = {},std::span<const NativeEdit> native_edits = {},std::uint64_t native_selection = 0) {
     HistoryState result; result.objects.reserve(items.size()); result.selection.assign(selection.begin(),selection.end()); result.root = root;
     result.names = names; for (const auto& item : items) result.objects.push_back({item.id,item.item});
+    result.native_edits.assign(native_edits.begin(),native_edits.end());
+    result.native_selection = native_selection;
     return result;
 }
 struct HistoryChange { std::uint64_t id{}; std::optional<Item> before,after; };
+struct HistoryNativeChange { NativeEdit before,after; };
 struct HistoryEntry {
     EditKind kind{};
     std::vector<HistoryChange> changes;
     std::vector<std::uint64_t> selection_before,selection_after;
     HistoryRoot root_before,root_after;
     std::optional<GroupNames> names_before,names_after;
+    std::vector<HistoryNativeChange> native_changes;
+    std::uint64_t native_selection_before{},native_selection_after{};
     bool MetadataOnly() const {
-        return std::all_of(changes.begin(),changes.end(),[](const auto& change) {
+        return native_changes.empty() && std::all_of(changes.begin(),changes.end(),[](const auto& change) {
             return change.before && change.after && change.before->asset == change.after->asset &&
                 SamePose(change.before->pose,change.after->pose) && change.before->collision == change.after->collision &&
                 change.before->hidden == change.after->hidden;
         });
     }
     std::size_t Bytes() const {
-        auto size = sizeof(*this)+changes.capacity()*sizeof(HistoryChange)+(selection_before.capacity()+selection_after.capacity())*sizeof(std::uint64_t);
+        auto size = sizeof(*this)+changes.capacity()*sizeof(HistoryChange)+(selection_before.capacity()+selection_after.capacity())*sizeof(std::uint64_t)+native_changes.capacity()*sizeof(HistoryNativeChange);
         for (const auto& change : changes) { if (change.before) size += change.before->asset.capacity()+1+change.before->subgroups.capacity()*sizeof(std::uint32_t); if (change.after) size += change.after->asset.capacity()+1+change.after->subgroups.capacity()*sizeof(std::uint32_t); }
         for (const auto* names : {&names_before,&names_after}) if (*names) for (const auto& [id,name] : **names) size += sizeof(GroupNames::value_type)+4*sizeof(void*)+name.capacity()+1;
         return size;
@@ -47,6 +65,7 @@ struct HistoryEntry {
 inline HistoryEntry HistoryDifference(EditKind kind,const HistoryState& before,const HistoryState& after) {
     HistoryEntry result; result.kind = kind; result.selection_before = before.selection; result.selection_after = after.selection;
     result.root_before = before.root; result.root_after = after.root;
+    result.native_selection_before = before.native_selection; result.native_selection_after = after.native_selection;
     if (before.names != after.names) { result.names_before = before.names; result.names_after = after.names; }
     std::unordered_map<std::uint64_t,const Item*> old,newer;
     for (const auto& object : before.objects) old.emplace(object.id,&object.item);
@@ -57,7 +76,23 @@ inline HistoryEntry HistoryDifference(EditKind kind,const HistoryState& before,c
         else if (!SameItem(object.item,*found->second)) result.changes.push_back({object.id,object.item,*found->second});
     }
     for (const auto& object : after.objects) if (!old.contains(object.id)) result.changes.push_back({object.id,{},object.item});
-    result.changes.shrink_to_fit(); return result;
+    for (const auto& prev : before.native_edits) {
+        const auto found = std::find_if(after.native_edits.begin(),after.native_edits.end(),[&](const NativeEdit& cur) { return SameNativeKey(prev,cur); });
+        if (found != after.native_edits.end()) {
+            if (!SameNativeState(prev,*found)) result.native_changes.push_back({prev,*found});
+        } else if (prev.hidden || !SamePose(prev.pose,prev.original_pose)) {
+            NativeEdit restored = prev; restored.pose = prev.original_pose; restored.hidden = false;
+            result.native_changes.push_back({prev,std::move(restored)});
+        }
+    }
+    for (const auto& cur : after.native_edits) {
+        const bool had = std::any_of(before.native_edits.begin(),before.native_edits.end(),[&](const NativeEdit& prev) { return SameNativeKey(prev,cur); });
+        if (!had && (cur.hidden || !SamePose(cur.pose,cur.original_pose))) {
+            NativeEdit orig = cur; orig.pose = cur.original_pose; orig.hidden = false;
+            result.native_changes.push_back({std::move(orig),cur});
+        }
+    }
+    result.changes.shrink_to_fit(); result.native_changes.shrink_to_fit(); return result;
 }
 inline HistoryState HistoryEndpoint(const HistoryEntry& entry,bool after) {
     HistoryState result; result.selection = after ? entry.selection_after : entry.selection_before; result.root = after ? entry.root_after : entry.root_before;
@@ -74,7 +109,7 @@ public:
     std::optional<EditKind> Commit(HistoryState state) {
         if (!pending_) return {};
         auto entry = HistoryDifference(pending_->kind,pending_->before,state); pending_.reset();
-        if (entry.changes.empty() && !entry.names_before) return {};
+        if (entry.changes.empty() && !entry.names_before && entry.native_changes.empty()) return {};
         const auto kind = entry.kind;
         for (const auto& redo : redo_) bytes_ -= redo.Bytes(); redo_.clear();
         Push(undo_,std::move(entry)); return kind;

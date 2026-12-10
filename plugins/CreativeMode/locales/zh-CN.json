@@ -527,6 +527,23 @@
     "scene.previous": "上页",
     "scene.next": "下页",
     "scene.page_compact": "{0} / {1} · {2} 项",
-    "label.object_limit": "场景物体上限"
+    "label.object_limit": "场景物体上限",
+    "editor.world_edit_mode": "编辑原生",
+    "editor.native_help": "编辑原生：开启后点击大世界原有摆件或单棵植被实例即可移动、旋转、缩放、隐藏（H / Del）、定位模型（I）或随时还原，不销毁游戏原生 Actor",
+    "native.prompt": "原生编辑模式：点击大世界摆件或单棵植被即可选中",
+    "native.selected_mesh": "原生：{0}",
+    "native.selected_ism": "原生：{0} [实例 #{1}]",
+    "native.locate": "定位模型",
+    "native.hide": "隐藏原生",
+    "native.show": "显示原生",
+    "native.restore": "还原",
+    "native.restore_all": "全部还原",
+    "native.restore_all_count": "还原全部原生 ({0})",
+    "native.list_header": "原生场景修改 ({0})",
+    "native.hidden_feedback": "已隐藏原生物体",
+    "native.shown_feedback": "已显示原生物体",
+    "native.restored_feedback": "已还原原生物体",
+    "native.restored_all_feedback": "已还原 {0} 个原生物体",
+    "native.fastgeo_unsupported": "此物体为引擎 FastGeo 静态烘焙几何（非独立 Actor），当前不支持编辑"
   }
 }

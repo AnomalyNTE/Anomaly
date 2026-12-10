@@ -54,6 +54,7 @@ void ANOMALY_CALL DrawAhud(void* raw, const AnomalyUe5AhudFrameV1* native) noexc
         auto frame = std::make_shared<editor::Frame>(); frame->world = c.world;
         frame->width = native->viewport_width; frame->height = native->viewport_height;
         const LiveItem* selected{};
+        const NativeEdit* selected_native{};
         std::array<Vector,8> active_corners{};
         bool has_active_corners{};
         const auto highlighted = c.highlight.load();
@@ -78,16 +79,34 @@ void ANOMALY_CALL DrawAhud(void* raw, const AnomalyUe5AhudFrameV1* native) noexc
             active_corners = corners; has_active_corners = true;
             selected = group.placing ? nullptr : &group.root;
         }
-        if (selected) {
-            frame->id = selected->id; frame->scene_revision = c.scene_revision; frame->pose = selected->item.pose; frame->selected = true;
-            frame->anchor = (!frame->uniform_scale_only && Finite(selected->anchor)) ? selected->anchor : selected->item.pose.position;
+        if (!selected && !c.preview && !c.blueprint_preview && c.selected_native_id) {
+            for (const auto& edit : c.native_edits) {
+                if (edit.id == c.selected_native_id) {
+                    selected_native = &edit;
+                    frame->selected_box = editor::ProjectBox(*native, edit.corners);
+                    active_corners = edit.corners;
+                    has_active_corners = true;
+                    break;
+                }
+            }
+        }
+        if (selected || selected_native) {
+            const bool native_world = selected_native != nullptr;
+            frame->id = native_world ? selected_native->id : selected->id;
+            frame->scene_revision = c.scene_revision;
+            frame->pose = native_world ? selected_native->pose : selected->item.pose;
+            frame->selected = true;
+            frame->native_world = native_world;
+            frame->anchor = native_world
+                ? (Finite(selected_native->anchor) ? selected_native->anchor : selected_native->pose.position)
+                : ((!frame->uniform_scale_only && Finite(selected->anchor)) ? selected->anchor : selected->item.pose.position);
             frame->ground_z = c.ground_anchor_z;
             frame->ground_point = c.ground_point;
             frame->ground_normal = c.ground_normal;
             frame->local_move = controls->local_move;
             frame->snap_enabled = controls->snap;
             frame->active_corners = active_corners; frame->has_active_corners = has_active_corners;
-            const bool selection_locked = !frame->preview && AnyLocked(c, c.selected_ids);
+            const bool selection_locked = native_world ? selected_native->hidden : (!frame->preview && AnyLocked(c, c.selected_ids));
             frame->handle_visibility = selection_locked ? std::array<bool,3>{false,false,false}
                 : std::array<bool,3>{controls->move_handles,controls->rotate_handles,controls->scale_handles};
             frame->snap_guides = !selection_locked && controls->move_handles && c.snap_grid_requested.load(); frame->grid_step = controls->grid;
@@ -100,7 +119,7 @@ void ANOMALY_CALL DrawAhud(void* raw, const AnomalyUe5AhudFrameV1* native) noexc
             if (previous && Same(previous->world,frame->world) && previous->id == frame->id && previous->scene_revision == frame->scene_revision &&
                 previous->width == frame->width && previous->height == frame->height && SamePose(previous->pose,frame->pose) &&
                 previous->anchor == frame->anchor && previous->ground_z == frame->ground_z && previous->ground_point == frame->ground_point && previous->ground_normal == frame->ground_normal && previous->local_move == frame->local_move &&
-                previous->preview == frame->preview && previous->uniform_scale_only == frame->uniform_scale_only && previous->snap_enabled == frame->snap_enabled &&
+                previous->preview == frame->preview && previous->native_world == frame->native_world && previous->uniform_scale_only == frame->uniform_scale_only && previous->snap_enabled == frame->snap_enabled &&
                 previous->handle_visibility == frame->handle_visibility && previous->snap_guides == frame->snap_guides && previous->grid_step == frame->grid_step &&
                 same_box(previous->selected_box,frame->selected_box) && same_box(previous->preview_box,frame->preview_box)) return;
             if (has_active_corners && controls->move_handles && controls->snap && !c.items.empty()) {
@@ -110,7 +129,7 @@ void ANOMALY_CALL DrawAhud(void* raw, const AnomalyUe5AhudFrameV1* native) noexc
                 for (std::size_t i = 0; i < c.items.size(); ++i) {
                     const auto& item = c.items[i];
                     if (c.hidden_ids.contains(item.id)) continue;
-                    if (!frame->preview && Contains(c.selected_ids, item.id)) continue;
+                    if (!frame->preview && !frame->native_world && Contains(c.selected_ids, item.id)) continue;
                     const double item_radius = editor::geometry::Length(item.extent);
                     const double dist = editor::geometry::Length(editor::geometry::Sub(item.center, frame->anchor));
                     if (dist <= active_radius + item_radius + 2500.0) candidates.emplace_back(dist, i);
@@ -213,6 +232,7 @@ void RollBrushTransform(RenderState& r) {
 void EnterBrushMode(Context& c) {
     auto& r = c.render;
     if (!AssetPath(r.settings.asset)) return;
+    r.world_edit_mode = false;
     r.brush_mode = true;
     r.brush_yaw_delta = 0.0;
     r.brush_scale_ratio = 1.0;
@@ -334,6 +354,7 @@ bool SceneInput(Context& c, const AnomalyUiServiceV1& ui) {
     if (!Same(r.cam_bookmarks_world, view->world)) {
         r.cam_bookmarks_world = view->world;
         for (auto& slot : r.cam_bookmarks) slot.reset();
+        r.world_edit_mode = false;
     }
     if (r.free_cam_active && (!captured || !view->ready || view->free_cam_failed || !Same(r.free_cam_world, view->world))) {
         ExitFreeCam(c);
@@ -591,7 +612,7 @@ bool SceneInput(Context& c, const AnomalyUiServiceV1& ui) {
         }
         return false;
     }
-    if (r.drag.Active() && (!Same(r.drag.start->world,frame->world) || r.drag.start->id != frame->id || r.drag.start->preview != frame->preview))
+    if (r.drag.Active() && (!Same(r.drag.start->world,frame->world) || r.drag.start->id != frame->id || r.drag.start->preview != frame->preview || r.drag.start->native_world != frame->native_world))
         r.drag.Clear();
     if (r.drag.Active()) {
         if (right || (!typing && edge(VK_ESCAPE))) {
@@ -632,7 +653,10 @@ bool SceneInput(Context& c, const AnomalyUiServiceV1& ui) {
             if (view->hidden_ids && !view->hidden_ids->empty()) send(Action::unhide_all);
         }
         if (edge(VK_RETURN) && frame->preview) send(Action::place);
-        if ((edge(VK_DELETE) || edge(VK_BACK)) && !view->selected_ids.empty() && !frame->preview) send(Action::remove);
+        if ((edge(VK_DELETE) || edge(VK_BACK)) && !frame->preview) {
+            if (!view->selected_ids.empty()) send(Action::remove);
+            else if (view->selected_native_id) Request(c, {Action::toggle_native_hide, frame->world, r.settings, view->selected_native_id});
+        }
     }
     if (full_kb) {
         if (!control && edge('W')) { r.settings.move_handles = !r.settings.move_handles; changed = true; }
@@ -641,19 +665,33 @@ bool SceneInput(Context& c, const AnomalyUiServiceV1& ui) {
         if (!control && edge('X')) { r.settings.local_move = !r.settings.local_move; changed = true; }
         if (!control && edge('B') && !frame->preview && view->ready && AssetPath(r.settings.asset)) EnterBrushMode(c);
         if (!control && edge('L') && !view->selected_ids.empty() && !frame->preview) send(Action::toggle_lock);
-        if (!control && !alt_input && edge('H') && !frame->preview && !view->selected_ids.empty()) send(Action::toggle_hide);
-        if (!control && edge('I') && view->selected_ids.size() == 1 && !frame->preview) {
-            const auto target_id = view->selected_ids.front();
-            for (const auto& item : view->items) {
-                if (item.id == target_id) {
-                    changed |= LocateAssetInCatalog(c, item.item.asset);
-                    break;
+        if (!control && !alt_input && edge('H') && !frame->preview) {
+            if (!view->selected_ids.empty()) send(Action::toggle_hide);
+            else if (view->selected_native_id) Request(c, {Action::toggle_native_hide, frame->world, r.settings, view->selected_native_id});
+        }
+        if (!control && edge('I') && !frame->preview) {
+            if (view->selected_ids.size() == 1) {
+                const auto target_id = view->selected_ids.front();
+                for (const auto& item : view->items) {
+                    if (item.id == target_id) {
+                        changed |= LocateAssetInCatalog(c, item.item.asset);
+                        break;
+                    }
+                }
+            } else if (view->selected_native_id && view->native_edits) {
+                for (const auto& edit : *view->native_edits) {
+                    if (edit.id == view->selected_native_id && AssetPath(edit.asset)) {
+                        changed |= LocateAssetInCatalog(c, edit.asset);
+                        break;
+                    }
                 }
             }
         }
         if (edge(VK_ESCAPE)) {
             if (frame->preview) send(Action::cancel);
-            else if (frame->selected || !view->selected_ids.empty()) send(Action::deselect);
+            else if (!view->selected_ids.empty()) send(Action::deselect);
+            else if (view->selected_native_id) Request(c, {Action::deselect_native, frame->world, r.settings});
+            else if (r.world_edit_mode) r.world_edit_mode = false;
         }
     }
     r.hover_axis = -1;
@@ -663,14 +701,20 @@ bool SceneInput(Context& c, const AnomalyUiServiceV1& ui) {
     if (pressed) {
         if (r.drag.Begin(frame,mouse)) {
             r.drag.gesture = ++r.next_gesture;
-            r.drag.clone = !frame->preview && (input.modifiers&ANOMALY_INPUT_MODIFIER_V1_ALT) != 0;
+            r.drag.clone = !frame->preview && !frame->native_world && (input.modifiers&ANOMALY_INPUT_MODIFIER_V1_ALT) != 0;
             if (frame->preview) {
                 changed |= r.settings.follow_player; r.settings.follow_player = false;
                 send(Action::freeze_preview);
             }
         } else if (!frame->preview) {
-            r.selecting = true; r.selection_start = r.selection_end = mouse;
-            r.selection_additive = (input.modifiers&ANOMALY_INPUT_MODIFIER_V1_CONTROL) != 0;
+            if (r.world_edit_mode) {
+                Command command{Action::pick_native, frame->world, r.settings};
+                command.cursor = mouse;
+                Request(c, std::move(command));
+            } else {
+                r.selecting = true; r.selection_start = r.selection_end = mouse;
+                r.selection_additive = (input.modifiers&ANOMALY_INPUT_MODIFIER_V1_CONTROL) != 0;
+            }
         }
     }
     return changed;
@@ -693,7 +737,7 @@ void DrawSceneEditor(Context& c, const AnomalyUiServiceV1& ui) {
     const bool control = (c.render.input.modifiers&ANOMALY_INPUT_MODIFIER_V1_CONTROL) != 0;
     if (!fine && control && c.render.settings.snap && (frame->preview || (c.render.drag.Active() && c.render.drag.mode == editor::Mode::Move)))
         for (const auto& edge : frame->snap_grid) segment(edge.first,edge.second,ANOMALY_RGBA_V1(95,190,235,115),1);
-    box(frame->selected_box,ANOMALY_RGBA_V1(70,220,255,255));
+    box(frame->selected_box, frame->native_world ? ANOMALY_RGBA_V1(95,245,165,255) : ANOMALY_RGBA_V1(70,220,255,255));
     if (c.render.selecting && std::hypot(c.render.selection_end[0]-c.render.selection_start[0],c.render.selection_end[1]-c.render.selection_start[1]) > 4) {
         const auto a = c.render.selection_start,b = c.render.selection_end;
         constexpr auto color = ANOMALY_RGBA_V1(70,180,255,255);
@@ -1001,6 +1045,15 @@ bool DrawEditorToolbar(Context& c, const AnomalyUiServiceV1& ui) {
         if (c.render.brush_mode) ExitBrushMode(c);
         else EnterBrushMode(c);
     }
+    if (flow_toggle(c.localizer.Text("editor.world_edit_mode","Edit native"), c.render.world_edit_mode, v->ready && !v->has_preview)) {
+        if (c.render.world_edit_mode) {
+            c.render.world_edit_mode = false;
+            if (v->selected_native_id) Request(c, {Action::deselect_native, v->world, s});
+        } else {
+            ExitBrushMode(c);
+            c.render.world_edit_mode = true;
+        }
+    }
     const bool editable = v->ready && !v->has_preview && !v->restoring;
     const bool has_selection = !v->selected_ids.empty();
     const bool any_locked = has_selection && v->locked_ids && std::any_of(v->selected_ids.begin(), v->selected_ids.end(), [&](std::uint64_t id) { return v->locked_ids->contains(id); });
@@ -1084,6 +1137,61 @@ bool DrawEditorToolbar(Context& c, const AnomalyUiServiceV1& ui) {
     const auto hint = [&](std::string_view text) {
         DrawWrappedText(ui, text);
     };
+    const std::size_t native_count = v->native_edits ? v->native_edits->size() : 0;
+    const NativeEdit* sel_native{};
+    std::size_t native_modified_count{};
+    if (v->native_edits) {
+        for (const auto& edit : *v->native_edits) {
+            if (edit.id == v->selected_native_id) sel_native = &edit;
+            if (edit.hidden || !SamePose(edit.pose, edit.original_pose)) ++native_modified_count;
+        }
+    }
+    if (c.render.world_edit_mode || sel_native || native_count > 0) {
+        ui.separator(ui.user);
+        if (sel_native) {
+            const std::string display = AssetPath(sel_native->asset) ? c.names->Name(sel_native->asset).label : sel_native->actor_name;
+            if (IsIsmNative(sel_native->kind)) {
+                const auto idx_str = std::to_string(sel_native->instance_index);
+                const std::array args{std::string_view(display), std::string_view(idx_str)};
+                hint(c.localizer.Format("native.selected_ism", "Native: {0} [ISM #{1}]", args));
+            } else {
+                const std::array args{std::string_view(display)};
+                hint(c.localizer.Format("native.selected_mesh", "Native: {0}", args));
+            }
+        } else if (!v->edit_feedback.empty()) {
+            hint(v->edit_feedback);
+        } else {
+            hint(c.localizer.Text("native.prompt", "Native edit mode: click any world prop or foliage to select"));
+        }
+        bool native_first = true;
+        const auto native_btn = [&](const std::string& label, bool enabled) {
+            if (!native_first) ui.same_line(ui.user, 0, -1);
+            native_first = false;
+            return ui.button_enabled(ui.user, StringView(label), 0, 0, enabled) != 0;
+        };
+        if (sel_native) {
+            if (native_btn(c.localizer.Text("native.locate", "Locate mesh") + "###nat-locate", AssetPath(sel_native->asset))) {
+                changed |= LocateAssetInCatalog(c, sel_native->asset);
+            }
+            if (native_btn((sel_native->hidden ? c.localizer.Text("native.show", "Show") : c.localizer.Text("native.hide", "Hide")) + "###nat-hide", v->ready)) {
+                Request(c, {Action::toggle_native_hide, v->world, s, sel_native->id});
+            }
+            if (native_btn(c.localizer.Text("editor.snap_ground", "Ground") + "###nat-ground", v->ready && !sel_native->hidden)) {
+                Request(c, {Action::snap_native_ground, v->world, s, sel_native->id});
+            }
+            const bool is_modified = sel_native->hidden || !SamePose(sel_native->pose, sel_native->original_pose);
+            if (native_btn(c.localizer.Text("native.restore", "Restore") + "###nat-restore", v->ready && is_modified)) {
+                Request(c, {Action::restore_native, v->world, s, sel_native->id});
+            }
+        }
+        if (native_modified_count > 0) {
+            const auto cnt = std::to_string(native_modified_count);
+            const std::array args{std::string_view(cnt)};
+            if (native_btn(c.localizer.Format("native.restore_all_count", "Restore all native ({0})", args) + "###nat-restore-all", v->ready)) {
+                Request(c, {Action::restore_all_native, v->world, s});
+            }
+        }
+    }
     const auto remaining = Layout(ui);
     hint(c.render.free_cam_active
         ? c.localizer.Text("editor.free_cam_hint","Free cam active (all shortcuts swallowed from game): Right drag look · Middle / Shift+Right drag pan · Alt+Right orbit · Wheel fly · F focus · 1-4 / Ctrl+1-4 views (Shift+click clear) · 0 return to player")
@@ -1124,6 +1232,8 @@ bool DrawEditorToolbar(Context& c, const AnomalyUiServiceV1& ui) {
                 hint(c.localizer.Text("editor.history_shortcuts","Ctrl+Z / Y: undo / redo · Backspace / Delete: delete selected"));
                 ui.separator(ui.user);
                 hint(c.localizer.Text("editor.follow_help","Follow moves the placement preview with the player · Align slope tilts dragged assets to match ramps or walls"));
+                ui.separator(ui.user);
+                hint(c.localizer.Text("editor.native_help","Edit native: click world static meshes or individual foliage instances to move, rotate, scale, hide (H / Del), eyedropper (I), or restore without deleting game actors"));
                 if (s.snap) {
                     char grid[32]{},angle[32]{};
                     std::snprintf(grid,sizeof(grid),"%.6g",s.grid); std::snprintf(angle,sizeof(angle),"%.6g",s.angle_step);
