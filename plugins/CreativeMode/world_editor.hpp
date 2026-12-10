@@ -233,6 +233,62 @@ void ExitBrushMode(Context& c) {
         Request(c, {Action::cancel, view->world, r.settings});
     }
 }
+void PublishFreeCam(Context& c) {
+    const auto& r = c.render;
+    if (r.free_cam_active && r.free_cam_world.id && r.free_cam_pose.Valid()) {
+        c.free_cam_intent.store(std::make_shared<const FreeCamIntent>(
+            FreeCamIntent{r.free_cam_world, true, r.free_cam_pose}));
+    } else {
+        c.free_cam_intent.store({});
+    }
+}
+void EnterFreeCam(Context& c) {
+    auto& r = c.render;
+    const auto view = c.view.load();
+    if (!view || !view->ready || !view->camera_valid || !view->camera_pose.Valid()) return;
+    r.free_cam_active = true;
+    r.free_cam_world = view->world;
+    r.free_cam_pose = view->camera_pose;
+    r.free_cam_drag = RenderState::FreeCamDrag::none;
+    r.free_cam_moved = false;
+    r.free_cam_wheel_sequence = r.input.sequence;
+    PublishFreeCam(c);
+    ShowEditorToolbar(c);
+}
+void ExitFreeCam(Context& c) {
+    auto& r = c.render;
+    if (!r.free_cam_active && !r.free_cam_world.id) return;
+    r.free_cam_active = false;
+    r.free_cam_world = {};
+    r.free_cam_drag = RenderState::FreeCamDrag::none;
+    r.free_cam_moved = false;
+    PublishFreeCam(c);
+}
+void FocusFreeCam(Context& c, const editor::Frame* frame, const View& view) {
+    auto& r = c.render;
+    if (!r.free_cam_active) return;
+    Vector target{};
+    double radius = 120.0;
+    if (frame && frame->has_active_corners) {
+        Vector low = frame->active_corners[0], high = frame->active_corners[0];
+        for (const auto& pt : frame->active_corners) {
+            for (std::size_t a = 0; a < 3; ++a) {
+                low[a] = std::min(low[a], pt[a]);
+                high[a] = std::max(high[a], pt[a]);
+            }
+        }
+        for (std::size_t a = 0; a < 3; ++a) target[a] = (low[a] + high[a]) * 0.5;
+        radius = std::hypot(high[0] - low[0], high[1] - low[1], high[2] - low[2]) * 0.5;
+    } else if (frame && frame->selected) {
+        target = frame->anchor;
+    } else if (!view.selected_ids.empty()) {
+        target = view.selection_pose.position;
+    } else {
+        return;
+    }
+    FreeCamFocus(r.free_cam_pose, target, radius);
+    PublishFreeCam(c);
+}
 bool SceneInput(Context& c, const AnomalyUiServiceV1& ui) {
     if (!c.input || !c.input->snapshot) { c.snap_input = false; c.snap_grid_requested = false; return false; }
     auto& r = c.render;
@@ -249,8 +305,83 @@ bool SceneInput(Context& c, const AnomalyUiServiceV1& ui) {
     const bool typing = (flags&ANOMALY_UI_FRAME_V1_WANT_TEXT_INPUT) != 0;
     const bool over_ui = (flags&ANOMALY_UI_FRAME_V1_WANT_CAPTURE_MOUSE) != 0;
     const bool captured = (input.capture_flags&ANOMALY_INPUT_CAPTURE_V1_MOUSE) != 0;
+    const bool ui_kb = (input.capture_flags&ANOMALY_INPUT_CAPTURE_V1_KEYBOARD) != 0;
     const bool control = (input.modifiers&ANOMALY_INPUT_MODIFIER_V1_CONTROL) != 0;
     const bool fine_input = (input.modifiers&ANOMALY_INPUT_MODIFIER_V1_SHIFT) != 0;
+    const bool alt_input = (input.modifiers&ANOMALY_INPUT_MODIFIER_V1_ALT) != 0;
+    if (r.free_cam_active && (!captured || !view->ready || !Same(r.free_cam_world, view->world))) {
+        ExitFreeCam(c);
+    }
+    bool rmb_short_click{};
+    if (r.free_cam_active && captured && !r.drag.Active() && !r.selecting && r.dragging_asset.empty()) {
+        const bool rmb_down = (input.mouse_buttons & 2) != 0;
+        const bool mmb_down = (input.mouse_buttons & 4) != 0;
+        const bool rmb_released = !rmb_down && (r.previous_input.mouse_buttons & 2) != 0;
+        const bool mmb_pressed = mmb_down && !(r.previous_input.mouse_buttons & 4);
+        if (r.free_cam_drag == RenderState::FreeCamDrag::none && !over_ui && !typing) {
+            if (mmb_pressed) {
+                r.free_cam_drag = RenderState::FreeCamDrag::pan;
+                r.free_cam_drag_start = r.free_cam_last_mouse = {input.mouse_x, input.mouse_y};
+                r.free_cam_moved = false;
+            } else if (right) {
+                r.free_cam_drag = alt_input ? RenderState::FreeCamDrag::orbit
+                    : (fine_input ? RenderState::FreeCamDrag::pan : RenderState::FreeCamDrag::look);
+                r.free_cam_drag_start = r.free_cam_last_mouse = {input.mouse_x, input.mouse_y};
+                r.free_cam_moved = false;
+                if (r.free_cam_drag == RenderState::FreeCamDrag::orbit) {
+                    if (frame && frame->selected) {
+                        r.free_cam_orbit_pivot = frame->anchor;
+                    } else if (!view->selected_ids.empty()) {
+                        r.free_cam_orbit_pivot = view->selection_pose.position;
+                    } else {
+                        const auto fwd = Forward(r.free_cam_pose.rotation);
+                        for (std::size_t a = 0; a < 3; ++a) r.free_cam_orbit_pivot[a] = r.free_cam_pose.position[a] + fwd[a] * 500.0;
+                    }
+                }
+            }
+        }
+        if (r.free_cam_drag != RenderState::FreeCamDrag::none) {
+            if (rmb_down || mmb_down) {
+                const double dx = static_cast<double>(input.mouse_x) - r.free_cam_last_mouse[0];
+                const double dy = static_cast<double>(input.mouse_y) - r.free_cam_last_mouse[1];
+                r.free_cam_last_mouse = {input.mouse_x, input.mouse_y};
+                if (!r.free_cam_moved && std::hypot(input.mouse_x - r.free_cam_drag_start[0], input.mouse_y - r.free_cam_drag_start[1]) > 4.0) {
+                    r.free_cam_moved = true;
+                }
+                if (dx != 0.0 || dy != 0.0) {
+                    const double mult = (mmb_down && fine_input) ? 2.5 : (control ? 0.25 : 1.0);
+                    if (r.free_cam_drag == RenderState::FreeCamDrag::pan || mmb_down) {
+                        FreeCamPan(r.free_cam_pose, dx, dy, 1.5 * r.settings.free_cam_speed * mult);
+                    } else if (r.free_cam_drag == RenderState::FreeCamDrag::orbit) {
+                        FreeCamOrbit(r.free_cam_pose, r.free_cam_orbit_pivot, dx, dy, r.settings.free_cam_sensitivity);
+                    } else {
+                        FreeCamLook(r.free_cam_pose, dx, dy, r.settings.free_cam_sensitivity);
+                    }
+                    PublishFreeCam(c);
+                }
+            } else {
+                if (rmb_released && !r.free_cam_moved) rmb_short_click = true;
+                r.free_cam_drag = RenderState::FreeCamDrag::none;
+                r.free_cam_moved = false;
+            }
+        }
+        if (input.sequence != r.free_cam_wheel_sequence) {
+            r.free_cam_wheel_sequence = input.sequence;
+            const bool brush_owns_wheel = r.brush_mode && !rmb_down && !mmb_down;
+            if (!over_ui && input.mouse_wheel && !brush_owns_wheel) {
+                const double notches = input.mouse_wheel / 120.0;
+                const double mult = fine_input ? 2.5 : (control ? 0.25 : 1.0);
+                FreeCamDolly(r.free_cam_pose, notches, 180.0 * r.settings.free_cam_speed * mult);
+                PublishFreeCam(c);
+            }
+        }
+    } else {
+        r.free_cam_drag = RenderState::FreeCamDrag::none;
+        r.free_cam_moved = false;
+        r.free_cam_wheel_sequence = input.sequence;
+    }
+    const bool full_kb = !typing && (ui_kb || (captured && r.free_cam_active));
+    const bool chord_kb = !typing && (ui_kb || captured);
     c.snap_input = r.settings.snap && control && !fine_input && captured;
     c.snap_grid_requested = c.snap_input && ((frame && frame->preview) || (r.drag.Active() && r.drag.mode == editor::Mode::Move));
     if (control && !typing && view->ready && (input.capture_flags&(ANOMALY_INPUT_CAPTURE_V1_MOUSE|ANOMALY_INPUT_CAPTURE_V1_KEYBOARD)) && (edge('Z') || edge('Y'))) {
@@ -303,7 +434,7 @@ bool SceneInput(Context& c, const AnomalyUiServiceV1& ui) {
             if (r.dragging_live) {
                 const bool alt = (input.modifiers&ANOMALY_INPUT_MODIFIER_V1_ALT) != 0;
                 const double yaw_step = fine_input ? r.settings.angle_step * 0.1 : r.settings.angle_step;
-                if (!typing && (input.capture_flags&ANOMALY_INPUT_CAPTURE_V1_KEYBOARD)) {
+                if (chord_kb) {
                     if (edge('Q')) r.dragging_yaw_delta = std::remainder(r.dragging_yaw_delta - yaw_step, 360.0);
                     if (edge('E')) r.dragging_yaw_delta = std::remainder(r.dragging_yaw_delta + yaw_step, 360.0);
                     if (edge('R')) { r.dragging_yaw_delta = 0; r.dragging_scale_ratio = 1; }
@@ -333,15 +464,16 @@ bool SceneInput(Context& c, const AnomalyUiServiceV1& ui) {
         return false;
     }
     if (r.brush_mode) {
+        const bool brush_rmb_exit = r.free_cam_active ? rmb_short_click : (!over_ui && right);
         if (!captured || !r.settings.editor_enabled || view->blueprint_preview || (!typing && edge(VK_ESCAPE)) ||
-            (!typing && !control && edge('B')) || (!over_ui && right)) {
+            (!typing && !control && edge('B')) || brush_rmb_exit) {
             ExitBrushMode(c);
             return false;
         }
         bool brush_changed{};
-        const bool alt = (input.modifiers&ANOMALY_INPUT_MODIFIER_V1_ALT) != 0;
+        const bool alt = alt_input;
         const double yaw_step = fine_input ? r.settings.angle_step * 0.1 : r.settings.angle_step;
-        if (!over_ui && !typing && (input.capture_flags&ANOMALY_INPUT_CAPTURE_V1_KEYBOARD)) {
+        if (!over_ui && chord_kb) {
             if (edge('Q')) r.brush_yaw_delta = std::remainder(r.brush_yaw_delta - yaw_step, 360.0);
             if (edge('E')) r.brush_yaw_delta = std::remainder(r.brush_yaw_delta + yaw_step, 360.0);
             if (edge('R')) {
@@ -352,7 +484,8 @@ bool SceneInput(Context& c, const AnomalyUiServiceV1& ui) {
         }
         if (input.sequence != r.brush_wheel_sequence) {
             r.brush_wheel_sequence = input.sequence;
-            if (!over_ui && input.mouse_wheel) {
+            const bool cam_using_wheel = r.free_cam_active && ((input.mouse_buttons & 6) != 0);
+            if (!over_ui && input.mouse_wheel && !cam_using_wheel) {
                 const double notches = input.mouse_wheel / 120.0;
                 if (alt) {
                     r.brush_yaw_delta = std::remainder(r.brush_yaw_delta + notches * yaw_step, 360.0);
@@ -363,6 +496,7 @@ bool SceneInput(Context& c, const AnomalyUiServiceV1& ui) {
                 }
             }
         }
+        if (r.free_cam_drag != RenderState::FreeCamDrag::none) return brush_changed;
         if (!over_ui && !typing && frame && Same(frame->world, view->world) && AssetPath(r.settings.asset)) {
             const auto brush_settings = apply_drag_transform(r.settings, r.brush_yaw_delta, r.brush_scale_ratio);
             c.drop_preview_intent.store(std::make_shared<const DropPreviewIntent>(
@@ -434,7 +568,7 @@ bool SceneInput(Context& c, const AnomalyUiServiceV1& ui) {
         return false;
     }
     bool changed{};
-    if (!typing && (input.capture_flags&ANOMALY_INPUT_CAPTURE_V1_KEYBOARD)) {
+    if (chord_kb) {
         if (control) {
             if (edge('C') && !frame->preview) send(Action::copy);
             if (edge('V')) send(Action::paste);
@@ -444,11 +578,6 @@ bool SceneInput(Context& c, const AnomalyUiServiceV1& ui) {
                 if (edge('G')) send(input.modifiers&ANOMALY_INPUT_MODIFIER_V1_SHIFT ? Action::ungroup : Action::group);
             }
         }
-        if (!control && edge('W')) { r.settings.move_handles = !r.settings.move_handles; changed = true; }
-        if (!control && edge('E')) { r.settings.rotate_handles = !r.settings.rotate_handles; changed = true; }
-        if (!control && edge('R')) { r.settings.scale_handles = !r.settings.scale_handles; changed = true; }
-        if (!control && edge('X')) { r.settings.local_move = !r.settings.local_move; changed = true; }
-        if (!control && edge('B') && !frame->preview && view->ready && AssetPath(r.settings.asset)) EnterBrushMode(c);
         if (!control && frame->preview && (edge(VK_OEM_4) || edge(VK_OEM_6))) {
             const double delta = (edge(VK_OEM_4) ? -1.0 : 1.0) * (fine_input ? r.settings.angle_step * 0.1 : r.settings.angle_step);
             const auto rotated = editor::RotatedAround(frame->pose, frame->anchor, {0.0, 0.0, 1.0}, delta * std::numbers::pi / 180.0);
@@ -457,14 +586,20 @@ bool SceneInput(Context& c, const AnomalyUiServiceV1& ui) {
             c.drag_intent.store(std::make_shared<const editor::TransformIntent>(
                 editor::TransformIntent{frame->world, frame->id, true, rotated}));
         }
-        if (!control && edge('L') && !view->selected_ids.empty() && !frame->preview) send(Action::toggle_lock);
-        if (!control && edge('H') && !frame->preview) {
-            if (input.modifiers & ANOMALY_INPUT_MODIFIER_V1_ALT) {
-                if (view->hidden_ids && !view->hidden_ids->empty()) send(Action::unhide_all);
-            } else if (!view->selected_ids.empty()) {
-                send(Action::toggle_hide);
-            }
+        if (!control && alt_input && edge('H') && !frame->preview) {
+            if (view->hidden_ids && !view->hidden_ids->empty()) send(Action::unhide_all);
         }
+        if (edge(VK_RETURN) && frame->preview) send(Action::place);
+        if ((edge(VK_DELETE) || edge(VK_BACK)) && !view->selected_ids.empty() && !frame->preview) send(Action::remove);
+    }
+    if (full_kb) {
+        if (!control && edge('W')) { r.settings.move_handles = !r.settings.move_handles; changed = true; }
+        if (!control && edge('E')) { r.settings.rotate_handles = !r.settings.rotate_handles; changed = true; }
+        if (!control && edge('R')) { r.settings.scale_handles = !r.settings.scale_handles; changed = true; }
+        if (!control && edge('X')) { r.settings.local_move = !r.settings.local_move; changed = true; }
+        if (!control && edge('B') && !frame->preview && view->ready && AssetPath(r.settings.asset)) EnterBrushMode(c);
+        if (!control && edge('L') && !view->selected_ids.empty() && !frame->preview) send(Action::toggle_lock);
+        if (!control && !alt_input && edge('H') && !frame->preview && !view->selected_ids.empty()) send(Action::toggle_hide);
         if (!control && edge('I') && view->selected_ids.size() == 1 && !frame->preview) {
             const auto target_id = view->selected_ids.front();
             for (const auto& item : view->items) {
@@ -474,15 +609,14 @@ bool SceneInput(Context& c, const AnomalyUiServiceV1& ui) {
                 }
             }
         }
-        if (edge(VK_RETURN) && frame->preview) send(Action::place);
+        if (!control && r.free_cam_active && edge('F')) FocusFreeCam(c, frame.get(), *view);
         if (edge(VK_ESCAPE)) {
             if (frame->preview) send(Action::cancel);
             else if (frame->selected || !view->selected_ids.empty()) send(Action::deselect);
         }
-        if ((edge(VK_DELETE) || edge(VK_BACK)) && !view->selected_ids.empty() && !frame->preview) send(Action::remove);
     }
     r.hover_axis = -1;
-    if (over_ui || typing || view->restoring) return changed;
+    if (over_ui || typing || view->restoring || r.free_cam_drag != RenderState::FreeCamDrag::none) return changed;
     const editor::Point mouse{input.mouse_x,input.mouse_y};
     const auto pick = editor::PickHandle(*frame,mouse); r.hover_axis = pick.axis; r.hover_mode = pick.mode;
     if (pressed) {
@@ -667,6 +801,72 @@ void DrawSceneEditor(Context& c, const AnomalyUiServiceV1& ui) {
         ui.overlay_text(ui.user, px, py, StringView(label), ANOMALY_RGBA_V1(245, 248, 255, 255), 0);
     }
 }
+inline void DrawWrappedText(const AnomalyUiServiceV1& ui, std::string_view text) {
+    if (ui.struct_size >= offsetof(AnomalyUiServiceV1, text_wrapped) + sizeof(ui.text_wrapped) && ui.text_wrapped) {
+        ui.text_wrapped(ui.user, StringView(text));
+        return;
+    }
+    const auto metrics = Layout(ui);
+    const float max_width = std::max(80.0f, metrics.available_width - 8.0f);
+    const bool can_measure = ui.struct_size >= offsetof(AnomalyUiServiceV1, overlay_measure_text) + sizeof(ui.overlay_measure_text) && ui.overlay_measure_text;
+    const auto measure = [&](std::string_view s) {
+        if (s.empty()) return 0.0f;
+        if (can_measure) {
+            float w{}, h{};
+            ui.overlay_measure_text(ui.user, StringView(s), 0.0f, &w, &h);
+            return w;
+        }
+        float est{};
+        for (std::size_t i = 0; i < s.size();) {
+            const auto c = static_cast<unsigned char>(s[i]);
+            const std::size_t step = (c < 0x80u) ? 1u : ((c & 0xE0u) == 0xC0u ? 2u : ((c & 0xF0u) == 0xE0u ? 3u : 4u));
+            est += (step > 1u ? 1.0f : 0.55f) * metrics.font_size;
+            i += std::min(step, s.size() - i);
+        }
+        return est;
+    };
+    const auto utf8_step = [](std::string_view s, std::size_t pos) {
+        const auto c = static_cast<unsigned char>(s[pos]);
+        const std::size_t step = (c < 0x80u) ? 1u : ((c & 0xE0u) == 0xC0u ? 2u : ((c & 0xF0u) == 0xE0u ? 3u : 4u));
+        return std::min(step, s.size() - pos);
+    };
+    std::size_t pos = 0;
+    while (pos < text.size()) {
+        const auto nl = text.find('\n', pos);
+        const std::size_t para_end = (nl == std::string_view::npos) ? text.size() : nl;
+        std::size_t line_start = pos;
+        if (line_start == para_end) {
+            ui.text(ui.user, StringView(""));
+        }
+        while (line_start < para_end) {
+            const auto remaining = text.substr(line_start, para_end - line_start);
+            if (measure(remaining) <= max_width) {
+                ui.text(ui.user, StringView(remaining));
+                break;
+            }
+            std::size_t cur = line_start;
+            std::size_t last_fit = line_start;
+            std::size_t last_break = line_start;
+            while (cur < para_end) {
+                const auto step = utf8_step(text, cur);
+                const std::size_t next = cur + step;
+                if (measure(text.substr(line_start, next - line_start)) > max_width) break;
+                last_fit = next;
+                const auto ch = static_cast<unsigned char>(text[cur]);
+                if (ch == ' ' || ch == '/' || step > 1u) last_break = next;
+                cur = next;
+            }
+            if (last_fit == line_start) last_fit = line_start + utf8_step(text, line_start);
+            const std::size_t split = (last_break > line_start && (last_break - line_start) * 2 >= (last_fit - line_start)) ? last_break : last_fit;
+            auto piece = text.substr(line_start, split - line_start);
+            while (!piece.empty() && piece.back() == ' ') piece.remove_suffix(1);
+            ui.text(ui.user, StringView(piece));
+            line_start = split;
+            while (line_start < para_end && text[line_start] == ' ') ++line_start;
+        }
+        pos = (nl == std::string_view::npos) ? text.size() : nl + 1;
+    }
+}
 bool DrawEditorToolbar(Context& c, const AnomalyUiServiceV1& ui) {
     if (!c.toolbar_handle.id) return false;
     const auto v = c.view.load();
@@ -708,6 +908,16 @@ bool DrawEditorToolbar(Context& c, const AnomalyUiServiceV1& ui) {
         ui.same_line(ui.user,0,-1);
     }
     const bool brush_styled = ui.struct_size >= offsetof(AnomalyUiServiceV1,button_selected)+sizeof(ui.button_selected) && ui.button_selected;
+    const auto free_cam_label = c.localizer.Text("editor.free_cam","Free cam");
+    const bool free_cam_enabled = v->ready && (c.render.free_cam_active || v->camera_valid);
+    const bool free_cam_clicked = brush_styled
+        ? ui.button_selected(ui.user,StringView(free_cam_label),0,0,c.render.free_cam_active,free_cam_enabled) != 0
+        : ui.button_enabled(ui.user,StringView(free_cam_label),0,0,free_cam_enabled) != 0;
+    if (free_cam_clicked) {
+        if (c.render.free_cam_active) ExitFreeCam(c);
+        else EnterFreeCam(c);
+    }
+    ui.same_line(ui.user,0,-1);
     const auto brush_label = c.localizer.Text("editor.brush_mode","Brush");
     const bool brush_enabled = v->ready && !v->blueprint_preview && AssetPath(s.asset);
     const bool brush_clicked = brush_styled
@@ -758,11 +968,13 @@ bool DrawEditorToolbar(Context& c, const AnomalyUiServiceV1& ui) {
     ui.same_line(ui.user,0,-1);
     if (ui.button(ui.user,StringView(help),0,0)) ui.open_popup(ui.user,StringView(help));
     const auto hint = [&](std::string_view text) {
-        if (ui.text_wrapped) ui.text_wrapped(ui.user,StringView(text)); else ui.text(ui.user,StringView(text));
+        DrawWrappedText(ui, text);
     };
     const auto remaining = Layout(ui);
     if (remaining.available_height >= remaining.font_size+remaining.item_spacing_y)
-        hint(c.localizer.Text("editor.gestures","Drag arrows: move · Rings: rotate · Corners: uniform scale · Alt+drag: duplicate & transform"));
+        hint(c.render.free_cam_active
+            ? c.localizer.Text("editor.free_cam_hint","Free cam active (all shortcuts swallowed from game): Right drag look · Middle / Shift+Right drag pan · Alt+Right orbit · Wheel fly · F focus")
+            : c.localizer.Text("editor.gestures","Drag arrows: move · Rings: rotate · Corners: uniform scale · Alt+drag: duplicate & transform"));
     float vw = 1280.0f, vh = 720.0f;
     if (ui.overlay_viewport_size) {
         float w{}, h{};
@@ -787,10 +999,17 @@ bool DrawEditorToolbar(Context& c, const AnomalyUiServiceV1& ui) {
             ChildPanel body{ui,"editor-help-body",0.0f,-(modal.frame_height + modal.item_spacing_y * 2.0f)};
             if (body.visible) {
                 hint(c.localizer.Text("editor.gestures","Drag arrows: move · Rings: rotate · Corners: uniform scale · Alt+drag: duplicate & transform"));
+                ui.separator(ui.user);
+                hint(c.localizer.Text("editor.free_cam_help","Free cam (mouse only, swallows all shortcuts from game): Right drag look · Middle / Shift+Right drag pan · Alt+Right orbit selected · Wheel fly forward/back (Shift boost / Ctrl slow) · F focus selected"));
+                ui.separator(ui.user);
                 hint(c.localizer.Text("editor.selection_shortcuts","Click / box drag: select · Double-click: select group member · Ctrl+click/drag: multi-select · Drag card to ground: live preview (Q/E or Alt+wheel: rotate · Wheel: scale · R: reset)"));
+                ui.separator(ui.user);
                 hint(c.localizer.Text("editor.shortcuts","W/E/R: toggle handles · X: local/world move axes · B: brush placement · [/]: rotate preview · Shift: fine · Hold Ctrl: snap (grid / ground / object edges) · Enter: place · Esc: cancel / deselect · Right click: cancel drag or brush"));
+                ui.separator(ui.user);
                 hint(c.localizer.Text("editor.edit_shortcuts","Ctrl+C / V: copy / paste · Ctrl+D: duplicate (repeats last move/rotate) · Ctrl+A: select all · Ctrl+G / Ctrl+Shift+G: group / ungroup · L: lock / unlock · H / Alt+H: hide / show all · I: locate asset in catalog"));
+                ui.separator(ui.user);
                 hint(c.localizer.Text("editor.history_shortcuts","Ctrl+Z / Y: undo / redo · Backspace / Delete: delete selected"));
+                ui.separator(ui.user);
                 hint(c.localizer.Text("editor.follow_help","Follow moves the placement preview with the player · Align slope tilts dragged assets to match ramps or walls"));
                 if (s.snap) {
                     char grid[32]{},angle[32]{};

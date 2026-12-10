@@ -90,8 +90,7 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
     const auto TextLocalized = [&](const char* key,const char* fallback) { return c.localizer.Text(key,fallback); };
     const auto text = [&](std::string_view value) { ui.text(ui.user,StringView(value)); };
     const auto wrapped = [&](std::string_view value) {
-        if (ui.struct_size >= offsetof(AnomalyUiServiceV1,text_wrapped)+sizeof(ui.text_wrapped) && ui.text_wrapped) ui.text_wrapped(ui.user,StringView(value));
-        else text(value);
+        DrawWrappedText(ui, value);
     };
     const auto button = [&](std::string_view label,bool enabled = true,float width = 0,float height = 0) {
         return ui.button_enabled(ui.user,StringView(label),width,height,enabled) != 0;
@@ -533,6 +532,10 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                             changed |= OpenAssetFolder(c, s.asset);
                         }
                         if (selected_button(TextLocalized("editor.show_tools","Controls"),false,control_width)) ShowEditorToolbar(c);
+                        if (selected_button(TextLocalized("editor.free_cam","Free cam"), r.free_cam_active, control_width, view->ready && (r.free_cam_active || view->camera_valid))) {
+                            if (r.free_cam_active) ExitFreeCam(c);
+                            else EnterFreeCam(c);
+                        }
                         if (selected_button(TextLocalized("browser.reset_view","Reset preview view"),false,control_width)) { s.preview_yaw = 35; s.preview_elevation = 20; s.preview_zoom = 1; r.next_viewer_capture = 0; changed = true; }
                         if (selected_button(TextLocalized("browser.render_again","Refresh images"),false,control_width,r.textures.Available())) r.textures.Refresh();
                         changed |= check(TextLocalized("label.collision","Enable collision"),s.collision);
@@ -1058,6 +1061,8 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
             changed |= number(TextLocalized("label.grid","Grid size (cm)"),s.grid,10);
             changed |= number(TextLocalized("label.move_step","Move step (cm)"),s.move_step,10);
             changed |= number(TextLocalized("label.angle_step","Angle step (degrees)"),s.angle_step,5);
+            changed |= number(TextLocalized("label.free_cam_speed","Free cam move speed"),s.free_cam_speed,0.1);
+            changed |= number(TextLocalized("label.free_cam_sensitivity","Free cam look sensitivity"),s.free_cam_sensitivity,0.05);
             if (TablePanel table{ui,"layout-file-actions",2}; table.visible) {
                 ui.table_next_row(ui.user); ui.table_next_column(ui.user);
                 if (selected_button(TextLocalized("action.save","Save current layout"),false,-1,view->ready && !view->restoring && !view->blueprint_placing)) send(Action::save);

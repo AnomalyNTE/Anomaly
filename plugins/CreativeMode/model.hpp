@@ -95,6 +95,42 @@ inline Vector Forward(const Vector& rotation) {
     const auto pitch = rotation[0] * rad, yaw = rotation[1] * rad;
     return {std::cos(pitch) * std::cos(yaw), std::cos(pitch) * std::sin(yaw), std::sin(pitch)};
 }
+struct CameraBasis { Vector forward, right, up; };
+inline CameraBasis FreeCamBasis(const Vector& rotation) {
+    const auto rad = std::numbers::pi / 180.0;
+    const auto pitch = rotation[0] * rad, yaw = rotation[1] * rad;
+    const auto cp = std::cos(pitch), sp = std::sin(pitch);
+    const auto cy = std::cos(yaw), sy = std::sin(yaw);
+    return {{cp * cy, cp * sy, sp}, {-sy, cy, 0.0}, {-sp * cy, -sp * sy, cp}};
+}
+inline void FreeCamLook(Pose& pose, double dx, double dy, double sensitivity) {
+    pose.rotation[1] = std::remainder(pose.rotation[1] + dx * sensitivity, 360.0);
+    pose.rotation[0] = std::clamp(pose.rotation[0] - dy * sensitivity, -89.0, 89.0);
+    pose.rotation[2] = 0.0;
+}
+inline void FreeCamPan(Pose& pose, double dx, double dy, double cm_per_px) {
+    const auto basis = FreeCamBasis(pose.rotation);
+    for (std::size_t a = 0; a < 3; ++a)
+        pose.position[a] += (-basis.right[a] * dx + basis.up[a] * dy) * cm_per_px;
+}
+inline void FreeCamDolly(Pose& pose, double notches, double cm_per_notch) {
+    const auto basis = FreeCamBasis(pose.rotation);
+    for (std::size_t a = 0; a < 3; ++a)
+        pose.position[a] += basis.forward[a] * (notches * cm_per_notch);
+}
+inline void FreeCamOrbit(Pose& pose, const Vector& pivot, double dx, double dy, double sensitivity) {
+    const double ox = pose.position[0] - pivot[0], oy = pose.position[1] - pivot[1], oz = pose.position[2] - pivot[2];
+    const double dist = std::clamp(std::sqrt(ox * ox + oy * oy + oz * oz), 50.0, 20000.0);
+    FreeCamLook(pose, dx, dy, sensitivity);
+    const auto fwd = Forward(pose.rotation);
+    for (std::size_t a = 0; a < 3; ++a) pose.position[a] = pivot[a] - fwd[a] * dist;
+}
+inline void FreeCamFocus(Pose& pose, const Vector& target, double radius) {
+    const double dist = std::clamp(radius * 2.6, 150.0, 4000.0);
+    const auto fwd = Forward(pose.rotation);
+    for (std::size_t a = 0; a < 3; ++a) pose.position[a] = target[a] - fwd[a] * dist;
+    pose.rotation[2] = 0.0;
+}
 inline void Snap(Pose& pose, double grid, double angle) {
     if (grid > 0) for (auto& n : pose.position) n = std::round(n / grid) * grid;
     if (angle > 0) for (auto& n : pose.rotation) n = std::round(n / angle) * angle;
@@ -123,6 +159,7 @@ struct Settings {
     std::vector<std::string> favorites,recent_assets,favorite_folders,recent_blueprints;
     bool folder_sort_by_count{true};
     bool brush_random_yaw{},brush_random_scale{};
+    double free_cam_speed{1.0}, free_cam_sensitivity{0.25};
 };
 inline bool BlueprintFilePath(std::string_view path) {
     if (path.size() < 7 || path.size() > 4096 || path.find('\0') != std::string_view::npos) return false;
@@ -149,6 +186,7 @@ inline bool Valid(const Settings& s) {
         Pose{{}, s.rotation, s.scale}.Valid() && s.category <= 9 && s.object_limit > 0 && s.folder.size() <= 512 &&
         (s.folder.empty() || FolderPath(s.folder)) &&
         std::isfinite(s.preview_yaw) && range(s.preview_elevation,-85,85) && range(s.preview_zoom,0.25,4) &&
+        range(s.free_cam_speed, 0.1, 10.0) && range(s.free_cam_sensitivity, 0.05, 2.0) &&
         valid_paths(s.favorites, 128) && valid_paths(s.recent_assets, 32) && valid_folders(s.favorite_folders, 32) &&
         valid_blueprints(s.recent_blueprints, 32);
 }
@@ -228,7 +266,8 @@ inline nlohmann::json EncodeSettings(const Settings& s) {
         {"previewYaw",s.preview_yaw},{"previewElevation",s.preview_elevation},{"previewZoom",s.preview_zoom},
         {"favorites",s.favorites},{"recentAssets",s.recent_assets},{"favoriteFolders",s.favorite_folders},
         {"recentBlueprints",s.recent_blueprints},{"folderSortByCount",s.folder_sort_by_count},
-        {"brushRandomYaw",s.brush_random_yaw},{"brushRandomScale",s.brush_random_scale}};
+        {"brushRandomYaw",s.brush_random_yaw},{"brushRandomScale",s.brush_random_scale},
+        {"freeCamSpeed",s.free_cam_speed},{"freeCamSensitivity",s.free_cam_sensitivity}};
 }
 inline Settings DecodeSettings(const nlohmann::json& s) {
     Settings result;
@@ -285,6 +324,8 @@ inline Settings DecodeSettings(const nlohmann::json& s) {
     result.folder_sort_by_count = s.value("folderSortByCount", true);
     result.brush_random_yaw = s.value("brushRandomYaw", false);
     result.brush_random_scale = s.value("brushRandomScale", false);
+    result.free_cam_speed = s.value("freeCamSpeed", 1.0);
+    result.free_cam_sensitivity = s.value("freeCamSensitivity", 0.25);
     if (!Valid(result)) throw std::runtime_error("Invalid CreativeMode settings");
     return result;
 }

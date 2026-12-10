@@ -137,7 +137,8 @@ struct View {
     Handle world;
     std::string world_path, status;
     std::string catalog_error;
-    bool ready{}, scanning{}, has_preview{}, restoring{}, camera_valid{};
+    bool ready{}, scanning{}, has_preview{}, restoring{}, camera_valid{}, free_cam_active{};
+    Pose camera_pose;
     std::uint32_t scan_index{}, scan_count{};
     std::uint64_t focus{};
     std::shared_ptr<const std::vector<Asset>> catalog = std::make_shared<const std::vector<Asset>>();
@@ -212,8 +213,8 @@ struct RenderState {
     std::size_t catalog_page{}, catalog_page_size{}, item_page{}, item_page_size{};
     std::uint64_t last_edit_revision{};
     std::uint64_t next_gesture{};
-    std::array<Handle,4> reserved_keys{};
-    bool reserve_keys_requested{};
+    std::vector<Handle> reserved_keys;
+    std::uint8_t reserve_keys_mode{};
     std::uint32_t naming_group{};
     std::uint64_t naming_revision{};
     char group_name[129]{};
@@ -262,6 +263,21 @@ struct RenderState {
     double brush_scale_ratio{1.0};
     std::uint64_t brush_wheel_sequence{};
     std::uint64_t brush_rng{0x9e3779b97f4a7c15ull};
+    enum class FreeCamDrag : std::uint8_t { none, look, pan, orbit };
+    bool free_cam_active{};
+    Handle free_cam_world{};
+    Pose free_cam_pose{};
+    FreeCamDrag free_cam_drag{};
+    editor::Point free_cam_drag_start{};
+    editor::Point free_cam_last_mouse{};
+    bool free_cam_moved{};
+    Vector free_cam_orbit_pivot{};
+    std::uint64_t free_cam_wheel_sequence{};
+};
+struct FreeCamIntent {
+    Handle world{};
+    bool active{};
+    Pose pose;
 };
 struct DropPreviewIntent {
     Handle world{};
@@ -307,6 +323,7 @@ struct Context {
     std::atomic<bool> snap_input{},snap_grid_requested{},editor_interactive{};
     std::atomic<std::shared_ptr<const editor::TransformIntent>> drag_intent;
     std::atomic<std::shared_ptr<const DropPreviewIntent>> drop_preview_intent;
+    std::atomic<std::shared_ptr<const FreeCamIntent>> free_cam_intent;
     std::atomic<std::shared_ptr<const BrowserRequests>> browser_requests;
     std::atomic<std::shared_ptr<const GpuCapture>> gpu_capture;
     std::atomic<std::uint64_t> gpu_ack{};
@@ -364,6 +381,9 @@ struct Context {
     SelectionMode pending_selection_mode{};
     bool pending_expand_group{true};
     LiveItem load_anchor;
+    LiveItem free_cam_actor;
+    Handle saved_view_target{};
+    bool free_cam_active{}, free_cam_failed{};
     std::optional<Command> waiting_command;
     std::string loading_path;
     std::uint64_t loading_deadline{};
@@ -611,6 +631,16 @@ void Publish(Context& c) {
     v->scanning = c.scanning; v->restoring = !c.restore_queue.empty() || c.history_replay.has_value(); v->focus = c.focus;
     v->saved = {c.saved.world,c.saved.items.size()};
     v->camera_valid = c.camera_valid;
+    v->free_cam_active = c.free_cam_active;
+    if (c.camera_valid) {
+        v->camera_pose.position = {c.camera.position[0], c.camera.position[1], c.camera.position[2]};
+        v->camera_pose.rotation = {
+            std::clamp(std::remainder(c.camera.rotation[0], 360.0), -89.0, 89.0),
+            std::remainder(c.camera.rotation[1], 360.0),
+            0.0
+        };
+        v->camera_pose.scale = {1.0, 1.0, 1.0};
+    }
     v->edit_revision = c.edit_revision; v->preview_follow = c.preview_follow;
     v->selected_ids = c.selected_ids; v->selection_pose = SelectionPose(c); v->ground_anchor_z = c.ground_anchor_z; v->selection_ready = SelectionReady(c);
     v->clipboard_count = c.clipboard ? c.clipboard->items.size() : 0;
@@ -1647,18 +1677,120 @@ void UpdateReservedEditorKey(Context& c) {
     }
     open = open && (c.render.input.capture_flags&ANOMALY_INPUT_CAPTURE_V1_MOUSE) != 0;
     c.editor_interactive = open;
-    if (open == c.render.reserve_keys_requested) return;
-    c.render.reserve_keys_requested = open;
+    const std::uint8_t mode = !open ? 0u
+        : (c.render.free_cam_active ? 3u
+            : ((c.render.brush_mode || c.render.dragging_live) ? 2u : 1u));
+    if (mode == c.render.reserve_keys_mode) return;
+    c.render.reserve_keys_mode = mode;
     for (auto& handle : c.render.reserved_keys) if (handle.id) { c.input->release_hotkey(c.input->user,handle); handle = {}; }
-    if (open) {
-        constexpr std::array<std::uint32_t,4> keys{'Z',VK_CONTROL,VK_LCONTROL,VK_RCONTROL};
-        for (std::size_t i = 0; i < keys.size(); ++i) {
-            const auto id = "creative-mode-reserve-"+std::to_string(keys[i]);
-            AnomalyHotkeySpecV1 spec{sizeof(spec)}; spec.id = StringView(id); spec.virtual_key = keys[i];
-            spec.flags = ANOMALY_HOTKEY_V1_ALLOW_EXTRA_MODIFIERS | ANOMALY_HOTKEY_V1_ALLOW_WHILE_UI_CAPTURED | ANOMALY_HOTKEY_V1_CONSUME_GAME_INPUT;
-            if (c.input->register_hotkey(c.input->user,&spec,ReservedEditorKey,nullptr,&c.render.reserved_keys[i]).code != 0 && c.core && c.core->log)
-                c.core->log(c.core->user,ANOMALY_CORE_LOG_LEVEL_V1_WARNING,StringView(c.localizer.Text("error.key_reservation","The host could not reserve editor shortcut keys")));
+    c.render.reserved_keys.clear();
+    if (!mode) return;
+    bool warned{};
+    const auto try_register = [&](std::uint32_t vk, std::uint32_t modifiers, std::uint32_t flags) -> std::int32_t {
+        const auto id = "creative-mode-reserve-" + std::to_string(vk) + "-" + std::to_string(modifiers) + "-" + std::to_string(flags);
+        AnomalyHotkeySpecV1 spec{sizeof(spec)};
+        spec.id = StringView(id);
+        spec.virtual_key = vk;
+        spec.modifiers = modifiers;
+        spec.flags = flags;
+        Handle handle{};
+        const auto st = c.input->register_hotkey(c.input->user,&spec,ReservedEditorKey,nullptr,&handle);
+        if (st.code == 0 && handle.id) {
+            c.render.reserved_keys.push_back(handle);
+        } else if (st.code != ANOMALY_STATUS_V1_CONFLICT && !warned && c.core && c.core->log) {
+            warned = true;
+            c.core->log(c.core->user,ANOMALY_CORE_LOG_LEVEL_V1_WARNING,StringView(c.localizer.Text("error.key_reservation","The host could not reserve editor shortcut keys")));
         }
+        return st.code;
+    };
+    const auto reserve_all = [&](std::uint32_t vk, std::uint32_t base_modifiers = 0) {
+        constexpr std::uint32_t kAny = ANOMALY_HOTKEY_V1_ALLOW_EXTRA_MODIFIERS | ANOMALY_HOTKEY_V1_ALLOW_WHILE_UI_CAPTURED | ANOMALY_HOTKEY_V1_CONSUME_GAME_INPUT;
+        constexpr std::uint32_t kExact = ANOMALY_HOTKEY_V1_ALLOW_WHILE_UI_CAPTURED | ANOMALY_HOTKEY_V1_CONSUME_GAME_INPUT;
+        if (try_register(vk, base_modifiers, kAny) != ANOMALY_STATUS_V1_CONFLICT) return;
+        constexpr std::uint32_t kCtrl = ANOMALY_INPUT_MODIFIER_V1_CONTROL;
+        constexpr std::uint32_t kShift = ANOMALY_INPUT_MODIFIER_V1_SHIFT;
+        constexpr std::uint32_t kAlt = ANOMALY_INPUT_MODIFIER_V1_ALT;
+        constexpr std::array<std::uint32_t, 8> masks{0, kCtrl, kShift, kAlt, kCtrl | kShift, kCtrl | kAlt, kShift | kAlt, kCtrl | kShift | kAlt};
+        for (const auto mask : masks) {
+            if ((mask & base_modifiers) == base_modifiers) static_cast<void>(try_register(vk, mask, kExact));
+        }
+    };
+    if (mode == 3u) {
+        for (std::uint32_t vk = 'A'; vk <= 'Z'; ++vk) reserve_all(vk, 0);
+        for (std::uint32_t vk = '0'; vk <= '9'; ++vk) reserve_all(vk, 0);
+        constexpr std::array<std::uint32_t, 17> control_keys{
+            VK_SPACE,VK_RETURN,VK_ESCAPE,VK_BACK,VK_DELETE,VK_OEM_4,VK_OEM_6,VK_TAB,
+            VK_CONTROL,VK_LCONTROL,VK_RCONTROL,VK_SHIFT,VK_LSHIFT,VK_RSHIFT,VK_MENU,VK_LMENU,VK_RMENU
+        };
+        for (const auto vk : control_keys) reserve_all(vk, 0);
+    } else {
+        constexpr std::array<std::uint32_t, 10> base_keys{
+            'Z',VK_CONTROL,VK_LCONTROL,VK_RCONTROL,VK_SHIFT,VK_LSHIFT,VK_RSHIFT,VK_BACK,VK_OEM_4,VK_OEM_6
+        };
+        for (const auto vk : base_keys) reserve_all(vk, 0);
+        for (std::uint32_t vk = 'A'; vk <= 'Z'; ++vk) {
+            if (vk != 'Z') reserve_all(vk, ANOMALY_INPUT_MODIFIER_V1_CONTROL);
+        }
+        for (std::uint32_t vk = '0'; vk <= '9'; ++vk) reserve_all(vk, ANOMALY_INPUT_MODIFIER_V1_CONTROL);
+        reserve_all('H', ANOMALY_INPUT_MODIFIER_V1_ALT);
+        if (mode == 2u) {
+            reserve_all('Q', 0); reserve_all('E', 0); reserve_all('R', 0);
+        }
+    }
+}
+void SyncFreeCamera(Context& c, Handle controller, Handle pawn) {
+    const auto intent = c.free_cam_intent.load();
+    const bool want = intent && intent->active && Same(intent->world, c.world) && c.editor_interactive.load() && intent->pose.Valid();
+    if (want) {
+        if (c.free_cam_failed) return;
+        try {
+            if (!c.free_cam_actor.actor.id || !c.engine->Alive(c.free_cam_actor)) {
+                if (!c.engine->EnsureFreeCamera()) {
+                    c.free_cam_failed = true;
+                    Status(c, c.localizer.Text("error.free_cam", "Free camera could not be initialized in the current world"), true);
+                    return;
+                }
+                c.saved_view_target = c.engine->GetViewTarget(controller);
+                if (!c.saved_view_target.id) c.saved_view_target = pawn;
+                const float fov = c.camera_valid ? c.camera.horizontal_fov_degrees : 0.0f;
+                c.free_cam_actor = c.engine->SpawnFreeCamera(intent->pose, fov);
+                if (!c.engine->SetViewTarget(controller, c.free_cam_actor.actor)) {
+                    c.engine->Destroy(c.free_cam_actor);
+                    c.free_cam_actor = {};
+                    c.saved_view_target = {};
+                    c.free_cam_failed = true;
+                    Status(c, c.localizer.Text("error.free_cam", "Free camera could not be initialized in the current world"), true);
+                    return;
+                }
+                c.free_cam_active = true;
+            } else {
+                if (!SamePose(c.free_cam_actor.item.pose, intent->pose)) c.engine->Move(c.free_cam_actor, intent->pose, false);
+                const auto current_target = c.engine->GetViewTarget(controller);
+                if (!current_target.id || !Same(current_target, c.free_cam_actor.actor)) c.engine->SetViewTarget(controller, c.free_cam_actor.actor);
+            }
+        } catch (const std::exception& error) {
+            if (c.free_cam_actor.actor.id) { try { c.engine->Destroy(c.free_cam_actor); } catch (...) {} c.free_cam_actor = {}; }
+            c.free_cam_active = false;
+            c.free_cam_failed = true;
+            Status(c, error.what(), true);
+        } catch (...) {
+            if (c.free_cam_actor.actor.id) { try { c.engine->Destroy(c.free_cam_actor); } catch (...) {} c.free_cam_actor = {}; }
+            c.free_cam_active = false;
+            c.free_cam_failed = true;
+            Status(c, c.localizer.Text("error.free_cam", "Free camera could not be initialized in the current world"), true);
+        }
+        return;
+    }
+    c.free_cam_failed = false;
+    if (c.free_cam_active || c.free_cam_actor.actor.id) {
+        try {
+            const auto restore_target = (c.saved_view_target.id && c.engine->Resolve(c.saved_view_target)) ? c.saved_view_target : pawn;
+            if (restore_target.id) c.engine->SetViewTarget(controller, restore_target);
+        } catch (...) {}
+        try { if (c.free_cam_actor.actor.id) c.engine->Destroy(c.free_cam_actor); } catch (...) {}
+        c.free_cam_actor = {};
+        c.saved_view_target = {};
+        c.free_cam_active = false;
     }
 }
 AnomalyStatusV1 ANOMALY_CALL Load(const AnomalyHostApiV1* host, void** output) noexcept {
@@ -1736,11 +1868,13 @@ AnomalyStatusV1 ANOMALY_CALL Stop(void* raw, std::uint32_t) noexcept {
     auto& c = *static_cast<Context*>(raw); c.active = false;
     if (c.mcp) c.mcp->Stop();
     if (c.input && c.input->release_hotkey) for (auto& handle : c.render.reserved_keys) if (handle.id) { c.input->release_hotkey(c.input->user,handle); handle = {}; }
+    c.render.reserved_keys.clear();
+    c.render.reserve_keys_mode = 0;
     c.blueprint_picker.Stop();
     if (c.ahud && c.ahud_subscription.id) {
         static_cast<void>(c.ahud->unsubscribe(c.ahud->user,c.ahud_subscription)); c.ahud_subscription = {};
     }
-    c.editor_frame.store({}); c.drag_intent.store({}); c.drop_preview_intent.store({});
+    c.editor_frame.store({}); c.drag_intent.store({}); c.drop_preview_intent.store({}); c.free_cam_intent.store({});
     c.gpu_capture.store({});
     c.assets.Stop();
     // Game/Render and scope-owned Worker callbacks have already drained.
@@ -1772,6 +1906,7 @@ void ANOMALY_CALL Update(void* raw, double delta) noexcept {
             c.history.Clear(); c.history_replay.reset(); c.edit_feedback.clear(); c.feedback_until = 0;
             c.group_names.clear(); c.locked_ids.clear(); c.hidden_ids.clear();
             c.load_anchor = {}; c.loading_path.clear(); c.world = world; c.world_path.clear();
+            c.free_cam_actor = {}; c.saved_view_target = {}; c.free_cam_active = false; c.free_cam_failed = false; c.free_cam_intent.store({});
             c.focus = 0; c.highlight = 0; c.ground_cache = {}; c.ground_anchor_z.reset(); c.ground_point.reset(); c.ground_normal.reset(); c.scanning = false; c.prepared = false; c.bindings_valid = false;
             c.pending_pick.reset(); c.pending_rect_end.reset(); c.editor_frame.store({}); c.drag_intent.store({}); c.drop_preview_intent.store({}); ++c.edit_revision; ++c.scene_revision;
             c.model_preview.ResetWorld(); c.gpu_capture.store({}); c.gpu_ack = 0;
@@ -1795,6 +1930,7 @@ void ANOMALY_CALL Update(void* raw, double delta) noexcept {
             (c.camera.flags & ANOMALY_NTE_SNAPSHOT_V1_VALID) && !(c.camera.flags & ANOMALY_NTE_SNAPSHOT_V1_STALE) &&
             Finite({c.camera.position[0], c.camera.position[1], c.camera.position[2]}) &&
             Finite({c.camera.rotation[0], c.camera.rotation[1], c.camera.rotation[2]});
+        SyncFreeCamera(c, controller, pawn);
         c.engine->SetSceneSize(c.items.size()+c.restore_queue.size()+(c.blueprint_preview ? c.blueprint_preview->items.size()-c.blueprint_preview->committed : 0));
         if (c.mcp) c.mcp->Tick();
         if (c.assets.State()->phase == AssetCatalog::Phase::Prepare) c.assets.Prepare(*c.engine);
@@ -1842,6 +1978,7 @@ void ANOMALY_CALL Update(void* raw, double delta) noexcept {
             c.renew_in = 1;
             c.model_preview.Renew(*c.engine);
             if (c.load_anchor.actor.id && c.engine->Alive(c.load_anchor)) c.engine->Renew(c.load_anchor);
+            if (c.free_cam_actor.actor.id && c.engine->Alive(c.free_cam_actor)) c.engine->Renew(c.free_cam_actor);
         }
         if (c.blueprint_preview && std::isfinite(delta) && delta > 0) {
             auto& group = *c.blueprint_preview; const auto remaining = group.items.size()-group.committed;

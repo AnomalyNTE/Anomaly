@@ -157,6 +157,16 @@ class Persistence {
     "brushRandomScale": {
       "type": "boolean"
     },
+    "freeCamSpeed": {
+      "type": "number",
+      "minimum": 0.1,
+      "maximum": 10
+    },
+    "freeCamSensitivity": {
+      "type": "number",
+      "minimum": 0.05,
+      "maximum": 2
+    },
     "snap": {
       "type": "boolean"
     },
