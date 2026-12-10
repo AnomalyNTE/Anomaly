@@ -400,6 +400,7 @@
     "error.preview_api": "模型预览所需的引擎接口尚不可用",
     "error.drop": "无法将鼠标位置投射到当前世界",
     "error.free_cam": "当前世界无法初始化自由镜头",
+    "error.drag_clone_limit": "拖动复制的物体数量过多，请使用复制功能",
     "error.teleport_unavailable": "当前无法使用玩家传送服务",
     "error.teleport_failed": "未能将角色传送到自由镜头位置",
     "status.teleported_to_camera": "已将角色传送到自由镜头位置",

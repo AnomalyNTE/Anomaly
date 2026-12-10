@@ -363,23 +363,24 @@ private:
         for (const auto id : ids) Check(std::any_of(c_.items.begin(),c_.items.end(),[&](const auto& item) { return item.id == id; }),"mcp.error_ids","Invalid or missing object IDs");
         return ids;
     }
-    void SelectIds(const Json& args,bool required = false) {
+    std::vector<std::uint64_t> SelectionIds(const Json& args,bool required = false) const {
         const auto ids = Ids(args,required); const auto mode = args.value("mode",std::string{"replace"});
         const bool expand = args.value("expand_group",true);
         Check(mode == "replace" || mode == "add" || mode == "toggle","mcp.error_arguments","Invalid tool arguments");
         if (expand) {
-            Select(c_,ids,mode == "add" ? SelectionMode::add : mode == "toggle" ? SelectionMode::toggle : SelectionMode::replace);
+            return SelectItems(c_.items,c_.selected_ids,ids,mode == "add" ? SelectionMode::add : mode == "toggle" ? SelectionMode::toggle : SelectionMode::replace);
         } else if (mode == "replace") {
-            SetSelection(c_,ids);
+            return ids;
         } else {
             auto next = c_.selected_ids;
             for (const auto id : ids) {
                 if (mode == "toggle" && Contains(next,id)) std::erase(next,id);
                 else if (!Contains(next,id)) next.push_back(id);
             }
-            SetSelection(c_,std::move(next));
+            return next;
         }
     }
+    void SelectIds(const Json& args,bool required = false) { SetSelection(c_,SelectionIds(args,required)); }
     Json Scene(const Json& args) const {
         const auto view = c_.view.load(); const auto& objects = view->items;
         const auto offset = args.value("offset",std::size_t{}),limit = std::min(args.value("limit",std::size_t{100}),std::size_t{128});
@@ -448,8 +449,9 @@ private:
             return {{"accepted",true},{"job",JobInfo()}};
         }
         if (name == "selection.transform") {
-            SelectIds(args); Check(!c_.selected_ids.empty(),"mcp.error_ids","Invalid or missing object IDs");
-            Check(!AnyLocked(c_, c_.selected_ids),"status.locked","Selected objects are locked; unlock them first");
+            auto ids = SelectionIds(args); Check(!ids.empty(),"mcp.error_ids","Invalid or missing object IDs");
+            Check(!AnyLocked(c_, ids),"status.locked","Selected objects are locked; unlock them first");
+            SetSelection(c_, std::move(ids));
             Begin("transform",Phase::selection); job_.ids = c_.selected_ids; job_.pose = args.at("pose"); job_.relative = args.value("delta",false); job_.anchor = args.value("anchor",false);
             return {{"accepted",true},{"job",JobInfo()}};
         }
@@ -480,13 +482,15 @@ private:
             }
             if (!target_ids.empty()) {
                 BeginEdit(c_, EditKind::hide);
-                SetItemsHidden(c_, target_ids, hide);
-                if (hide) {
-                    const std::unordered_set<std::uint64_t> hidden_set(target_ids.begin(), target_ids.end());
-                    std::vector<std::uint64_t> remaining;
-                    for (const auto id : c_.selected_ids) if (!hidden_set.contains(id)) remaining.push_back(id);
-                    if (remaining.size() != c_.selected_ids.size()) SetSelection(c_, std::move(remaining));
-                }
+                try {
+                    SetItemsHidden(c_, target_ids, hide);
+                    if (hide) {
+                        const std::unordered_set<std::uint64_t> hidden_set(target_ids.begin(), target_ids.end());
+                        std::vector<std::uint64_t> remaining;
+                        for (const auto id : c_.selected_ids) if (!hidden_set.contains(id)) remaining.push_back(id);
+                        if (remaining.size() != c_.selected_ids.size()) SetSelection(c_, std::move(remaining));
+                    }
+                } catch (...) { FinishEdit(c_); throw; }
                 FinishEdit(c_);
                 ++c_.edit_revision; ++c_.scene_revision;
             }
@@ -512,7 +516,11 @@ private:
             Command command{Action::rename_group,c_.world,SettingsNow(),id}; command.group_name = args.at("name").get<std::string>(); Check(!command.group_name.empty() && command.group_name.size() <= 128,"mcp.error_arguments","Invalid tool arguments"); Execute(c_,command); return StatusInfo();
         }
         Action action;
-        if (name == "objects.delete") { SelectIds(args); Check(!AnyLocked(c_, c_.selected_ids),"status.locked","Selected objects are locked; unlock them first"); action = Action::remove; }
+        if (name == "objects.delete") {
+            auto ids = SelectionIds(args);
+            Check(!AnyLocked(c_, ids),"status.locked","Selected objects are locked; unlock them first");
+            SetSelection(c_, std::move(ids)); action = Action::remove;
+        }
         else if (name == "selection.copy") { Check(!c_.selected_ids.empty(),"mcp.error_ids","Invalid or missing object IDs"); action = Action::copy; }
         else if (name == "selection.paste") { Check(c_.clipboard && !c_.clipboard->items.empty(),"mcp.error_arguments","Invalid tool arguments"); action = Action::paste; }
         else if (name == "selection.duplicate") { Check(!c_.selected_ids.empty(),"mcp.error_ids","Invalid or missing object IDs"); action = Action::duplicate; }

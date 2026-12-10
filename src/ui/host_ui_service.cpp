@@ -747,6 +747,18 @@ int ANOMALY_CALL ButtonSelected(
     return enabled != 0 && pressed ? 1 : 0;
 }
 
+int ANOMALY_CALL ButtonOverLastItem(void*, AnomalyStringViewV1 label) {
+    if (!ImGui::GetCurrentContext() || !label.data || !label.size) return 0;
+    ImGuiWindow* const window = ImGui::GetCurrentWindow();
+    if (window->SkipItems) return 0;
+    const ImRect bounds(ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
+    const ImGuiID id = window->GetID(label.data, label.data + label.size);
+    if (!ImGui::ItemAdd(bounds, id, nullptr, ImGuiItemFlags_NoNav)) return 0;
+    bool hovered{}, held{};
+    return ImGui::ButtonBehavior(bounds, id, &hovered, &held,
+        ImGuiButtonFlags_NoNavFocus | ImGuiButtonFlags_PressedOnClick) ? 1 : 0;
+}
+
 void ANOMALY_CALL SameLine(
     void*, const float offset_from_start_x, const float spacing) {
     if (!std::isfinite(offset_from_start_x) || !std::isfinite(spacing)) return;
@@ -1566,7 +1578,8 @@ const AnomalyUiServiceV1 kUiService{
     TextWrapped, BeginChildAutoFitY, SliderFloatEnabled, SetNextItemWidth,
     OverlayViewportSize, OverlayGlass, OverlayRectFilled, OverlayLine, OverlayCircle,
     OverlayRingSector, OverlayMeasureText, OverlayText, OverlayGlassRingSector,
-    DrawScreenPrimitives, CheckboxSquare, ButtonSelected, GetLayoutMetrics, DrawScreenText};
+    DrawScreenPrimitives, CheckboxSquare, ButtonSelected, GetLayoutMetrics, DrawScreenText,
+    ButtonOverLastItem};
 
 }  // namespace
 

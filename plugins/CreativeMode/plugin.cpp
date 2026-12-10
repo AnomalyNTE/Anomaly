@@ -137,7 +137,7 @@ struct View {
     Handle world;
     std::string world_path, status;
     std::string catalog_error;
-    bool ready{}, scanning{}, has_preview{}, restoring{}, camera_valid{}, free_cam_active{}, player_valid{};
+    bool ready{}, scanning{}, has_preview{}, restoring{}, camera_valid{}, free_cam_active{}, free_cam_failed{}, player_valid{};
     bool streaming_available{}, teleport_available{};
     Pose camera_pose;
     Vector player_position{};
@@ -397,6 +397,8 @@ struct Context {
     Handle saved_view_target{};
     Handle session_world{};
     bool free_cam_active{}, free_cam_failed{}, streaming_override_armed{};
+    Pose streaming_pose;
+    ULONGLONG streaming_refresh_at{};
     bool player_valid{};
     Vector player_position{};
     std::optional<Command> waiting_command;
@@ -648,6 +650,7 @@ void Publish(Context& c) {
     v->saved = {c.saved.world,c.saved.items.size()};
     v->camera_valid = c.camera_valid;
     v->free_cam_active = c.free_cam_active;
+    v->free_cam_failed = c.free_cam_failed;
     v->player_valid = c.player_valid;
     v->player_position = c.player_position;
     v->streaming_available = c.streaming_source && c.streaming_source->set_override && c.streaming_source->clear_override;
@@ -781,6 +784,7 @@ void ApplyTransformIntent(Context& c,const editor::TransformIntent& edit) {
         if (edit.id != id) return;
         const auto destroy_left_clones = [&] {
             for (const auto left_id : c.drag_clone.left_ids) {
+                c.hidden_ids.erase(left_id);
                 const auto found = std::find_if(c.items.begin(), c.items.end(), [&](const LiveItem& item) { return item.id == left_id; });
                 if (found != c.items.end()) {
                     try { c.engine->Destroy(*found); } catch (...) {}
@@ -798,7 +802,8 @@ void ApplyTransformIntent(Context& c,const editor::TransformIntent& edit) {
             if (copies.empty()) return;
             if (c.items.size() + copies.size() > SceneLimit(c))
                 throw std::runtime_error(c.localizer.Text("error.limit", "The scene object limit has been reached"));
-            if (copies.size() > Limits::SpawnBatch) return;
+            if (copies.size() > Limits::SpawnBatch)
+                throw std::runtime_error(c.localizer.Text("error.drag_clone_limit", "Too many objects to duplicate by dragging; use Duplicate instead"));
             if (c.history.Current()) FinishEdit(c);
             BeginEdit(c, EditKind::duplicate, edit.gesture);
             const bool single = copies.size() == 1;
@@ -810,6 +815,7 @@ void ApplyTransformIntent(Context& c,const editor::TransformIntent& edit) {
             const auto groups = PlacementGroups(c.items, left_items, false, c.group_names);
             c.group_names.insert(groups.names.begin(), groups.names.end());
             c.drag_clone = {edit.gesture, {}, src_anchor, src_rot};
+            c.drag_clone.left_ids.reserve(left_items.size());
             c.items.reserve(c.items.size() + left_items.size());
             try {
                 for (std::size_t i = 0; i < left_items.size(); ++i) {
@@ -817,6 +823,7 @@ void ApplyTransformIntent(Context& c,const editor::TransformIntent& edit) {
                     left_items[i].subgroups = groups.subgroups[i];
                     c.items.push_back(c.engine->Spawn(left_items[i], c.next_id++, false));
                     c.drag_clone.left_ids.push_back(c.items.back().id);
+                    if (c.items.back().item.hidden) c.hidden_ids.insert(c.items.back().id);
                 }
                 ++c.edit_revision; ++c.scene_revision;
             } catch (...) {
@@ -1246,6 +1253,7 @@ void ExecuteAction(Context& c, const Command& command) {
                 const Vector target_anchor{old_anchor[0], old_anchor[1], old_bottom_z + (new_anchor[2] - new_bottom_z)};
                 CenterAt(*c.engine, live, target_anchor);
                 c.engine->SetCollision(live, item.item.collision);
+                if (item.item.hidden) c.engine->SetHidden(live, true);
             } catch (...) { try { c.engine->Destroy(live); } catch (...) {} throw; }
             c.discarded_previews.push_back(std::move(item));
             item = std::move(live);
@@ -1528,8 +1536,10 @@ void ExecuteAction(Context& c, const Command& command) {
             target_asset = command.settings.asset;
         }
         if (target_asset.empty()) break;
+        const auto locked_groups = LockedGroups(c);
         std::vector<std::uint64_t> ids;
         for (const auto& item : c.items) {
+            if (c.hidden_ids.contains(item.id) || c.locked_ids.contains(item.id) || (item.item.group && locked_groups.contains(item.item.group))) continue;
             if (item.item.asset == target_asset) ids.push_back(item.id);
         }
         if (!ids.empty()) {
@@ -1905,8 +1915,8 @@ void UpdateReservedEditorKey(Context& c) {
         };
         for (const auto vk : control_keys) reserve_all(vk, 0);
     } else {
-        constexpr std::array<std::uint32_t, 10> base_keys{
-            'Z',VK_CONTROL,VK_LCONTROL,VK_RCONTROL,VK_SHIFT,VK_LSHIFT,VK_RSHIFT,VK_BACK,VK_OEM_4,VK_OEM_6
+        constexpr std::array<std::uint32_t, 11> base_keys{
+            'Z',VK_CONTROL,VK_LCONTROL,VK_RCONTROL,VK_SHIFT,VK_LSHIFT,VK_RSHIFT,VK_BACK,VK_DELETE,VK_OEM_4,VK_OEM_6
         };
         for (const auto vk : base_keys) reserve_all(vk, 0);
         for (std::uint32_t vk = 'A'; vk <= 'Z'; ++vk) {
@@ -1926,6 +1936,18 @@ void SyncFreeCamera(Context& c, Handle controller, Handle pawn) {
             static_cast<void>(c.streaming_source->clear_override(c.streaming_source->user));
         }
         c.streaming_override_armed = false;
+    };
+    const auto release_camera = [&] {
+        if (c.free_cam_active || c.free_cam_actor.actor.id) {
+            try {
+                const auto restore_target = (c.saved_view_target.id && c.engine->Resolve(c.saved_view_target)) ? c.saved_view_target : pawn;
+                if (restore_target.id) c.engine->SetViewTarget(controller, restore_target);
+            } catch (...) {}
+            try { if (c.free_cam_actor.actor.id) c.engine->Destroy(c.free_cam_actor); } catch (...) {}
+            c.free_cam_actor = {};
+            c.saved_view_target = {};
+            c.free_cam_active = false;
+        }
     };
     const auto intent = c.free_cam_intent.load();
     const bool want = intent && intent->active && Same(intent->world, c.world) && c.editor_interactive.load() && intent->pose.Valid();
@@ -1962,7 +1984,9 @@ void SyncFreeCamera(Context& c, Handle controller, Handle pawn) {
                 if (!c.streaming_source || !c.streaming_source->set_override || !c.streaming_source->clear_override) {
                     c.streaming_source = Query<AnomalyUe5StreamingSourceServiceV1>(c.host, ANOMALY_UE5_STREAMING_SOURCE_SERVICE_V1_ID);
                 }
-                if (c.streaming_source && c.streaming_source->set_override) {
+                const auto now = GetTickCount64();
+                if (c.streaming_source && c.streaming_source->set_override &&
+                    (!c.streaming_override_armed || !SamePose(c.streaming_pose, intent->pose) || now >= c.streaming_refresh_at)) {
                     AnomalyUe5StreamingSourceOverrideV1 req{sizeof(req)};
                     req.flags = ANOMALY_UE5_STREAMING_SOURCE_OVERRIDE_V1_ROTATION;
                     req.position[0] = intent->pose.position[0];
@@ -1971,21 +1995,25 @@ void SyncFreeCamera(Context& c, Handle controller, Handle pawn) {
                     req.rotation[0] = intent->pose.rotation[0];
                     req.rotation[1] = intent->pose.rotation[1];
                     req.rotation[2] = intent->pose.rotation[2];
-                    req.duration_milliseconds = ANOMALY_UE5_STREAMING_SOURCE_DURATION_V1_UNTIL_CLEARED;
+                    // Stop runs outside Game and cannot call clear_override. A short
+                    // renewable lease also releases the shared slot after unload.
+                    req.duration_milliseconds = 1500;
                     c.streaming_override_armed = c.streaming_source->set_override(c.streaming_source->user, &req).code == 0;
+                    if (c.streaming_override_armed) {
+                        c.streaming_pose = intent->pose;
+                        c.streaming_refresh_at = now + 500;
+                    }
                 }
             } else {
                 clear_streaming();
             }
         } catch (const std::exception& error) {
-            if (c.free_cam_actor.actor.id) { try { c.engine->Destroy(c.free_cam_actor); } catch (...) {} c.free_cam_actor = {}; }
-            c.free_cam_active = false;
+            release_camera();
             c.free_cam_failed = true;
             clear_streaming();
             Status(c, error.what(), true);
         } catch (...) {
-            if (c.free_cam_actor.actor.id) { try { c.engine->Destroy(c.free_cam_actor); } catch (...) {} c.free_cam_actor = {}; }
-            c.free_cam_active = false;
+            release_camera();
             c.free_cam_failed = true;
             clear_streaming();
             Status(c, c.localizer.Text("error.free_cam", "Free camera could not be initialized in the current world"), true);
@@ -1994,16 +2022,7 @@ void SyncFreeCamera(Context& c, Handle controller, Handle pawn) {
     }
     clear_streaming();
     c.free_cam_failed = false;
-    if (c.free_cam_active || c.free_cam_actor.actor.id) {
-        try {
-            const auto restore_target = (c.saved_view_target.id && c.engine->Resolve(c.saved_view_target)) ? c.saved_view_target : pawn;
-            if (restore_target.id) c.engine->SetViewTarget(controller, restore_target);
-        } catch (...) {}
-        try { if (c.free_cam_actor.actor.id) c.engine->Destroy(c.free_cam_actor); } catch (...) {}
-        c.free_cam_actor = {};
-        c.saved_view_target = {};
-        c.free_cam_active = false;
-    }
+    release_camera();
 }
 AnomalyStatusV1 ANOMALY_CALL Load(const AnomalyHostApiV1* host, void** output) noexcept {
     if (!output) return {ANOMALY_STATUS_V1_INVALID_ARGUMENT, 0, {}};
@@ -2094,6 +2113,7 @@ AnomalyStatusV1 ANOMALY_CALL Stop(void* raw, std::uint32_t) noexcept {
     c.assets.Stop();
     // Game/Render and scope-owned Worker callbacks have already drained.
     // Engine lifespans remove generated objects after their current lease.
+    // The streaming override expires independently within 1500 ms.
     c.persistence.Flush(); return anomaly::sdk::Ok();
 }
 void ANOMALY_CALL Unload(void* raw) noexcept { try { delete static_cast<Context*>(raw); } catch (...) {} }
@@ -2228,7 +2248,17 @@ void ANOMALY_CALL Update(void* raw, double delta) noexcept {
             }
         }
         if (const auto edit = c.drag_intent.exchange({})) ApplyTransformIntent(c,*edit);
-        if (const auto drop_preview = c.drop_preview_intent.load()) ApplyDropPreview(c,*drop_preview);
+        if (auto drop_preview = c.drop_preview_intent.load()) {
+            try { ApplyDropPreview(c,*drop_preview); }
+            catch (const std::exception& error) {
+                if (c.engine->Faulted()) throw;
+                c.drop_preview_intent.compare_exchange_strong(drop_preview, {});
+                Status(c, error.what(), true);
+            } catch (...) {
+                c.drop_preview_intent.compare_exchange_strong(drop_preview, {});
+                Status(c, c.localizer.Text("error.update", "The editor operation failed"), true);
+            }
+        }
         if (const auto pose = PreviewFollowPose(c)) MovePreview(c,*pose);
         std::optional<Command> command;
         { std::scoped_lock lock(c.requests_mutex); if (!c.requests.empty() &&

@@ -85,6 +85,7 @@ void ANOMALY_CALL DrawAhud(void* raw, const AnomalyUe5AhudFrameV1* native) noexc
             frame->ground_point = c.ground_point;
             frame->ground_normal = c.ground_normal;
             frame->local_move = controls->local_move;
+            frame->snap_enabled = controls->snap;
             frame->active_corners = active_corners; frame->has_active_corners = has_active_corners;
             const bool selection_locked = !frame->preview && AnyLocked(c, c.selected_ids);
             frame->handle_visibility = selection_locked ? std::array<bool,3>{false,false,false}
@@ -99,7 +100,7 @@ void ANOMALY_CALL DrawAhud(void* raw, const AnomalyUe5AhudFrameV1* native) noexc
             if (previous && Same(previous->world,frame->world) && previous->id == frame->id && previous->scene_revision == frame->scene_revision &&
                 previous->width == frame->width && previous->height == frame->height && SamePose(previous->pose,frame->pose) &&
                 previous->anchor == frame->anchor && previous->ground_z == frame->ground_z && previous->ground_point == frame->ground_point && previous->ground_normal == frame->ground_normal && previous->local_move == frame->local_move &&
-                previous->preview == frame->preview && previous->uniform_scale_only == frame->uniform_scale_only &&
+                previous->preview == frame->preview && previous->uniform_scale_only == frame->uniform_scale_only && previous->snap_enabled == frame->snap_enabled &&
                 previous->handle_visibility == frame->handle_visibility && previous->snap_guides == frame->snap_guides && previous->grid_step == frame->grid_step &&
                 same_box(previous->selected_box,frame->selected_box) && same_box(previous->preview_box,frame->preview_box)) return;
             if (has_active_corners && controls->move_handles && controls->snap && !c.items.empty()) {
@@ -334,7 +335,7 @@ bool SceneInput(Context& c, const AnomalyUiServiceV1& ui) {
         r.cam_bookmarks_world = view->world;
         for (auto& slot : r.cam_bookmarks) slot.reset();
     }
-    if (r.free_cam_active && (!captured || !view->ready || !Same(r.free_cam_world, view->world))) {
+    if (r.free_cam_active && (!captured || !view->ready || view->free_cam_failed || !Same(r.free_cam_world, view->world))) {
         ExitFreeCam(c);
     }
     bool rmb_short_click{};
@@ -407,6 +408,22 @@ bool SceneInput(Context& c, const AnomalyUiServiceV1& ui) {
     }
     const bool full_kb = !typing && (ui_kb || (captured && r.free_cam_active));
     const bool chord_kb = !typing && (ui_kb || captured);
+    if (full_kb) {
+        if (!control && r.free_cam_active && edge('F')) FocusFreeCam(c, frame.get(), *view);
+        if (r.free_cam_active) {
+            for (std::size_t slot = 0; slot < r.cam_bookmarks.size(); ++slot) {
+                if (edge(static_cast<unsigned>('1' + slot))) {
+                    if (control) {
+                        r.cam_bookmarks[slot] = r.free_cam_pose;
+                    } else if (r.cam_bookmarks[slot]) {
+                        r.free_cam_pose = *r.cam_bookmarks[slot];
+                        PublishFreeCam(c);
+                    }
+                }
+            }
+            if (!control && edge('0')) ReturnFreeCamToPlayer(c, *view);
+        }
+    }
     c.snap_input = r.settings.snap && control && !fine_input && captured;
     c.snap_grid_requested = c.snap_input && ((frame && frame->preview) || (r.drag.Active() && r.drag.mode == editor::Mode::Move));
     if (control && !typing && view->ready && (input.capture_flags&(ANOMALY_INPUT_CAPTURE_V1_MOUSE|ANOMALY_INPUT_CAPTURE_V1_KEYBOARD)) && (edge('Z') || edge('Y'))) {
@@ -633,20 +650,6 @@ bool SceneInput(Context& c, const AnomalyUiServiceV1& ui) {
                     break;
                 }
             }
-        }
-        if (!control && r.free_cam_active && edge('F')) FocusFreeCam(c, frame.get(), *view);
-        if (r.free_cam_active) {
-            for (std::size_t slot = 0; slot < r.cam_bookmarks.size(); ++slot) {
-                if (edge(static_cast<unsigned>('1' + slot))) {
-                    if (control) {
-                        r.cam_bookmarks[slot] = r.free_cam_pose;
-                    } else if (r.cam_bookmarks[slot]) {
-                        r.free_cam_pose = *r.cam_bookmarks[slot];
-                        PublishFreeCam(c);
-                    }
-                }
-            }
-            if (!control && edge('0')) ReturnFreeCamToPlayer(c, *view);
         }
         if (edge(VK_ESCAPE)) {
             if (frame->preview) send(Action::cancel);
@@ -1094,8 +1097,8 @@ bool DrawEditorToolbar(Context& c, const AnomalyUiServiceV1& ui) {
     }
     const float max_w = std::clamp(vw * 0.85f, 480.0f, 920.0f);
     const float max_h = std::clamp(vh * 0.80f, 320.0f, 760.0f);
-    const float init_w = std::clamp(remaining.font_size * 38.0f, 540.0f, max_w);
-    const float init_h = std::clamp(remaining.font_size * 22.0f, 360.0f, max_h);
+    const float init_w = std::clamp(remaining.font_size * 38.0f, std::min(540.0f, max_w), max_w);
+    const float init_h = std::clamp(remaining.font_size * 22.0f, std::min(360.0f, max_h), max_h);
     if (ui.struct_size >= offsetof(AnomalyUiServiceV1, set_next_window_size_constraints) + sizeof(ui.set_next_window_size_constraints) &&
         ui.set_next_window_size_constraints) {
         ui.set_next_window_size_constraints(ui.user, 420.0f, 240.0f, max_w, max_h);

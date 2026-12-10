@@ -120,6 +120,7 @@ typedef struct AnomalyUiServiceV1 {
 | `text` / `button` / `button_enabled` / `checkbox` / `slider_float` / `color_edit4` / `input_*` | 基础控件与有界输入 |
 | `checkbox_square` | 可选的方形勾选框。勾选时将 `*value` 设为 1，取消勾选时设为 0。值变化时返回 1。调用前检查 `struct_size` 和函数指针 |
 | `button_selected` | 可选的选中按钮，`selected` 非零时使用宿主强调色及对比文字，`enabled` 为零时禁用；标签在按钮宽度内换行，高度为零时自动适应；点击返回 1，选中状态由调用方保存；调用前检查 `struct_size` 和函数指针 |
+| `button_over_last_item` | 可选的 `on_draw` 热区：紧接纹理等非交互项调用，复用上一项矩形，不绘制、不推进布局，鼠标按下返回 1；传入当前窗口内唯一且跨帧稳定的 ID，同一纹理的不同显示位置必须使用不同 ID；调用前检查 `struct_size` 和函数指针，普通纹理绘制不会自动占用热区 |
 | `same_line` / `set_cursor_pos_x` | 紧凑的内联控件和局部水平定位 |
 | `text_link(label, url)` | 显示左键可点的文本链接；仅接受 `http://` 或 `https://`，点击后由宿主在绘制结束后请求默认浏览器打开 |
 | `begin_child` / `begin_table` / `begin_menu` / `begin_popup_modal` 及对应 `end_*` | 作用域 UI 容器 |

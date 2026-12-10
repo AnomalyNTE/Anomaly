@@ -454,6 +454,8 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                             auto& image = r.textures.Need(asset.path);
                             const bool drawn = r.textures.Draw(image,card_width,c.localizer);
                             bool clicked{};
+                            if (drawn && ui.struct_size >= offsetof(AnomalyUiServiceV1,button_over_last_item)+sizeof(ui.button_over_last_item) && ui.button_over_last_item)
+                                clicked = ui.button_over_last_item(ui.user,StringView("asset-preview-"+asset.path)) != 0;
                             if (!drawn) {
                                 const bool loading = r.textures.Available() && view->ready && image.error.empty();
                                 const auto card_label = (loading ? (image.active ? TextLocalized("browser.thumbnail_loading","Loading") : TextLocalized("browser.thumbnail_queued","Queued")) : TextLocalized("browser.thumbnail_failed","No preview"))+"###asset-preview-"+asset.path;
@@ -502,6 +504,8 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                         ui.set_cursor_pos_x(ui.user, preview_space.cursor_x + (preview_space.available_width - detail_size) / 2);
                     }
                     const bool drawn = r.textures.Draw(detail,detail_size,c.localizer);
+                    if (drawn && ui.struct_size >= offsetof(AnomalyUiServiceV1,button_over_last_item)+sizeof(ui.button_over_last_item) && ui.button_over_last_item)
+                        static_cast<void>(ui.button_over_last_item(ui.user,StringView("detail-preview")));
                     const bool hovered = drawn && ui.frame_state && (ui.frame_state(ui.user)&ANOMALY_UI_FRAME_V1_ITEM_HOVERED);
                     if (!drawn) selected_button(((r.textures.Available() && view->ready && detail.error.empty()) ? TextLocalized("browser.rendering","Rendering model...") : TextLocalized("browser.preview_failed","Preview unavailable"))+"###detail-preview",false,detail_size,false,detail_size);
                     if (!r.textures.Available()) wrapped(TextLocalized("error.preview_host","GPU preview support requires the updated Host. Restart the game after updating the runtime."));
@@ -1120,7 +1124,7 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                     if (selected_button(row_btn, s.blueprint_file == entry.path, btn_w, !file->busy && !picking, row_space.frame_height)) {
                         s.blueprint_file = entry.path;
                         std::fill(std::begin(r.blueprint_file), std::end(r.blueprint_file), '\0');
-                        std::copy(s.blueprint_file.begin(), s.blueprint_file.end(), r.blueprint_file);
+                        std::copy_n(s.blueprint_file.begin(), std::min(s.blueprint_file.size(), sizeof(r.blueprint_file) - 1), r.blueprint_file);
                         changed = true;
                         r.auto_preview_blueprint_path = entry.path;
                         r.ui_blueprint_pending = true;

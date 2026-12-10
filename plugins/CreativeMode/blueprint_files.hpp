@@ -66,7 +66,6 @@ public:
     void Export(std::string path,std::vector<LiveItem> items,std::string world,GroupNames names = {}) { Submit(std::move(path),std::move(items),std::move(world),std::move(names)); }
     void ScanDirectory(std::string file_or_dir, std::vector<std::string> extra_paths = {}) {
         std::scoped_lock lock(scan_mutex_);
-        if (library_.load()->busy) return;
         std::string dir;
         try {
             const auto p = std::filesystem::path(std::u8string_view(reinterpret_cast<const char8_t*>(file_or_dir.data()), file_or_dir.size()));
@@ -76,16 +75,21 @@ public:
                 dir.assign(reinterpret_cast<const char*>(u8.data()), u8.size());
             }
         } catch (...) { dir.clear(); }
-        if (dir.empty() && extra_paths.empty()) {
+        scan_dir_ = std::move(dir);
+        scan_extra_ = std::move(extra_paths);
+        if (library_.load()->busy) { scan_pending_ = true; return; }
+        StartScanLocked();
+    }
+private:
+    void StartScanLocked() {
+        if (scan_dir_.empty() && scan_extra_.empty()) {
             library_.store(std::make_shared<const LibrarySnapshot>());
             return;
         }
         auto next = std::make_shared<LibrarySnapshot>(*library_.load());
         next->busy = true;
-        next->directory = dir;
+        next->directory = scan_dir_;
         library_.store(next);
-        scan_dir_ = std::move(dir);
-        scan_extra_ = std::move(extra_paths);
         AnomalyGenerationHandleV1 task{};
         if (!scheduler_ || !scheduler_->schedule || scheduler_->schedule(scheduler_->user, 0, RunScan, this, &task).code != 0) {
             auto failed = std::make_shared<LibrarySnapshot>(*next);
@@ -93,7 +97,6 @@ public:
             library_.store(failed);
         }
     }
-private:
     struct Job { std::string path; std::vector<LiveItem> items; std::string world; GroupNames names; } job_;
     void Submit(std::string path,std::vector<LiveItem> items,std::string world,GroupNames names) {
         std::scoped_lock lock(mutex_);
@@ -164,12 +167,14 @@ private:
         next->path = std::move(job.path);
         next->message = exporting ? localizer_->Text("blueprint.exported","Blueprint exported") : localizer_->Text("blueprint.imported","Blueprint imported");
         next->revision = State()->revision + 1;
+        const auto completed_path = next->path;
         state_.store(std::move(next));
         if (exporting) {
+            std::string dir;
             std::vector<std::string> extra;
-            { std::scoped_lock lock(scan_mutex_); extra = scan_extra_; }
-            if (std::find(extra.begin(), extra.end(), state_.load()->path) == extra.end()) extra.push_back(state_.load()->path);
-            ScanDirectory(local ? scan_dir_ : state_.load()->path, std::move(extra));
+            { std::scoped_lock lock(scan_mutex_); dir = scan_dir_; extra = scan_extra_; }
+            if (std::find(extra.begin(), extra.end(), completed_path) == extra.end()) extra.push_back(completed_path);
+            ScanDirectory(local ? dir : completed_path, std::move(extra));
         }
     }
     static void PopulateFileSummary(const std::filesystem::path& path, LibraryEntry& out) noexcept {
@@ -204,11 +209,15 @@ private:
     }
     static void ANOMALY_CALL RunScan(void* raw, AnomalyGenerationHandleV1) noexcept {
         auto& self = *static_cast<BlueprintFiles*>(raw);
+        try { self.Scan(); } catch (...) {}
+    }
+    void Scan() {
+        std::shared_ptr<LibrarySnapshot> result;
         try {
             std::string dir;
             std::vector<std::string> extra;
-            { std::scoped_lock lock(self.scan_mutex_); dir = self.scan_dir_; extra = self.scan_extra_; }
-            auto result = std::make_shared<LibrarySnapshot>();
+            { std::scoped_lock lock(scan_mutex_); dir = scan_dir_; extra = scan_extra_; scan_pending_ = false; }
+            result = std::make_shared<LibrarySnapshot>();
             result->directory = dir;
             std::unordered_set<std::string> scanned_paths;
             if (!dir.empty()) {
@@ -223,6 +232,7 @@ private:
                         if (ext != L".anobp") continue;
                         const auto u8name = entry.path().filename().u8string();
                         const auto u8full = entry.path().u8string();
+                        if (u8full.size() > 4096) continue;
                         const auto fsize = entry.file_size(ec);
                         if (ec) { ec.clear(); continue; }
                         LibraryEntry item;
@@ -237,14 +247,14 @@ private:
                 }
             }
             for (const auto& extra_path : extra) {
-                if (extra_path.empty() || scanned_paths.contains(extra_path) || result->extra_summaries.contains(extra_path)) continue;
+                if (!BlueprintFilePath(extra_path) || scanned_paths.contains(extra_path) || result->extra_summaries.contains(extra_path)) continue;
                 try {
                     const auto p = std::filesystem::path(std::u8string_view(reinterpret_cast<const char8_t*>(extra_path.data()), extra_path.size()));
                     LibraryEntry item;
                     const auto u8name = p.filename().u8string();
                     item.name.assign(reinterpret_cast<const char*>(u8name.data()), u8name.size());
                     item.path = extra_path;
-                    if (!p.has_parent_path()) self.PopulateStorageSummary(extra_path, item);
+                    if (!p.has_parent_path()) PopulateStorageSummary(extra_path, item);
                     else if (p.is_absolute()) PopulateFileSummary(p, item);
                     if (item.summary_valid || item.bytes > 0) result->extra_summaries.emplace(extra_path, std::move(item));
                 } catch (...) {}
@@ -252,12 +262,13 @@ private:
             std::sort(result->entries.begin(), result->entries.end(), [](const LibraryEntry& a, const LibraryEntry& b) {
                 return a.name < b.name;
             });
-            self.library_.store(std::move(result));
         } catch (...) {
-            auto failed = std::make_shared<LibrarySnapshot>(*self.library_.load());
-            failed->busy = false;
-            self.library_.store(std::move(failed));
+            result = std::make_shared<LibrarySnapshot>(*library_.load());
         }
+        std::scoped_lock lock(scan_mutex_);
+        result->busy = false;
+        library_.store(std::move(result));
+        if (std::exchange(scan_pending_, false)) StartScanLocked();
     }
     static void Write(const std::filesystem::path& path,std::span<const std::uint8_t> bytes) {
         const auto staging = path.wstring()+L".part-"+std::to_wstring(GetCurrentProcessId());
@@ -277,6 +288,7 @@ private:
     std::mutex scan_mutex_;
     std::string scan_dir_;
     std::vector<std::string> scan_extra_;
+    bool scan_pending_{};
     std::atomic<std::shared_ptr<const LibrarySnapshot>> library_{std::make_shared<const LibrarySnapshot>()};
 };
 }

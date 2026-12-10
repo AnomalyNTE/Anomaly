@@ -315,7 +315,7 @@ struct Frame {
     std::array<Gizmo,3> gizmos;
     std::vector<std::pair<Point,Point>> snap_grid;
     std::array<bool,3> handle_visibility{};
-    bool snap_guides{};
+    bool snap_guides{}, snap_enabled{};
     double grid_step{};
 };
 inline void BuildHandles(Frame& result,const AnomalyUe5AhudFrameV1& native,const Settings& settings) {
@@ -427,6 +427,7 @@ struct Drag {
             }
             if (snapped_to_ground) {
                 pose = AlignPoseToSurface(start->pose, start->anchor, start->active_corners, *start->ground_point, *start->ground_normal, start->pose.rotation[1]);
+                amount = geometry::Dot(geometry::Sub(pose.position, start->pose.position), g.axes[axis]);
             } else {
                 for (std::size_t i = 0; i < 3; ++i) pose.position[i] += g.axes[axis][i]*amount;
             }
