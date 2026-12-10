@@ -106,6 +106,7 @@ struct Item {
     std::uint32_t group{};
     std::vector<std::uint32_t> subgroups;
     bool locked{};
+    bool hidden{};
 };
 struct Settings {
     std::string filter, scene_filter, asset{"/Engine/BasicShapes/Cube.Cube"}, folder;
@@ -119,9 +120,18 @@ struct Settings {
     bool editor_enabled{true}, fine_tune{};
     bool move_handles{true},rotate_handles{true},scale_handles{true},local_move{},align_surface{};
     double preview_yaw{35},preview_elevation{20},preview_zoom{1};
-    std::vector<std::string> favorites,recent_assets,favorite_folders;
+    std::vector<std::string> favorites,recent_assets,favorite_folders,recent_blueprints;
     bool folder_sort_by_count{true};
+    bool brush_random_yaw{},brush_random_scale{};
 };
+inline bool BlueprintFilePath(std::string_view path) {
+    if (path.size() < 7 || path.size() > 4096 || path.find('\0') != std::string_view::npos) return false;
+    const auto dot = path.rfind('.');
+    if (dot == std::string_view::npos || path.size() - dot != 6) return false;
+    std::string ext(path.substr(dot));
+    for (auto& ch : ext) if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+    return ext == ".anobp";
+}
 inline bool Valid(const Settings& s) {
     const auto range = [](double n, double low, double high) { return std::isfinite(n) && n >= low && n <= high; };
     const auto valid_paths = [](const std::vector<std::string>& list, std::size_t limit) {
@@ -130,13 +140,17 @@ inline bool Valid(const Settings& s) {
     const auto valid_folders = [](const std::vector<std::string>& list, std::size_t limit) {
         return list.size() <= limit && std::all_of(list.begin(), list.end(), [](const std::string& p) { return FolderPath(p); });
     };
+    const auto valid_blueprints = [](const std::vector<std::string>& list, std::size_t limit) {
+        return list.size() <= limit && std::all_of(list.begin(), list.end(), [](const std::string& p) { return BlueprintFilePath(p); });
+    };
     return s.filter.size() <= 128 && s.scene_filter.size() <= 128 && s.blueprint_file.size() <= 4096 && AssetPath(s.asset) && range(s.distance, 10, 100000) &&
         range(s.height, -100000, 100000) && range(s.move_step, 0.1, 10000) &&
         range(s.angle_step, 0.1, 180) && range(s.grid, 0.1, 10000) &&
         Pose{{}, s.rotation, s.scale}.Valid() && s.category <= 9 && s.object_limit > 0 && s.folder.size() <= 512 &&
         (s.folder.empty() || FolderPath(s.folder)) &&
         std::isfinite(s.preview_yaw) && range(s.preview_elevation,-85,85) && range(s.preview_zoom,0.25,4) &&
-        valid_paths(s.favorites, 128) && valid_paths(s.recent_assets, 32) && valid_folders(s.favorite_folders, 32);
+        valid_paths(s.favorites, 128) && valid_paths(s.recent_assets, 32) && valid_folders(s.favorite_folders, 32) &&
+        valid_blueprints(s.recent_blueprints, 32);
 }
 inline bool RecordRecentAsset(Settings& s, std::string_view path) {
     if (!AssetPath(path)) return false;
@@ -166,6 +180,19 @@ inline bool ToggleFavoriteFolder(Settings& s, std::string_view folder) {
     s.favorite_folders.insert(s.favorite_folders.begin(), std::string(folder));
     return true;
 }
+inline bool RecordRecentBlueprint(Settings& s, std::string_view path) {
+    if (!BlueprintFilePath(path)) return false;
+    if (!s.recent_blueprints.empty() && s.recent_blueprints.front() == path) return false;
+    std::erase(s.recent_blueprints, path);
+    s.recent_blueprints.insert(s.recent_blueprints.begin(), std::string(path));
+    if (s.recent_blueprints.size() > 32) s.recent_blueprints.resize(32);
+    return true;
+}
+inline bool RemoveRecentBlueprint(Settings& s, std::string_view path) {
+    const auto before = s.recent_blueprints.size();
+    std::erase(s.recent_blueprints, path);
+    return s.recent_blueprints.size() != before;
+}
 struct SavedLayout { std::string world; std::vector<Item> items; GroupNames group_names; };
 struct Document { Settings settings; SavedLayout saved; };
 inline void to_json(nlohmann::json& j, const Pose& p) {
@@ -180,12 +207,14 @@ inline void to_json(nlohmann::json& j, const Item& i) {
     if (i.group) j["group"] = i.group;
     if (!i.subgroups.empty()) j["subgroups"] = i.subgroups;
     if (i.locked) j["locked"] = true;
+    if (i.hidden) j["hidden"] = true;
 }
 inline void from_json(const nlohmann::json& j, Item& i) {
     j.at("asset").get_to(i.asset); j.at("pose").get_to(i.pose); j.at("collision").get_to(i.collision);
     i.group = j.value("group",0u);
     i.subgroups = j.value("subgroups",std::vector<std::uint32_t>{});
     i.locked = j.value("locked",false);
+    i.hidden = j.value("hidden",false);
     if (!AssetPath(i.asset) || i.subgroups.size() > Limits::HierarchyDepth ||
         std::any_of(i.subgroups.begin(),i.subgroups.end(),[](auto id) { return !id || id > MaximumGroups; })) throw std::runtime_error("Invalid placement asset path or group");
 }
@@ -198,7 +227,8 @@ inline nlohmann::json EncodeSettings(const Settings& s) {
         {"folder",s.folder},{"blueprintFile",s.blueprint_file},{"blueprintRelative",s.blueprint_relative},
         {"previewYaw",s.preview_yaw},{"previewElevation",s.preview_elevation},{"previewZoom",s.preview_zoom},
         {"favorites",s.favorites},{"recentAssets",s.recent_assets},{"favoriteFolders",s.favorite_folders},
-        {"folderSortByCount",s.folder_sort_by_count}};
+        {"recentBlueprints",s.recent_blueprints},{"folderSortByCount",s.folder_sort_by_count},
+        {"brushRandomYaw",s.brush_random_yaw},{"brushRandomScale",s.brush_random_scale}};
 }
 inline Settings DecodeSettings(const nlohmann::json& s) {
     Settings result;
@@ -242,7 +272,19 @@ inline Settings DecodeSettings(const nlohmann::json& s) {
             }
         }
     }
+    if (const auto it = s.find("recentBlueprints"); it != s.end() && it->is_array()) {
+        for (const auto& entry : *it) {
+            if (result.recent_blueprints.size() >= 32) break;
+            if (entry.is_string()) {
+                const auto path = entry.get<std::string>();
+                if (BlueprintFilePath(path) && std::find(result.recent_blueprints.begin(), result.recent_blueprints.end(), path) == result.recent_blueprints.end())
+                    result.recent_blueprints.push_back(path);
+            }
+        }
+    }
     result.folder_sort_by_count = s.value("folderSortByCount", true);
+    result.brush_random_yaw = s.value("brushRandomYaw", false);
+    result.brush_random_scale = s.value("brushRandomScale", false);
     if (!Valid(result)) throw std::runtime_error("Invalid CreativeMode settings");
     return result;
 }

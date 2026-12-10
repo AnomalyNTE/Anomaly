@@ -52,7 +52,7 @@ public:
         const auto ids = Json{{"type","array"},{"maxItems",Limits::MaximumSceneItems},{"items",{{"type","integer"},{"minimum",1}}}};
         const auto page = Json{{"offset",{{"type","integer"},{"minimum",0}}},{"limit",{{"type","integer"},{"minimum",1},{"maximum",128}}}};
         const auto object = Json{{"type","object"},{"additionalProperties",false},{"required",Json::array({"asset"})},{"properties",{
-            {"asset",{{"type","string"},{"maxLength",512}}},{"pose",pose},{"collision",{{"type","boolean"}}},
+            {"asset",{{"type","string"},{"maxLength",512}}},{"pose",pose},{"collision",{{"type","boolean"}}},{"hidden",{{"type","boolean"}}},
             {"placement",{{"type","string"},{"enum",Json::array({"raw","anchor","surface"})}}},
             {"align_surface",{{"type","boolean"}}},{"ignore_placed",{{"type","boolean"}}}}}};
         const auto add = [&](const char* name,const char* key,const char* title,const char* description,Json properties,Json required,F flags = ANOMALY_MCP_TOOL_V1_NONE) {
@@ -80,6 +80,7 @@ public:
             add("objects.spawn","mcp.spawn","Place objects","Place objects in bounded batches asynchronously in one undo step; placement supports raw (default), anchor (compensated visual/surface pivot) or surface (raycast flush on surface with optional align_surface and ignore_placed); poll status until the job completes",{{"items",{{"type","array"},{"minItems",1},{"maxItems",Limits::SpawnBatch},{"items",object}}}},Json::array({"items"}),write);
             add("selection.transform","mcp.transform","Transform selection","Move, rotate or scale the selection; ids optionally replaces selection, expand_group=false edits members inside groups without ungrouping, anchor=true pivots a single object around its compensated visual anchor, delta adds position/angles and multiplies scale",{{"ids",ids},{"pose",pose},{"delta",{{"type","boolean"}}},{"expand_group",{{"type","boolean"}}},{"anchor",{{"type","boolean"}}}},Json::array({"pose"}),write);
             add("objects.lock","mcp.lock","Lock or unlock objects","Lock or unlock selected objects or supplied IDs to protect them from viewport selection, movement and deletion",{{"ids",ids},{"locked",{{"type","boolean"}}},{"expand_group",{{"type","boolean"}}}},Json::array({"locked"}),write);
+            add("objects.hide","mcp.hide","Hide or show objects","Hide or show selected objects, supplied IDs, or all objects (all=true); hidden objects are excluded from viewport picking and have collision disabled until shown; persists in layouts and blueprints and supports undo",{{"ids",ids},{"hidden",{{"type","boolean"}}},{"expand_group",{{"type","boolean"}}},{"all",{{"type","boolean"}}}},Json::array({"hidden"}),write);
             add("objects.delete","mcp.delete","Delete objects","Delete selected objects or supplied IDs, including complete selected groups; undo is supported",{{"ids",ids}},Json::array(),remove);
             add("selection.copy","mcp.copy","Copy selection","Copy selected objects with their nested groups and custom group names",Json::object(),Json::array(),write);
             add("selection.paste","mcp.paste","Paste selection","Paste clipboard content, prepare it incrementally and place it automatically; an optional world pose sets the copied group's center",{{"pose",pose}},Json::array(),write);
@@ -331,7 +332,7 @@ private:
     Json StatusInfo() const {
         Json camera = nullptr;
         if (c_.camera_valid) camera = {{"position",Vector{c_.camera.position[0],c_.camera.position[1],c_.camera.position[2]}},{"rotation",Vector{c_.camera.rotation[0],c_.camera.rotation[1],c_.camera.rotation[2]}}};
-        return {{"ready",c_.ready},{"busy",Busy()},{"world",c_.world_path},{"revision",c_.edit_revision},{"count",c_.items.size()},{"locked_count",c_.locked_ids.size()},{"limit",SceneLimit(c_)},
+        return {{"ready",c_.ready},{"busy",Busy()},{"world",c_.world_path},{"revision",c_.edit_revision},{"count",c_.items.size()},{"locked_count",c_.locked_ids.size()},{"hidden_count",c_.hidden_ids.size()},{"limit",SceneLimit(c_)},
             {"selected_ids",c_.selected_ids},{"selection_pose",SelectionPose(c_)},{"selection_ready",SelectionReady(c_)},{"clipboard_count",c_.clipboard ? c_.clipboard->items.size() : 0},{"can_undo",c_.history.UndoCount() != 0 || c_.history.Current() != nullptr},
             {"can_redo",c_.history.RedoCount() != 0},{"history_busy",c_.history_replay.has_value()},{"job",JobInfo()},{"camera",std::move(camera)},
             {"units",{{"position","centimeters"},{"rotation","pitch_yaw_roll_degrees"},{"scale","multipliers"}}},{"game_screenshot_available",ImagesAvailable()}};
@@ -386,6 +387,7 @@ private:
         for (std::size_t i = std::min(offset,objects.size()); i < objects.size() && items.size() < limit; ++i) {
             const auto& item = objects[i]; Json value = item.item; value["id"] = item.id; value["collision_available"] = item.has_collision_data;
             value["locked"] = view->locked_ids && view->locked_ids->contains(item.id);
+            value["hidden"] = view->hidden_ids && view->hidden_ids->contains(item.id);
             value["anchor"] = Finite(item.anchor) ? item.anchor : item.center;
             value["bounds"] = {{"center",item.center},{"extent",item.extent}}; items.push_back(std::move(value));
         }
@@ -435,7 +437,7 @@ private:
             Check(c_.items.size()+source.size() <= SceneLimit(c_),"error.limit","The scene object limit has been reached");
             std::vector<QueuedSpawn> items; items.reserve(source.size());
             for (const auto& value : source) {
-                Item item; item.asset = value.at("asset").get<std::string>(); item.pose = Patch({},value.value("pose",Json::object()),false); item.collision = value.value("collision",true);
+                Item item; item.asset = value.at("asset").get<std::string>(); item.pose = Patch({},value.value("pose",Json::object()),false); item.collision = value.value("collision",true); item.hidden = value.value("hidden",false);
                 Check(AssetPath(item.asset),"error.mesh","The engine did not accept this mesh");
                 const auto placement = value.value("placement",std::string{"raw"});
                 Check(placement == "raw" || placement == "anchor" || placement == "surface","mcp.error_arguments","Invalid tool arguments");
@@ -461,6 +463,33 @@ private:
             SetItemsLocked(c_, target_ids, lock);
             FinishEdit(c_);
             ++c_.edit_revision; ++c_.scene_revision;
+            return StatusInfo();
+        }
+        if (name == "objects.hide") {
+            const bool hide = args.at("hidden").get<bool>();
+            const bool all = args.value("all", false);
+            std::vector<std::uint64_t> target_ids;
+            if (all) {
+                target_ids.reserve(c_.items.size());
+                for (const auto& item : c_.items) target_ids.push_back(item.id);
+            } else {
+                target_ids = args.contains("ids")
+                    ? (args.value("expand_group",true) ? SelectItems(c_.items,{},Ids(args),SelectionMode::replace) : Ids(args))
+                    : c_.selected_ids;
+                Check(!target_ids.empty(),"mcp.error_ids","Invalid or missing object IDs");
+            }
+            if (!target_ids.empty()) {
+                BeginEdit(c_, EditKind::hide);
+                SetItemsHidden(c_, target_ids, hide);
+                if (hide) {
+                    const std::unordered_set<std::uint64_t> hidden_set(target_ids.begin(), target_ids.end());
+                    std::vector<std::uint64_t> remaining;
+                    for (const auto id : c_.selected_ids) if (!hidden_set.contains(id)) remaining.push_back(id);
+                    if (remaining.size() != c_.selected_ids.size()) SetSelection(c_, std::move(remaining));
+                }
+                FinishEdit(c_);
+                ++c_.edit_revision; ++c_.scene_revision;
+            }
             return StatusInfo();
         }
         if (name == "blueprint.import") {

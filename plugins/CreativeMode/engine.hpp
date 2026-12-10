@@ -776,7 +776,8 @@ public:
             Set(actor, "Actor:SetLifeSpan", "InLifespan", lease_seconds_);
             Move(record, item.pose);
             if (probe_anchor && !skeletal && has_collision_data) ApplySurfaceAnchor(actor, body, record);
-            Collision(actor, body, item.collision && !preview);
+            if (!preview && item.hidden) ApplyHidden(actor, body, true, item.collision);
+            else Collision(actor, body, item.collision && !preview);
             return record;
         } catch (...) {
             try { Call("/Script/Engine.Actor:K2_DestroyActor", actor); } catch (...) {}
@@ -850,7 +851,14 @@ public:
         const auto actor = Resolve(item.actor);
         if (!actor) LocalizedStatus("error.stale", "This placed object no longer exists");
         const auto body = ObjectField(actor, IsA(actor, "SkeletalMeshActor") ? "SkeletalMeshComponent" : "StaticMeshComponent");
-        Collision(actor, body, enabled); item.item.collision = enabled;
+        Collision(actor, body, item.item.hidden ? false : enabled); item.item.collision = enabled;
+    }
+    void SetHidden(LiveItem& item, bool hidden) {
+        const auto actor = Resolve(item.actor);
+        if (!actor) LocalizedStatus("error.stale", "This placed object no longer exists");
+        const auto body = ObjectField(actor, IsA(actor, "SkeletalMeshActor") ? "SkeletalMeshComponent" : "StaticMeshComponent");
+        ApplyHidden(actor, body, hidden, item.item.collision);
+        item.item.hidden = hidden;
     }
     void Attach(const LiveItem& item,const LiveItem& parent) {
         Bind("/Script/Engine.Actor:K2_AttachToActor",{{"ParentActor","ObjectProperty",8},{"SocketName","NameProperty",sizeof(NativeName)},
@@ -900,6 +908,18 @@ private:
     void Collision(Address actor, Address body, bool enabled) {
         Set(body, "PrimitiveComponent:SetCollisionEnabled", "NewType", std::uint8_t(enabled ? 3 : 0));
         Set(actor, "Actor:SetActorEnableCollision", "bNewActorEnableCollision", enabled);
+    }
+    void ApplyHidden(Address actor, Address body, bool hidden, bool desired_collision) {
+        if (TryBindOptional(hidden_state_, "/Script/Engine.Actor:SetActorHiddenInGame", {{"bNewHidden", "BoolProperty", 1}})) {
+            Set(actor, "Actor:SetActorHiddenInGame", "bNewHidden", hidden);
+        } else if (TryBindOptional(visibility_state_, "/Script/Engine.SceneComponent:SetVisibility",
+            {{"bNewVisibility", "BoolProperty", 1}, {"bPropagateToChildren", "BoolProperty", 1}})) {
+            Call("/Script/Engine.SceneComponent:SetVisibility", body, [&](Parameters& p) {
+                p.Put("bNewVisibility", !hidden);
+                p.Put("bPropagateToChildren", true);
+            });
+        }
+        Collision(actor, body, hidden ? false : desired_collision);
     }
     bool TryBindOptional(std::int8_t& state, const std::string& path, std::initializer_list<FieldSpec> specs) {
         if (state < 0) return false;
@@ -1023,7 +1043,7 @@ private:
     Field level_world_{};
     Handle active_world_{};
     bool faulted_{};
-    std::int8_t closest_point_state_{}, line_trace_component_state_{};
+    std::int8_t closest_point_state_{}, line_trace_component_state_{}, hidden_state_{}, visibility_state_{};
     std::unordered_map<std::string, std::optional<Vector>> surface_anchors_;
     std::map<std::string, Function, std::less<>> functions_;
 };

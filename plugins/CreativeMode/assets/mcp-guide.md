@@ -156,16 +156,17 @@ not call a scene accepted while the latest images still show a known defect.
 | Tool | Purpose and main arguments |
 | --- | --- |
 | `guide` | This general workflow and the actual tool contracts |
-| `status` | World readiness, camera, count and limit, current job, selection and history |
+| `status` | World readiness, camera, count, `locked_count`, `hidden_count`, limit, current job, selection and history |
 | `catalog.search` | Search by `query`, optional `category`, `offset` and `limit` |
-| `scene.list` | Page owned objects and groups with `offset` and `limit` |
+| `scene.list` | Page owned objects and groups with `offset` and `limit` (includes `anchor`, `locked`, `hidden`) |
 | `scene.capture` | Inline PNG from independent `position` and `look_at`; optional `fov`, `width`, `height` |
 | `scene.trace` | One collision ray from `start` to `end`; `ignore_placed` defaults to true |
 | `scene.check_collision` | Native intersection report for planned `boxes` or owned `ids`; omitted arguments check all owned objects |
 | `selection.set` | Set `ids`; `mode` is `replace`, `add` or `toggle`; `expand_group: false` selects individual members inside groups; an empty list clears selection |
-| `objects.spawn` | Place `items` containing `asset`, world `pose`, optional `collision`, `placement` (`raw`/`anchor`/`surface`), `align_surface` and `ignore_placed` |
+| `objects.spawn` | Place `items` containing `asset`, world `pose`, optional `collision`, `hidden`, `placement` (`raw`/`anchor`/`surface`), `align_surface` and `ignore_placed` |
 | `selection.transform` | Set a selection root `pose`; optional `ids`, `expand_group`, `anchor` (single-object visual pivot), `delta` |
 | `objects.lock` | Lock or unlock `ids` (or current selection) via `locked: true/false`; optional `expand_group` |
+| `objects.hide` | Hide or show `ids`, current selection, or all objects (`all: true`) via `hidden: true/false`; optional `expand_group`; persists in layouts and blueprints |
 | `objects.delete` | Delete selected objects or `ids`; complete selected outer groups are affected |
 | `selection.copy` | Copy the current selection with group structure and names |
 | `selection.paste` | Paste clipboard contents; optional root `pose` is applied before placement |

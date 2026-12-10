@@ -2,22 +2,28 @@
 void UpdateSceneRows(Context& c,const View& view,const AnomalyUiServiceV1& ui) {
     auto& r = c.render;
     if (r.scene_snapshot == view.scene && r.scene_locked_snapshot == view.locked_ids &&
+        r.scene_hidden_snapshot == view.hidden_ids &&
         r.scene_query == r.settings.scene_filter && r.scene_built_expanded_revision == r.scene_expanded_revision) return;
-    r.scene_snapshot = view.scene; r.scene_locked_snapshot = view.locked_ids;
+    r.scene_snapshot = view.scene; r.scene_locked_snapshot = view.locked_ids; r.scene_hidden_snapshot = view.hidden_ids;
     r.scene_query = r.settings.scene_filter; r.scene_built_expanded_revision = r.scene_expanded_revision;
     r.scene_rows.clear(); r.scene_matches.clear();
     struct ModelName { std::string label; bool matches{}; };
     std::unordered_map<std::string,ModelName> models;
-    struct GroupBucket { std::size_t first_index{}; std::vector<std::size_t> members; bool member_matches{}, any_locked{}; };
+    struct GroupBucket { std::size_t first_index{}; std::vector<std::size_t> members; bool member_matches{}, any_locked{}, any_hidden{}; };
     std::unordered_map<std::uint32_t,std::size_t> group_pos;
     std::vector<std::pair<std::uint32_t,GroupBucket>> ordered_entries; // group==0 => standalone at first_index
     const auto matches = [&](const std::string& text) {
         return ui.filter_match(ui.user,StringView(r.scene_query),StringView(text)) != 0;
     };
     const auto is_locked = [&](std::uint64_t id) { return view.locked_ids && view.locked_ids->contains(id); };
+    const auto is_hidden = [&](std::uint64_t id) { return view.hidden_ids && view.hidden_ids->contains(id); };
     const auto lock_tag = c.localizer.Text("scene.locked_tag","[Locked]");
-    const auto decorate = [&](std::string label, bool locked) {
-        return locked ? (lock_tag + " " + label) : label;
+    const auto hide_tag = c.localizer.Text("scene.hidden_tag","[Hidden]");
+    const auto decorate = [&](std::string label, bool locked, bool hidden) {
+        std::string prefix;
+        if (hidden) prefix += hide_tag + " ";
+        if (locked) prefix += lock_tag + " ";
+        return prefix + label;
     };
     for (std::size_t i = 0; i < view.items.size(); ++i) {
         const auto& item = view.items[i];
@@ -29,15 +35,17 @@ void UpdateSceneRows(Context& c,const View& view,const AnomalyUiServiceV1& ui) {
         const auto id = std::to_string(item.id);
         const bool item_match = model->second.matches || matches("#"+id);
         const bool item_locked = is_locked(item.id);
+        const bool item_hidden = is_hidden(item.id);
         if (item.item.group) {
             auto [found,first] = group_pos.try_emplace(item.item.group, ordered_entries.size());
-            if (first) ordered_entries.push_back({item.item.group, GroupBucket{i,{},false,false}});
+            if (first) ordered_entries.push_back({item.item.group, GroupBucket{i,{},false,false,false}});
             auto& bucket = ordered_entries[found->second].second;
             bucket.members.push_back(i);
             bucket.member_matches |= item_match;
             bucket.any_locked |= item_locked;
+            bucket.any_hidden |= item_hidden;
         } else {
-            ordered_entries.push_back({0u, GroupBucket{i,{i},item_match,item_locked}});
+            ordered_entries.push_back({0u, GroupBucket{i,{i},item_match,item_locked,item_hidden}});
         }
     }
     const bool has_query = !r.scene_query.empty();
@@ -47,16 +55,16 @@ void UpdateSceneRows(Context& c,const View& view,const AnomalyUiServiceV1& ui) {
             const auto id = std::to_string(item.id);
             const auto& m = models[item.item.asset];
             const std::array args{std::string_view(id),std::string_view(m.label)};
-            auto label = decorate(c.localizer.Format("text.item","#{0} {1}",args), bucket.any_locked);
+            auto label = decorate(c.localizer.Format("text.item","#{0} {1}",args), bucket.any_locked, bucket.any_hidden);
             const bool matched = bucket.member_matches || matches(label);
             const auto row_idx = r.scene_rows.size();
-            r.scene_rows.push_back({bucket.first_index, 1, 0, false, bucket.any_locked, std::move(label), matched});
+            r.scene_rows.push_back({bucket.first_index, 1, 0, false, bucket.any_locked, bucket.any_hidden, std::move(label), matched});
             if (matched) r.scene_matches.push_back(row_idx);
         } else {
-            auto label = decorate(GroupLabel(c.localizer, gid, bucket.members.size(), *view.group_names), bucket.any_locked);
+            auto label = decorate(GroupLabel(c.localizer, gid, bucket.members.size(), *view.group_names), bucket.any_locked, bucket.any_hidden);
             const bool header_matched = bucket.member_matches || matches(label);
             const auto header_idx = r.scene_rows.size();
-            r.scene_rows.push_back({bucket.first_index, bucket.members.size(), gid, false, bucket.any_locked, std::move(label), header_matched});
+            r.scene_rows.push_back({bucket.first_index, bucket.members.size(), gid, false, bucket.any_locked, bucket.any_hidden, std::move(label), header_matched});
             if (header_matched) r.scene_matches.push_back(header_idx);
             const bool show_members = r.expanded_groups.contains(gid) || (has_query && bucket.member_matches);
             if (show_members) {
@@ -65,11 +73,12 @@ void UpdateSceneRows(Context& c,const View& view,const AnomalyUiServiceV1& ui) {
                     const auto id = std::to_string(mem.id);
                     const auto& m = models[mem.item.asset];
                     const bool mem_locked = is_locked(mem.id);
+                    const bool mem_hidden = is_hidden(mem.id);
                     const std::array args{std::string_view(id),std::string_view(m.label)};
-                    auto mem_label = "  " + decorate(c.localizer.Format("text.item","#{0} {1}",args), mem_locked);
+                    auto mem_label = "  " + decorate(c.localizer.Format("text.item","#{0} {1}",args), mem_locked, mem_hidden);
                     const bool mem_matched = !has_query || m.matches || matches("#"+id) || matches(mem_label);
                     const auto row_idx = r.scene_rows.size();
-                    r.scene_rows.push_back({mem_idx, 1, gid, true, mem_locked, std::move(mem_label), mem_matched});
+                    r.scene_rows.push_back({mem_idx, 1, gid, true, mem_locked, mem_hidden, std::move(mem_label), mem_matched});
                     if (mem_matched) r.scene_matches.push_back(row_idx);
                 }
             }
@@ -440,6 +449,7 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                             const bool thumb_hovered = ui.frame_state && (ui.frame_state(ui.user)&ANOMALY_UI_FRAME_V1_ITEM_HOVERED);
                             if (thumb_hovered) hovered_tooltip = std::string(CatalogNames::ShortName(asset.path));
                             if (thumb_hovered && r.left_pressed) {
+                                if (r.brush_mode) ExitBrushMode(c);
                                 choose(asset); changed = true; r.dragging_asset = asset.path;
                                 r.dragging_start = {r.input.mouse_x,r.input.mouse_y}; r.dragging_live = false;
                                 r.dragging_yaw_delta = 0; r.dragging_scale_ratio = 1; r.dragging_wheel_sequence = r.input.sequence;
@@ -451,6 +461,7 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                             const bool name_hovered = ui.frame_state && (ui.frame_state(ui.user)&ANOMALY_UI_FRAME_V1_ITEM_HOVERED);
                             if (name_hovered) hovered_tooltip = std::string(CatalogNames::ShortName(asset.path));
                             if (name_hovered && r.left_pressed) {
+                                if (r.brush_mode) ExitBrushMode(c);
                                 choose(asset); changed = true; r.dragging_asset = asset.path;
                                 r.dragging_start = {r.input.mouse_x,r.input.mouse_y}; r.dragging_live = false;
                                 r.dragging_yaw_delta = 0; r.dragging_scale_ratio = 1; r.dragging_wheel_sequence = r.input.sequence;
@@ -504,9 +515,16 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                     if (controls.visible) {
                         const auto control_width = Layout(ui).available_width;
                         if (selected_button(TextLocalized("browser.start_placement","Place"),false,control_width,view->ready && view->camera_valid && view->items.size() < s.object_limit && Valid(s))) {
+                            if (r.brush_mode) ExitBrushMode(c);
                             if (RecordRecentAsset(s, s.asset)) { ++r.filtered_revision; changed = true; }
                             send(Action::preview);
                         }
+                        if (selected_button(TextLocalized("browser.brush_place","Brush placement"), r.brush_mode, control_width, view->ready && !view->blueprint_preview && AssetPath(s.asset) && Valid(s))) {
+                            if (r.brush_mode) ExitBrushMode(c);
+                            else EnterBrushMode(c);
+                        }
+                        changed |= check(TextLocalized("browser.brush_random_yaw","Random yaw"), s.brush_random_yaw);
+                        changed |= check(TextLocalized("browser.brush_random_scale","Random scale"), s.brush_random_scale);
                         const bool favorited = std::find(s.favorites.begin(), s.favorites.end(), s.asset) != s.favorites.end();
                         if (selected_button(favorited ? TextLocalized("browser.favorited","Favorited") : TextLocalized("browser.favorite","Add to favorites"), favorited, control_width, AssetPath(s.asset))) {
                             if (ToggleFavoriteAsset(s, s.asset)) { ++r.filtered_revision; changed = true; }
@@ -557,7 +575,7 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
             const auto area = Layout(ui);
             const bool compact = area.available_width < 800;
             const auto list_width = std::min(440.0f,(area.available_width-area.item_spacing_x)*0.45f);
-            const int action_columns = area.available_width >= 560 ? 6 : 3;
+            const int action_columns = area.available_width >= 640 ? 7 : 4;
             if (TablePanel table{ui,"scene-actions",action_columns}; table.visible) {
                 ui.table_next_row(ui.user); ui.table_next_column(ui.user);
                 if (selected_button(TextLocalized("scene.pick","Pick"),false,-1,view->ready && !view->history_busy)) send(Action::select_aim);
@@ -569,6 +587,8 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                 if (selected_button(TextLocalized("history.undo","Undo"),false,-1,view->ready && view->can_undo && !view->history_busy)) send(Action::undo);
                 ui.table_next_column(ui.user);
                 if (selected_button(TextLocalized("history.redo","Redo"),false,-1,view->ready && view->can_redo && !view->history_busy)) send(Action::redo);
+                ui.table_next_column(ui.user);
+                if (selected_button(TextLocalized("scene.unhide_all","Show all"),false,-1,view->ready && !view->history_busy && view->hidden_ids && !view->hidden_ids->empty())) send(Action::unhide_all);
                 ui.table_next_column(ui.user);
                 if (selected_button(TextLocalized("scene.clear","Clear"),false,-1,view->ready && !view->history_busy && (!view->items.empty() || view->has_preview))) send(Action::clear);
 
@@ -682,6 +702,7 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                     }
                     if (!view->selection_ready) text(TextLocalized("selection.preparing","Preparing selection"));
                     const bool any_locked = view->locked_ids && std::any_of(view->selected_ids.begin(), view->selected_ids.end(), [&](std::uint64_t id) { return view->locked_ids->contains(id); });
+                    const bool any_hidden = view->hidden_ids && std::any_of(view->selected_ids.begin(), view->selected_ids.end(), [&](std::uint64_t id) { return view->hidden_ids->contains(id); });
                     const bool editable = view->ready && !view->has_preview && !view->restoring;
                     const bool can_replace = editable && !any_locked && !view->selected_ids.empty() && AssetPath(s.asset) &&
                         std::any_of(view->items.begin(), view->items.end(), [&](const LiveItem& item) {
@@ -714,6 +735,30 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                             send(Action::replace_asset,r.selected);
                         }
                         ui.table_next_column(ui.user);
+                        if (selected_button(any_hidden ? TextLocalized("selection.unhide","Show") : TextLocalized("selection.hide","Hide"), any_hidden, -1, editable && !view->selected_ids.empty())) send(Action::toggle_hide);
+                    }
+                    {
+                        std::size_t col_on{}, col_off{};
+                        for (const auto& item : view->items) {
+                            if (!Contains(view->selected_ids, item.id)) continue;
+                            if (item.item.collision) ++col_on;
+                            else ++col_off;
+                        }
+                        const auto on_str = std::to_string(col_on), total_str = std::to_string(col_on + col_off);
+                        const std::array col_args{std::string_view(on_str), std::string_view(total_str)};
+                        text(c.localizer.Format("selection.collision_summary","Collision: {0} / {1} enabled",col_args));
+                        if (TablePanel col_table{ui,"selection-collision-actions",2}; col_table.visible) {
+                            ui.table_next_row(ui.user); ui.table_next_column(ui.user);
+                            if (button(TextLocalized("selection.collision_on","Enable collision"),editable && !any_locked && col_off > 0,-1)) {
+                                Command cmd{Action::set_collision,view->world,s,r.selected,r.pose,true};
+                                Request(c,std::move(cmd));
+                            }
+                            ui.table_next_column(ui.user);
+                            if (button(TextLocalized("selection.collision_off","Disable collision"),editable && !any_locked && col_on > 0,-1)) {
+                                Command cmd{Action::set_collision,view->world,s,r.selected,r.pose,false};
+                                Request(c,std::move(cmd));
+                            }
+                        }
                     }
                     if (AssetPath(s.asset)) {
                         const auto target_name = c.names->Name(s.asset).label;
@@ -768,6 +813,43 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
             PagePanel body{ui,"blueprints-content",640};
             if (body.visible) {
                 const auto file = c.blueprint_files.State();
+                if (file->revision != r.seen_blueprint_revision) {
+                    r.seen_blueprint_revision = file->revision;
+                    const bool from_ui = r.ui_blueprint_pending;
+                    r.ui_blueprint_pending = false;
+                    if (from_ui && !file->path.empty() && file->blueprint) {
+                        if (RecordRecentBlueprint(s, file->path)) changed = true;
+                        if (!r.auto_preview_blueprint_path.empty() && r.auto_preview_blueprint_path == file->path) {
+                            r.auto_preview_blueprint_path.clear();
+                            const bool fits = view->items.size() + file->blueprint->items.size() <= s.object_limit;
+                            const bool location = s.blueprint_relative ? view->camera_valid : (file->blueprint->world == view->world_path);
+                            if (view->ready && location && !view->restoring && !view->blueprint_placing && fits && Valid(s)) {
+                                if (r.brush_mode) ExitBrushMode(c);
+                                if (!s.blueprint_relative && s.follow_player) { s.follow_player = false; changed = true; }
+                                Command command{Action::preview_blueprint, view->world, s};
+                                command.blueprint = file->blueprint;
+                                Request(c, std::move(command));
+                            }
+                        }
+                    } else if (!file->busy) {
+                        r.auto_preview_blueprint_path.clear();
+                    }
+                }
+                {
+                    std::string current_dir;
+                    try {
+                        const auto p = std::filesystem::path(std::u8string_view(reinterpret_cast<const char8_t*>(s.blueprint_file.data()), s.blueprint_file.size()));
+                        if (p.is_absolute()) {
+                            const auto parent = p.has_extension() ? p.parent_path() : p;
+                            const auto u8 = parent.u8string();
+                            current_dir.assign(reinterpret_cast<const char*>(u8.data()), u8.size());
+                        }
+                    } catch (...) {}
+                    if (current_dir != r.last_scanned_blueprint_dir) {
+                        r.last_scanned_blueprint_dir = current_dir;
+                        c.blueprint_files.ScanDirectory(s.blueprint_file);
+                    }
+                }
                 text(TextLocalized("blueprint.path","Filename or full path (.anobp)"));
                 if (set_width) set_width(ui.user,-1);
                 if (ui.input_text(ui.user,StringView("##blueprint-file"),r.blueprint_file,sizeof(r.blueprint_file),0)) {
@@ -786,10 +868,12 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                     pick(BlueprintPicker::Kind::file,"blueprint.choose_file","Choose file");
                     ui.table_next_column(ui.user); pick(BlueprintPicker::Kind::folder,"blueprint.choose_folder","Choose folder");
                     ui.table_next_row(ui.user); ui.table_next_column(ui.user);
-                    if (selected_button(TextLocalized("blueprint.import","Import"),false,-1,!file->busy && !picking && !s.blueprint_file.empty())) c.blueprint_files.Import(s.blueprint_file);
+                    if (selected_button(TextLocalized("blueprint.import","Import"),false,-1,!file->busy && !picking && !s.blueprint_file.empty())) { r.ui_blueprint_pending = true; c.blueprint_files.Import(s.blueprint_file); }
                     ui.table_next_column(ui.user);
-                    if (selected_button(TextLocalized("blueprint.export","Export placed objects"),false,-1,!file->busy && !picking && !s.blueprint_file.empty() && !view->items.empty() && !view->restoring && !view->blueprint_placing))
+                    if (selected_button(TextLocalized("blueprint.export","Export placed objects"),false,-1,!file->busy && !picking && !s.blueprint_file.empty() && !view->items.empty() && !view->restoring && !view->blueprint_placing)) {
+                        r.ui_blueprint_pending = true;
                         c.blueprint_files.Export(s.blueprint_file,std::vector<LiveItem>(view->items.begin(),view->items.end()),view->world_path,*view->group_names);
+                    }
                     ui.table_next_row(ui.user); ui.table_next_column(ui.user);
                     const auto sel_count = std::to_string(view->selected_ids.size());
                     const std::array sel_args{std::string_view(sel_count)};
@@ -800,7 +884,7 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                         std::vector<LiveItem> chosen;
                         chosen.reserve(view->selected_ids.size());
                         for (const auto& item : view->items) if (Contains(view->selected_ids, item.id)) chosen.push_back(item);
-                        if (!chosen.empty()) c.blueprint_files.Export(s.blueprint_file,std::move(chosen),view->world_path,*view->group_names);
+                        if (!chosen.empty()) { r.ui_blueprint_pending = true; c.blueprint_files.Export(s.blueprint_file,std::move(chosen),view->world_path,*view->group_names); }
                     }
                     ui.table_next_column(ui.user);
                 }
@@ -849,6 +933,27 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                         if (selected_button(TextLocalized("action.place","Place here"),false,-1,view->ready && !view->blueprint_placing && view->blueprint_ready == view->blueprint_total && view->items.size()+view->blueprint_total <= s.object_limit)) send(Action::place);
                         ui.table_next_column(ui.user); if (selected_button(TextLocalized("action.cancel","Cancel preview"),false,-1,view->ready)) send(Action::cancel);
                     }
+                    if (!view->blueprint_placing) {
+                        if (TablePanel quick{ui,"blueprint-quick-adjust",3}; quick.visible) {
+                            const auto rotate_bp = [&](double degrees) {
+                                auto pose = view->blueprint_pose;
+                                pose.rotation[1] = std::remainder(pose.rotation[1] + degrees, 360.0);
+                                if (pose.Valid()) {
+                                    s.follow_player = false; changed = true;
+                                    c.drag_intent.store(std::make_shared<const editor::TransformIntent>(
+                                        editor::TransformIntent{view->world, view->blueprint_id, true, pose}));
+                                }
+                            };
+                            ui.table_next_row(ui.user); ui.table_next_column(ui.user);
+                            if (selected_button(TextLocalized("blueprint.snap_ground","Snap to ground"),false,-1,view->ready && view->blueprint_ready == view->blueprint_total)) {
+                                Request(c,{Action::snap_preview,view->world,s});
+                            }
+                            ui.table_next_column(ui.user);
+                            if (selected_button(TextLocalized("blueprint.rotate_ccw","-90°"),false,-1,view->ready)) rotate_bp(-90.0);
+                            ui.table_next_column(ui.user);
+                            if (selected_button(TextLocalized("blueprint.rotate_cw","+90°"),false,-1,view->ready)) rotate_bp(90.0);
+                        }
+                    }
                     changed |= check(TextLocalized("browser.details","Details and fine adjustment"),s.fine_tune);
                     if (s.fine_tune && !view->blueprint_placing) {
                         auto pose = view->blueprint_pose; bool edited{};
@@ -865,6 +970,74 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                         }
                     }
                 }
+                ui.separator(ui.user);
+                text(TextLocalized("blueprint.library","Blueprint library"));
+                const auto lib = c.blueprint_files.Library();
+                {
+                    const auto lib_space = Layout(ui);
+                    const float refresh_w = std::max(100.0f, lib_space.font_size * 5.5f);
+                    if (set_width) set_width(ui.user, std::max(80.0f, lib_space.available_width - refresh_w - lib_space.item_spacing_x));
+                    static_cast<void>(ui.input_text(ui.user, StringView("##blueprint-filter"), r.blueprint_filter, sizeof(r.blueprint_filter), 0));
+                    line();
+                    if (selected_button(TextLocalized("blueprint.library_refresh","Refresh list"), false, refresh_w, !lib->busy)) {
+                        c.blueprint_files.ScanDirectory(s.blueprint_file);
+                    }
+                }
+                struct LibRow { std::string display, path; std::size_t bytes{}; bool recent{}; };
+                std::vector<LibRow> lib_rows;
+                std::unordered_set<std::string> seen_paths;
+                const auto short_bp_name = [](std::string_view p) {
+                    const auto slash = p.find_last_of("/\\");
+                    return std::string(slash == std::string_view::npos ? p : p.substr(slash + 1));
+                };
+                for (const auto& entry : lib->entries) {
+                    if (seen_paths.insert(entry.path).second) {
+                        lib_rows.push_back({entry.name, entry.path, entry.bytes, false});
+                    }
+                }
+                for (const auto& path : s.recent_blueprints) {
+                    if (seen_paths.insert(path).second) {
+                        lib_rows.push_back({short_bp_name(path), path, 0, true});
+                    } else {
+                        for (auto& existing : lib_rows) if (existing.path == path) { existing.recent = true; break; }
+                    }
+                }
+                std::string remove_recent_bp;
+                std::size_t shown_bp{};
+                for (const auto& entry : lib_rows) {
+                    if (r.blueprint_filter[0] != '\0' && ui.filter_match &&
+                        !ui.filter_match(ui.user, StringView(r.blueprint_filter), StringView(entry.display + " " + entry.path))) {
+                        continue;
+                    }
+                    ++shown_bp;
+                    const auto row_space = Layout(ui);
+                    const float rm_w = entry.recent ? row_space.frame_height : 0.0f;
+                    const float btn_w = std::max(60.0f, row_space.available_width - (entry.recent ? (rm_w + row_space.item_spacing_x) : 0.0f));
+                    std::string label_text = entry.display;
+                    if (entry.bytes > 0) {
+                        char sz[32]{};
+                        if (entry.bytes >= 1024) std::snprintf(sz, sizeof(sz), " (%.1f KB)", static_cast<double>(entry.bytes) / 1024.0);
+                        else std::snprintf(sz, sizeof(sz), " (%zu B)", entry.bytes);
+                        label_text += sz;
+                    }
+                    const std::string row_btn = FitLabel(ui, label_text, btn_w - 2.0f * row_space.frame_padding_x) + "###bp-lib-" + entry.path;
+                    if (selected_button(row_btn, s.blueprint_file == entry.path, btn_w, !file->busy && !picking, row_space.frame_height)) {
+                        s.blueprint_file = entry.path;
+                        std::fill(std::begin(r.blueprint_file), std::end(r.blueprint_file), '\0');
+                        std::copy(s.blueprint_file.begin(), s.blueprint_file.end(), r.blueprint_file);
+                        changed = true;
+                        r.auto_preview_blueprint_path = entry.path;
+                        r.ui_blueprint_pending = true;
+                        c.blueprint_files.Import(entry.path);
+                    }
+                    if (ui.frame_state && (ui.frame_state(ui.user)&ANOMALY_UI_FRAME_V1_ITEM_HOVERED)) hovered_tooltip = entry.path;
+                    if (entry.recent) {
+                        line();
+                        if (selected_button("x###bp-lib-rm-"+entry.path, false, rm_w, true, row_space.frame_height)) remove_recent_bp = entry.path;
+                    }
+                }
+                if (!remove_recent_bp.empty() && RemoveRecentBlueprint(s, remove_recent_bp)) changed = true;
+                if (shown_bp == 0) wrapped(TextLocalized("blueprint.library_empty","No recent or folder .anobp blueprints yet"));
             }
         }
     }

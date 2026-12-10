@@ -68,7 +68,7 @@ struct Decompressor {
 };
 // v4 is section-based: adding an optional section does not alter the object
 // records. Counts, asset indices and group IDs always use 32-bit wire fields.
-enum class Section : std::uint32_t { scene = 1,assets = 2,objects = 3,groups = 4,locks = 5 };
+enum class Section : std::uint32_t { scene = 1,assets = 2,objects = 3,groups = 4,locks = 5,hidden = 6 };
 inline void AppendSection(Writer& output,Section kind,const Writer& body) {
     Require(body.bytes.size() <= MaximumBytes);
     output.Integer(static_cast<std::uint32_t>(kind),4); output.Integer(body.bytes.size(),4);
@@ -124,6 +124,12 @@ inline std::vector<std::uint8_t> Encode(const Blueprint& blueprint) {
         for (std::size_t i = 0; i < blueprint.items.size(); ++i) if (blueprint.items[i].locked) locks.Integer(i,4);
         AppendSection(raw,Section::locks,locks);
     }
+    const auto hidden_count = std::count_if(blueprint.items.begin(),blueprint.items.end(),[](const auto& item) { return item.hidden; });
+    if (hidden_count) {
+        Writer hidden; hidden.Integer(static_cast<std::uint64_t>(hidden_count),4);
+        for (std::size_t i = 0; i < blueprint.items.size(); ++i) if (blueprint.items[i].hidden) hidden.Integer(i,4);
+        AppendSection(raw,Section::hidden,hidden);
+    }
     Require(raw.bytes.size() <= MaximumBytes);
     Compressor compressor; SIZE_T size{};
     static_cast<void>(Compress(compressor.handle,raw.bytes.data(),raw.bytes.size(),nullptr,0,&size));
@@ -149,7 +155,7 @@ inline Blueprint Decode(std::span<const std::uint8_t> file) {
         payload = unpacked;
     } else Require(payload.size() == raw_size);
     Require(Checksum(payload) == checksum);
-    std::array<std::span<const std::uint8_t>,5> sections; Reader directory{payload};
+    std::array<std::span<const std::uint8_t>,6> sections; Reader directory{payload};
     while (directory.offset < payload.size()) {
         const auto kind = directory.Integer(4),length = directory.Integer(4);
         Require(length <= payload.size()-directory.offset);
@@ -210,6 +216,17 @@ inline Blueprint Decode(std::span<const std::uint8_t> file) {
             result.items[static_cast<std::size_t>(index)].locked = true;
         }
         Require(locks.offset == locks.bytes.size());
+    }
+    if (!sections[5].empty()) {
+        Reader hidden{sections[5]}; const auto hidden_count = hidden.Integer(4); Require(hidden_count <= count);
+        std::vector<bool> seen(static_cast<std::size_t>(count));
+        for (std::size_t n = 0; n < hidden_count; ++n) {
+            const auto index = hidden.Integer(4);
+            Require(index < count && !seen[static_cast<std::size_t>(index)]);
+            seen[static_cast<std::size_t>(index)] = true;
+            result.items[static_cast<std::size_t>(index)].hidden = true;
+        }
+        Require(hidden.offset == hidden.bytes.size());
     }
     return result;
 }

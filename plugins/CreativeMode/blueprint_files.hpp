@@ -15,6 +15,17 @@ public:
         std::string message,path;
         std::shared_ptr<const Blueprint> blueprint;
         std::size_t file_size{};
+        std::uint64_t revision{};
+    };
+    struct LibraryEntry {
+        std::string name;
+        std::string path;
+        std::size_t bytes{};
+    };
+    struct LibrarySnapshot {
+        bool busy{};
+        std::string directory;
+        std::vector<LibraryEntry> entries;
     };
     void Initialize(const AnomalyHostApiV1* host,const anomaly::sdk::Localizer& localizer) {
         const anomaly::sdk::Host api(host); localizer_ = &localizer;
@@ -22,8 +33,37 @@ public:
         storage_ = api.Query<AnomalyStorageServiceV1>(ANOMALY_STORAGE_SERVICE_V1_ID).get();
     }
     std::shared_ptr<const Snapshot> State() const { return state_.load(); }
+    std::shared_ptr<const LibrarySnapshot> Library() const { return library_.load(); }
     void Import(std::string path) { Submit(std::move(path),{},{},{}); }
     void Export(std::string path,std::vector<LiveItem> items,std::string world,GroupNames names = {}) { Submit(std::move(path),std::move(items),std::move(world),std::move(names)); }
+    void ScanDirectory(std::string file_or_dir) {
+        std::scoped_lock lock(scan_mutex_);
+        if (library_.load()->busy) return;
+        std::string dir;
+        try {
+            const auto p = std::filesystem::path(std::u8string_view(reinterpret_cast<const char8_t*>(file_or_dir.data()), file_or_dir.size()));
+            if (p.is_absolute()) {
+                const auto parent = p.has_extension() ? p.parent_path() : p;
+                const auto u8 = parent.u8string();
+                dir.assign(reinterpret_cast<const char*>(u8.data()), u8.size());
+            }
+        } catch (...) { dir.clear(); }
+        if (dir.empty()) {
+            library_.store(std::make_shared<const LibrarySnapshot>());
+            return;
+        }
+        auto next = std::make_shared<LibrarySnapshot>(*library_.load());
+        next->busy = true;
+        next->directory = dir;
+        library_.store(next);
+        scan_dir_ = std::move(dir);
+        AnomalyGenerationHandleV1 task{};
+        if (!scheduler_ || !scheduler_->schedule || scheduler_->schedule(scheduler_->user, 0, RunScan, this, &task).code != 0) {
+            auto failed = std::make_shared<LibrarySnapshot>(*next);
+            failed->busy = false;
+            library_.store(failed);
+        }
+    }
 private:
     struct Job { std::string path; std::vector<LiveItem> items; std::string world; GroupNames names; } job_;
     void Submit(std::string path,std::vector<LiveItem> items,std::string world,GroupNames names) {
@@ -49,7 +89,7 @@ private:
         } catch (...) {}
     }
     void Fail(std::string message) {
-        auto next = std::make_shared<Snapshot>(*State()); next->busy = false; next->message = std::move(message); state_.store(next);
+        auto next = std::make_shared<Snapshot>(*State()); next->busy = false; next->message = std::move(message); next->blueprint.reset(); next->path.clear(); next->revision = State()->revision + 1; state_.store(next);
     }
     void Work() {
         Job job; { std::scoped_lock lock(mutex_); job = std::move(job_); }
@@ -94,7 +134,47 @@ private:
         auto next = std::make_shared<Snapshot>(); next->blueprint = std::move(blueprint); next->file_size = bytes.size();
         next->path = std::move(job.path);
         next->message = exporting ? localizer_->Text("blueprint.exported","Blueprint exported") : localizer_->Text("blueprint.imported","Blueprint imported");
+        next->revision = State()->revision + 1;
         state_.store(std::move(next));
+        if (exporting && !local) ScanDirectory(state_.load()->path);
+    }
+    static void ANOMALY_CALL RunScan(void* raw, AnomalyGenerationHandleV1) noexcept {
+        auto& self = *static_cast<BlueprintFiles*>(raw);
+        try {
+            std::string dir;
+            { std::scoped_lock lock(self.scan_mutex_); dir = self.scan_dir_; }
+            auto result = std::make_shared<LibrarySnapshot>();
+            result->directory = dir;
+            const auto root = std::filesystem::path(std::u8string_view(reinterpret_cast<const char8_t*>(dir.data()), dir.size()));
+            std::error_code ec;
+            if (std::filesystem::is_directory(root, ec) && !ec) {
+                for (const auto& entry : std::filesystem::directory_iterator(root, std::filesystem::directory_options::skip_permission_denied, ec)) {
+                    if (ec) break;
+                    if (!entry.is_regular_file(ec) || ec) { ec.clear(); continue; }
+                    auto ext = entry.path().extension().wstring();
+                    for (auto& ch : ext) if (ch >= L'A' && ch <= L'Z') ch += L'a' - L'A';
+                    if (ext != L".anobp") continue;
+                    const auto u8name = entry.path().filename().u8string();
+                    const auto u8full = entry.path().u8string();
+                    const auto fsize = entry.file_size(ec);
+                    if (ec) { ec.clear(); continue; }
+                    result->entries.push_back({
+                        std::string(reinterpret_cast<const char*>(u8name.data()), u8name.size()),
+                        std::string(reinterpret_cast<const char*>(u8full.data()), u8full.size()),
+                        static_cast<std::size_t>(fsize)
+                    });
+                    if (result->entries.size() >= 256) break;
+                }
+            }
+            std::sort(result->entries.begin(), result->entries.end(), [](const LibraryEntry& a, const LibraryEntry& b) {
+                return a.name < b.name;
+            });
+            self.library_.store(std::move(result));
+        } catch (...) {
+            auto failed = std::make_shared<LibrarySnapshot>(*self.library_.load());
+            failed->busy = false;
+            self.library_.store(std::move(failed));
+        }
     }
     static void Write(const std::filesystem::path& path,std::span<const std::uint8_t> bytes) {
         const auto staging = path.wstring()+L".part-"+std::to_wstring(GetCurrentProcessId());
@@ -111,5 +191,8 @@ private:
     const anomaly::sdk::Localizer* localizer_{};
     std::mutex mutex_;
     std::atomic<std::shared_ptr<const Snapshot>> state_{std::make_shared<const Snapshot>()};
+    std::mutex scan_mutex_;
+    std::string scan_dir_;
+    std::atomic<std::shared_ptr<const LibrarySnapshot>> library_{std::make_shared<const LibrarySnapshot>()};
 };
 }

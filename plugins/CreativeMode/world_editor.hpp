@@ -28,6 +28,7 @@ void ANOMALY_CALL DrawAhud(void* raw, const AnomalyUe5AhudFrameV1* native) noexc
             double locked_closest = std::numeric_limits<double>::max();
             std::uint64_t locked_chosen{};
             for (const auto& item : c.items) {
+                if (c.hidden_ids.contains(item.id)) continue;
                 const bool locked_item = is_locked_pick(item);
                 if (locked_item && (end || mode != SelectionMode::replace)) continue;
                 const auto box = editor::ProjectBox(*native,item.corners);
@@ -107,6 +108,7 @@ void ANOMALY_CALL DrawAhud(void* raw, const AnomalyUe5AhudFrameV1* native) noexc
                 std::vector<std::pair<double, std::size_t>> candidates;
                 for (std::size_t i = 0; i < c.items.size(); ++i) {
                     const auto& item = c.items[i];
+                    if (c.hidden_ids.contains(item.id)) continue;
                     if (!frame->preview && Contains(c.selected_ids, item.id)) continue;
                     const double item_radius = editor::geometry::Length(item.extent);
                     const double dist = editor::geometry::Length(editor::geometry::Sub(item.center, frame->anchor));
@@ -191,6 +193,45 @@ bool OpenAssetFolder(Context& c, std::string_view asset_path) {
         static_cast<void>(c.window->set_open(c.window->user, c.window_handle, 1));
     }
     return true;
+}
+double NextBrushUnit(std::uint64_t& state) {
+    state ^= state >> 12;
+    state ^= state << 25;
+    state ^= state >> 27;
+    const auto value = state * 2685821657736338717ull;
+    return static_cast<double>(value >> 11) * (1.0 / 9007199254740992.0);
+}
+void RollBrushTransform(RenderState& r) {
+    if (r.settings.brush_random_yaw) {
+        r.brush_yaw_delta = std::round((NextBrushUnit(r.brush_rng) * 360.0 - 180.0) * 10.0) / 10.0;
+    }
+    if (r.settings.brush_random_scale) {
+        r.brush_scale_ratio = std::round((0.85 + NextBrushUnit(r.brush_rng) * 0.30) * 100.0) / 100.0;
+    }
+}
+void EnterBrushMode(Context& c) {
+    auto& r = c.render;
+    if (!AssetPath(r.settings.asset)) return;
+    r.brush_mode = true;
+    r.brush_yaw_delta = 0.0;
+    r.brush_scale_ratio = 1.0;
+    r.brush_rng ^= GetTickCount64() * 0x9e3779b97f4a7c15ull;
+    if (!r.brush_rng) r.brush_rng = 0x9e3779b97f4a7c15ull;
+    RollBrushTransform(r);
+    r.brush_wheel_sequence = r.input.sequence;
+    ShowEditorToolbar(c);
+}
+void ExitBrushMode(Context& c) {
+    auto& r = c.render;
+    if (!r.brush_mode) return;
+    r.brush_mode = false;
+    r.brush_yaw_delta = 0.0;
+    r.brush_scale_ratio = 1.0;
+    c.drop_preview_intent.store({});
+    const auto view = c.view.load();
+    if (view && view->has_preview && !view->blueprint_preview) {
+        Request(c, {Action::cancel, view->world, r.settings});
+    }
 }
 bool SceneInput(Context& c, const AnomalyUiServiceV1& ui) {
     if (!c.input || !c.input->snapshot) { c.snap_input = false; c.snap_grid_requested = false; return false; }
@@ -291,6 +332,58 @@ bool SceneInput(Context& c, const AnomalyUiServiceV1& ui) {
         }
         return false;
     }
+    if (r.brush_mode) {
+        if (!captured || !r.settings.editor_enabled || view->blueprint_preview || (!typing && edge(VK_ESCAPE)) ||
+            (!typing && !control && edge('B')) || (!over_ui && right)) {
+            ExitBrushMode(c);
+            return false;
+        }
+        bool brush_changed{};
+        const bool alt = (input.modifiers&ANOMALY_INPUT_MODIFIER_V1_ALT) != 0;
+        const double yaw_step = fine_input ? r.settings.angle_step * 0.1 : r.settings.angle_step;
+        if (!over_ui && !typing && (input.capture_flags&ANOMALY_INPUT_CAPTURE_V1_KEYBOARD)) {
+            if (edge('Q')) r.brush_yaw_delta = std::remainder(r.brush_yaw_delta - yaw_step, 360.0);
+            if (edge('E')) r.brush_yaw_delta = std::remainder(r.brush_yaw_delta + yaw_step, 360.0);
+            if (edge('R')) {
+                r.brush_yaw_delta = 0.0;
+                r.brush_scale_ratio = 1.0;
+                RollBrushTransform(r);
+            }
+        }
+        if (input.sequence != r.brush_wheel_sequence) {
+            r.brush_wheel_sequence = input.sequence;
+            if (!over_ui && input.mouse_wheel) {
+                const double notches = input.mouse_wheel / 120.0;
+                if (alt) {
+                    r.brush_yaw_delta = std::remainder(r.brush_yaw_delta + notches * yaw_step, 360.0);
+                } else {
+                    const double base = fine_input ? 1.02 : 1.1;
+                    r.brush_scale_ratio = std::clamp(r.brush_scale_ratio * std::pow(base, notches), 0.01, 1000.0);
+                    if (c.snap_input.load()) r.brush_scale_ratio = std::max(0.1, std::round(r.brush_scale_ratio * 10.0) / 10.0);
+                }
+            }
+        }
+        if (!over_ui && !typing && frame && Same(frame->world, view->world) && AssetPath(r.settings.asset)) {
+            const auto brush_settings = apply_drag_transform(r.settings, r.brush_yaw_delta, r.brush_scale_ratio);
+            c.drop_preview_intent.store(std::make_shared<const DropPreviewIntent>(
+                DropPreviewIntent{frame->world, r.settings.asset, {input.mouse_x, input.mouse_y}, brush_settings, c.snap_input.load()}));
+            if (pressed && view->ready && view->items.size() < r.settings.object_limit && Valid(r.settings)) {
+                if (RecordRecentAsset(r.settings, r.settings.asset)) {
+                    ++r.filtered_revision;
+                    brush_changed = true;
+                }
+                Command command{Action::drop_asset, frame->world, brush_settings};
+                command.settings.snap = c.snap_input.load();
+                command.cursor = {input.mouse_x, input.mouse_y};
+                command.keep_preview = true;
+                Request(c, std::move(command));
+                RollBrushTransform(r);
+            }
+        } else {
+            c.drop_preview_intent.store({});
+        }
+        return brush_changed;
+    }
     if (!frame || !Same(frame->world,view->world) || !captured || !r.settings.editor_enabled) {
         if (r.drag.Active()) c.drag_intent.store(std::make_shared<const editor::TransformIntent>(r.drag.Intent(r.drag.last_pose,true)));
         r.drag.Clear(); r.selecting = false; r.hover_axis = -1; return false;
@@ -355,7 +448,23 @@ bool SceneInput(Context& c, const AnomalyUiServiceV1& ui) {
         if (!control && edge('E')) { r.settings.rotate_handles = !r.settings.rotate_handles; changed = true; }
         if (!control && edge('R')) { r.settings.scale_handles = !r.settings.scale_handles; changed = true; }
         if (!control && edge('X')) { r.settings.local_move = !r.settings.local_move; changed = true; }
+        if (!control && edge('B') && !frame->preview && view->ready && AssetPath(r.settings.asset)) EnterBrushMode(c);
+        if (!control && frame->preview && (edge(VK_OEM_4) || edge(VK_OEM_6))) {
+            const double delta = (edge(VK_OEM_4) ? -1.0 : 1.0) * (fine_input ? r.settings.angle_step * 0.1 : r.settings.angle_step);
+            const auto rotated = editor::RotatedAround(frame->pose, frame->anchor, {0.0, 0.0, 1.0}, delta * std::numbers::pi / 180.0);
+            changed |= r.settings.follow_player;
+            r.settings.follow_player = false;
+            c.drag_intent.store(std::make_shared<const editor::TransformIntent>(
+                editor::TransformIntent{frame->world, frame->id, true, rotated}));
+        }
         if (!control && edge('L') && !view->selected_ids.empty() && !frame->preview) send(Action::toggle_lock);
+        if (!control && edge('H') && !frame->preview) {
+            if (input.modifiers & ANOMALY_INPUT_MODIFIER_V1_ALT) {
+                if (view->hidden_ids && !view->hidden_ids->empty()) send(Action::unhide_all);
+            } else if (!view->selected_ids.empty()) {
+                send(Action::toggle_hide);
+            }
+        }
         if (!control && edge('I') && view->selected_ids.size() == 1 && !frame->preview) {
             const auto target_id = view->selected_ids.front();
             for (const auto& item : view->items) {
@@ -483,6 +592,33 @@ void DrawSceneEditor(Context& c, const AnomalyUiServiceV1& ui) {
         }
         ui.overlay_rect_filled(ui.user, px - 8.0f, py - 5.0f, tw + 16.0f, th + 10.0f, ANOMALY_RGBA_V1(18, 22, 28, 220), 6.0f);
         ui.overlay_text(ui.user, px, py, StringView(label), ANOMALY_RGBA_V1(245, 248, 255, 255), 0);
+    } else if (c.render.brush_mode && AssetPath(c.render.settings.asset) &&
+        !(ui.frame_state && (ui.frame_state(ui.user)&ANOMALY_UI_FRAME_V1_WANT_CAPTURE_MOUSE)) &&
+        ui.overlay_rect_filled && ui.overlay_text && ui.overlay_measure_text) {
+        auto label = c.localizer.Text("editor.hud_brush","Brush") + " · " + c.names->Name(c.render.settings.asset).label;
+        if (std::abs(c.render.brush_yaw_delta) >= 0.05) {
+            char buf[32]{};
+            std::snprintf(buf, sizeof(buf), " · %+.1f°", c.render.brush_yaw_delta);
+            label += buf;
+        }
+        if (std::abs(c.render.brush_scale_ratio - 1.0) >= 0.005) {
+            char buf[32]{};
+            std::snprintf(buf, sizeof(buf), " · %.2gx", c.render.brush_scale_ratio);
+            label += buf;
+        }
+        if (c.render.settings.align_surface) label += " · " + c.localizer.Text("editor.hud_snap_slope","Slope");
+        if (c.snap_input.load()) label += " · " + c.localizer.Text("editor.hud_snap_grid","Grid");
+        float tw{}, th{};
+        ui.overlay_measure_text(ui.user, StringView(label), 0, &tw, &th);
+        float px = c.render.input.mouse_x + 16.0f, py = c.render.input.mouse_y + 14.0f;
+        if (ui.overlay_viewport_size) {
+            float vw{}, vh{};
+            ui.overlay_viewport_size(ui.user, &vw, &vh);
+            if (vw > 0 && px + tw + 16.0f > vw) px = std::max(8.0f, vw - tw - 16.0f);
+            if (vh > 0 && py + th + 10.0f > vh) py = std::max(8.0f, c.render.input.mouse_y - th - 14.0f);
+        }
+        ui.overlay_rect_filled(ui.user, px - 8.0f, py - 5.0f, tw + 16.0f, th + 10.0f, ANOMALY_RGBA_V1(18, 22, 28, 220), 6.0f);
+        ui.overlay_text(ui.user, px, py, StringView(label), ANOMALY_RGBA_V1(245, 248, 255, 255), 0);
     } else if (c.render.drag.Active() && ui.overlay_rect_filled && ui.overlay_text && ui.overlay_measure_text) {
         const auto& drag = c.render.drag;
         const std::array axis_names{
@@ -559,18 +695,34 @@ bool DrawEditorToolbar(Context& c, const AnomalyUiServiceV1& ui) {
         if (toggle("editor.follow_player","Follow",s.follow_player)) Request(c,{Action::follow_preview,v->world,s});
         ui.table_next_column(ui.user); toggle("editor.align_surface","Align slope",s.align_surface);
     }
-    if (v->has_preview) {
+    if (v->has_preview && !c.render.brush_mode) {
         const bool complete = (!v->blueprint_preview || (!v->blueprint_placing && v->blueprint_ready == v->blueprint_total)) &&
             v->items.size()+(v->blueprint_preview ? v->blueprint_total : 1) <= s.object_limit;
         if (ui.button_enabled(ui.user,StringView(c.localizer.Text("action.place","Place here")),0,0,v->ready && complete))
             Request(c,{Action::place,v->world,s});
         ui.same_line(ui.user,0,-1);
+        if (ui.button_enabled(ui.user,StringView(c.localizer.Text("blueprint.snap_ground","Snap to ground")),0,0,v->ready && (!v->blueprint_preview || !v->blueprint_placing)))
+            Request(c,{Action::snap_preview,v->world,s});
+        ui.same_line(ui.user,0,-1);
         if (ui.button(ui.user,StringView(c.localizer.Text("action.cancel","Cancel preview")),0,0)) Request(c,{Action::cancel,v->world,s});
         ui.same_line(ui.user,0,-1);
     }
+    const bool brush_styled = ui.struct_size >= offsetof(AnomalyUiServiceV1,button_selected)+sizeof(ui.button_selected) && ui.button_selected;
+    const auto brush_label = c.localizer.Text("editor.brush_mode","Brush");
+    const bool brush_enabled = v->ready && !v->blueprint_preview && AssetPath(s.asset);
+    const bool brush_clicked = brush_styled
+        ? ui.button_selected(ui.user,StringView(brush_label),0,0,c.render.brush_mode,brush_enabled) != 0
+        : ui.button_enabled(ui.user,StringView(brush_label),0,0,brush_enabled) != 0;
+    if (brush_clicked) {
+        if (c.render.brush_mode) ExitBrushMode(c);
+        else EnterBrushMode(c);
+    }
+    ui.same_line(ui.user,0,-1);
     const bool editable = v->ready && !v->has_preview && !v->restoring;
     const bool has_selection = !v->selected_ids.empty();
     const bool any_locked = has_selection && v->locked_ids && std::any_of(v->selected_ids.begin(), v->selected_ids.end(), [&](std::uint64_t id) { return v->locked_ids->contains(id); });
+    const bool any_hidden = has_selection && v->hidden_ids && std::any_of(v->selected_ids.begin(), v->selected_ids.end(), [&](std::uint64_t id) { return v->hidden_ids->contains(id); });
+    const std::size_t hidden_total = v->hidden_ids ? v->hidden_ids->size() : 0;
     const bool is_single_group = v->selection_info.single_group != 0;
     if (ui.button_enabled(ui.user,StringView(c.localizer.Text("history.undo","Undo")),0,0,v->ready && v->can_undo && !v->history_busy)) Request(c,{Action::undo,v->world,s});
     ui.same_line(ui.user,0,-1);
@@ -586,6 +738,16 @@ bool DrawEditorToolbar(Context& c, const AnomalyUiServiceV1& ui) {
     ui.same_line(ui.user,0,-1);
     if (ui.button_enabled(ui.user,StringView(any_locked ? c.localizer.Text("selection.unlock","Unlock") : c.localizer.Text("selection.lock","Lock")),0,0,editable && has_selection))
         Request(c,{Action::toggle_lock,v->world,s});
+    ui.same_line(ui.user,0,-1);
+    if (ui.button_enabled(ui.user,StringView(any_hidden ? c.localizer.Text("selection.unhide","Show") : c.localizer.Text("selection.hide","Hide")),0,0,editable && has_selection))
+        Request(c,{Action::toggle_hide,v->world,s});
+    if (hidden_total > 0) {
+        ui.same_line(ui.user,0,-1);
+        const auto h_str = std::to_string(hidden_total);
+        const std::array h_args{std::string_view(h_str)};
+        if (ui.button_enabled(ui.user,StringView(c.localizer.Format("selection.unhide_all_count","Show all ({0})",h_args)),0,0,editable))
+            Request(c,{Action::unhide_all,v->world,s});
+    }
     ui.same_line(ui.user,0,-1);
     if (ui.button_enabled(ui.user,StringView(c.localizer.Text("action.snap","Snap to grid")),0,0,editable && !any_locked && has_selection && v->selection_ready && Valid(s)))
         Request(c,{Action::snap_selection,v->world,s});
@@ -626,8 +788,8 @@ bool DrawEditorToolbar(Context& c, const AnomalyUiServiceV1& ui) {
             if (body.visible) {
                 hint(c.localizer.Text("editor.gestures","Drag arrows: move · Rings: rotate · Corners: uniform scale · Alt+drag: duplicate & transform"));
                 hint(c.localizer.Text("editor.selection_shortcuts","Click / box drag: select · Double-click: select group member · Ctrl+click/drag: multi-select · Drag card to ground: live preview (Q/E or Alt+wheel: rotate · Wheel: scale · R: reset)"));
-                hint(c.localizer.Text("editor.shortcuts","W/E/R: toggle handles · X: local/world move axes · Shift: fine · Hold Ctrl: snap (grid / ground / object edges) · Enter: place · Esc: cancel / deselect · Right click: cancel drag"));
-                hint(c.localizer.Text("editor.edit_shortcuts","Ctrl+C / V: copy / paste · Ctrl+D: duplicate (repeats last move/rotate) · Ctrl+A: select all · Ctrl+G / Ctrl+Shift+G: group / ungroup · L: lock / unlock · I: locate asset in catalog"));
+                hint(c.localizer.Text("editor.shortcuts","W/E/R: toggle handles · X: local/world move axes · B: brush placement · [/]: rotate preview · Shift: fine · Hold Ctrl: snap (grid / ground / object edges) · Enter: place · Esc: cancel / deselect · Right click: cancel drag or brush"));
+                hint(c.localizer.Text("editor.edit_shortcuts","Ctrl+C / V: copy / paste · Ctrl+D: duplicate (repeats last move/rotate) · Ctrl+A: select all · Ctrl+G / Ctrl+Shift+G: group / ungroup · L: lock / unlock · H / Alt+H: hide / show all · I: locate asset in catalog"));
                 hint(c.localizer.Text("editor.history_shortcuts","Ctrl+Z / Y: undo / redo · Backspace / Delete: delete selected"));
                 hint(c.localizer.Text("editor.follow_help","Follow moves the placement preview with the player · Align slope tilts dragged assets to match ramps or walls"));
                 if (s.snap) {

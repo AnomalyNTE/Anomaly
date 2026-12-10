@@ -140,7 +140,21 @@ class Persistence {
         "maxLength": 512
       }
     },
+    "recentBlueprints": {
+      "type": "array",
+      "maxItems": 32,
+      "items": {
+        "type": "string",
+        "maxLength": 4096
+      }
+    },
     "folderSortByCount": {
+      "type": "boolean"
+    },
+    "brushRandomYaw": {
+      "type": "boolean"
+    },
+    "brushRandomScale": {
       "type": "boolean"
     },
     "snap": {

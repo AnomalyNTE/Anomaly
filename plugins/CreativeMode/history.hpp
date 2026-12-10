@@ -8,8 +8,8 @@
 
 namespace creative_mode {
 inline bool SamePose(const Pose& a,const Pose& b) { return a.position == b.position && a.rotation == b.rotation && a.scale == b.scale; }
-inline bool SameItem(const Item& a,const Item& b) { return a.asset == b.asset && SamePose(a.pose,b.pose) && a.collision == b.collision && a.group == b.group && a.subgroups == b.subgroups && a.locked == b.locked; }
-enum class EditKind { place,remove,transform,duplicate,group,ungroup,restore,clear,rename,lock,replace };
+inline bool SameItem(const Item& a,const Item& b) { return a.asset == b.asset && SamePose(a.pose,b.pose) && a.collision == b.collision && a.group == b.group && a.subgroups == b.subgroups && a.locked == b.locked && a.hidden == b.hidden; }
+enum class EditKind { place,remove,transform,duplicate,group,ungroup,restore,clear,rename,lock,replace,collision,hide };
 struct HistoryObject { std::uint64_t id{}; Item item; };
 struct HistoryRoot { std::uint64_t id{}; Pose pose; };
 struct HistoryState {
@@ -33,7 +33,8 @@ struct HistoryEntry {
     bool MetadataOnly() const {
         return std::all_of(changes.begin(),changes.end(),[](const auto& change) {
             return change.before && change.after && change.before->asset == change.after->asset &&
-                SamePose(change.before->pose,change.after->pose) && change.before->collision == change.after->collision;
+                SamePose(change.before->pose,change.after->pose) && change.before->collision == change.after->collision &&
+                change.before->hidden == change.after->hidden;
         });
     }
     std::size_t Bytes() const {
