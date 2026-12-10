@@ -577,7 +577,15 @@
     "mcp.native_group.description": "将两个或以上已追踪的原生物体编入同一原生编组以便整体联动编辑，支持撤销",
     "mcp.native_ungroup": "解组原生物体",
     "mcp.native_ungroup.description": "取消选中或指定原生物体的原生编组关系，支持撤销",
+    "mcp.native_variant": "修改原生配色变体",
+    "mcp.native_variant.description": "原地修改已追踪原生物体的 CustomPrimitiveData 配色变体（variant 0-32 或 custom_data 浮点数组），支持撤销与还原",
+    "mcp.native_clone": "克隆原生为摆件",
+    "mcp.native_clone.description": "将已追踪的大世界原生物体克隆为可自由编辑的创造模式摆件，保留姿态、配色变体与编组，可选 offset 偏移厘米",
     "mcp.native_restore": "还原原生物体",
-    "mcp.native_restore.description": "将指定、选中或全部（all=true）已追踪的原生物体还原至原始位置与可见性，支持撤销"
+    "mcp.native_restore.description": "将指定、选中或全部（all=true）已追踪的原生物体还原至原始位置与可见性，支持撤销",
+    "native.clone_to_placed": "复制为摆件",
+    "native.cloned_feedback": "已将原生物体复制为摆件",
+    "native.cloned_multi_feedback": "已将 {0} 个原生物体复制为摆件",
+    "native.variant_unsupported": "该原生物体没有可写配色槽位，可先点击“复制为摆件”后修改配色"
   }
 }

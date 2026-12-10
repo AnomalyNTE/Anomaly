@@ -144,6 +144,7 @@ struct NativeEdit {
     std::string asset;
     std::string actor_name;
     std::vector<float> custom_data;
+    std::vector<float> original_custom_data;
     std::uint32_t group{};
     Pose original_pose;
     Pose pose;
@@ -2210,6 +2211,7 @@ public:
                         }
                     }
                 } catch (...) {}
+                edit.original_custom_data = edit.custom_data;
                 Pose pose;
                 pose.position = entry.world_tf.translation;
                 pose.rotation = editor::Euler(entry.world_tf.rotation);
@@ -2295,6 +2297,84 @@ public:
         }
         edit.hidden = hidden;
     }
+    bool SetNativeCustomData(NativeEdit& edit, const std::vector<float>& values) {
+        if (!NativeAlive(edit) || !EnsureNativeEdit()) return false;
+        auto next = values;
+        NormalizeCustomData(next);
+        if (IsFastGeo(edit.kind)) {
+            const auto comp = FastGeoAliveComp(edit);
+            if (!comp) return false;
+            const auto* vt = ValidateFastGeoVtable(comp);
+            if (!vt || !vt->render_valid) return false;
+            if (edit.kind == NativeKind::fastgeo_ism_instance) {
+                const auto inst_arr = Read<NativeArray>(comp + fg_.ism_instances_offset);
+                const auto cd_arr = Read<NativeArray>(comp + fg_.ism_custom_data_offset);
+                if (inst_arr.count <= 0 || edit.instance_index < 0 || edit.instance_index >= inst_arr.count ||
+                    !cd_arr.data || cd_arr.count <= 0 || (cd_arr.count % inst_arr.count) != 0) return false;
+                const auto stride = static_cast<std::size_t>(cd_arr.count / inst_arr.count);
+                if (stride == 0 || stride > MaxCustomDataFloats) return false;
+                std::vector<float> buf(stride, 0.0f);
+                for (std::size_t i = 0; i < std::min(stride, next.size()); ++i) buf[i] = next[i];
+                if (!WriteNativeBytes(cd_arr.data + static_cast<Address>(edit.instance_index) * stride * sizeof(float),
+                                      buf.data(), stride * sizeof(float))) return false;
+                FastGeoRebuildRender(comp, *vt, !edit.hidden);
+                NormalizeCustomData(buf);
+                edit.custom_data = std::move(buf);
+                return true;
+            }
+            const auto comp_cd = Read<NativeArray>(comp + fg_.custom_primitive_data_offset);
+            if (!comp_cd.data || comp_cd.count <= 0 || comp_cd.count > static_cast<std::int32_t>(MaxCustomDataFloats)) return false;
+            const auto count = static_cast<std::size_t>(comp_cd.count);
+            std::vector<float> buf(count, 0.0f);
+            for (std::size_t i = 0; i < std::min(count, next.size()); ++i) buf[i] = next[i];
+            if (!WriteNativeBytes(comp_cd.data, buf.data(), count * sizeof(float))) return false;
+            FastGeoRebuildRender(comp, *vt, !edit.hidden);
+            NormalizeCustomData(buf);
+            edit.custom_data = std::move(buf);
+            return true;
+        }
+        const auto comp = Resolve(edit.component);
+        if (!comp) return false;
+        if (edit.kind == NativeKind::ism_instance) {
+            if (edit.instance_index < 0) return false;
+            std::int32_t stride{};
+            try {
+                const auto num_f = Property(Class(comp), {"NumCustomDataFloats", "IntProperty", 4});
+                stride = Read<std::int32_t>(comp + num_f.offset);
+            } catch (...) { return false; }
+            if (stride <= 0 || stride > static_cast<std::int32_t>(MaxCustomDataFloats)) return false;
+            if (!TryBindOptional(ism_set_cd_state_, "/Script/Engine.InstancedStaticMeshComponent:SetCustomDataValue",
+                    {{"InstanceIndex", "IntProperty", 4}, {"CustomDataIndex", "IntProperty", 4},
+                     {"CustomDataValue", "FloatProperty", 4}, {"bMarkRenderStateDirty", "BoolProperty", 1},
+                     {"ReturnValue", "BoolProperty", 1}})) return false;
+            const auto count = static_cast<std::size_t>(stride);
+            std::vector<float> applied(count, 0.0f);
+            for (std::size_t i = 0; i < std::min(count, next.size()); ++i) applied[i] = next[i];
+            for (std::size_t i = 0; i < count; ++i) {
+                Call("/Script/Engine.InstancedStaticMeshComponent:SetCustomDataValue", comp, [&](Parameters& p) {
+                    p.Put("InstanceIndex", edit.instance_index);
+                    p.Put("CustomDataIndex", static_cast<std::int32_t>(i));
+                    p.Put("CustomDataValue", applied[i]);
+                    p.Put("bMarkRenderStateDirty", i + 1 == count);
+                });
+            }
+            NormalizeCustomData(applied);
+            edit.custom_data = std::move(applied);
+            return true;
+        }
+        if (!TryBindOptional(cpd_set_state_, "/Script/Engine.PrimitiveComponent:SetCustomPrimitiveDataFloat",
+                {{"DataIndex", "IntProperty", 4}, {"Value", "FloatProperty", 4}})) return false;
+        const std::size_t slots = std::max(edit.custom_data.size(), next.size());
+        for (std::size_t i = 0; i < slots; ++i) {
+            const float val = i < next.size() ? next[i] : 0.0f;
+            Call("/Script/Engine.PrimitiveComponent:SetCustomPrimitiveDataFloat", comp, [&](Parameters& p) {
+                p.Put("DataIndex", static_cast<std::int32_t>(i));
+                p.Put("Value", val);
+            });
+        }
+        edit.custom_data = std::move(next);
+        return true;
+    }
     void RestoreNative(NativeEdit& edit) {
         if (!NativeAlive(edit) || !EnsureNativeEdit()) return;
         if (IsFastGeo(edit.kind)) {
@@ -2302,6 +2382,7 @@ public:
             return;
         }
         if (edit.hidden) SetNativeHidden(edit, false);
+        if (edit.custom_data != edit.original_custom_data) static_cast<void>(SetNativeCustomData(edit, edit.original_custom_data));
         MoveNative(edit, edit.original_pose);
         if (edit.kind == NativeKind::static_mesh && edit.mobility_changed) {
             if (const auto comp = Resolve(edit.component)) {
@@ -2398,6 +2479,7 @@ private:
                 }
             } catch (...) {}
         }
+        edit.original_custom_data = edit.custom_data;
         Transform world_tf{};
         if (edit.kind == NativeKind::ism_instance) {
             const auto res = Call("/Script/Engine.InstancedStaticMeshComponent:GetInstanceTransform", comp, [&](Parameters& p) {
@@ -3033,6 +3115,7 @@ private:
                     }
                 }
             } catch (...) {}
+            edit.original_custom_data = edit.custom_data;
             Pose pose;
             pose.position = chosen.world_tf.translation;
             pose.rotation = editor::Euler(chosen.world_tf.rotation);
@@ -3128,6 +3211,7 @@ private:
         }
     }
     void RestoreFastGeoNative(NativeEdit& edit) {
+        if (edit.custom_data != edit.original_custom_data) static_cast<void>(SetNativeCustomData(edit, edit.original_custom_data));
         if (edit.kind == NativeKind::fastgeo_static_mesh) {
             if (edit.hidden) SetFastGeoHidden(edit, false);
             MoveFastGeoNative(edit, edit.original_pose, true);
@@ -3171,7 +3255,7 @@ private:
     std::int8_t break_hit_state_{}, comp_get_tf_state_{}, comp_set_tf_state_{}, get_col_state_{}, get_owner_state_{}, ism_get_tf_state_{}, ism_upd_tf_state_{};
     std::int8_t trace_objects_state_{}, get_comp_by_class_state_{}, static_mesh_bounds_state_{}, is_visible_state_{}, actor_owner_state_{}, trace_profile_state_{}, str_to_name_state_{};
     std::int8_t get_all_actors_state_{}, get_comps_by_class_state_{}, ism_count_state_{}, ism_overlap_sphere_state_{};
-    std::int8_t cpd_set_state_{}, is_valid_state_{};
+    std::int8_t cpd_set_state_{}, ism_set_cd_state_{}, is_valid_state_{};
     bool native_fields_cached_{}, has_actor_hidden_{}, has_actor_root_{}, has_comp_hidden_{}, has_smc_mesh_{};
     Field actor_hidden_field_{}, actor_root_field_{}, comp_hidden_field_{}, smc_mesh_field_{};
     std::unordered_map<std::string, std::optional<Vector>> surface_anchors_;

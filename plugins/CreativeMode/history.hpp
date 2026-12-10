@@ -17,8 +17,11 @@ inline bool SameNativeKey(const NativeEdit& a,const NativeEdit& b) {
     }
     return a.component.id == b.component.id && a.component.generation == b.component.generation && a.instance_index == b.instance_index;
 }
+inline bool IsNativeModified(const NativeEdit& edit) {
+    return edit.hidden || edit.group != 0 || !SamePose(edit.pose,edit.original_pose) || edit.custom_data != edit.original_custom_data;
+}
 inline bool SameNativeState(const NativeEdit& a,const NativeEdit& b) {
-    return SamePose(a.pose,b.pose) && a.hidden == b.hidden && a.group == b.group;
+    return SamePose(a.pose,b.pose) && a.hidden == b.hidden && a.group == b.group && a.custom_data == b.custom_data;
 }
 enum class EditKind { place,remove,transform,duplicate,group,ungroup,restore,clear,rename,lock,replace,collision,hide,variant };
 struct HistoryObject { std::uint64_t id{}; Item item; };
@@ -83,15 +86,15 @@ inline HistoryEntry HistoryDifference(EditKind kind,const HistoryState& before,c
         const auto found = std::find_if(after.native_edits.begin(),after.native_edits.end(),[&](const NativeEdit& cur) { return SameNativeKey(prev,cur); });
         if (found != after.native_edits.end()) {
             if (!SameNativeState(prev,*found)) result.native_changes.push_back({prev,*found});
-        } else if (prev.hidden || prev.group || !SamePose(prev.pose,prev.original_pose)) {
-            NativeEdit restored = prev; restored.pose = prev.original_pose; restored.hidden = false; restored.group = 0;
+        } else if (IsNativeModified(prev)) {
+            NativeEdit restored = prev; restored.pose = prev.original_pose; restored.hidden = false; restored.group = 0; restored.custom_data = prev.original_custom_data;
             result.native_changes.push_back({prev,std::move(restored)});
         }
     }
     for (const auto& cur : after.native_edits) {
         const bool had = std::any_of(before.native_edits.begin(),before.native_edits.end(),[&](const NativeEdit& prev) { return SameNativeKey(prev,cur); });
-        if (!had && (cur.hidden || cur.group || !SamePose(cur.pose,cur.original_pose))) {
-            NativeEdit orig = cur; orig.pose = cur.original_pose; orig.hidden = false; orig.group = 0;
+        if (!had && IsNativeModified(cur)) {
+            NativeEdit orig = cur; orig.pose = cur.original_pose; orig.hidden = false; orig.group = 0; orig.custom_data = cur.original_custom_data;
             result.native_changes.push_back({std::move(orig),cur});
         }
     }

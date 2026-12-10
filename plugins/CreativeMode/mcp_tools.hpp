@@ -105,6 +105,8 @@ public:
             add("native.hide","mcp.native_hide","Hide or show native objects","Hide or show tracked native world objects (or all tracked with all=true) without destroying game actors; supports undo",{{"ids",ids},{"hidden",{{"type","boolean"}}},{"expand_group",{{"type","boolean"}}},{"all",{{"type","boolean"}}}},Json::array({"hidden"}),write);
             add("native.group","mcp.native_group","Group native objects","Combine two or more tracked native world objects into a native group for rigid editing and selection; supports undo",{{"ids",ids}},Json::array(),write);
             add("native.ungroup","mcp.native_ungroup","Ungroup native objects","Remove native group membership from selected or supplied tracked native world objects; supports undo",{{"ids",ids}},Json::array(),write);
+            add("native.set_variant","mcp.native_variant","Set native style variant","Modify CustomPrimitiveData style variant (variant integer 0-32 or custom_data float array) in place on tracked native world objects; supports undo and restore",{{"ids",ids},{"variant",variant_schema},{"custom_data",custom_data_schema},{"expand_group",{{"type","boolean"}}}},Json::array(),write);
+            add("native.clone_to_placed","mcp.native_clone","Clone native objects as placed","Clone tracked native world objects into CreativeMode-owned placed objects preserving pose, style variant and group; optional offset shifts world XYZ in centimeters; poll status until complete",{{"ids",ids},{"expand_group",{{"type","boolean"}}},{"offset",array}},Json::array(),write);
             add("native.restore","mcp.native_restore","Restore native objects","Restore supplied, selected or all (all=true) tracked native world objects to their original world transforms and visibility; supports undo",{{"ids",ids},{"all",{{"type","boolean"}}}},Json::array(),remove);
             accepting_.store(true); return true;
         } catch (...) {
@@ -433,7 +435,8 @@ private:
             {"hidden", edit.hidden},
             {"group", edit.group},
             {"custom_data", edit.custom_data},
-            {"modified", edit.hidden || edit.group != 0 || !SamePose(edit.pose, edit.original_pose)}
+            {"original_custom_data", edit.original_custom_data},
+            {"modified", IsNativeModified(edit)}
         };
     }
     std::vector<std::uint64_t> NativeTargetIds(const Json& args, bool default_expand = true) const {
@@ -850,6 +853,64 @@ private:
                 ++c_.edit_revision; ++c_.scene_revision;
             }
             return StatusInfo();
+        }
+        if (name == "native.set_variant") {
+            bool provided{};
+            const auto cdata = ParseCustomData(args, provided);
+            Check(provided, "mcp.error_arguments", "Invalid tool arguments");
+            const auto target_ids = NativeTargetIds(args, true);
+            Check(!target_ids.empty(), "mcp.error_ids", "Invalid or missing object IDs");
+            std::size_t updated{}, unsupported{};
+            BeginEdit(c_, EditKind::variant);
+            try {
+                for (const auto id : target_ids) {
+                    const auto found = std::find_if(c_.native_edits.begin(), c_.native_edits.end(), [&](const NativeEdit& e) { return e.id == id; });
+                    if (found == c_.native_edits.end() || !c_.engine->NativeAlive(*found)) continue;
+                    if (found->custom_data == cdata) continue;
+                    if (c_.engine->SetNativeCustomData(*found, cdata)) ++updated;
+                    else ++unsupported;
+                }
+            } catch (...) { FinishEdit(c_); throw; }
+            FinishEdit(c_);
+            if (updated > 0) { ++c_.edit_revision; ++c_.scene_revision; }
+            auto resp = StatusInfo();
+            resp["updated"] = updated;
+            resp["unsupported"] = unsupported;
+            return resp;
+        }
+        if (name == "native.clone_to_placed") {
+            const auto target_ids = NativeTargetIds(args, true);
+            Check(!target_ids.empty(), "mcp.error_ids", "Invalid or missing object IDs");
+            Vector offset{};
+            if (args.contains("offset")) {
+                offset = args.at("offset").get<Vector>();
+                Check(Finite(offset), "mcp.error_arguments", "Invalid tool arguments");
+            }
+            std::vector<const NativeEdit*> targets;
+            for (const auto id : target_ids) {
+                const auto found = std::find_if(c_.native_edits.begin(), c_.native_edits.end(), [&](const NativeEdit& e) { return e.id == id; });
+                if (found != c_.native_edits.end() && AssetPath(found->asset) && c_.engine->NativeAlive(*found)) targets.push_back(&*found);
+            }
+            Check(!targets.empty(), "mcp.error_ids", "Invalid or missing object IDs");
+            Check(targets.size() <= Limits::SpawnBatch && c_.items.size() + targets.size() <= SceneLimit(c_),
+                "error.limit", "The scene object limit has been reached");
+            const std::uint32_t placed_group = (targets.size() > 1 && NativeSelectionSingleGroup(c_.native_edits, target_ids))
+                ? FreeGroup(c_.items) : 0u;
+            std::vector<QueuedSpawn> queued;
+            queued.reserve(targets.size());
+            for (const auto* edit : targets) {
+                Pose pose = edit->pose;
+                for (std::size_t a = 0; a < 3; ++a) pose.position[a] += offset[a];
+                Item spec{edit->asset, pose, true, placed_group, {}, false, false, edit->custom_data};
+                NormalizeCustomData(spec.custom_data);
+                queued.emplace_back(std::move(spec), SpawnMode::raw);
+            }
+            Begin("clone_native", Phase::queue, queued.size());
+            BeginEdit(c_, EditKind::place);
+            c_.restore_queue.assign(queued.begin(), queued.end());
+            c_.spawn_selection.clear();
+            c_.select_spawned = true;
+            return {{"accepted", true}, {"job", JobInfo()}};
         }
         if (name == "native.restore") {
             const bool all = args.value("all", false);

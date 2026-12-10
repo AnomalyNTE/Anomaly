@@ -186,6 +186,8 @@ not call a scene accepted while the latest images still show a known defect.
 | `native.hide` | Hide or show tracked native objects (`ids`, selection, or `all: true`) via `hidden: true/false`; optional `expand_group` |
 | `native.group` | Group two or more tracked native objects (`ids` or selection) for rigid transforms |
 | `native.ungroup` | Remove native group membership from `ids` or selection |
+| `native.set_variant` | Set `variant` (`0`-`32`) or `custom_data` in place on tracked native objects (`ids` or selection); supports undo and restore |
+| `native.clone_to_placed` | Clone tracked native objects into CreativeMode-owned placed objects preserving pose, variant and group; optional `offset` in cm |
 | `native.restore` | Restore supplied `ids`, selection, or all (`all: true`) tracked native objects to their original transforms and visibility |
 | `history.undo` | Undo the previous completed edit |
 | `history.redo` | Redo an undone edit |

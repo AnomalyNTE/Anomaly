@@ -729,7 +729,7 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
             if (view->native_edits) {
                 for (const auto& edit : *view->native_edits) {
                     if (Contains(view->selected_native_ids, edit.id)) selected_natives.push_back(&edit);
-                    if (edit.hidden || edit.group != 0 || !SamePose(edit.pose, edit.original_pose)) ++native_modified_count;
+                    if (IsNativeModified(edit)) ++native_modified_count;
                 }
             }
             const NativeEdit* selected_native = selected_natives.size() == 1 ? selected_natives.front() : nullptr;
@@ -819,7 +819,7 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                                     indent = row_space.frame_height + row_space.item_spacing_x;
                                     if (ui.set_cursor_pos_x) ui.set_cursor_pos_x(ui.user, row_space.cursor_x + indent);
                                 }
-                                const bool modified = edit.hidden || edit.group != 0 || !SamePose(edit.pose, edit.original_pose);
+                                const bool modified = IsNativeModified(edit);
                                 const float restore_w = modified ? std::max(56.0f, row_space.frame_height * 2.2f) : 0.0f;
                                 const float main_w = std::max(24.0f, row_space.available_width - indent - (modified ? (restore_w + row_space.item_spacing_x) : 0.0f));
                                 std::string nat_label = "#" + std::to_string(edit.id) + " " + (AssetPath(edit.asset) ? c.names->Name(edit.asset).label : edit.actor_name);
@@ -1126,8 +1126,31 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                 } else if (properties.visible && !selected_natives.empty()) {
                     const bool nat_any_visible = std::any_of(selected_natives.begin(), selected_natives.end(), [](const NativeEdit* e) { return !e->hidden; });
                     const bool nat_any_modified = std::any_of(selected_natives.begin(), selected_natives.end(), [](const NativeEdit* e) {
-                        return e->hidden || e->group != 0 || !SamePose(e->pose, e->original_pose);
+                        return IsNativeModified(*e);
                     });
+                    const bool nat_any_cloneable = std::any_of(selected_natives.begin(), selected_natives.end(), [](const NativeEdit* e) {
+                        return AssetPath(e->asset);
+                    });
+                    const bool nat_any_variant = std::any_of(selected_natives.begin(), selected_natives.end(), [](const NativeEdit* e) {
+                        return !e->custom_data.empty();
+                    });
+                    const std::uint64_t nat_head_id = selected_natives.front()->id ^ (static_cast<std::uint64_t>(selected_natives.size()) << 32);
+                    if (!r.drag.Active() && (r.native_pose_revision != view->edit_revision || r.native_pose_id != nat_head_id)) {
+                        r.native_pose_revision = view->edit_revision;
+                        r.native_pose_id = nat_head_id;
+                        if (selected_native) {
+                            r.native_pose = selected_native->pose;
+                        } else {
+                            Vector low{1e30, 1e30, 1e30}, high{-1e30, -1e30, -1e30};
+                            for (const auto* e : selected_natives) {
+                                for (const auto& pt : e->corners) {
+                                    for (std::size_t a = 0; a < 3; ++a) { low[a] = std::min(low[a], pt[a]); high[a] = std::max(high[a], pt[a]); }
+                                }
+                            }
+                            r.native_pose = {};
+                            for (std::size_t a = 0; a < 3; ++a) r.native_pose.position[a] = std::midpoint(low[a], high[a]);
+                        }
+                    }
                     if (selected_native) {
                         const std::string display = AssetPath(selected_native->asset) ? c.names->Name(selected_native->asset).label : selected_native->actor_name;
                         std::string header;
@@ -1173,6 +1196,14 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                                 changed |= OpenAssetFolder(c, selected_native->asset, selected_native->custom_data);
                             }
                         }
+                        ui.table_next_row(ui.user); ui.table_next_column(ui.user);
+                        if (button(TextLocalized("native.clone_to_placed","Clone as placed"), view->ready && nat_any_cloneable, -1)) {
+                            Request(c, {Action::clone_native_to_placed, view->world, s});
+                        }
+                        ui.table_next_column(ui.user);
+                        if (button(TextLocalized("editor.snap_ground","Ground"), view->ready && nat_any_visible, -1)) {
+                            Request(c, {Action::snap_native_ground, view->world, s});
+                        }
                         if (selected_natives.size() > 1 || native_any_group) {
                             ui.table_next_row(ui.user); ui.table_next_column(ui.user);
                             if (button(TextLocalized("selection.group","Group"), view->ready && selected_natives.size() > 1 && !native_single_group, -1)) {
@@ -1188,16 +1219,55 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                             Request(c, {Action::toggle_native_hide, view->world, s});
                         }
                         ui.table_next_column(ui.user);
-                        if (button(TextLocalized("editor.snap_ground","Ground"), view->ready && nat_any_visible, -1)) {
-                            Request(c, {Action::snap_native_ground, view->world, s});
-                        }
-                        ui.table_next_row(ui.user); ui.table_next_column(ui.user);
                         if (button(TextLocalized("native.restore","Restore"), view->ready && nat_any_modified, -1)) {
                             Request(c, {Action::restore_native, view->world, s});
                         }
-                        ui.table_next_column(ui.user);
-                        if (button(TextLocalized("native.restore_all","Restore all"), view->ready && native_modified_count > 0, -1)) {
-                            Request(c, {Action::restore_all_native, view->world, s});
+                        if (native_modified_count > 0) {
+                            ui.table_next_row(ui.user); ui.table_next_column(ui.user);
+                            if (button(TextLocalized("native.restore_all","Restore all"), view->ready, -1)) {
+                                Request(c, {Action::restore_all_native, view->world, s});
+                            }
+                            ui.table_next_column(ui.user);
+                        }
+                    }
+                    {
+                        const std::vector<float> empty_cd;
+                        const auto& lead_cd = selected_native ? selected_native->custom_data : selected_natives.front()->custom_data;
+                        draw_variant_selector("native", lead_cd.empty() ? empty_cd : lead_cd, r.native_variant_picker_open,
+                            view->ready && !view->has_preview && !view->restoring, nat_any_variant,
+                            [&](int variant) {
+                                Command cmd{Action::set_native_custom_data, view->world, s};
+                                cmd.custom_data_index = 0;
+                                cmd.custom_data_value = static_cast<float>(variant);
+                                Request(c, std::move(cmd));
+                            },
+                            [&]() {
+                                Command cmd{Action::set_native_custom_data, view->world, s};
+                                cmd.custom_data_index = -1;
+                                Request(c, std::move(cmd));
+                            });
+                    }
+                    if (nat_any_visible) {
+                        ui.separator(ui.user);
+                        if (TablePanel table{ui,"native-transform",3}; table.visible) {
+                            ui.table_next_row(ui.user); ui.table_next_column(ui.user); number(TextLocalized("label.x","X (cm)"),r.native_pose.position[0],s.move_step,false);
+                            ui.table_next_column(ui.user); number(TextLocalized("label.y","Y (cm)"),r.native_pose.position[1],s.move_step,false);
+                            ui.table_next_column(ui.user); number(TextLocalized("label.z","Z (cm)"),r.native_pose.position[2],s.move_step,false);
+                            ui.table_next_row(ui.user); ui.table_next_column(ui.user); number(TextLocalized("label.pitch","Pitch (degrees)"),r.native_pose.rotation[0],s.angle_step,false);
+                            ui.table_next_column(ui.user); number(TextLocalized("label.yaw","Yaw (degrees)"),r.native_pose.rotation[1],s.angle_step,false);
+                            ui.table_next_column(ui.user); number(TextLocalized("label.roll","Roll (degrees)"),r.native_pose.rotation[2],s.angle_step,false);
+                        }
+                        if (selected_natives.size() > 1) {
+                            uniform_scale(r.native_pose.scale);
+                        } else if (TablePanel table{ui,"native-scale",3}; table.visible) {
+                            ui.table_next_row(ui.user); ui.table_next_column(ui.user); number(TextLocalized("label.scale_x","Scale X"),r.native_pose.scale[0],0.01,false);
+                            ui.table_next_column(ui.user); number(TextLocalized("label.scale_y","Scale Y"),r.native_pose.scale[1],0.01,false);
+                            ui.table_next_column(ui.user); number(TextLocalized("label.scale_z","Scale Z"),r.native_pose.scale[2],0.01,false);
+                        }
+                        if (button(TextLocalized("action.apply","Apply transform"), view->ready && !view->has_preview && !view->restoring && r.native_pose.Valid(), -1)) {
+                            Command cmd{Action::move_native, view->world, s};
+                            cmd.pose = r.native_pose;
+                            Request(c, std::move(cmd));
                         }
                     }
                     if (selected_native) {

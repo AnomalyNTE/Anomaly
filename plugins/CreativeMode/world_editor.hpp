@@ -747,7 +747,7 @@ bool SceneInput(Context& c, const AnomalyUiServiceV1& ui) {
     if (pressed) {
         if (r.drag.Begin(frame,mouse)) {
             r.drag.gesture = ++r.next_gesture;
-            r.drag.clone = !frame->preview && !frame->native_world && (input.modifiers&ANOMALY_INPUT_MODIFIER_V1_ALT) != 0;
+            r.drag.clone = !frame->preview && (input.modifiers&ANOMALY_INPUT_MODIFIER_V1_ALT) != 0;
             if (frame->preview) {
                 changed |= r.settings.follow_player; r.settings.follow_player = false;
                 send(Action::freeze_preview);
@@ -1196,7 +1196,7 @@ bool DrawEditorToolbar(Context& c, const AnomalyUiServiceV1& ui) {
     if (v->native_edits) {
         for (const auto& edit : *v->native_edits) {
             if (Contains(v->selected_native_ids, edit.id)) sel_natives.push_back(&edit);
-            if (edit.hidden || edit.group != 0 || !SamePose(edit.pose, edit.original_pose)) ++native_modified_count;
+            if (IsNativeModified(edit)) ++native_modified_count;
         }
     }
     const NativeEdit* sel_native = sel_natives.size() == 1 ? sel_natives.front() : nullptr;
@@ -1204,7 +1204,10 @@ bool DrawEditorToolbar(Context& c, const AnomalyUiServiceV1& ui) {
     const bool native_any_group = v->native_edits && NativeSelectionHasAnyGroup(*v->native_edits, v->selected_native_ids);
     const bool native_any_visible = std::any_of(sel_natives.begin(), sel_natives.end(), [](const NativeEdit* e) { return !e->hidden; });
     const bool native_any_modified = std::any_of(sel_natives.begin(), sel_natives.end(), [](const NativeEdit* e) {
-        return e->hidden || e->group != 0 || !SamePose(e->pose, e->original_pose);
+        return IsNativeModified(*e);
+    });
+    const bool native_any_cloneable = std::any_of(sel_natives.begin(), sel_natives.end(), [](const NativeEdit* e) {
+        return AssetPath(e->asset);
     });
     if (c.render.world_edit_mode || !sel_natives.empty() || native_count > 0) {
         ui.separator(ui.user);
@@ -1248,6 +1251,9 @@ bool DrawEditorToolbar(Context& c, const AnomalyUiServiceV1& ui) {
         if (!sel_natives.empty()) {
             if (sel_native && native_btn(c.localizer.Text("native.locate", "Locate mesh") + "###nat-locate", AssetPath(sel_native->asset))) {
                 changed |= LocateAssetInCatalog(c, sel_native->asset, sel_native->custom_data);
+            }
+            if (native_btn(c.localizer.Text("native.clone_to_placed", "Clone as placed") + "###nat-clone", v->ready && native_any_cloneable)) {
+                Request(c, {Action::clone_native_to_placed, v->world, s});
             }
             if (sel_natives.size() > 1 && !native_single_group) {
                 if (native_btn(c.localizer.Text("selection.group", "Group") + "###nat-group", v->ready)) {
