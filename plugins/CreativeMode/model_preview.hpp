@@ -76,7 +76,7 @@ public:
                     engine.Call("/Script/Engine.SceneCaptureComponent:ClearShowOnlyComponents",component);
                     if (model_.actor.id) engine.Destroy(model_);
                     const auto pose = engine.PreviewMeshPose(pending_->asset,stage);
-                    model_ = engine.Spawn({pending_->asset,pose,false},0,true); asset_ = pending_->asset;
+                    model_ = engine.Spawn({pending_->asset,pose,false},0,true,false); asset_ = pending_->asset;
                     engine.PreviewOnly(model_);
                     engine.Call("/Script/Engine.SceneCaptureComponent:ShowOnlyActorComponents",component,[&](Parameters& p) {
                         p.Put("InActor",engine.Resolve(model_.actor)); p.Put("bIncludeFromChildActors",false);

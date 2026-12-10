@@ -35,6 +35,18 @@ inline bool AssetPath(std::string_view path) {
         path.find_first_of(":\\\"'\r\n\t ") == std::string_view::npos &&
         path.find('\0') == std::string_view::npos;
 }
+inline bool FolderPath(std::string_view path) {
+    if (path.size() < 6 || path.size() > 512 || !(path.starts_with("/Game/") || path.starts_with("/Engine/")) || !path.ends_with('/')) return false;
+    return path.find("..") == std::string_view::npos && path.find("//") == std::string_view::npos &&
+        path.find_first_of(":\\\"'\r\n\t ") == std::string_view::npos && path.find('\0') == std::string_view::npos;
+}
+inline std::string AssetFolder(std::string_view asset_path) {
+    if (!AssetPath(asset_path)) return {};
+    const auto slash = asset_path.rfind('/');
+    if (slash == std::string_view::npos || slash == 0) return {};
+    const auto folder = asset_path.substr(0, slash + 1);
+    return FolderPath(folder) ? std::string(folder) : std::string{};
+}
 struct Pose {
     Vector position{};
     Vector rotation{}; // UE pitch, yaw, roll in degrees.
@@ -83,6 +95,42 @@ inline Vector Forward(const Vector& rotation) {
     const auto pitch = rotation[0] * rad, yaw = rotation[1] * rad;
     return {std::cos(pitch) * std::cos(yaw), std::cos(pitch) * std::sin(yaw), std::sin(pitch)};
 }
+struct CameraBasis { Vector forward, right, up; };
+inline CameraBasis FreeCamBasis(const Vector& rotation) {
+    const auto rad = std::numbers::pi / 180.0;
+    const auto pitch = rotation[0] * rad, yaw = rotation[1] * rad;
+    const auto cp = std::cos(pitch), sp = std::sin(pitch);
+    const auto cy = std::cos(yaw), sy = std::sin(yaw);
+    return {{cp * cy, cp * sy, sp}, {-sy, cy, 0.0}, {-sp * cy, -sp * sy, cp}};
+}
+inline void FreeCamLook(Pose& pose, double dx, double dy, double sensitivity) {
+    pose.rotation[1] = std::remainder(pose.rotation[1] + dx * sensitivity, 360.0);
+    pose.rotation[0] = std::clamp(pose.rotation[0] - dy * sensitivity, -89.0, 89.0);
+    pose.rotation[2] = 0.0;
+}
+inline void FreeCamPan(Pose& pose, double dx, double dy, double cm_per_px) {
+    const auto basis = FreeCamBasis(pose.rotation);
+    for (std::size_t a = 0; a < 3; ++a)
+        pose.position[a] += (-basis.right[a] * dx + basis.up[a] * dy) * cm_per_px;
+}
+inline void FreeCamDolly(Pose& pose, double notches, double cm_per_notch) {
+    const auto basis = FreeCamBasis(pose.rotation);
+    for (std::size_t a = 0; a < 3; ++a)
+        pose.position[a] += basis.forward[a] * (notches * cm_per_notch);
+}
+inline void FreeCamOrbit(Pose& pose, const Vector& pivot, double dx, double dy, double sensitivity) {
+    const double ox = pose.position[0] - pivot[0], oy = pose.position[1] - pivot[1], oz = pose.position[2] - pivot[2];
+    const double dist = std::clamp(std::sqrt(ox * ox + oy * oy + oz * oz), 50.0, 20000.0);
+    FreeCamLook(pose, dx, dy, sensitivity);
+    const auto fwd = Forward(pose.rotation);
+    for (std::size_t a = 0; a < 3; ++a) pose.position[a] = pivot[a] - fwd[a] * dist;
+}
+inline void FreeCamFocus(Pose& pose, const Vector& target, double radius) {
+    const double dist = std::clamp(radius * 2.6, 150.0, 4000.0);
+    const auto fwd = Forward(pose.rotation);
+    for (std::size_t a = 0; a < 3; ++a) pose.position[a] = target[a] - fwd[a] * dist;
+    pose.rotation[2] = 0.0;
+}
 inline void Snap(Pose& pose, double grid, double angle) {
     if (grid > 0) for (auto& n : pose.position) n = std::round(n / grid) * grid;
     if (angle > 0) for (auto& n : pose.rotation) n = std::round(n / angle) * angle;
@@ -93,28 +141,97 @@ struct Item {
     bool collision{true};
     std::uint32_t group{};
     std::vector<std::uint32_t> subgroups;
+    bool locked{};
+    bool hidden{};
 };
 struct Settings {
     std::string filter, scene_filter, asset{"/Engine/BasicShapes/Cube.Cube"}, folder;
     std::string blueprint_file{"blueprint.anobp"};
     bool blueprint_relative{};
+    bool blueprint_combine{};
     double distance{500}, height{}, move_step{50}, angle_step{15}, grid{50};
     bool snap{true}, collision{true}, follow_player{};
     Vector rotation{}, scale{1, 1, 1};
     std::uint32_t category{};
     std::uint32_t object_limit{Limits::DefaultSceneItems};
     bool editor_enabled{true}, fine_tune{};
-    bool move_handles{true},rotate_handles{true},scale_handles{true};
+    bool move_handles{true},rotate_handles{true},scale_handles{true},local_move{},align_surface{};
     double preview_yaw{35},preview_elevation{20},preview_zoom{1};
+    std::vector<std::string> favorites,recent_assets,favorite_folders,recent_blueprints;
+    bool folder_sort_by_count{true};
+    bool brush_random_yaw{},brush_random_scale{};
+    double free_cam_speed{1.0}, free_cam_sensitivity{0.25};
+    bool free_cam_stream{};
 };
+inline bool BlueprintFilePath(std::string_view path) {
+    if (path.size() < 7 || path.size() > 4096 || path.find('\0') != std::string_view::npos) return false;
+    const auto dot = path.rfind('.');
+    if (dot == std::string_view::npos || path.size() - dot != 6) return false;
+    std::string ext(path.substr(dot));
+    for (auto& ch : ext) if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+    return ext == ".anobp";
+}
 inline bool Valid(const Settings& s) {
     const auto range = [](double n, double low, double high) { return std::isfinite(n) && n >= low && n <= high; };
+    const auto valid_paths = [](const std::vector<std::string>& list, std::size_t limit) {
+        return list.size() <= limit && std::all_of(list.begin(), list.end(), [](const std::string& p) { return AssetPath(p); });
+    };
+    const auto valid_folders = [](const std::vector<std::string>& list, std::size_t limit) {
+        return list.size() <= limit && std::all_of(list.begin(), list.end(), [](const std::string& p) { return FolderPath(p); });
+    };
+    const auto valid_blueprints = [](const std::vector<std::string>& list, std::size_t limit) {
+        return list.size() <= limit && std::all_of(list.begin(), list.end(), [](const std::string& p) { return BlueprintFilePath(p); });
+    };
     return s.filter.size() <= 128 && s.scene_filter.size() <= 128 && s.blueprint_file.size() <= 4096 && AssetPath(s.asset) && range(s.distance, 10, 100000) &&
         range(s.height, -100000, 100000) && range(s.move_step, 0.1, 10000) &&
         range(s.angle_step, 0.1, 180) && range(s.grid, 0.1, 10000) &&
-        Pose{{}, s.rotation, s.scale}.Valid() && s.category <= 7 && s.object_limit > 0 && s.folder.size() <= 512 &&
-        (s.folder.empty() || s.folder.starts_with("/Game/") || s.folder.starts_with("/Engine/")) &&
-        std::isfinite(s.preview_yaw) && range(s.preview_elevation,-85,85) && range(s.preview_zoom,0.25,4);
+        Pose{{}, s.rotation, s.scale}.Valid() && s.category <= 9 && s.object_limit > 0 && s.folder.size() <= 512 &&
+        (s.folder.empty() || FolderPath(s.folder)) &&
+        std::isfinite(s.preview_yaw) && range(s.preview_elevation,-85,85) && range(s.preview_zoom,0.25,4) &&
+        range(s.free_cam_speed, 0.1, 10.0) && range(s.free_cam_sensitivity, 0.05, 2.0) &&
+        valid_paths(s.favorites, 128) && valid_paths(s.recent_assets, 32) && valid_folders(s.favorite_folders, 32) &&
+        valid_blueprints(s.recent_blueprints, 32);
+}
+inline bool RecordRecentAsset(Settings& s, std::string_view path) {
+    if (!AssetPath(path)) return false;
+    if (!s.recent_assets.empty() && s.recent_assets.front() == path) return false;
+    std::erase(s.recent_assets, path);
+    s.recent_assets.insert(s.recent_assets.begin(), std::string(path));
+    if (s.recent_assets.size() > 24) s.recent_assets.resize(24);
+    return true;
+}
+inline bool ToggleFavoriteAsset(Settings& s, std::string_view path) {
+    if (!AssetPath(path)) return false;
+    if (const auto it = std::find(s.favorites.begin(), s.favorites.end(), path); it != s.favorites.end()) {
+        s.favorites.erase(it);
+        return true;
+    }
+    if (s.favorites.size() >= 128) return false;
+    s.favorites.insert(s.favorites.begin(), std::string(path));
+    return true;
+}
+inline bool ToggleFavoriteFolder(Settings& s, std::string_view folder) {
+    if (!FolderPath(folder)) return false;
+    if (const auto it = std::find(s.favorite_folders.begin(), s.favorite_folders.end(), folder); it != s.favorite_folders.end()) {
+        s.favorite_folders.erase(it);
+        return true;
+    }
+    if (s.favorite_folders.size() >= 32) return false;
+    s.favorite_folders.insert(s.favorite_folders.begin(), std::string(folder));
+    return true;
+}
+inline bool RecordRecentBlueprint(Settings& s, std::string_view path) {
+    if (!BlueprintFilePath(path)) return false;
+    if (!s.recent_blueprints.empty() && s.recent_blueprints.front() == path) return false;
+    std::erase(s.recent_blueprints, path);
+    s.recent_blueprints.insert(s.recent_blueprints.begin(), std::string(path));
+    if (s.recent_blueprints.size() > 32) s.recent_blueprints.resize(32);
+    return true;
+}
+inline bool RemoveRecentBlueprint(Settings& s, std::string_view path) {
+    const auto before = s.recent_blueprints.size();
+    std::erase(s.recent_blueprints, path);
+    return s.recent_blueprints.size() != before;
 }
 struct SavedLayout { std::string world; std::vector<Item> items; GroupNames group_names; };
 struct Document { Settings settings; SavedLayout saved; };
@@ -129,11 +246,15 @@ inline void to_json(nlohmann::json& j, const Item& i) {
     j = {{"asset", i.asset}, {"pose", i.pose}, {"collision", i.collision}};
     if (i.group) j["group"] = i.group;
     if (!i.subgroups.empty()) j["subgroups"] = i.subgroups;
+    if (i.locked) j["locked"] = true;
+    if (i.hidden) j["hidden"] = true;
 }
 inline void from_json(const nlohmann::json& j, Item& i) {
     j.at("asset").get_to(i.asset); j.at("pose").get_to(i.pose); j.at("collision").get_to(i.collision);
     i.group = j.value("group",0u);
     i.subgroups = j.value("subgroups",std::vector<std::uint32_t>{});
+    i.locked = j.value("locked",false);
+    i.hidden = j.value("hidden",false);
     if (!AssetPath(i.asset) || i.subgroups.size() > Limits::HierarchyDepth ||
         std::any_of(i.subgroups.begin(),i.subgroups.end(),[](auto id) { return !id || id > MaximumGroups; })) throw std::runtime_error("Invalid placement asset path or group");
 }
@@ -142,9 +263,13 @@ inline nlohmann::json EncodeSettings(const Settings& s) {
         {"height",s.height},{"moveStep",s.move_step},{"angleStep",s.angle_step},{"grid",s.grid},{"snap",s.snap},
         {"collision",s.collision},{"rotation",s.rotation},{"scale",s.scale},{"editorEnabled",s.editor_enabled},
         {"fineTune",s.fine_tune},{"category",s.category},{"objectLimit",s.object_limit},{"followPlayer",s.follow_player},
-        {"moveHandles",s.move_handles},{"rotateHandles",s.rotate_handles},{"scaleHandles",s.scale_handles},
-        {"folder",s.folder},{"blueprintFile",s.blueprint_file},{"blueprintRelative",s.blueprint_relative},
-        {"previewYaw",s.preview_yaw},{"previewElevation",s.preview_elevation},{"previewZoom",s.preview_zoom}};
+        {"moveHandles",s.move_handles},{"rotateHandles",s.rotate_handles},{"scaleHandles",s.scale_handles},{"localMove",s.local_move},{"alignSurface",s.align_surface},
+        {"folder",s.folder},{"blueprintFile",s.blueprint_file},{"blueprintRelative",s.blueprint_relative},{"blueprintCombine",s.blueprint_combine},
+        {"previewYaw",s.preview_yaw},{"previewElevation",s.preview_elevation},{"previewZoom",s.preview_zoom},
+        {"favorites",s.favorites},{"recentAssets",s.recent_assets},{"favoriteFolders",s.favorite_folders},
+        {"recentBlueprints",s.recent_blueprints},{"folderSortByCount",s.folder_sort_by_count},
+        {"brushRandomYaw",s.brush_random_yaw},{"brushRandomScale",s.brush_random_scale},
+        {"freeCamSpeed",s.free_cam_speed},{"freeCamSensitivity",s.free_cam_sensitivity},{"freeCamStream",s.free_cam_stream}};
 }
 inline Settings DecodeSettings(const nlohmann::json& s) {
     Settings result;
@@ -155,14 +280,56 @@ inline Settings DecodeSettings(const nlohmann::json& s) {
     s.at("collision").get_to(result.collision); s.at("rotation").get_to(result.rotation); s.at("scale").get_to(result.scale);
     result.scene_filter = s.value("sceneFilter",std::string{});
     result.editor_enabled = s.value("editorEnabled",true); result.follow_player = s.value("followPlayer",false);
-    result.move_handles = s.value("moveHandles",true); result.rotate_handles = s.value("rotateHandles",true); result.scale_handles = s.value("scaleHandles",true);
+    result.move_handles = s.value("moveHandles",true); result.rotate_handles = s.value("rotateHandles",true); result.scale_handles = s.value("scaleHandles",true); result.local_move = s.value("localMove",false); result.align_surface = s.value("alignSurface",false);
     result.fine_tune = s.value("fineTune",false); result.category = s.value("category",0u);
     const auto object_limit = s.value("objectLimit",std::uint64_t{Limits::DefaultSceneItems});
     if (!object_limit || object_limit > Limits::MaximumSceneItems) throw std::runtime_error("Invalid CreativeMode object limit");
     result.object_limit = static_cast<std::uint32_t>(object_limit);
     result.folder = s.value("folder",std::string{}); result.blueprint_file = s.value("blueprintFile",std::string{"blueprint.anobp"});
     result.blueprint_relative = s.value("blueprintRelative",false);
+    result.blueprint_combine = s.value("blueprintCombine",false);
     result.preview_yaw = s.value("previewYaw",35.0); result.preview_elevation = s.value("previewElevation",20.0); result.preview_zoom = s.value("previewZoom",1.0);
+    const auto decode_paths = [&](const char* key, std::size_t limit) {
+        std::vector<std::string> out;
+        if (const auto it = s.find(key); it != s.end() && it->is_array()) {
+            for (const auto& entry : *it) {
+                if (out.size() >= limit) break;
+                if (entry.is_string()) {
+                    const auto path = entry.get<std::string>();
+                    if (AssetPath(path) && std::find(out.begin(), out.end(), path) == out.end()) out.push_back(path);
+                }
+            }
+        }
+        return out;
+    };
+    result.favorites = decode_paths("favorites", 128);
+    result.recent_assets = decode_paths("recentAssets", 32);
+    if (const auto it = s.find("favoriteFolders"); it != s.end() && it->is_array()) {
+        for (const auto& entry : *it) {
+            if (result.favorite_folders.size() >= 32) break;
+            if (entry.is_string()) {
+                const auto path = entry.get<std::string>();
+                if (FolderPath(path) && std::find(result.favorite_folders.begin(), result.favorite_folders.end(), path) == result.favorite_folders.end())
+                    result.favorite_folders.push_back(path);
+            }
+        }
+    }
+    if (const auto it = s.find("recentBlueprints"); it != s.end() && it->is_array()) {
+        for (const auto& entry : *it) {
+            if (result.recent_blueprints.size() >= 32) break;
+            if (entry.is_string()) {
+                const auto path = entry.get<std::string>();
+                if (BlueprintFilePath(path) && std::find(result.recent_blueprints.begin(), result.recent_blueprints.end(), path) == result.recent_blueprints.end())
+                    result.recent_blueprints.push_back(path);
+            }
+        }
+    }
+    result.folder_sort_by_count = s.value("folderSortByCount", true);
+    result.brush_random_yaw = s.value("brushRandomYaw", false);
+    result.brush_random_scale = s.value("brushRandomScale", false);
+    result.free_cam_speed = s.value("freeCamSpeed", 1.0);
+    result.free_cam_sensitivity = s.value("freeCamSensitivity", 0.25);
+    result.free_cam_stream = s.value("freeCamStream", false);
     if (!Valid(result)) throw std::runtime_error("Invalid CreativeMode settings");
     return result;
 }

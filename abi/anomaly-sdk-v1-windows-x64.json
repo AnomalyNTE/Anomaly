@@ -1142,7 +1142,7 @@
       }
     },
     "AnomalyUiServiceV1": {
-      "size": 480,
+      "size": 488,
       "alignment": 8,
       "offsets": {
         "struct_size": 0,
@@ -1205,7 +1205,8 @@
         "checkbox_square": 448,
         "button_selected": 456,
         "get_layout_metrics": 464,
-        "draw_screen_text": 472
+        "draw_screen_text": 472,
+        "button_over_last_item": 480
       }
     },
     "AnomalyWindowSpecV1": {

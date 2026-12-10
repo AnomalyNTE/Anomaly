@@ -32,7 +32,7 @@ class CreativeMcp {
         std::vector<std::uint64_t> original_ids,created_ids;
         std::size_t completed{};
         Json pose;
-        bool relative{};
+        bool relative{},anchor{};
         Settings settings;
         std::shared_ptr<const Blueprint> blueprint;
     } job_;
@@ -52,7 +52,9 @@ public:
         const auto ids = Json{{"type","array"},{"maxItems",Limits::MaximumSceneItems},{"items",{{"type","integer"},{"minimum",1}}}};
         const auto page = Json{{"offset",{{"type","integer"},{"minimum",0}}},{"limit",{{"type","integer"},{"minimum",1},{"maximum",128}}}};
         const auto object = Json{{"type","object"},{"additionalProperties",false},{"required",Json::array({"asset"})},{"properties",{
-            {"asset",{{"type","string"},{"maxLength",512}}},{"pose",pose},{"collision",{{"type","boolean"}}}}}};
+            {"asset",{{"type","string"},{"maxLength",512}}},{"pose",pose},{"collision",{{"type","boolean"}}},{"hidden",{{"type","boolean"}}},
+            {"placement",{{"type","string"},{"enum",Json::array({"raw","anchor","surface"})}}},
+            {"align_surface",{{"type","boolean"}}},{"ignore_placed",{{"type","boolean"}}}}}};
         const auto add = [&](const char* name,const char* key,const char* title,const char* description,Json properties,Json required,F flags = ANOMALY_MCP_TOOL_V1_NONE) {
             Binding binding; binding.self = this; binding.name = name; bindings_.push_back(std::move(binding)); auto& stored = bindings_.back();
             const auto localized_title = c_.localizer.Text(key,title),localized_description = c_.localizer.Text(std::string(key)+".description",description);
@@ -74,9 +76,11 @@ public:
                 {"height",{{"type","integer"},{"minimum",64},{"maximum",1080}}}},Json::array({"position","look_at"}),read);
             auto search = page; search["query"] = {{"type","string"},{"maxLength",256}}; search["category"] = {{"type","integer"},{"minimum",0},{"maximum",7}};
             add("catalog.search","mcp.catalog","Find model assets","Search the immutable version-cached model catalog; no live process or package scan",search,Json::array(),read);
-            add("selection.set","mcp.select","Select objects","Select stable object IDs; complete outer groups are selected together",{{"ids",ids},{"mode",{{"type","string"},{"enum",Json::array({"replace","add","toggle"})}}}},Json::array({"ids"}),write);
-            add("objects.spawn","mcp.spawn","Place objects","Place objects at exact world coordinates in bounded batches, asynchronously in one undo step; poll status until the job completes",{{"items",{{"type","array"},{"minItems",1},{"maxItems",Limits::SpawnBatch},{"items",object}}}},Json::array({"items"}),write);
-            add("selection.transform","mcp.transform","Transform selection","Move, rotate or uniformly scale the selection around its combined center; ids optionally replaces selection, delta adds position/angles and multiplies scale",{{"ids",ids},{"pose",pose},{"delta",{{"type","boolean"}}}},Json::array({"pose"}),write);
+            add("selection.set","mcp.select","Select objects","Select stable object IDs; complete outer groups are selected together unless expand_group is false",{{"ids",ids},{"mode",{{"type","string"},{"enum",Json::array({"replace","add","toggle"})}}},{"expand_group",{{"type","boolean"}}}},Json::array({"ids"}),write);
+            add("objects.spawn","mcp.spawn","Place objects","Place objects in bounded batches asynchronously in one undo step; placement supports raw (default), anchor (compensated visual/surface pivot) or surface (raycast flush on surface with optional align_surface and ignore_placed); poll status until the job completes",{{"items",{{"type","array"},{"minItems",1},{"maxItems",Limits::SpawnBatch},{"items",object}}}},Json::array({"items"}),write);
+            add("selection.transform","mcp.transform","Transform selection","Move, rotate or scale the selection; ids optionally replaces selection, expand_group=false edits members inside groups without ungrouping, anchor=true pivots a single object around its compensated visual anchor, delta adds position/angles and multiplies scale",{{"ids",ids},{"pose",pose},{"delta",{{"type","boolean"}}},{"expand_group",{{"type","boolean"}}},{"anchor",{{"type","boolean"}}}},Json::array({"pose"}),write);
+            add("objects.lock","mcp.lock","Lock or unlock objects","Lock or unlock selected objects or supplied IDs to protect them from viewport selection, movement and deletion",{{"ids",ids},{"locked",{{"type","boolean"}}},{"expand_group",{{"type","boolean"}}}},Json::array({"locked"}),write);
+            add("objects.hide","mcp.hide","Hide or show objects","Hide or show selected objects, supplied IDs, or all objects (all=true); hidden objects are excluded from viewport picking and have collision disabled until shown; persists in layouts and blueprints and supports undo",{{"ids",ids},{"hidden",{{"type","boolean"}}},{"expand_group",{{"type","boolean"}}},{"all",{{"type","boolean"}}}},Json::array({"hidden"}),write);
             add("objects.delete","mcp.delete","Delete objects","Delete selected objects or supplied IDs, including complete selected groups; undo is supported",{{"ids",ids}},Json::array(),remove);
             add("selection.copy","mcp.copy","Copy selection","Copy selected objects with their nested groups and custom group names",Json::object(),Json::array(),write);
             add("selection.paste","mcp.paste","Paste selection","Paste clipboard content, prepare it incrementally and place it automatically; an optional world pose sets the copied group's center",{{"pose",pose}},Json::array(),write);
@@ -132,7 +136,14 @@ public:
             case Phase::selection:
                 Check(c_.selected_ids == job_.ids,"mcp.error_selection","The selection changed before the transform was ready");
                 if (SelectionReady(c_)) {
-                    Command command{Action::move,c_.world,SettingsNow(),c_.focus,Patch(SelectionPose(c_),job_.pose,job_.relative)};
+                    if (AnyLocked(c_, c_.selected_ids)) { End("failed", c_.localizer.Text("status.locked","Selected objects are locked; unlock them first")); break; }
+                    Pose base = SelectionPose(c_);
+                    if (job_.anchor && c_.selected_ids.size() == 1) {
+                        const auto& item = Selected(c_, c_.selected_ids.front());
+                        if (Finite(item.anchor)) base.position = item.anchor;
+                    }
+                    Command command{Action::move,c_.world,SettingsNow(),c_.focus,Patch(base,job_.pose,job_.relative)};
+                    command.anchor_pose = job_.anchor && c_.selected_ids.size() == 1;
                     if (c_.selected_ids.size() == 1) command.collision = Selected(c_,c_.selected_ids.front()).item.collision;
                     Execute(c_,command); End("completed");
                 }
@@ -321,7 +332,7 @@ private:
     Json StatusInfo() const {
         Json camera = nullptr;
         if (c_.camera_valid) camera = {{"position",Vector{c_.camera.position[0],c_.camera.position[1],c_.camera.position[2]}},{"rotation",Vector{c_.camera.rotation[0],c_.camera.rotation[1],c_.camera.rotation[2]}}};
-        return {{"ready",c_.ready},{"busy",Busy()},{"world",c_.world_path},{"revision",c_.edit_revision},{"count",c_.items.size()},{"limit",SceneLimit(c_)},
+        return {{"ready",c_.ready},{"busy",Busy()},{"world",c_.world_path},{"revision",c_.edit_revision},{"count",c_.items.size()},{"locked_count",c_.locked_ids.size()},{"hidden_count",c_.hidden_ids.size()},{"limit",SceneLimit(c_)},
             {"selected_ids",c_.selected_ids},{"selection_pose",SelectionPose(c_)},{"selection_ready",SelectionReady(c_)},{"clipboard_count",c_.clipboard ? c_.clipboard->items.size() : 0},{"can_undo",c_.history.UndoCount() != 0 || c_.history.Current() != nullptr},
             {"can_redo",c_.history.RedoCount() != 0},{"history_busy",c_.history_replay.has_value()},{"job",JobInfo()},{"camera",std::move(camera)},
             {"units",{{"position","centimeters"},{"rotation","pitch_yaw_roll_degrees"},{"scale","multipliers"}}},{"game_screenshot_available",ImagesAvailable()}};
@@ -352,17 +363,34 @@ private:
         for (const auto id : ids) Check(std::any_of(c_.items.begin(),c_.items.end(),[&](const auto& item) { return item.id == id; }),"mcp.error_ids","Invalid or missing object IDs");
         return ids;
     }
-    void SelectIds(const Json& args,bool required = false) {
+    std::vector<std::uint64_t> SelectionIds(const Json& args,bool required = false) const {
         const auto ids = Ids(args,required); const auto mode = args.value("mode",std::string{"replace"});
+        const bool expand = args.value("expand_group",true);
         Check(mode == "replace" || mode == "add" || mode == "toggle","mcp.error_arguments","Invalid tool arguments");
-        Select(c_,ids,mode == "add" ? SelectionMode::add : mode == "toggle" ? SelectionMode::toggle : SelectionMode::replace);
+        if (expand) {
+            return SelectItems(c_.items,c_.selected_ids,ids,mode == "add" ? SelectionMode::add : mode == "toggle" ? SelectionMode::toggle : SelectionMode::replace);
+        } else if (mode == "replace") {
+            return ids;
+        } else {
+            auto next = c_.selected_ids;
+            for (const auto id : ids) {
+                if (mode == "toggle" && Contains(next,id)) std::erase(next,id);
+                else if (!Contains(next,id)) next.push_back(id);
+            }
+            return next;
+        }
     }
+    void SelectIds(const Json& args,bool required = false) { SetSelection(c_,SelectionIds(args,required)); }
     Json Scene(const Json& args) const {
         const auto view = c_.view.load(); const auto& objects = view->items;
         const auto offset = args.value("offset",std::size_t{}),limit = std::min(args.value("limit",std::size_t{100}),std::size_t{128});
         Json items = Json::array();
         for (std::size_t i = std::min(offset,objects.size()); i < objects.size() && items.size() < limit; ++i) {
-            const auto& item = objects[i]; Json value = item.item; value["id"] = item.id; value["collision_available"] = item.has_collision_data; value["bounds"] = {{"center",item.center},{"extent",item.extent}}; items.push_back(std::move(value));
+            const auto& item = objects[i]; Json value = item.item; value["id"] = item.id; value["collision_available"] = item.has_collision_data;
+            value["locked"] = view->locked_ids && view->locked_ids->contains(item.id);
+            value["hidden"] = view->hidden_ids && view->hidden_ids->contains(item.id);
+            value["anchor"] = Finite(item.anchor) ? item.anchor : item.center;
+            value["bounds"] = {{"center",item.center},{"extent",item.extent}}; items.push_back(std::move(value));
         }
         std::map<std::uint32_t,std::uint32_t> parents;
         for (const auto& item : objects) if (item.item.group) {
@@ -381,7 +409,7 @@ private:
         for (const auto& asset : *view->catalog) {
             if ((category && static_cast<std::uint32_t>(asset.name.category) != category) || (!query.empty() && asset.search.find(query) == std::string::npos)) continue;
             if (matched++ < offset || assets.size() >= limit) continue;
-            assets.push_back({{"asset",asset.path},{"name",asset.name.label},{"category",static_cast<std::uint32_t>(asset.name.category)},{"skeletal",asset.skeletal}});
+            assets.push_back({{"asset",asset.path},{"name",asset.name.label},{"short_name",std::string(CatalogNames::ShortName(asset.path))},{"category",static_cast<std::uint32_t>(asset.name.category)},{"skeletal",asset.skeletal}});
         }
         return {{"total",matched},{"offset",offset},{"assets",std::move(assets)},{"scanning",view->scanning}};
     }
@@ -408,15 +436,65 @@ private:
         if (name == "objects.spawn") {
             const auto& source = args.at("items"); Check(source.is_array() && !source.empty() && source.size() <= Limits::SpawnBatch,"mcp.error_arguments","Invalid tool arguments");
             Check(c_.items.size()+source.size() <= SceneLimit(c_),"error.limit","The scene object limit has been reached");
-            std::vector<Item> items; items.reserve(source.size());
-            for (const auto& value : source) { Item item; item.asset = value.at("asset").get<std::string>(); item.pose = Patch({},value.value("pose",Json::object()),false); item.collision = value.value("collision",true); Check(AssetPath(item.asset),"error.mesh","The engine did not accept this mesh"); items.push_back(std::move(item)); }
+            std::vector<QueuedSpawn> items; items.reserve(source.size());
+            for (const auto& value : source) {
+                Item item; item.asset = value.at("asset").get<std::string>(); item.pose = Patch({},value.value("pose",Json::object()),false); item.collision = value.value("collision",true); item.hidden = value.value("hidden",false);
+                Check(AssetPath(item.asset),"error.mesh","The engine did not accept this mesh");
+                const auto placement = value.value("placement",std::string{"raw"});
+                Check(placement == "raw" || placement == "anchor" || placement == "surface","mcp.error_arguments","Invalid tool arguments");
+                const SpawnMode mode = placement == "surface" ? SpawnMode::surface : placement == "anchor" ? SpawnMode::anchor : SpawnMode::raw;
+                items.emplace_back(std::move(item), mode, value.value("align_surface",false), value.value("ignore_placed",false));
+            }
             Begin("spawn",Phase::queue,items.size()); BeginEdit(c_,EditKind::place); c_.restore_queue.assign(items.begin(),items.end()); c_.spawn_selection.clear(); c_.select_spawned = true;
             return {{"accepted",true},{"job",JobInfo()}};
         }
         if (name == "selection.transform") {
-            SelectIds(args); Check(!c_.selected_ids.empty(),"mcp.error_ids","Invalid or missing object IDs");
-            Begin("transform",Phase::selection); job_.ids = c_.selected_ids; job_.pose = args.at("pose"); job_.relative = args.value("delta",false);
+            auto ids = SelectionIds(args); Check(!ids.empty(),"mcp.error_ids","Invalid or missing object IDs");
+            Check(!AnyLocked(c_, ids),"status.locked","Selected objects are locked; unlock them first");
+            SetSelection(c_, std::move(ids));
+            Begin("transform",Phase::selection); job_.ids = c_.selected_ids; job_.pose = args.at("pose"); job_.relative = args.value("delta",false); job_.anchor = args.value("anchor",false);
             return {{"accepted",true},{"job",JobInfo()}};
+        }
+        if (name == "objects.lock") {
+            const auto target_ids = args.contains("ids")
+                ? (args.value("expand_group",true) ? SelectItems(c_.items,{},Ids(args),SelectionMode::replace) : Ids(args))
+                : c_.selected_ids;
+            Check(!target_ids.empty(),"mcp.error_ids","Invalid or missing object IDs");
+            const bool lock = args.at("locked").get<bool>();
+            BeginEdit(c_, EditKind::lock);
+            SetItemsLocked(c_, target_ids, lock);
+            FinishEdit(c_);
+            ++c_.edit_revision; ++c_.scene_revision;
+            return StatusInfo();
+        }
+        if (name == "objects.hide") {
+            const bool hide = args.at("hidden").get<bool>();
+            const bool all = args.value("all", false);
+            std::vector<std::uint64_t> target_ids;
+            if (all) {
+                target_ids.reserve(c_.items.size());
+                for (const auto& item : c_.items) target_ids.push_back(item.id);
+            } else {
+                target_ids = args.contains("ids")
+                    ? (args.value("expand_group",true) ? SelectItems(c_.items,{},Ids(args),SelectionMode::replace) : Ids(args))
+                    : c_.selected_ids;
+                Check(!target_ids.empty(),"mcp.error_ids","Invalid or missing object IDs");
+            }
+            if (!target_ids.empty()) {
+                BeginEdit(c_, EditKind::hide);
+                try {
+                    SetItemsHidden(c_, target_ids, hide);
+                    if (hide) {
+                        const std::unordered_set<std::uint64_t> hidden_set(target_ids.begin(), target_ids.end());
+                        std::vector<std::uint64_t> remaining;
+                        for (const auto id : c_.selected_ids) if (!hidden_set.contains(id)) remaining.push_back(id);
+                        if (remaining.size() != c_.selected_ids.size()) SetSelection(c_, std::move(remaining));
+                    }
+                } catch (...) { FinishEdit(c_); throw; }
+                FinishEdit(c_);
+                ++c_.edit_revision; ++c_.scene_revision;
+            }
+            return StatusInfo();
         }
         if (name == "blueprint.import") {
             const auto path = args.at("path").get<std::string>(); const auto placement = args.value("placement",std::string{"original"});
@@ -438,7 +516,11 @@ private:
             Command command{Action::rename_group,c_.world,SettingsNow(),id}; command.group_name = args.at("name").get<std::string>(); Check(!command.group_name.empty() && command.group_name.size() <= 128,"mcp.error_arguments","Invalid tool arguments"); Execute(c_,command); return StatusInfo();
         }
         Action action;
-        if (name == "objects.delete") { SelectIds(args); action = Action::remove; }
+        if (name == "objects.delete") {
+            auto ids = SelectionIds(args);
+            Check(!AnyLocked(c_, ids),"status.locked","Selected objects are locked; unlock them first");
+            SetSelection(c_, std::move(ids)); action = Action::remove;
+        }
         else if (name == "selection.copy") { Check(!c_.selected_ids.empty(),"mcp.error_ids","Invalid or missing object IDs"); action = Action::copy; }
         else if (name == "selection.paste") { Check(c_.clipboard && !c_.clipboard->items.empty(),"mcp.error_arguments","Invalid tool arguments"); action = Action::paste; }
         else if (name == "selection.duplicate") { Check(!c_.selected_ids.empty(),"mcp.error_ids","Invalid or missing object IDs"); action = Action::duplicate; }
@@ -450,7 +532,7 @@ private:
         else if (name == "layout.restore") action = Action::restore;
         else throw std::invalid_argument("Unknown MCP tool");
         Command command{action,c_.world,SettingsNow(),c_.focus,SelectionPose(c_)};
-        if (action == Action::duplicate) { command.settings.move_step = args.value("distance",50.0); command.settings.snap = false; Check(Valid(command.settings),"mcp.error_arguments","Invalid tool arguments"); }
+        if (action == Action::duplicate) { command.settings.move_step = args.value("distance",50.0); command.settings.snap = false; command.repeat_duplicate = false; Check(Valid(command.settings),"mcp.error_arguments","Invalid tool arguments"); }
         if (action == Action::group) { command.group_name = args.value("name",std::string{}); Check(command.group_name.size() <= 128,"mcp.error_arguments","Invalid tool arguments"); }
         if (action == Action::paste && args.contains("pose")) static_cast<void>(Patch({},args.at("pose"),false));
         const auto initial = c_.items.size(); Execute(c_,command);
