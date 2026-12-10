@@ -135,6 +135,18 @@ inline void Snap(Pose& pose, double grid, double angle) {
     if (grid > 0) for (auto& n : pose.position) n = std::round(n / grid) * grid;
     if (angle > 0) for (auto& n : pose.rotation) n = std::round(n / angle) * angle;
 }
+inline constexpr std::size_t MaxCustomDataFloats = 32;
+inline void NormalizeCustomData(std::vector<float>& data) {
+    for (auto& v : data) {
+        if (!std::isfinite(v)) v = 0.0f;
+        else if (v == 0.0f) v = 0.0f; // normalize -0.0f
+    }
+    while (!data.empty() && data.back() == 0.0f) data.pop_back();
+}
+inline bool ValidCustomData(const std::vector<float>& data) {
+    if (data.size() > MaxCustomDataFloats) return false;
+    return std::all_of(data.begin(), data.end(), [](float v) { return std::isfinite(v); });
+}
 struct Item {
     std::string asset;
     Pose pose;
@@ -143,6 +155,7 @@ struct Item {
     std::vector<std::uint32_t> subgroups;
     bool locked{};
     bool hidden{};
+    std::vector<float> custom_data;
 };
 struct Settings {
     std::string filter, scene_filter, asset{"/Engine/BasicShapes/Cube.Cube"}, folder;
@@ -248,6 +261,7 @@ inline void to_json(nlohmann::json& j, const Item& i) {
     if (!i.subgroups.empty()) j["subgroups"] = i.subgroups;
     if (i.locked) j["locked"] = true;
     if (i.hidden) j["hidden"] = true;
+    if (!i.custom_data.empty()) j["customData"] = i.custom_data;
 }
 inline void from_json(const nlohmann::json& j, Item& i) {
     j.at("asset").get_to(i.asset); j.at("pose").get_to(i.pose); j.at("collision").get_to(i.collision);
@@ -255,7 +269,9 @@ inline void from_json(const nlohmann::json& j, Item& i) {
     i.subgroups = j.value("subgroups",std::vector<std::uint32_t>{});
     i.locked = j.value("locked",false);
     i.hidden = j.value("hidden",false);
-    if (!AssetPath(i.asset) || i.subgroups.size() > Limits::HierarchyDepth ||
+    i.custom_data = j.value("customData",std::vector<float>{});
+    NormalizeCustomData(i.custom_data);
+    if (!AssetPath(i.asset) || !ValidCustomData(i.custom_data) || i.subgroups.size() > Limits::HierarchyDepth ||
         std::any_of(i.subgroups.begin(),i.subgroups.end(),[](auto id) { return !id || id > MaximumGroups; })) throw std::runtime_error("Invalid placement asset path or group");
 }
 inline nlohmann::json EncodeSettings(const Settings& s) {

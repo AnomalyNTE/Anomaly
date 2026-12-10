@@ -8,6 +8,7 @@ struct PreviewRequest {
     std::string key,asset;
     std::uint64_t ticket{};
     double yaw{35},elevation{20},zoom{1};
+    std::vector<float> custom_data;
 };
 struct BrowserRequests {
     bool active{};
@@ -49,8 +50,18 @@ public:
         if (!pending_) {
             const auto next = std::find_if(wanted.images.begin(),wanted.images.end(),[&](const auto& r) { return !completed_.contains(r.ticket); });
             if (next == wanted.images.end()) return {};
-            pending_ = *next; phase_ = last_key_ == pending_->key && target_.id ? 3 : 0;
-            if (phase_ == 0) last_key_.clear();
+            pending_ = *next;
+            const bool capture_ok = capture_.actor.id && component_.id && engine.Alive(capture_) && engine.Resolve(component_);
+            const bool model_ok = model_.actor.id && asset_ == pending_->asset && engine.Alive(model_);
+            const bool reuse_target = last_key_ == pending_->key && target_.id && capture_ok;
+            if (reuse_target && model_ok && applied_custom_data_ == pending_->custom_data) {
+                phase_ = 3;
+            } else if (reuse_target && model_ok) {
+                phase_ = 1;
+            } else {
+                phase_ = 0;
+                last_key_.clear();
+            }
             deadline_ = wanted.milliseconds+30000;
         }
         try {
@@ -60,7 +71,8 @@ public:
             switch (phase_++) {
             case 0:
                 if (!bindings_) { engine.PreviewPreflight(); bindings_ = true; }
-                if (!capture_.actor.id || !engine.Alive(capture_)) {
+                if (!capture_.actor.id || !component_.id || !engine.Alive(capture_) || !engine.Resolve(component_)) {
+                    ReleaseTarget(engine);
                     capture_ = engine.SpawnAuxiliary("/Script/Engine.SceneCapture2D",stage);
                     const auto component = engine.ObjectField(engine.Resolve(capture_.actor),"CaptureComponent2D");
                     if (!engine.IsA(component,"SceneCaptureComponent2D"))
@@ -70,6 +82,9 @@ public:
                 engine.ConfigureCapture(engine.Resolve(component_));
                 break;
             case 1:
+                if (!capture_.actor.id || !component_.id || !engine.Alive(capture_) || !engine.Resolve(component_)) {
+                    phase_ = 0; loading_asset_.clear(); break;
+                }
                 if (!EnsureMesh(engine,pending_->asset)) { --phase_; break; }
                 if (asset_ != pending_->asset || !model_.actor.id || !engine.Alive(model_)) {
                     const auto component = engine.Resolve(component_);
@@ -77,14 +92,23 @@ public:
                     if (model_.actor.id) engine.Destroy(model_);
                     const auto pose = engine.PreviewMeshPose(pending_->asset,stage);
                     model_ = engine.Spawn({pending_->asset,pose,false},0,true,false); asset_ = pending_->asset;
+                    applied_custom_data_.clear();
+                    if (!pending_->custom_data.empty()) {
+                        engine.SetCustomData(model_,pending_->custom_data);
+                        applied_custom_data_ = pending_->custom_data;
+                    }
                     engine.PreviewOnly(model_);
                     engine.Call("/Script/Engine.SceneCaptureComponent:ShowOnlyActorComponents",component,[&](Parameters& p) {
                         p.Put("InActor",engine.Resolve(model_.actor)); p.Put("bIncludeFromChildActors",false);
                     });
+                } else if (applied_custom_data_ != pending_->custom_data) {
+                    engine.SetCustomData(model_,pending_->custom_data);
+                    applied_custom_data_ = pending_->custom_data;
                 }
                 break;
             case 2:
-                target_ = engine.CreateSharedTarget(engine.Resolve(component_),PreviewSize);
+                if (target_.id && last_key_ != pending_->key) ReleaseTarget(engine);
+                if (!target_.id) target_ = engine.CreateSharedTarget(engine.Resolve(component_),PreviewSize);
                 break;
             case 3:
                 Position(engine,*pending_);
@@ -97,6 +121,10 @@ public:
                 break;
             }
         } catch (const std::exception& error) {
+            if (phase_ != 2) {
+                try { ReleaseTarget(engine); } catch (...) {}
+                capture_ = {}; component_ = {}; target_ = {}; last_key_.clear();
+            }
             output_ = std::make_shared<const GpuCapture>(GpuCapture{*pending_,world,{},0,deadline_,error.what(),phase_});
         }
         return output_ ? output_ : std::make_shared<const GpuCapture>(GpuCapture{*pending_,world,{},0,deadline_});
@@ -106,7 +134,9 @@ public:
     }
     void ResetWorld() {
         capture_ = {}; model_ = {}; component_ = {}; target_ = {};
-        pending_.reset(); output_.reset(); completed_.clear(); asset_.clear(); last_key_.clear(); loading_asset_.clear(); bindings_ = false; phase_ = 0;
+        pending_.reset(); output_.reset(); completed_.clear(); asset_.clear(); last_key_.clear(); loading_asset_.clear();
+        applied_custom_data_.clear();
+        bindings_ = false; phase_ = 0;
     }
     void Clear(Engine& engine) {
         ReleaseTarget(engine);
@@ -135,6 +165,7 @@ private:
     LiveItem capture_,model_;
     Handle component_{},target_{};
     std::string asset_,loading_asset_,last_key_;
+    std::vector<float> applied_custom_data_;
     std::int32_t load_uuid_{};
     unsigned phase_{};
     bool bindings_{};
@@ -160,9 +191,9 @@ public:
     void BeginFrame(std::uint64_t milliseconds) { ++frame_; now_ = milliseconds; requests_ = {false,frame_,now_}; }
     void Active() { requests_.active = true; }
     void Interacting() { requests_.interacting = true; }
-    Entry& Need(std::string_view asset) { return EntryFor(std::string(asset)+"|card",asset,35,20,1,false); }
-    Entry& Detail(std::string_view asset,double yaw,double elevation,double zoom,bool update) {
-        return EntryFor(std::string(asset)+"|detail",asset,yaw,elevation,zoom,update);
+    Entry& Need(std::string_view asset) { return EntryFor(std::string(asset)+"|card",asset,35,20,1,false,{}); }
+    Entry& Detail(std::string_view asset,double yaw,double elevation,double zoom,bool update,const std::vector<float>& custom_data = {}) {
+        return EntryFor(std::string(asset)+"|detail",asset,yaw,elevation,zoom,update,custom_data);
     }
     bool Available() const { return texture_ && gpu_ && gpu_->request_shared_d3d12; }
     // Returns true only when Game can replace the target (imported, failed, or
@@ -174,17 +205,17 @@ public:
         entry.active = true;
         if (entry.requested || !entry.error.empty()) return true;
         if (!capture.error.empty()) { entry.error = capture.error; return true; }
-        // The same selected model renders into its existing target on the host
-        // graphics queue. Its imported SRV stays valid while the image changes.
-        if (capture.target.id && entry.texture.id && Same(entry.source_target,capture.target)) {
-            entry.requested = true; return true;
-        }
         if (now_ > capture.deadline) {
             entry.error = l10n.Text("error.preview_timeout","Model preview timed out; refresh images to try again");
             Log(entry,l10n,"diagnostic.preview_export","Preview export timed out: {0}, native resource stage {1}",entry.waiting_stage); return true;
         }
         if (!capture.target.id) return false;
         if (frame_ < capture.ready_after_frame) return false;
+        // The same selected model renders into its existing target on the host
+        // graphics queue. Its imported SRV stays valid while the image changes.
+        if (entry.texture.id && Same(entry.source_target,capture.target)) {
+            entry.requested = true; return true;
+        }
         Address shared{};
         try { shared = engine.ShareTarget(capture.target,entry.waiting_stage); }
         catch (const std::exception& error) { entry.error = error.what(); return true; }
@@ -243,11 +274,12 @@ private:
         const auto number = std::to_string(value); const std::array args{std::string_view(entry.request.asset),std::string_view(number)};
         const auto message = l10n.Format(key,fallback,args); core_->log(core_->user,ANOMALY_CORE_LOG_LEVEL_V1_WARNING,anomaly::sdk::StringView(message));
     }
-    Entry& EntryFor(std::string key,std::string_view asset,double yaw,double elevation,double zoom,bool update) {
+    Entry& EntryFor(std::string key,std::string_view asset,double yaw,double elevation,double zoom,bool update,const std::vector<float>& custom_data) {
         auto [it,inserted] = entries_.try_emplace(key); auto& entry = it->second;
-        if (inserted || (update && entry.requested && !entry.pending.id && (entry.request.yaw != yaw || entry.request.elevation != elevation || entry.request.zoom != zoom))) {
+        const bool appearance_changed = !inserted && entry.request.custom_data != custom_data;
+        if (inserted || appearance_changed || (update && entry.requested && !entry.pending.id && (entry.request.yaw != yaw || entry.request.elevation != elevation || entry.request.zoom != zoom))) {
             if (entry.pending.id && texture_ && texture_->release) texture_->release(texture_->user,entry.pending);
-            entry.pending = {}; entry.request = {std::move(key),std::string(asset),++ticket_,yaw,elevation,zoom};
+            entry.pending = {}; entry.request = {std::move(key),std::string(asset),++ticket_,yaw,elevation,zoom,custom_data};
             entry.requested = false; entry.active = false; entry.error.clear(); entry.started = now_;
         }
         entry.used = frame_;

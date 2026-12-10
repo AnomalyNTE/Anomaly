@@ -131,17 +131,93 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
         ScaleUniformly(scale,percent/(scale[0]*100));
         return true;
     };
+    if (r.variant_asset != s.asset) {
+        r.variant_asset = s.asset;
+        r.catalog_custom_data.clear();
+    }
     const auto send = [&](Action action,std::uint64_t id = 0) {
         Command command{action,view->world,s,id,r.pose,r.collision};
+        if ((action == Action::preview || action == Action::place || action == Action::replace_asset) && s.asset == r.variant_asset) {
+            command.custom_data = r.catalog_custom_data;
+        }
         command.anchor_pose = (action == Action::move || action == Action::duplicate) && view->selected_ids.size() == 1;
         if (action == Action::select_item && (r.input.modifiers&ANOMALY_INPUT_MODIFIER_V1_CONTROL)) command.selection_mode = SelectionMode::toggle;
         Request(c,std::move(command));
+    };
+    std::string hovered_tooltip;
+    const auto format_custom_data = [](const std::vector<float>& cd) {
+        std::string out;
+        for (std::size_t i = 0; i < cd.size(); ++i) {
+            if (i) out += ", ";
+            char buf[32]{};
+            const float v = cd[i];
+            if (std::abs(v - std::round(v)) < 1e-4f) std::snprintf(buf, sizeof(buf), "%.0f", std::round(v));
+            else std::snprintf(buf, sizeof(buf), "%.2f", v);
+            out += buf;
+        }
+        return out;
+    };
+    const auto draw_variant_selector = [&](const char* id_prefix,
+        const std::vector<float>& current_custom_data,
+        bool& open_flag,
+        bool editable_flag,
+        bool can_reset_any,
+        auto&& on_set_variant,
+        auto&& on_reset_variant) {
+        const bool has_custom = !current_custom_data.empty();
+        const int cur_variant = current_custom_data.empty() ? 0 : static_cast<int>(std::lround(current_custom_data[0]));
+        std::string header;
+        if (has_custom) {
+            const auto vstr = std::to_string(cur_variant);
+            const std::array args{std::string_view(vstr)};
+            header = std::string(open_flag ? "[-] " : "[+] ") +
+                c.localizer.Format("variant.section_active", "Style variant (#{0})", args) +
+                "###var-sec-" + id_prefix;
+        } else {
+            header = std::string(open_flag ? "[-] " : "[+] ") +
+                TextLocalized("variant.section", "Color / style variant") +
+                "###var-sec-" + id_prefix;
+        }
+        if (selected_button(header, has_custom || can_reset_any, -1.0f)) open_flag = !open_flag;
+        if (!open_flag) return;
+        // Three columns keep every cell wider than a CJK glyph; the host wraps a
+        // button label to its cell width and a one-glyph cell splits the UTF-8 bytes.
+        if (TablePanel var_table{ui, (std::string("var-grid-") + id_prefix).c_str(), 3}; var_table.visible) {
+            for (int vi = 0; vi < 6; ++vi) {
+                if (vi % 3 == 0) ui.table_next_row(ui.user);
+                ui.table_next_column(ui.user);
+                const std::string lbl = (vi == 0 ? TextLocalized("variant.default", "Default") : std::to_string(vi)) +
+                    "###var-v-" + id_prefix + "-" + std::to_string(vi);
+                const bool is_sel = (vi == 0 && !has_custom) || (has_custom && cur_variant == vi);
+                if (selected_button(lbl, is_sel, -1.0f, editable_flag)) {
+                    on_set_variant(vi);
+                }
+            }
+        }
+        if (TablePanel step_table{ui, (std::string("var-step-") + id_prefix).c_str(), 2}; step_table.visible) {
+            ui.table_next_row(ui.user);
+            ui.table_next_column(ui.user);
+            if (button(std::string("-###var-dec-") + id_prefix, editable_flag && cur_variant > 0, -1.0f)) {
+                on_set_variant(std::max(0, cur_variant - 1));
+            }
+            ui.table_next_column(ui.user);
+            if (button(std::string("+###var-inc-") + id_prefix, editable_flag && cur_variant < 32, -1.0f)) {
+                on_set_variant(std::min(32, cur_variant + 1));
+            }
+        }
+        if (button(TextLocalized("variant.reset", "Reset") + "###var-rst-" + id_prefix, editable_flag && (has_custom || can_reset_any), -1.0f)) {
+            on_reset_variant();
+        }
+        if (has_custom && current_custom_data.size() > 1) {
+            const auto summary = format_custom_data(current_custom_data);
+            const std::array eargs{std::string_view(summary)};
+            wrapped(c.localizer.Format("variant.params", "Variant params: {0}", eargs));
+        }
     };
     const auto choose = [&](const Asset& asset) {
         s.asset = asset.path; std::fill(std::begin(r.asset),std::end(r.asset),'\0'); std::copy(asset.path.begin(),asset.path.end(),r.asset);
     };
     bool changed{};
-    std::string hovered_tooltip;
     const auto select_item = [&](const LiveItem& item) {
         r.selected = item.id; r.pose = item.item.pose;
         if (Finite(item.anchor)) r.pose.position = item.anchor;
@@ -495,7 +571,7 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                     const auto short_name = CatalogNames::ShortName(s.asset);
                     if (!short_name.empty() && short_name != name.label) wrapped(std::string(short_name));
                     const auto now = GetTickCount64();
-                    auto& detail = r.textures.Detail(s.asset,s.preview_yaw,s.preview_elevation,s.preview_zoom,now >= r.next_viewer_capture);
+                    auto& detail = r.textures.Detail(s.asset,s.preview_yaw,s.preview_elevation,s.preview_zoom,now >= r.next_viewer_capture,r.catalog_custom_data);
                     if (now >= r.next_viewer_capture) r.next_viewer_capture = now+33;
                     const auto preview_space = Layout(ui);
                     const float max_preview_height = std::max(120.0f, preview_space.available_height * 0.48f);
@@ -547,7 +623,7 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                             if (ToggleFavoriteAsset(s, s.asset)) { ++r.filtered_revision; changed = true; }
                         }
                         if (selected_button(TextLocalized("browser.open_folder","Open containing folder"), false, control_width, !AssetFolder(s.asset).empty())) {
-                            changed |= OpenAssetFolder(c, s.asset);
+                            changed |= OpenAssetFolder(c, s.asset, r.catalog_custom_data);
                         }
                         if (selected_button(TextLocalized("editor.show_tools","Controls"),false,control_width)) ShowEditorToolbar(c);
                         if (selected_button(TextLocalized("editor.free_cam","Free cam"), r.free_cam_active, control_width, view->ready && (r.free_cam_active || view->camera_valid))) {
@@ -557,6 +633,33 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                         if (selected_button(TextLocalized("browser.reset_view","Reset preview view"),false,control_width)) { s.preview_yaw = 35; s.preview_elevation = 20; s.preview_zoom = 1; r.next_viewer_capture = 0; changed = true; }
                         if (selected_button(TextLocalized("browser.render_again","Refresh images"),false,control_width,r.textures.Available())) r.textures.Refresh();
                         changed |= check(TextLocalized("label.collision","Enable collision"),s.collision);
+                        ui.separator(ui.user);
+                        {
+                            const auto sync_live_preview = [&]() {
+                                r.next_viewer_capture = 0;
+                                if (view->preview && view->preview->item.asset == s.asset) {
+                                    Command cmd{Action::set_preview_custom_data, view->world, s};
+                                    cmd.custom_data = r.catalog_custom_data;
+                                    Request(c, std::move(cmd));
+                                }
+                            };
+                            draw_variant_selector("browse", r.catalog_custom_data, r.variant_picker_open,
+                                view->ready && AssetPath(s.asset), false,
+                                [&](int variant) {
+                                    if (variant <= 0 && r.catalog_custom_data.size() <= 1) {
+                                        r.catalog_custom_data.clear();
+                                    } else {
+                                        if (r.catalog_custom_data.empty()) r.catalog_custom_data.resize(1, 0.0f);
+                                        r.catalog_custom_data[0] = static_cast<float>(variant);
+                                        NormalizeCustomData(r.catalog_custom_data);
+                                    }
+                                    sync_live_preview();
+                                },
+                                [&]() {
+                                    r.catalog_custom_data.clear();
+                                    sync_live_preview();
+                                });
+                        }
                         ui.separator(ui.user);
                         changed |= check(TextLocalized("browser.details","Fine adjustment"),s.fine_tune);
                         if (s.fine_tune) {
@@ -614,26 +717,29 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                 if (selected_button(TextLocalized("scene.clear","Clear"),false,-1,view->ready && !view->history_busy && (!view->items.empty() || view->has_preview))) send(Action::clear);
 
             }
-            if (!view->edit_feedback.empty()) wrapped(view->edit_feedback);
             if (compact) {
                 if (selected_button(TextLocalized("scene.list_view","Objects"),!r.scene_properties,0)) r.scene_properties = false;
                 line(); if (selected_button(TextLocalized("scene.properties","Properties"),r.scene_properties,0)) r.scene_properties = true;
             }
+            const float feedback_reserve = area.frame_height + area.item_spacing_y * 2.0f;
             const LiveItem* selected{};
             for (const auto& item : view->items) if (item.id == r.selected) { selected = &item; break; }
-            const NativeEdit* selected_native{};
+            std::vector<const NativeEdit*> selected_natives;
             std::size_t native_modified_count{};
             if (view->native_edits) {
                 for (const auto& edit : *view->native_edits) {
-                    if (edit.id == view->selected_native_id) selected_native = &edit;
-                    if (edit.hidden || !SamePose(edit.pose, edit.original_pose)) ++native_modified_count;
+                    if (Contains(view->selected_native_ids, edit.id)) selected_natives.push_back(&edit);
+                    if (edit.hidden || edit.group != 0 || !SamePose(edit.pose, edit.original_pose)) ++native_modified_count;
                 }
             }
+            const NativeEdit* selected_native = selected_natives.size() == 1 ? selected_natives.front() : nullptr;
+            const std::uint32_t native_single_group = view->native_edits ? NativeSelectionSingleGroup(*view->native_edits, view->selected_native_ids) : 0u;
+            const bool native_any_group = view->native_edits && NativeSelectionHasAnyGroup(*view->native_edits, view->selected_native_ids);
             if (!compact || !r.scene_properties) {
                 const auto remaining = Layout(ui);
                 const auto pane_width = compact ? std::min(440.0f,remaining.available_width) : list_width;
                 if (compact) ui.set_cursor_pos_x(ui.user,remaining.cursor_x+(remaining.available_width-pane_width)/2);
-                ChildPanel list{ui,"scene-list-pane",pane_width,-remaining.item_spacing_y};
+                ChildPanel list{ui,"scene-list-pane",pane_width,-feedback_reserve};
                 if (list.visible) {
                     if (view->native_edits && !view->native_edits->empty()) {
                         const auto nat_count_str = std::to_string(view->native_edits->size());
@@ -645,20 +751,88 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                                 Request(c, {Action::restore_all_native, view->world, s});
                             }
                         }
-                        const float nat_box_h = std::min(160.0f, static_cast<float>(view->native_edits->size()) * (remaining.frame_height + remaining.item_spacing_y) + remaining.item_spacing_y);
+                        struct NativeDisplayRow {
+                            std::uint32_t group{};
+                            bool member{};
+                            std::size_t count{};
+                            std::size_t edit_index{};
+                            bool all_selected{};
+                        };
+                        std::vector<NativeDisplayRow> nat_display;
+                        {
+                            const auto& edits = *view->native_edits;
+                            std::unordered_set<std::uint32_t> seen_groups;
+                            for (std::size_t idx = 0; idx < edits.size(); ++idx) {
+                                const auto& edit = edits[idx];
+                                if (edit.group) {
+                                    if (!seen_groups.insert(edit.group).second) continue;
+                                    std::vector<std::size_t> members;
+                                    bool all_sel = true;
+                                    for (std::size_t j = idx; j < edits.size(); ++j) {
+                                        if (edits[j].group == edit.group) {
+                                            members.push_back(j);
+                                            if (!Contains(view->selected_native_ids, edits[j].id)) all_sel = false;
+                                        }
+                                    }
+                                    nat_display.push_back({edit.group, false, members.size(), idx, all_sel});
+                                    if (r.expanded_native_groups.contains(edit.group)) {
+                                        for (const auto m_idx : members) {
+                                            nat_display.push_back({edit.group, true, 1, m_idx, false});
+                                        }
+                                    }
+                                } else {
+                                    nat_display.push_back({0, false, 1, idx, false});
+                                }
+                            }
+                        }
+                        const float nat_box_h = std::min(200.0f, static_cast<float>(nat_display.size()) * (remaining.frame_height + remaining.item_spacing_y) + remaining.item_spacing_y);
                         ChildPanel nat_rows{ui,"scene-native-rows",0,nat_box_h};
                         if (nat_rows.visible) {
-                            for (const auto& edit : *view->native_edits) {
+                            const auto& edits = *view->native_edits;
+                            for (const auto& nrow : nat_display) {
+                                const auto& edit = edits[nrow.edit_index];
                                 const auto row_space = Layout(ui);
-                                const bool modified = edit.hidden || !SamePose(edit.pose, edit.original_pose);
+                                if (nrow.group && !nrow.member) {
+                                    const bool expanded = r.expanded_native_groups.contains(nrow.group);
+                                    const std::string toggle_id = std::string(expanded ? "-" : "+") + "###nat-group-expand-" + std::to_string(nrow.group);
+                                    if (selected_button(toggle_id, expanded, row_space.frame_height, true, row_space.frame_height)) {
+                                        if (expanded) r.expanded_native_groups.erase(nrow.group);
+                                        else r.expanded_native_groups.insert(nrow.group);
+                                    }
+                                    line();
+                                    const float main_w = std::max(24.0f, row_space.available_width - row_space.frame_height - row_space.item_spacing_x);
+                                    const auto gid = std::to_string(nrow.group);
+                                    const auto cnt = std::to_string(nrow.count);
+                                    const std::array gargs{std::string_view(gid), std::string_view(cnt)};
+                                    const auto header_text = c.localizer.Format("native.selected_group", "Native group #{0} ({1} objects)", gargs);
+                                    const auto fitted = FitLabel(ui, header_text, main_w - 2 * row_space.frame_padding_x) + "###scene-nat-grp-" + std::to_string(nrow.group);
+                                    if (selected_button(fitted, nrow.all_selected, main_w, view->ready, row_space.frame_height)) {
+                                        Command cmd{Action::select_native, view->world, s, edit.id};
+                                        cmd.expand_group = true;
+                                        if (r.input.modifiers & ANOMALY_INPUT_MODIFIER_V1_CONTROL) cmd.selection_mode = SelectionMode::toggle;
+                                        Request(c, std::move(cmd));
+                                    }
+                                    continue;
+                                }
+                                float indent = 0.0f;
+                                if (nrow.member) {
+                                    indent = row_space.frame_height + row_space.item_spacing_x;
+                                    if (ui.set_cursor_pos_x) ui.set_cursor_pos_x(ui.user, row_space.cursor_x + indent);
+                                }
+                                const bool modified = edit.hidden || edit.group != 0 || !SamePose(edit.pose, edit.original_pose);
                                 const float restore_w = modified ? std::max(56.0f, row_space.frame_height * 2.2f) : 0.0f;
-                                const float main_w = std::max(24.0f, row_space.available_width - (modified ? (restore_w + row_space.item_spacing_x) : 0.0f));
-                                std::string nat_label = AssetPath(edit.asset) ? c.names->Name(edit.asset).label : edit.actor_name;
+                                const float main_w = std::max(24.0f, row_space.available_width - indent - (modified ? (restore_w + row_space.item_spacing_x) : 0.0f));
+                                std::string nat_label = "#" + std::to_string(edit.id) + " " + (AssetPath(edit.asset) ? c.names->Name(edit.asset).label : edit.actor_name);
                                 if (IsIsmNative(edit.kind)) nat_label += " [#" + std::to_string(edit.instance_index) + "]";
                                 if (edit.hidden) nat_label = TextLocalized("scene.hidden_tag","[Hidden]") + " " + nat_label;
-                                const auto fitted = FitLabel(ui, nat_label, main_w - 2 * row_space.frame_padding_x) + "###scene-nat-" + std::to_string(edit.id);
-                                if (selected_button(fitted, view->selected_native_id == edit.id, main_w, view->ready, row_space.frame_height)) {
-                                    Request(c, {Action::select_native, view->world, s, edit.id});
+                                const auto suffix = nrow.member ? ("###scene-nat-member-" + std::to_string(edit.id)) : ("###scene-nat-" + std::to_string(edit.id));
+                                const auto fitted = FitLabel(ui, nat_label, main_w - 2 * row_space.frame_padding_x) + suffix;
+                                const bool row_selected = Contains(view->selected_native_ids, edit.id);
+                                if (selected_button(fitted, row_selected, main_w, view->ready, row_space.frame_height)) {
+                                    Command cmd{Action::select_native, view->world, s, edit.id};
+                                    cmd.expand_group = false;
+                                    if (r.input.modifiers & ANOMALY_INPUT_MODIFIER_V1_CONTROL) cmd.selection_mode = SelectionMode::toggle;
+                                    Request(c, std::move(cmd));
                                 }
                                 if (AssetPath(edit.asset) && ui.frame_state && (ui.frame_state(ui.user) & ANOMALY_UI_FRAME_V1_ITEM_HOVERED)) {
                                     hovered_tooltip = std::string(CatalogNames::ShortName(edit.asset));
@@ -748,9 +922,18 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                             }
                             const auto suffix = row.member ? ("###scene-member-" + std::to_string(item.id)) : ("###scene-object-" + std::to_string(item.id));
                             const auto row_label = FitLabel(ui,row.label,button_width-2*row_space.frame_padding_x)+suffix;
-                            const bool row_selected = row.member
-                                ? (view->selected_ids.size() == 1 && view->selected_ids.front() == item.id) || (Contains(view->selected_ids,item.id) && view->selection_info.single_group != row.group)
-                                : Contains(view->selected_ids,item.id);
+                            bool row_selected{};
+                            if (row.group && !row.member) {
+                                bool any_member{}, all_members_selected = true;
+                                for (const auto& candidate : view->items) {
+                                    if (candidate.item.group != row.group) continue;
+                                    any_member = true;
+                                    if (!Contains(view->selected_ids, candidate.id)) { all_members_selected = false; break; }
+                                }
+                                row_selected = any_member && all_members_selected;
+                            } else {
+                                row_selected = Contains(view->selected_ids, item.id);
+                            }
                             if (selected_button(row_label,row_selected,button_width,!view->history_busy,row_space.frame_height)) {
                                 select_item(item);
                                 Command cmd{Action::select_item,view->world,s,item.id,r.pose,r.collision};
@@ -768,7 +951,7 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
             }
             if (!compact) line();
             if (!compact || r.scene_properties) {
-                ChildPanel properties{ui,"placement-properties",0,-area.item_spacing_y};
+                ChildPanel properties{ui,"placement-properties",0,-feedback_reserve};
                 if (properties.visible && selected) {
                     const auto count = std::max(std::size_t{1},view->selected_ids.size());
                     const auto& info = view->selection_info;
@@ -818,11 +1001,11 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                         if (button(TextLocalized("action.remove","Delete selected"),editable && !any_locked,-1)) send(Action::remove,r.selected);
                         ui.table_next_row(ui.user); ui.table_next_column(ui.user);
                         if (button(TextLocalized("selection.locate_asset","Locate in catalog"),count == 1,-1)) {
-                            changed |= LocateAssetInCatalog(c, selected->item.asset);
+                            changed |= LocateAssetInCatalog(c, selected->item.asset, selected->item.custom_data);
                         }
                         ui.table_next_column(ui.user);
                         if (button(TextLocalized("selection.open_folder","Open folder"),count == 1 && !AssetFolder(selected->item.asset).empty(),-1)) {
-                            changed |= OpenAssetFolder(c, selected->item.asset);
+                            changed |= OpenAssetFolder(c, selected->item.asset, selected->item.custom_data);
                         }
                         ui.table_next_row(ui.user); ui.table_next_column(ui.user);
                         if (button(TextLocalized("selection.replace_asset","Replace mesh"),can_replace,-1)) {
@@ -885,6 +1068,28 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                         wrapped(c.localizer.Format("selection.replace_target","Replace target: {0}",replace_args));
                     }
                     ui.separator(ui.user);
+                    {
+                        bool any_sel_var{};
+                        if (count > 1) {
+                            for (const auto& item : view->items) {
+                                if (Contains(view->selected_ids, item.id) && !item.item.custom_data.empty()) { any_sel_var = true; break; }
+                            }
+                        }
+                        draw_variant_selector("scene", selected->item.custom_data, r.scene_variant_picker_open,
+                            editable && !any_locked && !view->selected_ids.empty(), any_sel_var,
+                            [&](int variant) {
+                                Command cmd{Action::set_custom_data, view->world, s, r.selected};
+                                cmd.custom_data_index = 0;
+                                cmd.custom_data_value = static_cast<float>(variant);
+                                Request(c, std::move(cmd));
+                            },
+                            [&]() {
+                                Command cmd{Action::set_custom_data, view->world, s, r.selected};
+                                cmd.custom_data_index = -1;
+                                Request(c, std::move(cmd));
+                            });
+                    }
+                    ui.separator(ui.user);
                     changed |= check(TextLocalized("browser.details","Details and fine adjustment"),s.fine_tune);
                     if (s.fine_tune) {
                         if (count == 1) {
@@ -918,55 +1123,96 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                             Request(c,{Action::snap_selection,view->world,s});
                         }
                     }
-                } else if (properties.visible && selected_native) {
-                    const std::string display = AssetPath(selected_native->asset) ? c.names->Name(selected_native->asset).label : selected_native->actor_name;
-                    if (IsIsmNative(selected_native->kind)) {
-                        const auto idx_str = std::to_string(selected_native->instance_index);
-                        const std::array args{std::string_view(display), std::string_view(idx_str)};
-                        wrapped(c.localizer.Format("native.selected_ism", "Native: {0} [ISM #{1}]", args));
+                } else if (properties.visible && !selected_natives.empty()) {
+                    const bool nat_any_visible = std::any_of(selected_natives.begin(), selected_natives.end(), [](const NativeEdit* e) { return !e->hidden; });
+                    const bool nat_any_modified = std::any_of(selected_natives.begin(), selected_natives.end(), [](const NativeEdit* e) {
+                        return e->hidden || e->group != 0 || !SamePose(e->pose, e->original_pose);
+                    });
+                    if (selected_native) {
+                        const std::string display = AssetPath(selected_native->asset) ? c.names->Name(selected_native->asset).label : selected_native->actor_name;
+                        std::string header;
+                        if (IsIsmNative(selected_native->kind)) {
+                            const auto idx_str = std::to_string(selected_native->instance_index);
+                            const std::array args{std::string_view(display), std::string_view(idx_str)};
+                            header = c.localizer.Format("native.selected_ism", "Native: {0} [ISM #{1}]", args);
+                        } else {
+                            const std::array args{std::string_view(display)};
+                            header = c.localizer.Format("native.selected_mesh", "Native: {0}", args);
+                        }
+                        if (selected_native->group) {
+                            const auto gid = std::to_string(selected_native->group);
+                            const std::array gargs{std::string_view(gid)};
+                            header += " " + c.localizer.Format("native.group_tag", "[G{0}]", gargs);
+                        }
+                        wrapped(header);
+                        if (AssetPath(selected_native->asset)) {
+                            const auto short_name = CatalogNames::ShortName(selected_native->asset);
+                            if (!short_name.empty() && short_name != display) wrapped(std::string(short_name));
+                            auto& thumb = r.textures.Need(selected_native->asset);
+                            const float thumb_size = std::min(128.0f, Layout(ui).available_width);
+                            static_cast<void>(r.textures.Draw(thumb, thumb_size, c.localizer));
+                        }
+                    } else if (native_single_group) {
+                        const auto gid = std::to_string(native_single_group);
+                        const auto cnt = std::to_string(selected_natives.size());
+                        const std::array args{std::string_view(gid), std::string_view(cnt)};
+                        wrapped(c.localizer.Format("native.selected_group", "Native group #{0} ({1} objects)", args));
                     } else {
-                        const std::array args{std::string_view(display)};
-                        wrapped(c.localizer.Format("native.selected_mesh", "Native: {0}", args));
+                        const auto cnt = std::to_string(selected_natives.size());
+                        const std::array args{std::string_view(cnt)};
+                        wrapped(c.localizer.Format("native.selected_multi", "Native: {0} selected", args));
                     }
-                    if (AssetPath(selected_native->asset)) {
-                        const auto short_name = CatalogNames::ShortName(selected_native->asset);
-                        if (!short_name.empty() && short_name != display) wrapped(std::string(short_name));
-                        auto& thumb = r.textures.Need(selected_native->asset);
-                        const float thumb_size = std::min(128.0f, Layout(ui).available_width);
-                        static_cast<void>(r.textures.Draw(thumb, thumb_size, c.localizer));
-                    }
-                    const bool nat_modified = selected_native->hidden || !SamePose(selected_native->pose, selected_native->original_pose);
                     if (TablePanel table{ui,"native-selection-actions",2}; table.visible) {
+                        if (selected_native) {
+                            ui.table_next_row(ui.user); ui.table_next_column(ui.user);
+                            if (button(TextLocalized("native.locate","Locate mesh"), AssetPath(selected_native->asset), -1)) {
+                                changed |= LocateAssetInCatalog(c, selected_native->asset, selected_native->custom_data);
+                            }
+                            ui.table_next_column(ui.user);
+                            if (button(TextLocalized("selection.open_folder","Open folder"), AssetPath(selected_native->asset) && !AssetFolder(selected_native->asset).empty(), -1)) {
+                                changed |= OpenAssetFolder(c, selected_native->asset, selected_native->custom_data);
+                            }
+                        }
+                        if (selected_natives.size() > 1 || native_any_group) {
+                            ui.table_next_row(ui.user); ui.table_next_column(ui.user);
+                            if (button(TextLocalized("selection.group","Group"), view->ready && selected_natives.size() > 1 && !native_single_group, -1)) {
+                                Request(c, {Action::group, view->world, s});
+                            }
+                            ui.table_next_column(ui.user);
+                            if (button(TextLocalized("selection.ungroup","Ungroup"), view->ready && native_any_group, -1)) {
+                                Request(c, {Action::ungroup, view->world, s});
+                            }
+                        }
                         ui.table_next_row(ui.user); ui.table_next_column(ui.user);
-                        if (button(TextLocalized("native.locate","Locate mesh"), AssetPath(selected_native->asset), -1)) {
-                            changed |= LocateAssetInCatalog(c, selected_native->asset);
+                        if (selected_button(nat_any_visible ? TextLocalized("native.hide","Hide") : TextLocalized("native.show","Show"), !nat_any_visible, -1, view->ready)) {
+                            Request(c, {Action::toggle_native_hide, view->world, s});
                         }
                         ui.table_next_column(ui.user);
-                        if (button(TextLocalized("selection.open_folder","Open folder"), AssetPath(selected_native->asset) && !AssetFolder(selected_native->asset).empty(), -1)) {
-                            changed |= OpenAssetFolder(c, selected_native->asset);
+                        if (button(TextLocalized("editor.snap_ground","Ground"), view->ready && nat_any_visible, -1)) {
+                            Request(c, {Action::snap_native_ground, view->world, s});
                         }
                         ui.table_next_row(ui.user); ui.table_next_column(ui.user);
-                        if (selected_button(selected_native->hidden ? TextLocalized("native.show","Show") : TextLocalized("native.hide","Hide"), selected_native->hidden, -1, view->ready)) {
-                            Request(c, {Action::toggle_native_hide, view->world, s, selected_native->id});
-                        }
-                        ui.table_next_column(ui.user);
-                        if (button(TextLocalized("editor.snap_ground","Ground"), view->ready && !selected_native->hidden, -1)) {
-                            Request(c, {Action::snap_native_ground, view->world, s, selected_native->id});
-                        }
-                        ui.table_next_row(ui.user); ui.table_next_column(ui.user);
-                        if (button(TextLocalized("native.restore","Restore"), view->ready && nat_modified, -1)) {
-                            Request(c, {Action::restore_native, view->world, s, selected_native->id});
+                        if (button(TextLocalized("native.restore","Restore"), view->ready && nat_any_modified, -1)) {
+                            Request(c, {Action::restore_native, view->world, s});
                         }
                         ui.table_next_column(ui.user);
                         if (button(TextLocalized("native.restore_all","Restore all"), view->ready && native_modified_count > 0, -1)) {
                             Request(c, {Action::restore_all_native, view->world, s});
                         }
                     }
-                    ui.separator(ui.user);
-                    if (!selected_native->actor_name.empty()) wrapped(selected_native->actor_name);
-                    if (AssetPath(selected_native->asset)) wrapped(selected_native->asset);
+                    if (selected_native) {
+                        ui.separator(ui.user);
+                        if (!selected_native->custom_data.empty()) {
+                            const auto cd_summary = format_custom_data(selected_native->custom_data);
+                            const std::array cd_args{std::string_view(cd_summary)};
+                            wrapped(c.localizer.Format("variant.params", "Variant params: {0}", cd_args));
+                        }
+                        if (!selected_native->actor_name.empty()) wrapped(selected_native->actor_name);
+                        if (AssetPath(selected_native->asset)) wrapped(selected_native->asset);
+                    }
                 } else if (properties.visible) text(TextLocalized("selection.none","No object selected"));
             }
+            if (!view->edit_feedback.empty()) text(FitLabel(ui, view->edit_feedback, area.available_width));
         }
     }
     {

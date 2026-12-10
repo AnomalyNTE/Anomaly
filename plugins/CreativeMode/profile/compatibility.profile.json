@@ -50,6 +50,7 @@
     "fastgeo.comp.transform2Offset": 160,
     "fastgeo.comp.localBoundsOffset": 256,
     "fastgeo.comp.worldBoundsOffset": 312,
+    "fastgeo.comp.customPrimitiveDataOffset": 376,
     "fastgeo.comp.sceneProxyOffset": 888,
     "fastgeo.comp.createPhysicsVtableOffset": 40,
     "fastgeo.comp.finalizeCreatePhysicsVtableOffset": 48,
@@ -61,6 +62,7 @@
     "fastgeo.dynProps.renderFlagsOffset": 8,
     "fastgeo.dynProps.staticMeshOffset": 200,
     "fastgeo.ism.instancesOffset": 1056,
+    "fastgeo.ism.customDataOffset": 1080,
     "fastgeo.ism.instanceStride": 128,
     "fastgeo.ism.precomputedBoundsOffset": 1112
   },

@@ -143,6 +143,8 @@ struct NativeEdit {
     std::int32_t instance_index{-1};
     std::string asset;
     std::string actor_name;
+    std::vector<float> custom_data;
+    std::uint32_t group{};
     Pose original_pose;
     Pose pose;
     Vector scale_signs{1, 1, 1};
@@ -818,6 +820,7 @@ public:
                     p.Put("TransformScaleMethod", std::uint8_t{0}); }).Get<Address>("ReturnValue") != actor)
                 LocalizedStatus("error.spawn", "The engine could not create this object");
             LiveItem record{id, item, Pin(actor)};
+            if (!item.custom_data.empty()) ApplyCustomDataToBody(body, item.custom_data);
             if (!record.actor.id) LocalizedStatus("error.spawn", "The engine could not create this object");
             record.has_collision_data = has_collision_data;
             Set(actor, "Actor:SetLifeSpan", "InLifespan", lease_seconds_);
@@ -833,7 +836,14 @@ public:
     }
     bool Alive(const LiveItem& item) {
         const auto actor = Resolve(item.actor);
-        return actor && !Call("/Script/Engine.Actor:IsActorBeingDestroyed", actor).Get<bool>("ReturnValue");
+        if (!actor) return false;
+        if (TryBindOptional(is_valid_state_, "/Script/Engine.KismetSystemLibrary:IsValid", {
+                {"Object", "ObjectProperty", 8}, {"ReturnValue", "BoolProperty", 1}
+            })) {
+            if (!Call("/Script/Engine.KismetSystemLibrary:IsValid", Require("/Script/Engine.Default__KismetSystemLibrary"),
+                [&](Parameters& p) { p.Put("Object", actor); }).Get<bool>("ReturnValue")) return false;
+        }
+        return !Call("/Script/Engine.Actor:IsActorBeingDestroyed", actor).Get<bool>("ReturnValue");
     }
     void Destroy(const LiveItem& item) {
         if (const auto actor = Resolve(item.actor); actor && Alive(item)) Call("/Script/Engine.Actor:K2_DestroyActor", actor);
@@ -893,6 +903,36 @@ public:
             item.center[axis] = (low+high)/2; item.extent[axis] = (high-low)/2;
         }
         item.anchor = item.has_local_anchor ? editor::TransformPoint(actual, item.local_anchor) : item.center;
+    }
+    bool EnsureCustomDataApi() {
+        return TryBindOptional(cpd_set_state_, "/Script/Engine.PrimitiveComponent:SetCustomPrimitiveDataFloat", {
+            {"DataIndex", "IntProperty", 4},
+            {"Value", "FloatProperty", 4}
+        });
+    }
+    bool ApplyCustomDataToBody(Address body, const std::vector<float>& data, std::size_t clear_up_to = 0) {
+        if (!body || !EnsureCustomDataApi()) return false;
+        const std::size_t count = std::min(std::max(data.size(), clear_up_to), MaxCustomDataFloats);
+        for (std::size_t i = 0; i < count; ++i) {
+            const float val = (i < data.size() && std::isfinite(data[i])) ? data[i] : 0.0f;
+            Call("/Script/Engine.PrimitiveComponent:SetCustomPrimitiveDataFloat", body, [&](Parameters& p) {
+                p.Put("DataIndex", static_cast<std::int32_t>(i));
+                p.Put("Value", val);
+            });
+        }
+        return true;
+    }
+    bool SetCustomData(LiveItem& item, const std::vector<float>& data) {
+        const auto actor = Resolve(item.actor);
+        if (!actor) LocalizedStatus("error.stale", "This placed object no longer exists");
+        const auto body = ObjectField(actor, IsA(actor, "SkeletalMeshActor") ? "SkeletalMeshComponent" : "StaticMeshComponent");
+        if (!body) return false;
+        auto normalized = data;
+        NormalizeCustomData(normalized);
+        const auto prev_count = item.item.custom_data.size();
+        const bool ok = ApplyCustomDataToBody(body, normalized, prev_count);
+        item.item.custom_data = std::move(normalized);
+        return ok;
     }
     void SetCollision(LiveItem& item, bool enabled) {
         const auto actor = Resolve(item.actor);
@@ -1184,6 +1224,21 @@ public:
         Pose signed_pose = pose;
         for (std::size_t a = 0; a < 3; ++a) signed_pose.scale[a] *= edit.scale_signs[a];
         return NativeTransform(signed_pose);
+    }
+    static Pose NativePoseUnderDelta(const Pose& start_pose, const Pose& root_start, const Pose& root_cur) {
+        const auto q_start = NativeTransform(root_start).rotation;
+        const auto q_cur = NativeTransform(root_cur).rotation;
+        const auto q_delta = editor::Multiply(q_cur, editor::Inverse(q_start));
+        const double sx = root_start.scale[0] > 1e-9 ? root_cur.scale[0] / root_start.scale[0] : 1.0;
+        const double sy = root_start.scale[1] > 1e-9 ? root_cur.scale[1] / root_start.scale[1] : 1.0;
+        const double sz = root_start.scale[2] > 1e-9 ? root_cur.scale[2] / root_start.scale[2] : 1.0;
+        const double s_delta = std::max(1e-6, (sx + sy + sz) / 3.0);
+        Pose pose;
+        const auto offset = editor::geometry::Sub(start_pose.position, root_start.position);
+        pose.position = editor::geometry::Add(root_cur.position, editor::Rotated(q_delta, editor::geometry::Scale(offset, s_delta)));
+        pose.rotation = editor::Euler(editor::Multiply(q_delta, NativeTransform(start_pose).rotation));
+        for (std::size_t a = 0; a < 3; ++a) pose.scale[a] = std::clamp(start_pose.scale[a] * s_delta, 0.01, 1000.0);
+        return pose;
     }
     bool NativeAlive(const NativeEdit& edit) {
         if (IsFastGeo(edit.kind)) return FastGeoAliveComp(edit) != 0;
@@ -1798,6 +1853,24 @@ public:
             if (IsA(comp, "InstancedStaticMeshComponent")) {
                 edit.kind = NativeKind::ism_instance;
                 edit.instance_index = hit_item;
+                if (hit_item >= 0) {
+                    try {
+                        const auto num_f = Property(Class(comp), {"NumCustomDataFloats", "IntProperty", 4});
+                        const auto arr_f = Property(Class(comp), {"PerInstanceSMCustomData", "ArrayProperty", 16});
+                        const auto stride = Read<std::int32_t>(comp + num_f.offset);
+                        const auto arr = Read<NativeArray>(comp + arr_f.offset);
+                        if (stride > 0 && stride <= static_cast<std::int32_t>(MaxCustomDataFloats) && arr.data &&
+                            static_cast<std::int64_t>(hit_item + 1) * stride <= arr.count) {
+                            edit.custom_data.resize(static_cast<std::size_t>(stride));
+                            if (core_.read_memory(core_.user, arr.data + static_cast<Address>(hit_item) * stride * sizeof(float),
+                                    {reinterpret_cast<std::uint8_t*>(edit.custom_data.data()), edit.custom_data.size() * sizeof(float)}).code == 0) {
+                                NormalizeCustomData(edit.custom_data);
+                            } else {
+                                edit.custom_data.clear();
+                            }
+                        }
+                    } catch (...) {}
+                }
             } else {
                 edit.kind = NativeKind::static_mesh;
                 try {
@@ -1807,6 +1880,21 @@ public:
                 try {
                     edit.original_collision = Call("/Script/Engine.PrimitiveComponent:GetCollisionEnabled", comp).Get<std::uint8_t>("ReturnValue");
                 } catch (...) { edit.original_collision = 3; }
+            }
+            if (edit.custom_data.empty()) {
+                try {
+                    const auto cpd_f = Property(Class(comp), {"CustomPrimitiveDataInternal", "StructProperty", 16, "CustomPrimitiveData"});
+                    const auto arr = Read<NativeArray>(comp + cpd_f.offset);
+                    if (arr.data && arr.count > 0 && arr.count <= static_cast<std::int32_t>(MaxCustomDataFloats)) {
+                        edit.custom_data.resize(static_cast<std::size_t>(arr.count));
+                        if (core_.read_memory(core_.user, arr.data,
+                                {reinterpret_cast<std::uint8_t*>(edit.custom_data.data()), edit.custom_data.size() * sizeof(float)}).code == 0) {
+                            NormalizeCustomData(edit.custom_data);
+                        } else {
+                            edit.custom_data.clear();
+                        }
+                    }
+                } catch (...) {}
             }
             Transform world_tf{};
             if (edit.kind == NativeKind::ism_instance) {
@@ -2118,6 +2206,7 @@ private:
         std::uint32_t transform2_offset{};
         std::uint32_t local_bounds_offset{};
         std::uint32_t world_bounds_offset{};
+        std::uint32_t custom_primitive_data_offset{};
         std::uint32_t scene_proxy_offset{};
         std::uint32_t create_phys_vtable{};
         std::uint32_t fin_create_phys_vtable{};
@@ -2129,6 +2218,7 @@ private:
         std::uint32_t dyn_render_flags_offset{};
         std::uint32_t dyn_static_mesh_offset{};
         std::uint32_t ism_instances_offset{};
+        std::uint32_t ism_custom_data_offset{};
         std::uint32_t ism_instance_stride{};
         std::uint32_t ism_precomputed_bounds_offset{};
     };
@@ -2161,6 +2251,7 @@ private:
             layout.transform2_offset = profile_.Value("fastgeo.comp.transform2Offset", 4096, 16);
             layout.local_bounds_offset = profile_.Value("fastgeo.comp.localBoundsOffset", 4096, 8);
             layout.world_bounds_offset = profile_.Value("fastgeo.comp.worldBoundsOffset", 4096, 8);
+            layout.custom_primitive_data_offset = profile_.Value("fastgeo.comp.customPrimitiveDataOffset", 4096, 8);
             layout.scene_proxy_offset = profile_.Value("fastgeo.comp.sceneProxyOffset", 4096, 8);
             layout.create_phys_vtable = profile_.Value("fastgeo.comp.createPhysicsVtableOffset", 1024, 8);
             layout.fin_create_phys_vtable = profile_.Value("fastgeo.comp.finalizeCreatePhysicsVtableOffset", 1024, 8);
@@ -2172,6 +2263,7 @@ private:
             layout.dyn_render_flags_offset = profile_.Value("fastgeo.dynProps.renderFlagsOffset", 4096, 4);
             layout.dyn_static_mesh_offset = profile_.Value("fastgeo.dynProps.staticMeshOffset", 4096, 8);
             layout.ism_instances_offset = profile_.Value("fastgeo.ism.instancesOffset", 4096, 8);
+            layout.ism_custom_data_offset = profile_.Value("fastgeo.ism.customDataOffset", 4096, 8);
             layout.ism_instance_stride = profile_.Value("fastgeo.ism.instanceStride", 1024, 8);
             layout.ism_precomputed_bounds_offset = profile_.Value("fastgeo.ism.precomputedBoundsOffset", 4096, 8);
             if (layout.ism_instance_stride != sizeof(editor::Matrix44) ||
@@ -2522,6 +2614,37 @@ private:
             edit.fastgeo_has_physics = chosen.has_collider;
             const auto mesh_path = Path(chosen.mesh);
             if (AssetPath(mesh_path)) edit.asset = mesh_path;
+            try {
+                if (chosen.is_ism && chosen.instance_index >= 0) {
+                    const auto inst_arr = Read<NativeArray>(chosen.comp + fg_.ism_instances_offset);
+                    const auto cd_arr = Read<NativeArray>(chosen.comp + fg_.ism_custom_data_offset);
+                    if (inst_arr.count > 0 && chosen.instance_index < inst_arr.count && cd_arr.data && cd_arr.count > 0 &&
+                        (cd_arr.count % inst_arr.count) == 0) {
+                        const auto stride = static_cast<std::size_t>(cd_arr.count / inst_arr.count);
+                        if (stride > 0 && stride <= MaxCustomDataFloats) {
+                            edit.custom_data.resize(stride);
+                            if (core_.read_memory(core_.user, cd_arr.data + static_cast<Address>(chosen.instance_index) * stride * sizeof(float),
+                                    {reinterpret_cast<std::uint8_t*>(edit.custom_data.data()), stride * sizeof(float)}).code == 0) {
+                                NormalizeCustomData(edit.custom_data);
+                            } else {
+                                edit.custom_data.clear();
+                            }
+                        }
+                    }
+                }
+                if (edit.custom_data.empty()) {
+                    const auto comp_cd = Read<NativeArray>(chosen.comp + fg_.custom_primitive_data_offset);
+                    if (comp_cd.data && comp_cd.count > 0 && comp_cd.count <= static_cast<std::int32_t>(MaxCustomDataFloats)) {
+                        edit.custom_data.resize(static_cast<std::size_t>(comp_cd.count));
+                        if (core_.read_memory(core_.user, comp_cd.data,
+                                {reinterpret_cast<std::uint8_t*>(edit.custom_data.data()), edit.custom_data.size() * sizeof(float)}).code == 0) {
+                            NormalizeCustomData(edit.custom_data);
+                        } else {
+                            edit.custom_data.clear();
+                        }
+                    }
+                }
+            } catch (...) {}
             Pose pose;
             pose.position = chosen.world_tf.translation;
             pose.rotation = editor::Euler(chosen.world_tf.rotation);
@@ -2660,6 +2783,7 @@ private:
     std::int8_t break_hit_state_{}, comp_get_tf_state_{}, comp_set_tf_state_{}, get_col_state_{}, get_owner_state_{}, ism_get_tf_state_{}, ism_upd_tf_state_{};
     std::int8_t trace_objects_state_{}, get_comp_by_class_state_{}, static_mesh_bounds_state_{}, is_visible_state_{}, actor_owner_state_{}, trace_profile_state_{}, str_to_name_state_{};
     std::int8_t get_all_actors_state_{}, get_comps_by_class_state_{}, ism_count_state_{}, ism_overlap_sphere_state_{};
+    std::int8_t cpd_set_state_{}, is_valid_state_{};
     bool native_fields_cached_{}, has_actor_hidden_{}, has_actor_root_{}, has_comp_hidden_{}, has_smc_mesh_{};
     Field actor_hidden_field_{}, actor_root_field_{}, comp_hidden_field_{}, smc_mesh_field_{};
     std::unordered_map<std::string, std::optional<Vector>> surface_anchors_;

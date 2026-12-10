@@ -156,7 +156,8 @@ enum class Action { refresh, preview, place, cancel, move, duplicate, remove, cl
                     select_aim, select_screen, freeze_preview, drop_asset, stop_restore, select_item, deselect, follow_preview, preview_blueprint, blueprint_mode,
                     select_rect,select_all,select_same_asset,copy,paste,group,ungroup,undo,redo,rename_group,toggle_lock,snap_selection,replace_asset,set_collision,snap_preview,
                     toggle_hide,unhide_all,naturalize_ground,naturalize_yaw,naturalize_scale,teleport_to_camera,
-                    pick_native,select_native,deselect_native,toggle_native_hide,snap_native_ground,restore_native,restore_all_native };
+                    pick_native,select_native,deselect_native,toggle_native_hide,snap_native_ground,restore_native,restore_all_native,
+                    set_preview_custom_data,set_custom_data };
 struct Command {
     Action action{};
     Handle world;
@@ -177,6 +178,9 @@ struct Command {
     bool expand_group{true};
     bool keep_preview{};
     std::string group_name;
+    std::vector<float> custom_data;
+    std::int32_t custom_data_index{-1};
+    float custom_data_value{};
 };
 struct View {
     Handle world;
@@ -211,7 +215,7 @@ struct View {
     std::shared_ptr<const std::unordered_set<std::uint64_t>> locked_ids{std::make_shared<const std::unordered_set<std::uint64_t>>()};
     std::shared_ptr<const std::unordered_set<std::uint64_t>> hidden_ids{std::make_shared<const std::unordered_set<std::uint64_t>>()};
     std::shared_ptr<const std::vector<NativeEdit>> native_edits{std::make_shared<const std::vector<NativeEdit>>()};
-    std::uint64_t selected_native_id{};
+    std::vector<std::uint64_t> selected_native_ids;
     SelectionInfo selection_info;
 };
 struct SceneRow {
@@ -231,6 +235,7 @@ struct RenderState {
     std::shared_ptr<const std::unordered_set<std::uint64_t>> scene_locked_snapshot;
     std::shared_ptr<const std::unordered_set<std::uint64_t>> scene_hidden_snapshot;
     std::unordered_set<std::uint32_t> expanded_groups;
+    std::unordered_set<std::uint32_t> expanded_native_groups;
     std::uint64_t scene_expanded_revision{};
     std::uint64_t scene_built_expanded_revision{};
     enum class SceneFilter : std::uint8_t { all, hidden, locked, no_collision };
@@ -311,6 +316,10 @@ struct RenderState {
     std::uint64_t filtered_revision{},filtered_built_revision{};
     bool focus_browse_tab{};
     std::string pending_locate_asset;
+    std::string variant_asset;
+    std::vector<float> catalog_custom_data;
+    bool variant_picker_open{};
+    bool scene_variant_picker_open{};
     bool brush_mode{};
     double brush_yaw_delta{};
     double brush_scale_ratio{1.0};
@@ -343,6 +352,7 @@ struct DropPreviewIntent {
     editor::Point cursor{};
     Settings settings;
     bool snap{};
+    std::vector<float> custom_data;
 };
 class CreativeMcp;
 enum class SpawnMode : std::uint8_t { raw, anchor, surface };
@@ -404,8 +414,14 @@ struct Context {
     std::unordered_set<std::uint64_t> hidden_ids;
     std::vector<NativeEdit> native_edits;
     std::shared_ptr<const std::vector<NativeEdit>> published_native{std::make_shared<const std::vector<NativeEdit>>()};
-    std::uint64_t selected_native_id{};
+    std::vector<std::uint64_t> selected_native_ids;
     std::uint64_t next_native_id{1};
+    std::uint32_t next_native_group_id{1};
+    struct NativeDragSession {
+        std::uint64_t gesture{};
+        Pose root_start;
+        std::vector<std::pair<std::uint64_t, Pose>> members;
+    } native_drag;
     editor::Point last_native_pick_cursor{};
     bool has_last_native_pick{};
     std::uint64_t published_revision{UINT64_MAX};
@@ -513,19 +529,124 @@ Pose SelectionPose(const Context& c) {
     for (std::size_t a = 0; a < 3; ++a) pose.position[a] = std::midpoint(bounds[0][a],bounds[7][a]);
     return pose;
 }
+void PruneSingleNativeGroups(Context& c) {
+    std::unordered_map<std::uint32_t, std::size_t> counts;
+    for (const auto& edit : c.native_edits) if (edit.group) ++counts[edit.group];
+    for (auto& edit : c.native_edits) if (edit.group && counts[edit.group] < 2) edit.group = 0;
+}
 void PruneUnmodifiedNative(Context& c) {
     std::erase_if(c.native_edits, [&](const NativeEdit& edit) {
-        return edit.id != c.selected_native_id && !edit.hidden && SamePose(edit.pose, edit.original_pose);
+        return !Contains(c.selected_native_ids, edit.id) && !edit.hidden && edit.group == 0 && SamePose(edit.pose, edit.original_pose);
     });
 }
+std::uint32_t NativeSelectionSingleGroup(const std::vector<NativeEdit>& edits, std::span<const std::uint64_t> ids) {
+    if (ids.size() < 2) return 0;
+    std::uint32_t group{};
+    for (const auto id : ids) {
+        const auto found = std::find_if(edits.begin(), edits.end(), [&](const NativeEdit& e) { return e.id == id; });
+        if (found == edits.end() || !found->group) return 0;
+        if (!group) group = found->group;
+        else if (found->group != group) return 0;
+    }
+    if (!group) return 0;
+    for (const auto& edit : edits) {
+        if (edit.group == group && !Contains(ids, edit.id)) return 0;
+    }
+    return group;
+}
+bool NativeSelectionHasAnyGroup(const std::vector<NativeEdit>& edits, std::span<const std::uint64_t> ids) {
+    for (const auto id : ids) {
+        const auto found = std::find_if(edits.begin(), edits.end(), [&](const NativeEdit& e) { return e.id == id; });
+        if (found != edits.end() && found->group) return true;
+    }
+    return false;
+}
+std::array<Vector, 8> NativeSelectionCorners(const Context& c) {
+    if (c.selected_native_ids.size() == 1) {
+        const auto found = std::find_if(c.native_edits.begin(), c.native_edits.end(), [&](const NativeEdit& e) { return e.id == c.selected_native_ids.front(); });
+        if (found != c.native_edits.end()) return found->corners;
+    }
+    Vector low{1e30, 1e30, 1e30}, high{-1e30, -1e30, -1e30};
+    bool any{};
+    const auto include_edit = [&](const NativeEdit& edit) {
+        for (const auto& pt : edit.corners) {
+            for (std::size_t a = 0; a < 3; ++a) { low[a] = std::min(low[a], pt[a]); high[a] = std::max(high[a], pt[a]); }
+        }
+        any = true;
+    };
+    for (const auto id : c.selected_native_ids) {
+        const auto found = std::find_if(c.native_edits.begin(), c.native_edits.end(), [&](const NativeEdit& e) { return e.id == id; });
+        if (found != c.native_edits.end() && !found->hidden) include_edit(*found);
+    }
+    if (!any) {
+        for (const auto id : c.selected_native_ids) {
+            const auto found = std::find_if(c.native_edits.begin(), c.native_edits.end(), [&](const NativeEdit& e) { return e.id == id; });
+            if (found != c.native_edits.end()) include_edit(*found);
+        }
+    }
+    std::array<Vector, 8> corners{};
+    if (!any) return corners;
+    for (std::size_t i = 0; i < 8; ++i) {
+        for (std::size_t a = 0; a < 3; ++a) corners[i][a] = (i & (std::size_t{1} << a)) ? high[a] : low[a];
+    }
+    return corners;
+}
+Pose NativeSelectionPose(const Context& c) {
+    if (c.selected_native_ids.empty()) return {};
+    if (c.selected_native_ids.size() == 1) {
+        const auto found = std::find_if(c.native_edits.begin(), c.native_edits.end(), [&](const NativeEdit& e) { return e.id == c.selected_native_ids.front(); });
+        if (found != c.native_edits.end()) return found->pose;
+        return {};
+    }
+    const auto bounds = NativeSelectionCorners(c);
+    Pose pose;
+    for (std::size_t a = 0; a < 3; ++a) pose.position[a] = std::midpoint(bounds[0][a], bounds[7][a]);
+    return pose;
+}
 void SetSelection(Context& c,std::vector<std::uint64_t> ids,std::uint64_t primary = 0) {
-    if (!ids.empty() && c.selected_native_id) { c.selected_native_id = 0; PruneUnmodifiedNative(c); }
+    if (!ids.empty() && !c.selected_native_ids.empty()) { c.selected_native_ids.clear(); c.native_drag = {}; PruneUnmodifiedNative(c); }
     if (ids != c.selected_ids) { c.edit_feedback.clear(); c.feedback_until = 0; }
     if (ids != c.selected_ids && c.selection_assembly) c.selection_assembly->retiring = true;
     if (!c.duplicate_chain.awaiting_spawn && ids != c.duplicate_chain.active_ids) c.duplicate_chain = {};
     c.selected_ids = std::move(ids);
     c.focus = Contains(c.selected_ids,primary) ? primary : c.selected_ids.empty() ? 0 : c.selected_ids.back();
     c.highlight = c.focus; c.drag_intent.store({}); c.editor_frame.store({}); ++c.edit_revision;
+}
+void SetNativeSelection(Context& c, std::vector<std::uint64_t> ids) {
+    std::vector<std::uint64_t> unique;
+    unique.reserve(ids.size());
+    for (const auto id : ids) if (id && !Contains(unique, id)) unique.push_back(id);
+    if (!unique.empty() && !c.selected_ids.empty()) SetSelection(c, {});
+    c.selected_native_ids = std::move(unique);
+    c.native_drag = {};
+    PruneUnmodifiedNative(c);
+    c.ground_cache = {};
+    c.drag_intent.store({});
+    c.editor_frame.store({});
+    ++c.edit_revision; ++c.scene_revision;
+}
+void SelectNative(Context& c, std::uint64_t target_id, SelectionMode mode, bool expand_group) {
+    const auto found = std::find_if(c.native_edits.begin(), c.native_edits.end(), [&](const NativeEdit& e) { return e.id == target_id; });
+    if (found == c.native_edits.end()) return;
+    std::vector<std::uint64_t> target_ids;
+    if (expand_group && found->group) {
+        for (const auto& edit : c.native_edits) {
+            if (edit.group == found->group) target_ids.push_back(edit.id);
+        }
+    }
+    if (target_ids.empty()) target_ids.push_back(target_id);
+    if (mode == SelectionMode::toggle) {
+        auto next = c.selected_native_ids;
+        const bool all_present = std::all_of(target_ids.begin(), target_ids.end(), [&](std::uint64_t id) { return Contains(next, id); });
+        if (all_present) {
+            std::erase_if(next, [&](std::uint64_t id) { return Contains(target_ids, id); });
+        } else {
+            for (const auto id : target_ids) if (!Contains(next, id)) next.push_back(id);
+        }
+        SetNativeSelection(c, std::move(next));
+    } else {
+        SetNativeSelection(c, std::move(target_ids));
+    }
 }
 void Select(Context& c,std::span<const std::uint64_t> hits,SelectionMode mode,std::uint64_t primary = 0) {
     SetSelection(c,SelectItems(c.items,c.selected_ids,hits,mode),primary);
@@ -590,7 +711,7 @@ void MoveSelection(Context& c,Pose pose) {
 HistoryState HistorySnapshot(const Context& c) {
     HistoryRoot root;
     if (c.selection_assembly && c.selection_assembly->Ready()) root = {c.selection_assembly->root.id,c.selection_assembly->root.item.pose};
-    return CaptureHistory(c.items,c.selected_ids,root,c.group_names,c.native_edits,c.selected_native_id);
+    return CaptureHistory(c.items,c.selected_ids,root,c.group_names,c.native_edits,c.selected_native_ids);
 }
 bool HistoryBatch(const Context& c) { return !c.restore_queue.empty() || (c.blueprint_preview && c.blueprint_preview->placing); }
 void BeginEdit(Context& c,EditKind kind,std::uint64_t gesture = 0) { c.history.Begin(kind,HistorySnapshot(c),gesture); }
@@ -611,6 +732,7 @@ std::string EditName(const anomaly::sdk::Localizer& localizer,EditKind kind) {
     case EditKind::replace: return localizer.Text("history.replace","mesh replacement");
     case EditKind::collision: return localizer.Text("history.collision","collision change");
     case EditKind::hide: return localizer.Text("history.hide","visibility change");
+    case EditKind::variant: return localizer.Text("history.variant","style variant change");
     }
     return {};
 }
@@ -625,6 +747,7 @@ std::string GroupLabel(const anomaly::sdk::Localizer& localizer,std::uint32_t gr
 }
 std::string SelectionLabel(const anomaly::sdk::Localizer& localizer,const SelectionInfo& info,const GroupNames& names = {}) {
     if (info.single_group) return GroupLabel(localizer,info.single_group,info.objects,names);
+    if (info.partial_group) return GroupLabel(localizer,info.partial_group,info.objects,names);
     if (!info.groups) {
         const auto count = std::to_string(info.objects); const std::array args{std::string_view(count)};
         return localizer.Format("selection.independent","{0} selected · Ungrouped",args);
@@ -666,20 +789,27 @@ void UpdateGroundSnap(Context& c, Handle pawn) {
         anchor = Finite(found->anchor) ? found->anchor : found->item.pose.position;
         corners = found->corners;
         add_ignored(found->actor);
-    } else if (c.selected_native_id) {
-        const auto found = std::find_if(c.native_edits.begin(), c.native_edits.end(), [&](const NativeEdit& e) { return e.id == c.selected_native_id; });
-        if (found == c.native_edits.end() || found->hidden) { clear_ground(); return; }
-        id = found->id | (std::uint64_t{1} << 63); preview = false;
-        anchor = found->anchor;
-        corners = found->corners;
-        double bottom_z = corners[0][2];
-        for (const auto& point : corners) bottom_z = std::min(bottom_z, point[2]);
-        const double bottom_offset = anchor[2] - bottom_z;
+    } else if (!c.selected_native_ids.empty()) {
+        NativeEdit* lowest{};
+        double lowest_z = 1e30;
+        for (const auto nid : c.selected_native_ids) {
+            const auto found = std::find_if(c.native_edits.begin(), c.native_edits.end(), [&](const NativeEdit& e) { return e.id == nid; });
+            if (found == c.native_edits.end() || found->hidden) continue;
+            if (found->kind == NativeKind::static_mesh && found->actor.id) add_ignored(found->actor);
+            double z = found->corners[0][2];
+            for (const auto& pt : found->corners) z = std::min(z, pt[2]);
+            if (!lowest || z < lowest_z) { lowest = &*found; lowest_z = z; }
+        }
+        if (!lowest) { clear_ground(); return; }
+        id = (c.selected_native_ids.front() ^ (static_cast<std::uint64_t>(c.selected_native_ids.size()) << 32)) | (std::uint64_t{1} << 63);
+        preview = false;
+        anchor = c.selected_native_ids.size() == 1 ? lowest->anchor : NativeSelectionPose(c).position;
+        const double bottom_offset = anchor[2] - lowest_z;
         if (c.ground_cache.valid && Same(c.ground_cache.world, c.world) && c.ground_cache.id == id &&
             c.ground_cache.preview == preview && std::abs(c.ground_cache.x - anchor[0]) < 1e-3 &&
             std::abs(c.ground_cache.y - anchor[1]) < 1e-3 && std::abs(c.ground_cache.bottom_offset - bottom_offset) < 1e-3) return;
         try {
-            const auto hit = c.engine->TraceGroundForNative(*found, ignored);
+            const auto hit = c.engine->TraceGroundForNative(*lowest, ignored);
             if (hit && Finite(hit->first) && Finite(hit->second)) {
                 c.ground_anchor_z = hit->first[2] + bottom_offset;
                 c.ground_point = hit->first;
@@ -731,8 +861,9 @@ void Publish(Context& c) {
     }
     v->scene = c.published_items; v->items = *v->scene;
     v->native_edits = c.published_native;
-    v->selected_native_id = c.selected_native_id;
-    v->catalog = c.catalog; v->preview = c.preview; v->has_preview = c.preview.has_value() || c.blueprint_preview.has_value();
+    v->selected_native_ids = c.selected_native_ids;
+    v->catalog = c.catalog;
+    v->preview = c.preview; v->has_preview = c.preview.has_value() || c.blueprint_preview.has_value();
     v->scanning = c.scanning; v->restoring = !c.restore_queue.empty() || c.history_replay.has_value(); v->focus = c.focus;
     v->saved = {c.saved.world,c.saved.items.size()};
     v->camera_valid = c.camera_valid;
@@ -864,17 +995,70 @@ LiveItem& Selected(Context& c, std::uint64_t id);
 void ApplyTransformIntent(Context& c,const editor::TransformIntent& edit) {
     if (c.history_replay || !Same(edit.world,c.world)) return;
     if (edit.native_world) {
-        if (HistoryBatch(c)) return;
-        const auto found = std::find_if(c.native_edits.begin(), c.native_edits.end(), [&](const NativeEdit& item) { return item.id == edit.id; });
-        if (found == c.native_edits.end() || found->hidden || !c.engine->NativeAlive(*found)) return;
+        if (HistoryBatch(c) || c.selected_native_ids.empty()) return;
+        if (c.selected_native_ids.size() == 1) {
+            const auto found = std::find_if(c.native_edits.begin(), c.native_edits.end(), [&](const NativeEdit& item) { return item.id == edit.id; });
+            if (found == c.native_edits.end() || found->hidden || !c.engine->NativeAlive(*found)) return;
+            if (const auto pending = c.history.Current(); pending && (pending->kind != EditKind::transform || pending->gesture != edit.gesture)) FinishEdit(c);
+            if (!c.history.Current()) BeginEdit(c, EditKind::transform, edit.gesture);
+            try {
+                c.engine->MoveNative(*found, edit.pose, edit.complete || edit.cancel);
+                c.ground_cache = {};
+                ++c.edit_revision; ++c.scene_revision;
+            } catch (...) { FinishEdit(c); throw; }
+            if (edit.complete || edit.cancel) FinishEdit(c);
+            return;
+        }
+        if (edit.id != c.selected_native_ids.front()) return;
+        if (c.native_drag.gesture != edit.gesture) {
+            if (edit.cancel) return;
+            c.native_drag = {};
+            c.native_drag.gesture = edit.gesture;
+            c.native_drag.root_start = NativeSelectionPose(c);
+            for (const auto id : c.selected_native_ids) {
+                const auto found = std::find_if(c.native_edits.begin(), c.native_edits.end(), [&](const NativeEdit& item) { return item.id == id; });
+                if (found != c.native_edits.end() && !found->hidden && c.engine->NativeAlive(*found)) {
+                    c.native_drag.members.emplace_back(id, found->pose);
+                }
+            }
+        }
+        if (c.native_drag.members.empty()) return;
         if (const auto pending = c.history.Current(); pending && (pending->kind != EditKind::transform || pending->gesture != edit.gesture)) FinishEdit(c);
         if (!c.history.Current()) BeginEdit(c, EditKind::transform, edit.gesture);
+        Pose root_target = edit.pose;
+        if (!edit.cancel) {
+            double min_ratio = 0.0, max_ratio = 1e9;
+            for (const auto& [id, start_pose] : c.native_drag.members) {
+                for (std::size_t a = 0; a < 3; ++a) {
+                    min_ratio = std::max(min_ratio, 0.01 / start_pose.scale[a]);
+                    max_ratio = std::min(max_ratio, 1000.0 / start_pose.scale[a]);
+                }
+            }
+            if (min_ratio <= max_ratio) {
+                const double base = c.native_drag.root_start.scale[0] > 1e-9 ? c.native_drag.root_start.scale[0] : 1.0;
+                const double ratio = std::clamp(root_target.scale[0] / base, min_ratio, max_ratio);
+                root_target.scale.fill(base * ratio);
+            }
+        }
+        const bool rebuild = edit.complete || edit.cancel;
         try {
-            c.engine->MoveNative(*found, edit.pose, edit.complete || edit.cancel);
+            for (const auto& [id, start_pose] : c.native_drag.members) {
+                const auto found = std::find_if(c.native_edits.begin(), c.native_edits.end(), [&](const NativeEdit& item) { return item.id == id; });
+                if (found == c.native_edits.end() || found->hidden || !c.engine->NativeAlive(*found)) continue;
+                const Pose target = edit.cancel ? start_pose : Engine::NativePoseUnderDelta(start_pose, c.native_drag.root_start, root_target);
+                if (target.Valid()) c.engine->MoveNative(*found, target, rebuild);
+            }
             c.ground_cache = {};
             ++c.edit_revision; ++c.scene_revision;
-        } catch (...) { FinishEdit(c); throw; }
-        if (edit.complete) FinishEdit(c);
+        } catch (...) {
+            if (rebuild) c.native_drag = {};
+            FinishEdit(c);
+            throw;
+        }
+        if (rebuild) {
+            c.native_drag = {};
+            FinishEdit(c);
+        }
         return;
     }
     if (edit.preview && (c.preview || (c.blueprint_preview && edit.id == c.blueprint_preview->root.id))) {
@@ -1048,7 +1232,8 @@ std::uint64_t AddQueued(Context& c, const QueuedSpawn& entry, Handle pawn) {
         throw std::runtime_error(c.localizer.Text("error.limit", "The scene object limit has been reached"));
     if (c.items.size() == c.items.capacity()) c.items.reserve(std::min(limit, std::max(std::size_t{16}, c.items.size() * 2)));
     if (entry.mode == SpawnMode::anchor) {
-        auto live = c.engine->Spawn({entry.item.asset, entry.item.pose, false, entry.item.group, entry.item.subgroups, entry.item.locked, false}, c.next_id++, true);
+        Item spec{entry.item.asset, entry.item.pose, false, entry.item.group, entry.item.subgroups, entry.item.locked, false, entry.item.custom_data};
+        auto live = c.engine->Spawn(spec, c.next_id++, true);
         try {
             CenterAt(*c.engine, live, entry.item.pose.position);
             c.engine->SetCollision(live, entry.item.collision);
@@ -1072,7 +1257,8 @@ std::uint64_t AddQueued(Context& c, const QueuedSpawn& entry, Handle pawn) {
     Pose target = entry.item.pose;
     target.position = point;
     if (entry.align_surface) target.rotation = editor::AlignRotationToNormal(target.rotation, normal);
-    auto live = c.engine->Spawn({entry.item.asset, target, false, entry.item.group, entry.item.subgroups, entry.item.locked, false}, c.next_id++, true);
+    Item spec{entry.item.asset, target, false, entry.item.group, entry.item.subgroups, entry.item.locked, false, entry.item.custom_data};
+    auto live = c.engine->Spawn(spec, c.next_id++, true);
     try {
         PositionOnSurface(*c.engine, live, target, normal);
         c.engine->SetCollision(live, entry.item.collision);
@@ -1095,7 +1281,10 @@ void ApplyDropPreview(Context& c, const DropPreviewIntent& intent) {
     if (!c.preview || c.preview->item.asset != intent.asset) {
         CancelPreview(c); ClearSelection(c);
         c.preview_settings = intent.settings;
-        auto preview = c.engine->Spawn({intent.asset, target, false}, 0, true);
+        Item spec{intent.asset, target, false};
+        spec.custom_data = intent.custom_data;
+        NormalizeCustomData(spec.custom_data);
+        auto preview = c.engine->Spawn(spec, 0, true);
         try { PositionOnSurface(*c.engine, preview, target, normal); }
         catch (...) { try { c.engine->Destroy(preview); } catch (...) {} throw; }
         c.preview = std::move(preview);
@@ -1103,6 +1292,7 @@ void ApplyDropPreview(Context& c, const DropPreviewIntent& intent) {
     } else {
         c.preview_settings = intent.settings;
         SetPreviewFollow(c, false);
+        if (c.preview->item.custom_data != intent.custom_data) c.engine->SetCustomData(*c.preview, intent.custom_data);
         PositionOnSurface(*c.engine, *c.preview, target, normal);
     }
 }
@@ -1125,6 +1315,7 @@ void BeginHistoryReplay(Context& c,bool redo) {
                     // Initialize state to current world state (original_pose, visible) if not currently tracked
                     inserted.pose = target.original_pose;
                     inserted.hidden = false;
+                    inserted.group = 0;
                     if (inserted.id >= c.next_native_id) c.next_native_id = inserted.id + 1;
                     c.native_edits.push_back(std::move(inserted));
                     found = std::prev(c.native_edits.end());
@@ -1137,16 +1328,19 @@ void BeginHistoryReplay(Context& c,bool redo) {
                     if (!SamePose(found->pose, target.pose)) c.engine->MoveNative(*found, target.pose);
                     if (!found->hidden && target.hidden) c.engine->SetNativeHidden(*found, true);
                 }
+                found->group = target.group;
+                if (target.group >= c.next_native_group_id) c.next_native_group_id = target.group + 1;
             }
-            const auto wanted_native = redo ? entry->native_selection_after : entry->native_selection_before;
-            c.selected_native_id = 0;
-            if (wanted_native) {
-                const auto sel = std::find_if(c.native_edits.begin(), c.native_edits.end(), [&](const NativeEdit& e) { return e.id == wanted_native; });
-                if (sel != c.native_edits.end() && !sel->hidden && c.engine->NativeAlive(*sel)) {
-                    ClearSelection(c);
-                    c.selected_native_id = sel->id;
+            const auto& wanted_native = redo ? entry->native_selection_after : entry->native_selection_before;
+            c.selected_native_ids.clear();
+            c.native_drag = {};
+            for (const auto id : wanted_native) {
+                const auto sel = std::find_if(c.native_edits.begin(), c.native_edits.end(), [&](const NativeEdit& e) { return e.id == id; });
+                if (sel != c.native_edits.end() && !sel->hidden && c.engine->NativeAlive(*sel) && !Contains(c.selected_native_ids, sel->id)) {
+                    c.selected_native_ids.push_back(sel->id);
                 }
             }
+            if (!c.selected_native_ids.empty()) ClearSelection(c);
             PruneUnmodifiedNative(c);
             c.ground_cache = {};
             c.editor_frame.store({});
@@ -1199,6 +1393,7 @@ void TickHistory(Context& c) {
                 if (target->hidden) c.hidden_ids.insert(change.id);
                 else c.hidden_ids.erase(change.id);
             } else {
+                if (found->item.custom_data != target->custom_data) c.engine->SetCustomData(*found,target->custom_data);
                 if (!SamePose(found->item.pose,target->pose)) c.engine->Move(*found,target->pose);
                 if (found->item.collision != target->collision) c.engine->SetCollision(*found,target->collision);
                 if (found->item.hidden != target->hidden) c.engine->SetHidden(*found,target->hidden);
@@ -1235,7 +1430,10 @@ void ExecuteAction(Context& c, const Command& command) {
         CancelPreview(c); ClearSelection(c);
         c.preview_settings = command.settings;
         const auto target = Placement(c, command.settings);
-        auto preview = c.engine->Spawn({command.settings.asset, target, command.settings.collision}, 0, true);
+        Item spec{command.settings.asset, target, command.settings.collision};
+        spec.custom_data = command.custom_data;
+        NormalizeCustomData(spec.custom_data);
+        auto preview = c.engine->Spawn(spec, 0, true);
         try { CenterAt(*c.engine, preview, target.position); }
         catch (...) { try { c.engine->Destroy(preview); } catch (...) {} throw; }
         c.preview = std::move(preview);
@@ -1297,7 +1495,10 @@ void ExecuteAction(Context& c, const Command& command) {
                 throw std::runtime_error(c.localizer.Text("error.limit", "The scene object limit has been reached"));
             const auto target = Placement(c, command.settings);
             c.items.reserve(c.items.size() + 1);
-            auto item = c.engine->Spawn({command.settings.asset, target, false}, c.next_id++, true);
+            Item spec{command.settings.asset, target, false};
+            spec.custom_data = command.custom_data;
+            NormalizeCustomData(spec.custom_data);
+            auto item = c.engine->Spawn(spec, c.next_id++, true);
             try {
                 CenterAt(*c.engine, item, target.position);
                 c.engine->SetCollision(item, command.settings.collision);
@@ -1310,7 +1511,7 @@ void ExecuteAction(Context& c, const Command& command) {
     case Action::cancel: CancelPreview(c); break;
     case Action::deselect:
         ClearSelection(c);
-        if (c.selected_native_id) { c.selected_native_id = 0; PruneUnmodifiedNative(c); ++c.edit_revision; ++c.scene_revision; }
+        if (!c.selected_native_ids.empty()) SetNativeSelection(c, {});
         break;
     case Action::select_item:
         if (std::any_of(c.items.begin(),c.items.end(),[&](const LiveItem& item) { return item.id == command.id; })) {
@@ -1391,6 +1592,8 @@ void ExecuteAction(Context& c, const Command& command) {
             Item next = item.item;
             next.asset = new_asset;
             next.collision = false;
+            next.custom_data = command.custom_data;
+            NormalizeCustomData(next.custom_data);
             auto live = c.engine->Spawn(next, item.id, true);
             try {
                 const Vector new_anchor = Finite(live.anchor) ? live.anchor : live.item.pose.position;
@@ -1413,6 +1616,52 @@ void ExecuteAction(Context& c, const Command& command) {
             const auto count_str = std::to_string(replaced);
             const std::array args{std::string_view(count_str)};
             Status(c, c.localizer.Format("status.replaced", "Replaced mesh on {0} object(s)", args));
+        }
+        break;
+    }
+    case Action::set_preview_custom_data: {
+        if (c.preview && c.preview->item.asset == command.settings.asset) {
+            auto next_cd = command.custom_data;
+            NormalizeCustomData(next_cd);
+            if (c.preview->item.custom_data != next_cd) {
+                c.engine->SetCustomData(*c.preview, next_cd);
+                ++c.edit_revision; ++c.scene_revision;
+            }
+        }
+        break;
+    }
+    case Action::set_custom_data: {
+        if (c.selected_ids.empty() || c.preview || c.blueprint_preview) break;
+        if (AnyLocked(c, c.selected_ids)) {
+            Status(c, c.localizer.Text("status.locked", "Selected objects are locked; unlock them first"));
+            break;
+        }
+        if (command.custom_data_index >= static_cast<int>(MaxCustomDataFloats)) break;
+        if (!std::isfinite(command.custom_data_value)) break;
+        const std::unordered_set<std::uint64_t> targets(c.selected_ids.begin(), c.selected_ids.end());
+        std::size_t updated{};
+        for (auto& item : c.items) {
+            if (!targets.contains(item.id)) continue;
+            auto next = item.item.custom_data;
+            if (command.custom_data_index < 0) {
+                next.clear();
+            } else {
+                const auto idx = static_cast<std::size_t>(command.custom_data_index);
+                if (next.size() <= idx) next.resize(idx + 1, 0.0f);
+                next[idx] = command.custom_data_value;
+                NormalizeCustomData(next);
+            }
+            if (next == item.item.custom_data) continue;
+            c.engine->SetCustomData(item, next);
+            ++updated;
+        }
+        if (updated) {
+            ++c.edit_revision; ++c.scene_revision;
+            const auto count_str = std::to_string(updated);
+            const std::array args{std::string_view(count_str)};
+            EditFeedback(c, command.custom_data_index < 0
+                ? c.localizer.Format("status.variant_reset", "Reset style variant on {0} object(s)", args)
+                : c.localizer.Format("status.variant_applied", "Updated style variant on {0} object(s)", args));
         }
         break;
     }
@@ -1818,6 +2067,23 @@ void ExecuteAction(Context& c, const Command& command) {
             const auto count = std::to_string(c.selected_ids.size()); const std::array args{std::string_view(count)};
             EditFeedback(c,c.localizer.Format("selection.grouped_feedback","Grouped {0} objects",args));
             ++c.edit_revision;
+        } else if (c.selected_ids.empty() && c.selected_native_ids.size() > 1 &&
+                   !NativeSelectionSingleGroup(c.native_edits, c.selected_native_ids)) {
+            const auto group_id = c.next_native_group_id++;
+            std::size_t count{};
+            for (auto& edit : c.native_edits) {
+                if (Contains(c.selected_native_ids, edit.id)) {
+                    edit.group = group_id;
+                    ++count;
+                }
+            }
+            PruneSingleNativeGroups(c);
+            if (count > 1) {
+                const auto count_str = std::to_string(count);
+                const std::array args{std::string_view(count_str)};
+                EditFeedback(c, c.localizer.Format("native.grouped_feedback", "Grouped {0} native scene objects", args));
+                ++c.edit_revision; ++c.scene_revision;
+            }
         }
         break;
     case Action::ungroup:
@@ -1825,6 +2091,17 @@ void ExecuteAction(Context& c, const Command& command) {
             UngroupItems(c.items,c.selected_ids); PruneGroupNames(c.group_names,c.items);
             EditFeedback(c,c.localizer.Text("selection.ungrouped_feedback","Ungrouped the selection"));
             ++c.edit_revision;
+        } else if (c.selected_ids.empty() && NativeSelectionHasAnyGroup(c.native_edits, c.selected_native_ids)) {
+            std::size_t count{};
+            for (auto& edit : c.native_edits) {
+                if (Contains(c.selected_native_ids, edit.id) && edit.group) { edit.group = 0; ++count; }
+            }
+            PruneSingleNativeGroups(c);
+            PruneUnmodifiedNative(c);
+            const auto count_str = std::to_string(count);
+            const std::array args{std::string_view(count_str)};
+            EditFeedback(c, c.localizer.Format("native.ungrouped_feedback", "Ungrouped {0} native scene objects", args));
+            ++c.edit_revision; ++c.scene_revision;
         }
         break;
     case Action::rename_group:
@@ -1850,9 +2127,13 @@ void ExecuteAction(Context& c, const Command& command) {
         if (c.items.size() >= SceneLimit(c)) throw std::runtime_error(c.localizer.Text("error.limit","The scene object limit has been reached"));
         const auto [point,normal] = DropSurface(c,command);
         const auto target = DropTargetPose(point, normal, command.settings, command.settings.snap);
+        auto cdata = command.custom_data;
+        NormalizeCustomData(cdata);
         c.items.reserve(c.items.size()+1);
         if (command.keep_preview) {
-            auto item = c.engine->Spawn({command.settings.asset,target,false},c.next_id++,true);
+            Item spec{command.settings.asset, target, false};
+            spec.custom_data = cdata;
+            auto item = c.engine->Spawn(spec,c.next_id++,true);
             try {
                 PositionOnSurface(*c.engine, item, target, normal);
                 c.engine->SetCollision(item,command.settings.collision);
@@ -1861,6 +2142,7 @@ void ExecuteAction(Context& c, const Command& command) {
         } else if (c.preview && c.preview->item.asset == command.settings.asset) {
             auto item = std::move(*c.preview); c.preview.reset();
             try {
+                if (item.item.custom_data != cdata) c.engine->SetCustomData(item, cdata);
                 PositionOnSurface(*c.engine, item, target, normal);
                 c.engine->SetCollision(item, command.settings.collision);
                 item.id = c.next_id++;
@@ -1869,7 +2151,9 @@ void ExecuteAction(Context& c, const Command& command) {
             } catch (...) { try { c.engine->Destroy(item); } catch (...) {} throw; }
         } else {
             CancelPreview(c);
-            auto item = c.engine->Spawn({command.settings.asset,target,false},c.next_id++,true);
+            Item spec{command.settings.asset, target, false};
+            spec.custom_data = cdata;
+            auto item = c.engine->Spawn(spec,c.next_id++,true);
             try {
                 PositionOnSurface(*c.engine, item, target, normal);
                 c.engine->SetCollision(item,command.settings.collision);
@@ -1928,16 +2212,19 @@ void ExecuteAction(Context& c, const Command& command) {
         auto pick_res = c.engine->PickNativeAtScreen(controller, command.cursor, ignored);
         if (pick_res.candidates.empty()) {
             c.has_last_native_pick = false;
-            if (c.selected_native_id) { c.selected_native_id = 0; PruneUnmodifiedNative(c); ++c.edit_revision; ++c.scene_revision; }
+            if (command.selection_mode == SelectionMode::replace && !c.selected_native_ids.empty()) {
+                SetNativeSelection(c, {});
+            }
             if (pick_res.hit_fastgeo) {
                 EditFeedback(c, c.localizer.Text("native.fastgeo_unsupported", "This object is cooked FastGeo static geometry and cannot be edited"));
             }
             break;
         }
         std::size_t chosen_idx = 0;
-        if (c.selected_native_id && pick_res.candidates.size() > 1) {
+        if (command.selection_mode == SelectionMode::replace && command.expand_group &&
+            c.selected_native_ids.size() == 1 && pick_res.candidates.size() > 1) {
             const auto current = std::find_if(c.native_edits.begin(), c.native_edits.end(), [&](const NativeEdit& e) {
-                return e.id == c.selected_native_id;
+                return e.id == c.selected_native_ids.front();
             });
             if (current != c.native_edits.end()) {
                 const bool same_spot = c.has_last_native_pick &&
@@ -1953,62 +2240,79 @@ void ExecuteAction(Context& c, const Command& command) {
         c.last_native_pick_cursor = command.cursor;
         c.has_last_native_pick = true;
         auto& picked = pick_res.candidates[chosen_idx];
-        ClearSelection(c);
+        std::uint64_t picked_id{};
         const auto existing = std::find_if(c.native_edits.begin(), c.native_edits.end(), [&](const NativeEdit& e) {
             return SameNativeKey(e, picked);
         });
         if (existing != c.native_edits.end()) {
-            c.selected_native_id = existing->id;
+            picked_id = existing->id;
         } else {
             picked.id = c.next_native_id++;
-            c.selected_native_id = picked.id;
+            picked_id = picked.id;
             c.native_edits.push_back(std::move(picked));
         }
-        PruneUnmodifiedNative(c);
-        c.ground_cache = {};
-        c.editor_frame.store({});
-        ++c.edit_revision; ++c.scene_revision;
+        SelectNative(c, picked_id, command.selection_mode, command.expand_group);
         break;
     }
     case Action::select_native: {
         const auto found = std::find_if(c.native_edits.begin(), c.native_edits.end(), [&](const NativeEdit& e) { return e.id == command.id; });
         if (found != c.native_edits.end() && c.engine->NativeAlive(*found)) {
-            ClearSelection(c);
-            c.selected_native_id = found->id;
-            PruneUnmodifiedNative(c);
-            c.ground_cache = {};
-            c.editor_frame.store({});
-            ++c.edit_revision; ++c.scene_revision;
+            SelectNative(c, found->id, command.selection_mode, command.expand_group);
         }
         break;
     }
     case Action::deselect_native:
-        if (c.selected_native_id) {
-            c.selected_native_id = 0;
-            PruneUnmodifiedNative(c);
-            c.editor_frame.store({});
-            ++c.edit_revision; ++c.scene_revision;
-        }
+        if (!c.selected_native_ids.empty()) SetNativeSelection(c, {});
         break;
     case Action::toggle_native_hide: {
-        const auto target_id = command.id ? command.id : c.selected_native_id;
-        const auto found = std::find_if(c.native_edits.begin(), c.native_edits.end(), [&](const NativeEdit& e) { return e.id == target_id; });
-        if (found == c.native_edits.end() || !c.engine->NativeAlive(*found)) break;
-        const bool next_hidden = !found->hidden;
-        c.engine->SetNativeHidden(*found, next_hidden);
-        if (next_hidden && c.selected_native_id == found->id) c.selected_native_id = 0;
+        std::vector<std::uint64_t> target_ids;
+        if (command.id) target_ids.push_back(command.id);
+        else target_ids = c.selected_native_ids;
+        std::vector<NativeEdit*> targets;
+        for (const auto id : target_ids) {
+            const auto found = std::find_if(c.native_edits.begin(), c.native_edits.end(), [&](const NativeEdit& e) { return e.id == id; });
+            if (found != c.native_edits.end() && c.engine->NativeAlive(*found)) targets.push_back(&*found);
+        }
+        if (targets.empty()) break;
+        const bool any_visible = std::any_of(targets.begin(), targets.end(), [](const NativeEdit* e) { return !e->hidden; });
+        const bool next_hidden = any_visible;
+        std::size_t changed{};
+        for (auto* edit : targets) {
+            if (edit->hidden != next_hidden) {
+                c.engine->SetNativeHidden(*edit, next_hidden);
+                ++changed;
+            }
+            if (next_hidden) std::erase(c.selected_native_ids, edit->id);
+        }
+        if (!changed) break;
+        c.native_drag = {};
         PruneUnmodifiedNative(c);
+        c.ground_cache = {};
         c.editor_frame.store({});
         ++c.edit_revision; ++c.scene_revision;
-        EditFeedback(c, next_hidden
-            ? c.localizer.Text("native.hidden_feedback", "Native scene object hidden")
-            : c.localizer.Text("native.shown_feedback", "Native scene object shown"));
+        if (changed == 1) {
+            EditFeedback(c, next_hidden
+                ? c.localizer.Text("native.hidden_feedback", "Native scene object hidden")
+                : c.localizer.Text("native.shown_feedback", "Native scene object shown"));
+        } else {
+            const auto count_str = std::to_string(changed);
+            const std::array args{std::string_view(count_str)};
+            EditFeedback(c, next_hidden
+                ? c.localizer.Format("native.hidden_multi_feedback", "Hidden {0} native scene objects", args)
+                : c.localizer.Format("native.shown_multi_feedback", "Shown {0} native scene objects", args));
+        }
         break;
     }
     case Action::snap_native_ground: {
-        const auto target_id = command.id ? command.id : c.selected_native_id;
-        const auto found = std::find_if(c.native_edits.begin(), c.native_edits.end(), [&](const NativeEdit& e) { return e.id == target_id; });
-        if (found == c.native_edits.end() || found->hidden || !c.engine->NativeAlive(*found)) break;
+        std::vector<std::uint64_t> target_ids;
+        if (command.id) target_ids.push_back(command.id);
+        else target_ids = c.selected_native_ids;
+        std::vector<NativeEdit*> targets;
+        for (const auto id : target_ids) {
+            const auto found = std::find_if(c.native_edits.begin(), c.native_edits.end(), [&](const NativeEdit& e) { return e.id == id; });
+            if (found != c.native_edits.end() && !found->hidden && c.engine->NativeAlive(*found)) targets.push_back(&*found);
+        }
+        if (targets.empty()) break;
         std::vector<Address> ignored;
         if (c.player && c.player->get_object_handles) {
             Handle pawn{}, controller{};
@@ -2016,36 +2320,107 @@ void ExecuteAction(Context& c, const Command& command) {
                 if (const auto a = c.engine->Resolve(pawn)) ignored.push_back(a);
             }
         }
-        double bottom_z = found->corners[0][2];
-        for (const auto& pt : found->corners) bottom_z = std::min(bottom_z, pt[2]);
-        const auto hit = c.engine->TraceGroundForNative(*found, ignored);
-        if (hit && Finite(hit->first) && Finite(hit->second)) {
-            Pose target = found->pose;
-            if (command.settings.align_surface) {
-                target = editor::AlignPoseToSurface(found->pose, found->anchor, found->corners, hit->first, hit->second, found->pose.rotation[1]);
-            } else {
-                const double dz = hit->first[2] - bottom_z;
-                if (std::abs(dz) > 0.05) target.position[2] += dz;
+        for (auto* edit : targets) {
+            if (edit->kind == NativeKind::static_mesh && edit->actor.id) {
+                if (const auto a = c.engine->Resolve(edit->actor)) ignored.push_back(a);
             }
-            if (target.Valid() && !SamePose(target, found->pose)) {
-                c.engine->MoveNative(*found, target);
-                c.ground_cache = {};
-                c.editor_frame.store({});
-                ++c.edit_revision; ++c.scene_revision;
+        }
+        bool moved{};
+        if (targets.size() == 1) {
+            auto* found = targets.front();
+            double bottom_z = found->corners[0][2];
+            for (const auto& pt : found->corners) bottom_z = std::min(bottom_z, pt[2]);
+            const auto hit = c.engine->TraceGroundForNative(*found, ignored);
+            if (hit && Finite(hit->first) && Finite(hit->second)) {
+                Pose target = found->pose;
+                if (command.settings.align_surface) {
+                    target = editor::AlignPoseToSurface(found->pose, found->anchor, found->corners, hit->first, hit->second, found->pose.rotation[1]);
+                } else {
+                    const double dz = hit->first[2] - bottom_z;
+                    if (std::abs(dz) > 0.05) target.position[2] += dz;
+                }
+                if (target.Valid() && !SamePose(target, found->pose)) {
+                    c.engine->MoveNative(*found, target);
+                    moved = true;
+                }
             }
+        } else if (NativeSelectionSingleGroup(c.native_edits, target_ids)) {
+            NativeEdit* lowest{};
+            double lowest_z = 1e30;
+            for (auto* edit : targets) {
+                double z = edit->corners[0][2];
+                for (const auto& pt : edit->corners) z = std::min(z, pt[2]);
+                if (!lowest || z < lowest_z) { lowest = edit; lowest_z = z; }
+            }
+            if (lowest) {
+                const auto hit = c.engine->TraceGroundForNative(*lowest, ignored);
+                if (hit && Finite(hit->first) && Finite(hit->second)) {
+                    const double dz = hit->first[2] - lowest_z;
+                    if (std::abs(dz) > 0.05) {
+                        for (auto* edit : targets) {
+                            Pose target = edit->pose;
+                            target.position[2] += dz;
+                            if (target.Valid()) {
+                                c.engine->MoveNative(*edit, target);
+                                moved = true;
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            for (auto* edit : targets) {
+                double bottom_z = edit->corners[0][2];
+                for (const auto& pt : edit->corners) bottom_z = std::min(bottom_z, pt[2]);
+                const auto hit = c.engine->TraceGroundForNative(*edit, ignored);
+                if (!hit || !Finite(hit->first) || !Finite(hit->second)) continue;
+                Pose target = edit->pose;
+                if (command.settings.align_surface) {
+                    target = editor::AlignPoseToSurface(edit->pose, edit->anchor, edit->corners, hit->first, hit->second, edit->pose.rotation[1]);
+                } else {
+                    const double dz = hit->first[2] - bottom_z;
+                    if (std::abs(dz) > 0.05) target.position[2] += dz;
+                }
+                if (target.Valid() && !SamePose(target, edit->pose)) {
+                    c.engine->MoveNative(*edit, target);
+                    moved = true;
+                }
+            }
+        }
+        if (moved) {
+            c.ground_cache = {};
+            c.editor_frame.store({});
+            ++c.edit_revision; ++c.scene_revision;
         }
         break;
     }
     case Action::restore_native: {
-        const auto target_id = command.id ? command.id : c.selected_native_id;
-        const auto found = std::find_if(c.native_edits.begin(), c.native_edits.end(), [&](const NativeEdit& e) { return e.id == target_id; });
-        if (found == c.native_edits.end()) break;
-        try { c.engine->RestoreNative(*found); } catch (...) {}
-        if (c.selected_native_id == found->id) c.selected_native_id = 0;
-        c.native_edits.erase(found);
+        std::vector<std::uint64_t> target_ids;
+        if (command.id) target_ids.push_back(command.id);
+        else target_ids = c.selected_native_ids;
+        std::size_t restored{};
+        for (const auto id : target_ids) {
+            const auto found = std::find_if(c.native_edits.begin(), c.native_edits.end(), [&](const NativeEdit& e) { return e.id == id; });
+            if (found == c.native_edits.end()) continue;
+            try { c.engine->RestoreNative(*found); } catch (...) {}
+            std::erase(c.selected_native_ids, found->id);
+            c.native_edits.erase(found);
+            ++restored;
+        }
+        if (!restored) break;
+        c.native_drag = {};
+        PruneSingleNativeGroups(c);
+        PruneUnmodifiedNative(c);
+        c.ground_cache = {};
         c.editor_frame.store({});
         ++c.edit_revision; ++c.scene_revision;
-        EditFeedback(c, c.localizer.Text("native.restored_feedback", "Native scene object restored"));
+        if (restored == 1) {
+            EditFeedback(c, c.localizer.Text("native.restored_feedback", "Native scene object restored"));
+        } else {
+            const auto count_str = std::to_string(restored);
+            const std::array args{std::string_view(count_str)};
+            EditFeedback(c, c.localizer.Format("native.restored_multi_feedback", "Restored {0} native scene objects", args));
+        }
         break;
     }
     case Action::restore_all_native: {
@@ -2054,7 +2429,10 @@ void ExecuteAction(Context& c, const Command& command) {
             try { c.engine->RestoreNative(edit); ++restored; } catch (...) {}
         }
         c.native_edits.clear();
-        c.selected_native_id = 0;
+        c.selected_native_ids.clear();
+        c.native_drag = {};
+        c.next_native_group_id = 1;
+        c.ground_cache = {};
         c.editor_frame.store({});
         ++c.edit_revision; ++c.scene_revision;
         const auto count_str = std::to_string(restored);
@@ -2089,6 +2467,7 @@ void Execute(Context& c,const Command& command) {
     case Action::toggle_lock: kind = EditKind::lock; break;
     case Action::replace_asset: kind = EditKind::replace; break;
     case Action::set_collision: kind = EditKind::collision; break;
+    case Action::set_custom_data: kind = EditKind::variant; break;
     case Action::toggle_hide: case Action::unhide_all: case Action::toggle_native_hide: kind = EditKind::hide; break;
     default: break;
     }
@@ -2435,7 +2814,7 @@ void ANOMALY_CALL Update(void* raw, double delta) noexcept {
             c.selection_assembly.reset(); c.selected_ids.clear(); c.spawn_selection.clear(); c.select_spawned = false; c.duplicate_chain = {}; c.drag_clone = {};
             c.history.Clear(); c.history_replay.reset(); c.edit_feedback.clear(); c.feedback_until = 0;
             c.group_names.clear(); c.locked_ids.clear(); c.hidden_ids.clear();
-            c.native_edits.clear(); c.selected_native_id = 0;
+            c.native_edits.clear(); c.selected_native_ids.clear(); c.native_drag = {}; c.next_native_group_id = 1;
             c.load_anchor = {}; c.loading_path.clear(); c.world = world; c.world_path.clear();
             c.free_cam_actor = {}; c.saved_view_target = {}; c.free_cam_active = false; c.free_cam_failed = false; c.free_cam_intent.store({});
             if (c.streaming_override_armed && c.streaming_source && c.streaming_source->clear_override) {
@@ -2580,7 +2959,7 @@ void ANOMALY_CALL Update(void* raw, double delta) noexcept {
             } else Execute(c,*command);
         }
         if (c.waiting_command) {
-            if (EnsureWorldAsset(c,c.waiting_command->settings.asset)) {
+            if (EnsureWorldAsset(c, c.waiting_command->settings.asset)) {
                 auto completed = std::move(*c.waiting_command); c.waiting_command.reset(); Execute(c,completed);
             }
         } else if (!command && !c.restore_queue.empty()) {
