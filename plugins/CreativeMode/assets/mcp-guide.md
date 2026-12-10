@@ -19,8 +19,10 @@ that prefix for readability. A generic call has this form:
 ```
 
 Use discovered names and schemas rather than assuming every host has the same
-version. These tools edit CreativeMode-owned objects; they do not delete or
-rebuild the game's original buildings, furniture or roads.
+version. Standard scene tools edit CreativeMode-owned objects; `native.*` tools
+allow non-destructive moving, rotating, scaling, grouping, hiding and restoring
+of existing world static meshes, ISM foliage instances and FastGeo props without
+destroying game actors.
 
 ## Coordinates, identity and assets
 
@@ -29,8 +31,10 @@ rebuild the game's original buildings, furniture or roads.
 - Scale is `[x, y, z]` in multipliers; `1` means 100 percent
 - Group transforms should use uniform scale to preserve the arrangement
 - Object bounds have a world-space center and axis-aligned half extents
-- Each `scene.list` item also reports `anchor` (its compensated visual/surface pivot for off-center meshes such as road segments) and `locked` (whether the object is protected from edits)
-- `objects.spawn` items accept optional `placement`: `"raw"` (default actor pose), `"anchor"` (place `anchor` at `pose.position`), or `"surface"` (raycast downward and rest flush on terrain or placed collision surfaces, with optional `align_surface: true` to tilt onto slopes and `ignore_placed: true` to ignore existing placed objects)
+- Each `scene.list` item also reports `anchor` (its compensated visual/surface pivot for off-center meshes such as road segments), `locked`, `hidden`, and optional `customData` (CustomPrimitiveData color/style variant floats)
+- `objects.spawn` items accept optional `placement`: `"raw"` (default actor pose), `"anchor"` (place `anchor` at `pose.position`), or `"surface"` (raycast downward and rest flush on terrain or placed collision surfaces, with optional `align_surface: true` to tilt onto slopes and `ignore_placed: true` to ignore existing placed objects), plus optional `variant` (`0`-`32`) or `custom_data` float array for color/style variants
+- `objects.set_variant` updates `variant` or `custom_data` on existing placed objects (`0` or `[]` resets to default); changes persist in layouts and v4 blueprints and support undo
+- `native.pick_ray` discovers and tracks editable native world props, foliage instances or FastGeo geometry along a world ray (`start` to `end`), returning their `id`, `asset`, `pose`, `bounds` and `custom_data`; use `native.list`, `native.transform`, `native.hide`, `native.group`, `native.ungroup` and `native.restore` to edit or restore them non-destructively (all undoable)
 - `selection.set` and `selection.transform` accept `expand_group: false` to select or transform individual members inside a group without ungrouping; `selection.transform` also accepts `anchor: true` to pivot a single off-center object around its `anchor`
 - A blueprint pose positions its combined root, not its first object
 - Stable object IDs belong to the current loaded editing session
@@ -156,14 +160,15 @@ not call a scene accepted while the latest images still show a known defect.
 | Tool | Purpose and main arguments |
 | --- | --- |
 | `guide` | This general workflow and the actual tool contracts |
-| `status` | World readiness, camera, count, `locked_count`, `hidden_count`, limit, current job, selection and history |
+| `status` | World readiness, camera, count, `locked_count`, `hidden_count`, `native_edit_count`, limit, current job, selection (`selected_ids`, `selected_native_ids`) and history |
 | `catalog.search` | Search by `query`, optional `category`, `offset` and `limit` |
-| `scene.list` | Page owned objects and groups with `offset` and `limit` (includes `anchor`, `locked`, `hidden`) |
+| `scene.list` | Page owned objects and groups with `offset` and `limit` (includes `anchor`, `locked`, `hidden`, `customData`) |
 | `scene.capture` | Inline PNG from independent `position` and `look_at`; optional `fov`, `width`, `height` |
 | `scene.trace` | One collision ray from `start` to `end`; `ignore_placed` defaults to true |
 | `scene.check_collision` | Native intersection report for planned `boxes` or owned `ids`; omitted arguments check all owned objects |
 | `selection.set` | Set `ids`; `mode` is `replace`, `add` or `toggle`; `expand_group: false` selects individual members inside groups; an empty list clears selection |
-| `objects.spawn` | Place `items` containing `asset`, world `pose`, optional `collision`, `hidden`, `placement` (`raw`/`anchor`/`surface`), `align_surface` and `ignore_placed` |
+| `objects.spawn` | Place `items` containing `asset`, world `pose`, optional `collision`, `hidden`, `variant` (`0`-`32`), `custom_data`, `placement` (`raw`/`anchor`/`surface`), `align_surface` and `ignore_placed` |
+| `objects.set_variant` | Set `variant` (`0`-`32`) or `custom_data` on `ids` (or current selection); `0` or `[]` resets default; optional `expand_group` |
 | `selection.transform` | Set a selection root `pose`; optional `ids`, `expand_group`, `anchor` (single-object visual pivot), `delta` |
 | `objects.lock` | Lock or unlock `ids` (or current selection) via `locked: true/false`; optional `expand_group` |
 | `objects.hide` | Hide or show `ids`, current selection, or all objects (`all: true`) via `hidden: true/false`; optional `expand_group`; persists in layouts and blueprints |
@@ -174,6 +179,13 @@ not call a scene accepted while the latest images still show a known defect.
 | `groups.combine` | Combine `ids` or selection into an outer group; optional `name` |
 | `groups.ungroup` | Remove only the outer grouping of `ids` or selection |
 | `groups.rename` | Rename `group_id` to `name`, including a nested group |
+| `native.list` | Page tracked native world edits (StaticMesh, ISM foliage, FastGeo) with `offset` and `limit` |
+| `native.pick_ray` | Pick native world objects along `start` to `end`, track `candidate_index` (default `0`), optional `select` |
+| `native.transform` | Transform or `snap_ground` tracked native objects (`ids` or selection); optional `pose`, `delta`, `expand_group`, `align_surface` |
+| `native.hide` | Hide or show tracked native objects (`ids`, selection, or `all: true`) via `hidden: true/false`; optional `expand_group` |
+| `native.group` | Group two or more tracked native objects (`ids` or selection) for rigid transforms |
+| `native.ungroup` | Remove native group membership from `ids` or selection |
+| `native.restore` | Restore supplied `ids`, selection, or all (`all: true`) tracked native objects to their original transforms and visibility |
 | `history.undo` | Undo the previous completed edit |
 | `history.redo` | Redo an undone edit |
 | `layout.save` | Persist the current world's editing layout |

@@ -51,8 +51,11 @@ public:
         const auto pose = Json{{"type","object"},{"additionalProperties",false},{"properties",{{"position",array},{"rotation",array},{"scale",array}}}};
         const auto ids = Json{{"type","array"},{"maxItems",Limits::MaximumSceneItems},{"items",{{"type","integer"},{"minimum",1}}}};
         const auto page = Json{{"offset",{{"type","integer"},{"minimum",0}}},{"limit",{{"type","integer"},{"minimum",1},{"maximum",128}}}};
+        const auto custom_data_schema = Json{{"type","array"},{"maxItems",MaxCustomDataFloats},{"items",{{"type","number"}}}};
+        const auto variant_schema = Json{{"type","integer"},{"minimum",0},{"maximum",32}};
         const auto object = Json{{"type","object"},{"additionalProperties",false},{"required",Json::array({"asset"})},{"properties",{
             {"asset",{{"type","string"},{"maxLength",512}}},{"pose",pose},{"collision",{{"type","boolean"}}},{"hidden",{{"type","boolean"}}},
+            {"variant",variant_schema},{"custom_data",custom_data_schema},
             {"placement",{{"type","string"},{"enum",Json::array({"raw","anchor","surface"})}}},
             {"align_surface",{{"type","boolean"}}},{"ignore_placed",{{"type","boolean"}}}}}};
         const auto add = [&](const char* name,const char* key,const char* title,const char* description,Json properties,Json required,F flags = ANOMALY_MCP_TOOL_V1_NONE) {
@@ -77,7 +80,8 @@ public:
             auto search = page; search["query"] = {{"type","string"},{"maxLength",256}}; search["category"] = {{"type","integer"},{"minimum",0},{"maximum",7}};
             add("catalog.search","mcp.catalog","Find model assets","Search the immutable version-cached model catalog; no live process or package scan",search,Json::array(),read);
             add("selection.set","mcp.select","Select objects","Select stable object IDs; complete outer groups are selected together unless expand_group is false",{{"ids",ids},{"mode",{{"type","string"},{"enum",Json::array({"replace","add","toggle"})}}},{"expand_group",{{"type","boolean"}}}},Json::array({"ids"}),write);
-            add("objects.spawn","mcp.spawn","Place objects","Place objects in bounded batches asynchronously in one undo step; placement supports raw (default), anchor (compensated visual/surface pivot) or surface (raycast flush on surface with optional align_surface and ignore_placed); poll status until the job completes",{{"items",{{"type","array"},{"minItems",1},{"maxItems",Limits::SpawnBatch},{"items",object}}}},Json::array({"items"}),write);
+            add("objects.spawn","mcp.spawn","Place objects","Place objects in bounded batches asynchronously in one undo step; placement supports raw (default), anchor (compensated visual/surface pivot) or surface (raycast flush on surface with optional align_surface and ignore_placed); optional variant or custom_data sets style variant; poll status until the job completes",{{"items",{{"type","array"},{"minItems",1},{"maxItems",Limits::SpawnBatch},{"items",object}}}},Json::array({"items"}),write);
+            add("objects.set_variant","mcp.variant","Set style variant","Set CustomPrimitiveData style variant (variant integer 0-32 or custom_data float array; 0 or empty resets default) on selected objects or supplied IDs; persists in layouts and blueprints and supports undo",{{"ids",ids},{"variant",variant_schema},{"custom_data",custom_data_schema},{"expand_group",{{"type","boolean"}}}},Json::array(),write);
             add("selection.transform","mcp.transform","Transform selection","Move, rotate or scale the selection; ids optionally replaces selection, expand_group=false edits members inside groups without ungrouping, anchor=true pivots a single object around its compensated visual anchor, delta adds position/angles and multiplies scale",{{"ids",ids},{"pose",pose},{"delta",{{"type","boolean"}}},{"expand_group",{{"type","boolean"}}},{"anchor",{{"type","boolean"}}}},Json::array({"pose"}),write);
             add("objects.lock","mcp.lock","Lock or unlock objects","Lock or unlock selected objects or supplied IDs to protect them from viewport selection, movement and deletion",{{"ids",ids},{"locked",{{"type","boolean"}}},{"expand_group",{{"type","boolean"}}}},Json::array({"locked"}),write);
             add("objects.hide","mcp.hide","Hide or show objects","Hide or show selected objects, supplied IDs, or all objects (all=true); hidden objects are excluded from viewport picking and have collision disabled until shown; persists in layouts and blueprints and supports undo",{{"ids",ids},{"hidden",{{"type","boolean"}}},{"expand_group",{{"type","boolean"}}},{"all",{{"type","boolean"}}}},Json::array({"hidden"}),write);
@@ -94,6 +98,13 @@ public:
             add("layout.restore","mcp.restore","Restore layout","Restore the saved layout into the same world when the placement list is empty",Json::object(),Json::array(),write);
             add("blueprint.import","mcp.import","Import blueprint","Load and place an .anobp file asynchronously, using original world positions or in front of the player; an optional pose sets its root before visible objects are placed",{{"path",{{"type","string"},{"maxLength",4096}}},{"placement",{{"type","string"},{"enum",Json::array({"original","front"})}}},{"pose",pose}},Json::array({"path"}),write);
             add("blueprint.export","mcp.export","Export blueprint","Export all objects or supplied object IDs to an .anobp file asynchronously",{{"path",{{"type","string"},{"maxLength",4096}}},{"ids",ids}},Json::array({"path"}),write);
+            add("native.list","mcp.native_list","List native world edits","List tracked native world objects (StaticMesh, ISM foliage and FastGeo) with IDs, poses, groups, hidden state and CustomPrimitiveData variants",page,Json::array(),read);
+            add("native.pick_ray","mcp.native_pick","Pick native world object","Pick editable native world props, foliage instances or FastGeo geometry along a world ray (start to end in centimeters), track the chosen candidate and return its ID and candidate list",{{"start",array},{"end",array},{"select",{{"type","boolean"}}},{"candidate_index",{{"type","integer"},{"minimum",0},{"maximum",7}}}},Json::array({"start","end"}),write);
+            add("native.transform","mcp.native_transform","Transform native objects","Move, rotate, scale or snap tracked native world objects to ground; multiple objects transform rigidly with uniform scale; supports undo",{{"ids",ids},{"pose",pose},{"delta",{{"type","boolean"}}},{"expand_group",{{"type","boolean"}}},{"snap_ground",{{"type","boolean"}}},{"align_surface",{{"type","boolean"}}}},Json::array(),write);
+            add("native.hide","mcp.native_hide","Hide or show native objects","Hide or show tracked native world objects (or all tracked with all=true) without destroying game actors; supports undo",{{"ids",ids},{"hidden",{{"type","boolean"}}},{"expand_group",{{"type","boolean"}}},{"all",{{"type","boolean"}}}},Json::array({"hidden"}),write);
+            add("native.group","mcp.native_group","Group native objects","Combine two or more tracked native world objects into a native group for rigid editing and selection; supports undo",{{"ids",ids}},Json::array(),write);
+            add("native.ungroup","mcp.native_ungroup","Ungroup native objects","Remove native group membership from selected or supplied tracked native world objects; supports undo",{{"ids",ids}},Json::array(),write);
+            add("native.restore","mcp.native_restore","Restore native objects","Restore supplied, selected or all (all=true) tracked native world objects to their original world transforms and visibility; supports undo",{{"ids",ids},{"all",{{"type","boolean"}}}},Json::array(),remove);
             accepting_.store(true); return true;
         } catch (...) {
             for (auto& binding : bindings_) if (binding.handle.id) { static_cast<void>(service_->release_tool(service_->user,binding.handle)); binding.handle = {}; }
@@ -332,8 +343,8 @@ private:
     Json StatusInfo() const {
         Json camera = nullptr;
         if (c_.camera_valid) camera = {{"position",Vector{c_.camera.position[0],c_.camera.position[1],c_.camera.position[2]}},{"rotation",Vector{c_.camera.rotation[0],c_.camera.rotation[1],c_.camera.rotation[2]}}};
-        return {{"ready",c_.ready},{"busy",Busy()},{"world",c_.world_path},{"revision",c_.edit_revision},{"count",c_.items.size()},{"locked_count",c_.locked_ids.size()},{"hidden_count",c_.hidden_ids.size()},{"limit",SceneLimit(c_)},
-            {"selected_ids",c_.selected_ids},{"selection_pose",SelectionPose(c_)},{"selection_ready",SelectionReady(c_)},{"clipboard_count",c_.clipboard ? c_.clipboard->items.size() : 0},{"can_undo",c_.history.UndoCount() != 0 || c_.history.Current() != nullptr},
+        return {{"ready",c_.ready},{"busy",Busy()},{"world",c_.world_path},{"revision",c_.edit_revision},{"count",c_.items.size()},{"locked_count",c_.locked_ids.size()},{"hidden_count",c_.hidden_ids.size()},{"native_edit_count",c_.native_edits.size()},{"limit",SceneLimit(c_)},
+            {"selected_ids",c_.selected_ids},{"selected_native_ids",c_.selected_native_ids},{"selection_pose",SelectionPose(c_)},{"selection_ready",SelectionReady(c_)},{"clipboard_count",c_.clipboard ? c_.clipboard->items.size() : 0},{"can_undo",c_.history.UndoCount() != 0 || c_.history.Current() != nullptr},
             {"can_redo",c_.history.RedoCount() != 0},{"history_busy",c_.history_replay.has_value()},{"job",JobInfo()},{"camera",std::move(camera)},
             {"units",{{"position","centimeters"},{"rotation","pitch_yaw_roll_degrees"},{"scale","multipliers"}}},{"game_screenshot_available",ImagesAvailable()}};
     }
@@ -380,6 +391,91 @@ private:
             return next;
         }
     }
+    std::vector<float> ParseCustomData(const Json& args, bool& provided) const {
+        provided = false;
+        if (args.contains("custom_data")) {
+            provided = true;
+            auto data = args.at("custom_data").get<std::vector<float>>();
+            Check(data.size() <= MaxCustomDataFloats && ValidCustomData(data), "mcp.error_arguments", "Invalid tool arguments");
+            NormalizeCustomData(data);
+            return data;
+        }
+        if (args.contains("variant")) {
+            provided = true;
+            const auto v = args.at("variant").get<std::int64_t>();
+            Check(v >= 0 && v <= 32, "mcp.error_arguments", "Invalid tool arguments");
+            if (v == 0) return {};
+            return {static_cast<float>(v)};
+        }
+        return {};
+    }
+    static const char* NativeKindName(NativeKind kind) noexcept {
+        switch (kind) {
+        case NativeKind::static_mesh: return "static_mesh";
+        case NativeKind::ism_instance: return "ism_instance";
+        case NativeKind::fastgeo_static_mesh: return "fastgeo_static_mesh";
+        case NativeKind::fastgeo_ism_instance: return "fastgeo_ism_instance";
+        }
+        return "static_mesh";
+    }
+    static Json NativeEditJson(const NativeEdit& edit) {
+        return {
+            {"id", edit.id},
+            {"kind", NativeKindName(edit.kind)},
+            {"asset", edit.asset},
+            {"actor_name", edit.actor_name},
+            {"instance_index", edit.instance_index},
+            {"pose", edit.pose},
+            {"original_pose", edit.original_pose},
+            {"anchor", Finite(edit.anchor) ? edit.anchor : edit.center},
+            {"bounds", {{"center", edit.center}, {"extent", edit.extent}}},
+            {"hidden", edit.hidden},
+            {"group", edit.group},
+            {"custom_data", edit.custom_data},
+            {"modified", edit.hidden || edit.group != 0 || !SamePose(edit.pose, edit.original_pose)}
+        };
+    }
+    std::vector<std::uint64_t> NativeTargetIds(const Json& args, bool default_expand = true) const {
+        const bool expand = args.value("expand_group", default_expand);
+        std::vector<std::uint64_t> seed;
+        if (args.contains("ids")) {
+            seed = args.at("ids").get<std::vector<std::uint64_t>>();
+            Check(seed.size() <= Limits::MaximumSceneItems, "mcp.error_ids", "Invalid or missing object IDs");
+            for (const auto id : seed) {
+                Check(std::any_of(c_.native_edits.begin(), c_.native_edits.end(), [&](const NativeEdit& e) { return e.id == id; }),
+                    "mcp.error_ids", "Invalid or missing object IDs");
+            }
+        } else {
+            seed = c_.selected_native_ids;
+        }
+        std::vector<std::uint64_t> out;
+        for (const auto id : seed) {
+            const auto found = std::find_if(c_.native_edits.begin(), c_.native_edits.end(), [&](const NativeEdit& e) { return e.id == id; });
+            if (found == c_.native_edits.end()) continue;
+            if (expand && found->group) {
+                for (const auto& edit : c_.native_edits) {
+                    if (edit.group == found->group && !Contains(out, edit.id)) out.push_back(edit.id);
+                }
+            } else if (!Contains(out, id)) {
+                out.push_back(id);
+            }
+        }
+        return out;
+    }
+    Json NativeList(const Json& args) const {
+        const auto view = c_.view.load();
+        const auto offset = args.value("offset", std::size_t{}), limit = std::min(args.value("limit", std::size_t{100}), std::size_t{128});
+        Json items = Json::array();
+        const std::size_t total = view->native_edits ? view->native_edits->size() : 0;
+        if (view->native_edits) {
+            const auto& edits = *view->native_edits;
+            for (std::size_t i = std::min(offset, edits.size()); i < edits.size() && items.size() < limit; ++i) {
+                items.push_back(NativeEditJson(edits[i]));
+            }
+        }
+        return {{"world", view->world_path}, {"revision", view->edit_revision}, {"total", total}, {"offset", offset},
+            {"items", std::move(items)}, {"selected_native_ids", view->selected_native_ids}};
+    }
     void SelectIds(const Json& args,bool required = false) { SetSelection(c_,SelectionIds(args,required)); }
     Json Scene(const Json& args) const {
         const auto view = c_.view.load(); const auto& objects = view->items;
@@ -417,6 +513,7 @@ private:
         if (name == "catalog.search") return Catalog(args);
         if (name == "status") return StatusInfo();
         if (name == "scene.list") return Scene(args);
+        if (name == "native.list") return NativeList(args);
         Check(c_.active && c_.ready,"mcp.error_world","The current world is not ready for editing");
         if (name == "scene.trace") {
             const auto start = args.at("start").get<Vector>(),end = args.at("end").get<Vector>();
@@ -439,6 +536,7 @@ private:
             std::vector<QueuedSpawn> items; items.reserve(source.size());
             for (const auto& value : source) {
                 Item item; item.asset = value.at("asset").get<std::string>(); item.pose = Patch({},value.value("pose",Json::object()),false); item.collision = value.value("collision",true); item.hidden = value.value("hidden",false);
+                bool has_cd{}; item.custom_data = ParseCustomData(value, has_cd);
                 Check(AssetPath(item.asset),"error.mesh","The engine did not accept this mesh");
                 const auto placement = value.value("placement",std::string{"raw"});
                 Check(placement == "raw" || placement == "anchor" || placement == "surface","mcp.error_arguments","Invalid tool arguments");
@@ -447,6 +545,281 @@ private:
             }
             Begin("spawn",Phase::queue,items.size()); BeginEdit(c_,EditKind::place); c_.restore_queue.assign(items.begin(),items.end()); c_.spawn_selection.clear(); c_.select_spawned = true;
             return {{"accepted",true},{"job",JobInfo()}};
+        }
+        if (name == "objects.set_variant") {
+            bool provided{};
+            const auto cdata = ParseCustomData(args, provided);
+            Check(provided, "mcp.error_arguments", "Invalid tool arguments");
+            const auto target_ids = args.contains("ids")
+                ? (args.value("expand_group", true) ? SelectItems(c_.items, {}, Ids(args), SelectionMode::replace) : Ids(args))
+                : c_.selected_ids;
+            Check(!target_ids.empty(), "mcp.error_ids", "Invalid or missing object IDs");
+            Check(!AnyLocked(c_, target_ids), "status.locked", "Selected objects are locked; unlock them first");
+            const std::unordered_set<std::uint64_t> target_set(target_ids.begin(), target_ids.end());
+            BeginEdit(c_, EditKind::variant);
+            try {
+                for (auto& item : c_.items) {
+                    if (target_set.contains(item.id) && c_.engine->Alive(item) && item.item.custom_data != cdata) {
+                        c_.engine->SetCustomData(item, cdata);
+                    }
+                }
+            } catch (...) { FinishEdit(c_); throw; }
+            FinishEdit(c_);
+            ++c_.edit_revision; ++c_.scene_revision;
+            return StatusInfo();
+        }
+        if (name == "native.pick_ray") {
+            const auto start = args.at("start").get<Vector>(), end = args.at("end").get<Vector>();
+            Check(Finite(start) && Finite(end), "mcp.error_arguments", "Invalid tool arguments");
+            const auto diff = editor::geometry::Sub(end, start);
+            const double dist = editor::geometry::Length(diff);
+            Check(dist > 1.0, "mcp.error_arguments", "Invalid tool arguments");
+            const bool do_select = args.value("select", true);
+            const auto cand_idx = args.value("candidate_index", std::size_t{});
+            Check(cand_idx < 8, "mcp.error_arguments", "Invalid tool arguments");
+            std::vector<Address> ignored;
+            const auto add_ign = [&](Handle h) { if (const auto a = c_.engine->Resolve(h)) ignored.push_back(a); };
+            Handle pawn{}, controller{};
+            if (c_.player && c_.player->get_object_handles && c_.player->get_object_handles(c_.player->user, &pawn, &controller).code == 0) add_ign(pawn);
+            for (const auto& item : c_.items) add_ign(item.actor);
+            if (c_.free_cam_actor.actor.id) add_ign(c_.free_cam_actor.actor);
+            if (c_.load_anchor.actor.id) add_ign(c_.load_anchor.actor);
+            if (c_.selection_assembly) add_ign(c_.selection_assembly->root.actor);
+            auto pick_res = c_.engine->PickNativeAlongRay(start, diff, dist, ignored);
+            if (pick_res.candidates.empty()) {
+                return {{"hit", false}, {"hit_fastgeo", pick_res.hit_fastgeo}, {"picked_id", nullptr}, {"candidates", Json::array()}};
+            }
+            const std::size_t chosen = std::min(cand_idx, pick_res.candidates.size() - 1);
+            std::uint64_t picked_id{};
+            {
+                auto picked = pick_res.candidates[chosen];
+                const auto existing = std::find_if(c_.native_edits.begin(), c_.native_edits.end(), [&](const NativeEdit& e) {
+                    return SameNativeKey(e, picked);
+                });
+                if (existing != c_.native_edits.end()) {
+                    picked_id = existing->id;
+                } else {
+                    picked.id = c_.next_native_id++;
+                    picked_id = picked.id;
+                    c_.native_edits.push_back(std::move(picked));
+                }
+            }
+            if (do_select) {
+                SelectNative(c_, picked_id, SelectionMode::replace, true);
+            } else {
+                ++c_.edit_revision; ++c_.scene_revision;
+            }
+            Json cand_list = Json::array();
+            for (std::size_t i = 0; i < pick_res.candidates.size(); ++i) {
+                auto entry = NativeEditJson(pick_res.candidates[i]);
+                entry["index"] = i;
+                const auto tracked = std::find_if(c_.native_edits.begin(), c_.native_edits.end(), [&](const NativeEdit& e) {
+                    return SameNativeKey(e, pick_res.candidates[i]);
+                });
+                entry["id"] = tracked != c_.native_edits.end() ? Json(tracked->id) : Json(nullptr);
+                cand_list.push_back(std::move(entry));
+            }
+            return {{"hit", true}, {"hit_fastgeo", pick_res.hit_fastgeo}, {"picked_id", picked_id},
+                {"candidates", std::move(cand_list)}, {"selected_native_ids", c_.selected_native_ids}};
+        }
+        if (name == "native.transform") {
+            const bool has_pose = args.contains("pose");
+            const bool snap_ground = args.value("snap_ground", false);
+            const bool align_surface = args.value("align_surface", false);
+            const bool delta = args.value("delta", false);
+            Check(has_pose || snap_ground, "mcp.error_arguments", "Invalid tool arguments");
+            const auto target_ids = NativeTargetIds(args, true);
+            Check(!target_ids.empty(), "mcp.error_ids", "Invalid or missing object IDs");
+            std::vector<NativeEdit*> targets;
+            for (const auto id : target_ids) {
+                const auto found = std::find_if(c_.native_edits.begin(), c_.native_edits.end(), [&](const NativeEdit& e) { return e.id == id; });
+                if (found != c_.native_edits.end() && !found->hidden && c_.engine->NativeAlive(*found)) targets.push_back(&*found);
+            }
+            Check(!targets.empty(), "mcp.error_ids", "Invalid or missing object IDs");
+            BeginEdit(c_, EditKind::transform);
+            try {
+                if (has_pose) {
+                    if (targets.size() == 1) {
+                        const Pose next = Patch(targets.front()->pose, args.at("pose"), delta);
+                        c_.engine->MoveNative(*targets.front(), next, true);
+                    } else {
+                        Vector low{1e30, 1e30, 1e30}, high{-1e30, -1e30, -1e30};
+                        for (auto* edit : targets) {
+                            for (const auto& pt : edit->corners) {
+                                for (std::size_t a = 0; a < 3; ++a) { low[a] = std::min(low[a], pt[a]); high[a] = std::max(high[a], pt[a]); }
+                            }
+                        }
+                        Pose root_start;
+                        for (std::size_t a = 0; a < 3; ++a) root_start.position[a] = std::midpoint(low[a], high[a]);
+                        Pose root_target = Patch(root_start, args.at("pose"), delta);
+                        double min_ratio = 0.0, max_ratio = 1e9;
+                        for (auto* edit : targets) {
+                            for (std::size_t a = 0; a < 3; ++a) {
+                                min_ratio = std::max(min_ratio, 0.01 / edit->pose.scale[a]);
+                                max_ratio = std::min(max_ratio, 1000.0 / edit->pose.scale[a]);
+                            }
+                        }
+                        if (min_ratio <= max_ratio) {
+                            const double avg = (root_target.scale[0] + root_target.scale[1] + root_target.scale[2]) / 3.0;
+                            root_target.scale.fill(std::clamp(avg, min_ratio, max_ratio));
+                        }
+                        for (auto* edit : targets) {
+                            const Pose next = Engine::NativePoseUnderDelta(edit->pose, root_start, root_target);
+                            if (next.Valid()) c_.engine->MoveNative(*edit, next, true);
+                        }
+                    }
+                }
+                if (snap_ground) {
+                    std::vector<Address> ignored;
+                    Handle pawn{}, controller{};
+                    if (c_.player && c_.player->get_object_handles && c_.player->get_object_handles(c_.player->user, &pawn, &controller).code == 0) {
+                        if (const auto a = c_.engine->Resolve(pawn)) ignored.push_back(a);
+                    }
+                    for (auto* edit : targets) {
+                        if (edit->kind == NativeKind::static_mesh && edit->actor.id) {
+                            if (const auto a = c_.engine->Resolve(edit->actor)) ignored.push_back(a);
+                        }
+                    }
+                    if (targets.size() > 1 && NativeSelectionSingleGroup(c_.native_edits, target_ids)) {
+                        NativeEdit* lowest{};
+                        double lowest_z = 1e30;
+                        for (auto* edit : targets) {
+                            double z = edit->corners[0][2];
+                            for (const auto& pt : edit->corners) z = std::min(z, pt[2]);
+                            if (!lowest || z < lowest_z) { lowest = edit; lowest_z = z; }
+                        }
+                        if (lowest) {
+                            const auto hit = c_.engine->TraceGroundForNative(*lowest, ignored);
+                            if (hit && Finite(hit->first) && Finite(hit->second)) {
+                                const double dz = hit->first[2] - lowest_z;
+                                if (std::abs(dz) > 0.05) {
+                                    for (auto* edit : targets) {
+                                        Pose next = edit->pose;
+                                        next.position[2] += dz;
+                                        if (next.Valid()) c_.engine->MoveNative(*edit, next, true);
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        for (auto* edit : targets) {
+                            double bottom_z = edit->corners[0][2];
+                            for (const auto& pt : edit->corners) bottom_z = std::min(bottom_z, pt[2]);
+                            const auto hit = c_.engine->TraceGroundForNative(*edit, ignored);
+                            if (!hit || !Finite(hit->first) || !Finite(hit->second)) continue;
+                            Pose next = edit->pose;
+                            if (align_surface) {
+                                next = editor::AlignPoseToSurface(edit->pose, edit->anchor, edit->corners, hit->first, hit->second, edit->pose.rotation[1]);
+                            } else {
+                                const double dz = hit->first[2] - bottom_z;
+                                if (std::abs(dz) > 0.05) next.position[2] += dz;
+                            }
+                            if (next.Valid() && !SamePose(next, edit->pose)) c_.engine->MoveNative(*edit, next, true);
+                        }
+                    }
+                }
+            } catch (...) { FinishEdit(c_); throw; }
+            FinishEdit(c_);
+            c_.ground_cache = {};
+            c_.editor_frame.store({});
+            ++c_.edit_revision; ++c_.scene_revision;
+            return StatusInfo();
+        }
+        if (name == "native.hide") {
+            const bool hide = args.at("hidden").get<bool>();
+            const bool all = args.value("all", false);
+            std::vector<std::uint64_t> target_ids;
+            if (all) {
+                target_ids.reserve(c_.native_edits.size());
+                for (const auto& edit : c_.native_edits) target_ids.push_back(edit.id);
+            } else {
+                target_ids = NativeTargetIds(args, true);
+                Check(!target_ids.empty(), "mcp.error_ids", "Invalid or missing object IDs");
+            }
+            if (!target_ids.empty()) {
+                BeginEdit(c_, EditKind::hide);
+                try {
+                    for (const auto id : target_ids) {
+                        const auto found = std::find_if(c_.native_edits.begin(), c_.native_edits.end(), [&](const NativeEdit& e) { return e.id == id; });
+                        if (found == c_.native_edits.end() || !c_.engine->NativeAlive(*found)) continue;
+                        if (found->hidden != hide) c_.engine->SetNativeHidden(*found, hide);
+                        if (hide) std::erase(c_.selected_native_ids, found->id);
+                    }
+                    c_.native_drag = {};
+                    PruneUnmodifiedNative(c_);
+                } catch (...) { FinishEdit(c_); throw; }
+                FinishEdit(c_);
+                c_.ground_cache = {};
+                c_.editor_frame.store({});
+                ++c_.edit_revision; ++c_.scene_revision;
+            }
+            return StatusInfo();
+        }
+        if (name == "native.group") {
+            const auto target_ids = NativeTargetIds(args, false);
+            Check(target_ids.size() > 1, "mcp.error_ids", "Invalid or missing object IDs");
+            if (!NativeSelectionSingleGroup(c_.native_edits, target_ids)) {
+                BeginEdit(c_, EditKind::group);
+                try {
+                    const auto group_id = c_.next_native_group_id++;
+                    for (auto& edit : c_.native_edits) {
+                        if (Contains(target_ids, edit.id)) edit.group = group_id;
+                    }
+                    PruneSingleNativeGroups(c_);
+                    SetNativeSelection(c_, target_ids);
+                } catch (...) { FinishEdit(c_); throw; }
+                FinishEdit(c_);
+            }
+            return StatusInfo();
+        }
+        if (name == "native.ungroup") {
+            const auto target_ids = NativeTargetIds(args, true);
+            Check(!target_ids.empty(), "mcp.error_ids", "Invalid or missing object IDs");
+            if (NativeSelectionHasAnyGroup(c_.native_edits, target_ids)) {
+                BeginEdit(c_, EditKind::ungroup);
+                try {
+                    for (auto& edit : c_.native_edits) {
+                        if (Contains(target_ids, edit.id)) edit.group = 0;
+                    }
+                    PruneSingleNativeGroups(c_);
+                    PruneUnmodifiedNative(c_);
+                } catch (...) { FinishEdit(c_); throw; }
+                FinishEdit(c_);
+                ++c_.edit_revision; ++c_.scene_revision;
+            }
+            return StatusInfo();
+        }
+        if (name == "native.restore") {
+            const bool all = args.value("all", false);
+            std::vector<std::uint64_t> target_ids;
+            if (all) {
+                target_ids.reserve(c_.native_edits.size());
+                for (const auto& edit : c_.native_edits) target_ids.push_back(edit.id);
+            } else {
+                target_ids = NativeTargetIds(args, true);
+                Check(!target_ids.empty(), "mcp.error_ids", "Invalid or missing object IDs");
+            }
+            if (!target_ids.empty()) {
+                BeginEdit(c_, EditKind::restore);
+                try {
+                    for (const auto id : target_ids) {
+                        const auto found = std::find_if(c_.native_edits.begin(), c_.native_edits.end(), [&](const NativeEdit& e) { return e.id == id; });
+                        if (found == c_.native_edits.end()) continue;
+                        try { c_.engine->RestoreNative(*found); } catch (...) {}
+                        std::erase(c_.selected_native_ids, found->id);
+                        c_.native_edits.erase(found);
+                    }
+                    c_.native_drag = {};
+                    if (all) c_.next_native_group_id = 1;
+                    PruneSingleNativeGroups(c_);
+                    PruneUnmodifiedNative(c_);
+                } catch (...) { FinishEdit(c_); throw; }
+                FinishEdit(c_);
+                c_.ground_cache = {};
+                c_.editor_frame.store({});
+                ++c_.edit_revision; ++c_.scene_revision;
+            }
+            return StatusInfo();
         }
         if (name == "selection.transform") {
             auto ids = SelectionIds(args); Check(!ids.empty(),"mcp.error_ids","Invalid or missing object IDs");
@@ -562,8 +935,9 @@ private:
                 static_cast<void>(self.service_->complete(self.service_->user,request,StringView(result)));
             } else if (binding.name == "catalog.search") self.ReplyData(request,self.Catalog(args));
             else if (binding.name == "scene.list") self.ReplyData(request,self.Scene(args));
+            else if (binding.name == "native.list") self.ReplyData(request,self.NativeList(args));
             else if (!view->ready) {
-                if (binding.name == "status") self.ReplyData(request,{{"ready",false},{"busy",false},{"world",view->world_path},{"count",view->items.size()},{"status",view->status},{"revision",view->edit_revision},{"selected_ids",view->selected_ids},{"game_screenshot_available",false}});
+                if (binding.name == "status") self.ReplyData(request,{{"ready",false},{"busy",false},{"world",view->world_path},{"count",view->items.size()},{"native_edit_count",view->native_edits ? view->native_edits->size() : 0},{"status",view->status},{"revision",view->edit_revision},{"selected_ids",view->selected_ids},{"selected_native_ids",view->selected_native_ids},{"game_screenshot_available",false}});
                 else self.ReplyData(request,{{"error",{{"code","world_not_ready"},{"message",view->status}}}},true);
             } else { std::scoped_lock lock(self.calls_mutex_); self.calls_.push_back({request,view->world,binding.name,std::move(args)}); }
         }

@@ -1378,8 +1378,15 @@ public:
             p.Put("ScreenX", screen[0]); p.Put("ScreenY", screen[1]);
         });
         if (!ray.Get<bool>("ReturnValue")) return {};
-        const auto start = ray.Get<Vector>("WorldLocation"), direction = ray.Get<Vector>("WorldDirection");
-        const auto end = editor::geometry::Add(start, editor::geometry::Scale(direction, 100000.0));
+        return PickNativeAlongRay(ray.Get<Vector>("WorldLocation"), ray.Get<Vector>("WorldDirection"), 100000.0, ignored);
+    }
+    NativePickResult PickNativeAlongRay(const Vector& start, Vector direction, double max_distance, std::span<Address> ignored) {
+        if (!EnsureNativeEdit() || !Finite(start) || !Finite(direction) || !std::isfinite(max_distance) || max_distance <= 1.0) return {};
+        const double dir_len = editor::geometry::Length(direction);
+        if (dir_len <= 1e-6) return {};
+        direction = editor::geometry::Scale(direction, 1.0 / dir_len);
+        const double clamped_dist = std::min(max_distance, 100000.0);
+        const auto end = editor::geometry::Add(start, editor::geometry::Scale(direction, clamped_dist));
         const auto kismet = Require("/Script/Engine.Default__KismetSystemLibrary");
         const auto statics = Require("/Script/Engine.Default__GameplayStatics");
         const auto smc_class = Find("/Script/Engine.StaticMeshComponent");
@@ -1571,8 +1578,9 @@ public:
                     NativeArray arr{};
                     ~ArrayGuard() { if (arr.data && free_fn) FreeNativeMemory(free_fn, arr.data); }
                 };
-                const double depth_cap = terrain_limit < 1e20f ? static_cast<double>(terrain_limit) + 40.0 : 15000.0;
-                const double search_limit = std::clamp(depth_cap, 10.0, 15000.0);
+                const double max_obb = std::min(clamped_dist, 15000.0);
+                const double depth_cap = terrain_limit < 1e20f ? static_cast<double>(terrain_limit) + 40.0 : max_obb;
+                const double search_limit = std::clamp(depth_cap, 10.0, max_obb);
                 std::unordered_set<Address> ignored_set(ignored.begin(), ignored.end());
                 // Cache per-UClass classification so IsA + Name(Class) runs once per class (~80) instead of 3000+ times.
                 // 0 = blocked, 1 = normal editable actor class, 2 = HLOD actor class (ISM-only), 3 = SnappyRoad visual actor (only when ray hit road collider).
@@ -1784,8 +1792,9 @@ public:
         }
         // UE 5.6 FastGeoStreaming pass: pick cooked static meshes & ISM instances inside active UFastGeoContainers.
         if (fastgeo_ready_) {
+            const double max_fg = std::min(clamped_dist, 30000.0);
             const double fg_limit = std::clamp(
-                terrain_limit < 1e20f ? static_cast<double>(terrain_limit) + 40.0 : 30000.0, 10.0, 30000.0);
+                terrain_limit < 1e20f ? static_cast<double>(terrain_limit) + 40.0 : max_fg, 10.0, max_fg);
             const double fg_phys_hint = (fastgeo_dist < terrain_limit + 20.0f && fastgeo_dist < 1e20f)
                 ? static_cast<double>(fastgeo_dist) : -1.0;
             for (auto& fg : PickFastGeoAtRay(start, direction, fg_limit, fg_phys_hint)) {
