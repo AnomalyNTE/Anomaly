@@ -620,6 +620,8 @@ constexpr float kPlatformShellViewportMargin = 12.0f;
 struct ContactInformation final {
     std::string repository_label;
     std::string repository_url;
+    std::string discord_label;
+    std::string discord_url;
 };
 
 [[nodiscard]] std::optional<ContactInformation> LoadContactInformation(
@@ -636,6 +638,10 @@ struct ContactInformation final {
         };
         if (contact.repository_label.empty() || contact.repository_url.empty()) {
             return std::nullopt;
+        }
+        if (const auto discord = document.find("discord"); discord != document.end()) {
+            contact.discord_label = discord->at("label").get<std::string>();
+            contact.discord_url = discord->at("url").get<std::string>();
         }
         return contact;
     } catch (...) {
@@ -7850,7 +7856,7 @@ private:
         case SettingsSection::About:
             if (SettingMatches(Text(anomaly::MessageId::SettingsRuntimeIdentity),
                     Text(anomaly::MessageId::SettingsBuildVersions),
-                    "about version sdk profile github contact")) {
+                    "about version sdk profile github discord contact")) {
                 heading();
                 if (ImGui::BeginTable("##about", 2,
                         ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH |
@@ -7875,6 +7881,18 @@ private:
                     if (contact_ && ImGui::TextLink(contact_->repository_label.c_str())) {
                         pending_external_url_ = contact_->repository_url;
                     } else if (!contact_) {
+                        ImGui::TextUnformatted(Text(anomaly::MessageId::CommonUnavailable));
+                    }
+                    ImGui::TableNextRow(ImGuiTableRowFlags_None, 38.0f);
+                    ImGui::TableNextColumn();
+                    ImGui::TextDisabled("%s", Text(anomaly::MessageId::SettingsDiscord));
+                    ImGui::TableNextColumn();
+                    if (contact_ && !contact_->discord_label.empty() &&
+                        !contact_->discord_url.empty()) {
+                        if (ImGui::TextLink(contact_->discord_label.c_str())) {
+                            pending_external_url_ = contact_->discord_url;
+                        }
+                    } else {
                         ImGui::TextUnformatted(Text(anomaly::MessageId::CommonUnavailable));
                     }
                     ImGui::EndTable();
