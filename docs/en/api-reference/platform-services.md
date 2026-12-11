@@ -65,6 +65,27 @@ typedef struct AnomalyConfigServiceV1 {
 
 For usage see [`examples/reliable_config`](../../../examples/reliable_config/plugin.cpp).
 
+### C++ configuration save queue
+
+`anomaly/sdk/config_save_queue.hpp` provides the header-only
+`anomaly::sdk::ConfigSaveQueue`, installed with the SDK and used inside the plugin
+DLL without changing the C ABI. Declare `anomaly.config` / `anomaly.scheduler` v1
+and the `configuration` / `scheduler` capabilities in the manifest.
+
+After registering the schema on Lifecycle, call
+`Bind(host, config, schema_id, schema_version)`. `Queue(document)` copies the latest
+JSON document without file I/O. Consecutive edits replace the pending snapshot;
+after 500 ms without edits, Worker calls `write_atomic`. A `true` return means the
+document was queued, not persisted. Failed writes retain pending data for retry;
+when the scheduler is unavailable, call `Flush()` explicitly.
+
+`Flush()` synchronously saves pending data and must run on Worker/Lifecycle. It
+returns `true` when nothing is pending or the write succeeds, and `false` on
+failure. Call it and handle its result in `on_stop`; destroy the queue only in
+`on_unload`. The queue must outlive all scheduled callbacks for its generation.
+`Reset()` discards pending data without cancelling scheduled tasks; both it and
+rebinding must run on Lifecycle after those callbacks have drained.
+
 ---
 
 ## `anomaly.storage`

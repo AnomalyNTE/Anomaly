@@ -17,7 +17,7 @@
 //         on_draw   = Render 域（只复制插件自己的展示快照，不做任何游戏查询）。
 
 #include "anomaly/sdk/localization.hpp"
-#include "../common/config_save_queue.hpp"
+#include "anomaly/sdk/config_save_queue.hpp"
 
 #include "anomaly/sdk/cpp.hpp"
 #include "anomaly/sdk/services/core.h"
@@ -172,7 +172,7 @@ struct Context final {
     // 设置持久化（anomaly.config 不可用时整段降级为「仅本次会话生效」）。
     AnomalyGenerationHandleV1 settings_schema{};
     bool settings_schema_ready{};
-    anomaly::plugins::ConfigSaveQueue settings_save;
+    anomaly::sdk::ConfigSaveQueue settings_save;
 
     // 以下成员只属于 Game 域。
     bool enabled{};

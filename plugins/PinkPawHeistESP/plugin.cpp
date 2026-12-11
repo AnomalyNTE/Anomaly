@@ -1,5 +1,5 @@
 #include "anomaly/sdk/cpp.hpp"
-#include "../common/config_save_queue.hpp"
+#include "anomaly/sdk/config_save_queue.hpp"
 #include "anomaly/sdk/localization.hpp"
 
 #include "ahud_geometry.hpp"
@@ -275,7 +275,7 @@ struct Context final {
 };
 
 Context g_context;
-anomaly::plugins::ConfigSaveQueue g_settings_save;
+anomaly::sdk::ConfigSaveQueue g_settings_save;
 TeleportState g_teleport;
 PickupState g_pickup;
 AutoTeleportPickupState g_auto_teleport_pickup;

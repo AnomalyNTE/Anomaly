@@ -65,6 +65,23 @@ typedef struct AnomalyConfigServiceV1 {
 
 用法见 [`examples/reliable_config`](../../examples/reliable_config/plugin.cpp)。
 
+### C++ 配置保存队列
+
+`anomaly/sdk/config_save_queue.hpp` 提供仅在插件 DLL 内使用的
+`anomaly::sdk::ConfigSaveQueue`，不改变 C ABI，随 SDK 一起安装。
+manifest 声明 `anomaly.config` / `anomaly.scheduler` v1 以及
+`configuration` / `scheduler` capability。
+
+在 Lifecycle 注册 schema 后调用 `Bind(host, config, schema_id, schema_version)`。
+`Queue(document)` 复制最新的 JSON 文档，不执行文件 I/O；连续修改合并为最后一份快照，
+停止修改 500 ms 后由 Worker 调用 `write_atomic`。返回 `true` 只表示已入队，尚不代表落盘。
+写入失败会保留待保存内容供后续重试；调度服务不可用时，需要主动调用 `Flush()`。
+
+`Flush()` 同步保存待写内容，只能在 Worker/Lifecycle 调用；没有待写内容或保存成功返回
+`true`，失败返回 `false`。插件应在 `on_stop` 中调用并处理结果，在 `on_unload` 才销毁队列。
+队列必须存活到所属 generation 的异步回调全部结束。`Reset()` 丢弃待写内容，不取消已调度
+任务；它与重新 `Bind()` 都只能在回调排空后于 Lifecycle 执行。
+
 ---
 
 ## `anomaly.storage`

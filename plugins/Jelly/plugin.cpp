@@ -16,7 +16,7 @@
 // saved on Worker/Lifecycle; the bundled layout resource loads on Lifecycle.
 
 #include "anomaly/sdk/cpp.hpp"
-#include "../common/config_save_queue.hpp"
+#include "anomaly/sdk/config_save_queue.hpp"
 
 #include "jelly_effect.hpp"
 #include "jelly_layout.hpp"
@@ -332,7 +332,7 @@ struct Context {
 };
 
 Context g_context;
-anomaly::plugins::ConfigSaveQueue g_settings_save;
+anomaly::sdk::ConfigSaveQueue g_settings_save;
 
 // The model module's naming notes go to the host log. The window can only show how
 // many targets were refused; the log says which name this build does not carry, so a

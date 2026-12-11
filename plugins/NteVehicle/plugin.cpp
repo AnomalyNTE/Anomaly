@@ -8,7 +8,7 @@
 #include "anomaly/sdk/services/ui_resources.h"
 #include "anomaly/sdk/services/plugin_state.h"
 #include "anomaly/sdk/localization.hpp"
-#include "../common/config_save_queue.hpp"
+#include "anomaly/sdk/config_save_queue.hpp"
 
 #include <algorithm>
 #include <array>
@@ -240,7 +240,7 @@ struct Context {
     std::atomic_bool sweep_requested{};
 } g_context;
 
-anomaly::plugins::ConfigSaveQueue g_settings_save;
+anomaly::sdk::ConfigSaveQueue g_settings_save;
 
 template <typename Struct, typename Field>
 bool HasField(const Struct* value, std::size_t offset) noexcept {

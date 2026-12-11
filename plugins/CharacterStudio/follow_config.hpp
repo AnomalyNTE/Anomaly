@@ -1,6 +1,6 @@
 #pragma once
 #include "follow.hpp"
-#include "../common/config_save_queue.hpp"
+#include "anomaly/sdk/config_save_queue.hpp"
 #include <charconv>
 
 namespace character_studio {
@@ -104,6 +104,6 @@ private:
     })";
     const AnomalyConfigServiceV1* config_{};
     Handle schema_{};
-    anomaly::plugins::ConfigSaveQueue save_;
+    anomaly::sdk::ConfigSaveQueue save_;
 };
 } // namespace character_studio

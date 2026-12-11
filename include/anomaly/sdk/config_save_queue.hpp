@@ -1,31 +1,40 @@
 #pragma once
+// Header-only C++ helper for anomaly.config and anomaly.scheduler.
+// The queue lives inside the plugin DLL and is not part of the C ABI.
 
 #include "anomaly/sdk/cpp.hpp"
 
 #include <chrono>
+#include <cstdint>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 
-namespace anomaly::plugins {
+namespace anomaly::sdk {
 
 // The settings owner serializes a snapshot; only Worker/Lifecycle writes it.
-// The host drains scheduled callbacks before Stop and destroys this queue after Unload.
+// Keep the queue alive until its generation's scheduled callbacks have drained.
+// The host drains them before Stop; Flush in Stop and destroy the queue in Unload.
 class ConfigSaveQueue final {
 public:
+    // Lifecycle only, with a registered schema and no outstanding callbacks from
+    // a previous binding. Bind discards any pending document via Reset.
     void Bind(const AnomalyHostApiV1* host, const AnomalyConfigServiceV1* config,
               std::string_view id, std::uint32_t version) {
         Reset();
         config_ = config;
         id_ = id;
         version_ = version;
-        const auto scheduler = sdk::Host(host).Query<AnomalySchedulerServiceV1>(
+        const auto scheduler = Host(host).Query<AnomalySchedulerServiceV1>(
             ANOMALY_SCHEDULER_SERVICE_V1_ID, ANOMALY_SCHEDULER_SERVICE_V1_VERSION);
         if (scheduler && scheduler->struct_size >= sizeof(*scheduler.get()) && scheduler->schedule)
             scheduler_ = scheduler.get();
     }
 
+    // Copies the latest document without file I/O; Worker saves after 500 ms idle.
+    // True means queued, not persisted. Without a scheduler, Flush is required.
     bool Queue(std::string_view document) noexcept {
         if (!config_ || !config_->write_atomic) return false;
         try {
@@ -38,6 +47,8 @@ public:
         } catch (...) { return false; }
     }
 
+    // Worker/Lifecycle only: synchronously saves the pending document, if any.
+    // A failed write returns false and retains it unless a newer edit is queued.
     bool Flush() noexcept { return FlushPending(false); }
 
     // Lifecycle only, after the previous generation's callbacks have drained.
@@ -55,7 +66,7 @@ private:
     void ScheduleLocked(std::uint32_t delay) {
         if (scheduled_ || !scheduler_) return;
         AnomalyGenerationHandleV1 task{};
-        scheduled_ = sdk::Succeeded(scheduler_->schedule(
+        scheduled_ = Succeeded(scheduler_->schedule(
             scheduler_->user, delay, SaveTask, this, &task)) && task.id != 0;
     }
 
@@ -76,7 +87,7 @@ private:
         }
         if (!document) return true;
         try {
-            if (sdk::Succeeded(config_->write_atomic(config_->user, sdk::StringView(id_), version_,
+            if (Succeeded(config_->write_atomic(config_->user, StringView(id_), version_,
                     {reinterpret_cast<const std::uint8_t*>(document->data()), document->size()})))
                 return true;
         } catch (...) {}
@@ -105,4 +116,4 @@ private:
     bool scheduled_{};
 };
 
-} // namespace anomaly::plugins
+} // namespace anomaly::sdk

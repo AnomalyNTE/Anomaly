@@ -1,6 +1,6 @@
 #include "anomaly/sdk/cpp.hpp"
 #include "anomaly/sdk/localization.hpp"
-#include "../common/config_save_queue.hpp"
+#include "anomaly/sdk/config_save_queue.hpp"
 
 #include <algorithm>
 #include <array>
@@ -147,7 +147,7 @@ struct Context {
     bool settings_dirty{};
 } g_context;
 
-anomaly::plugins::ConfigSaveQueue g_settings_save;
+anomaly::sdk::ConfigSaveQueue g_settings_save;
 
 std::unordered_map<std::uint64_t, std::string> g_class_names;
 std::atomic<std::shared_ptr<const DisplaySettings>> g_display_settings;

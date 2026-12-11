@@ -1,6 +1,6 @@
 #include "anomaly/sdk/cpp.hpp"
 #include "anomaly/sdk/localization.hpp"
-#include "../common/config_save_queue.hpp"
+#include "anomaly/sdk/config_save_queue.hpp"
 #include "plugins/ModelScale/model_scale_profile.hpp"
 #include "plugins/ModelScale/scale_plan.hpp"
 
@@ -88,7 +88,7 @@ struct Context {
     AppliedState applied{};
 } g_context;
 
-anomaly::plugins::ConfigSaveQueue g_settings_save;
+anomaly::sdk::ConfigSaveQueue g_settings_save;
 
 template <typename Struct, typename Field>
 bool HasField(const Struct* value, const std::size_t offset) noexcept {
