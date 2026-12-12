@@ -355,6 +355,12 @@ void CaptureCallback(const ImDrawList*, const ImDrawCmd* draw_command) {
     context->PSSetConstantBuffers(0, 1, renderer->pass_constants.GetAddressOf());
     const RenderTarget* const levels[LevelCount]{nullptr, &renderer->half, &renderer->half_scratch,
         &renderer->quarter, &renderer->scratch};
+    // Consecutive glass callbacks skip ImGui's state reset. Preserve its viewport
+    // across the blur chain and only rebind when the pass resolution changes.
+    UINT viewport_count = 1;
+    D3D11_VIEWPORT output_viewport{};
+    context->RSGetViewports(&viewport_count, &output_viewport);
+    Extent viewport_size{};
     for (std::size_t i = 0; i < plan.count; ++i) {
         if (!HasPixels(plan.passes[i])) continue;
         const BlurPass& pass = kBlurPasses[i];
@@ -363,9 +369,12 @@ void CaptureCallback(const ImDrawList*, const ImDrawCmd* draw_command) {
         ID3D11ShaderResourceView* srv = source ? source->resource.Get() : renderer->backdrop_view.Get();
         context->PSSetShaderResources(0, 3, unbound);
         context->OMSetRenderTargets(1, target.view.GetAddressOf(), nullptr);
-        const D3D11_VIEWPORT viewport{0.0f, 0.0f, static_cast<float>(target.width),
-            static_cast<float>(target.height), 0.0f, 1.0f};
-        context->RSSetViewports(1, &viewport);
+        if (target.width != viewport_size.width || target.height != viewport_size.height) {
+            const D3D11_VIEWPORT viewport{0.0f, 0.0f, static_cast<float>(target.width),
+                static_cast<float>(target.height), 0.0f, 1.0f};
+            context->RSSetViewports(1, &viewport);
+            viewport_size = {target.width, target.height};
+        }
         PassConstants constants;
         constants.texel[0] = 1.0f / static_cast<float>(source ? source->width : description.Width);
         constants.texel[1] = 1.0f / static_cast<float>(source ? source->height : description.Height);
@@ -380,6 +389,7 @@ void CaptureCallback(const ImDrawList*, const ImDrawCmd* draw_command) {
     }
     context->PSSetShaderResources(0, 3, unbound);
     context->OMSetRenderTargets(1, output.GetAddressOf(), depth.Get());
+    context->RSSetViewports(1, &output_viewport);
     renderer->captured_frame = command->frame;
     renderer->desktop_blur = false;
 }
