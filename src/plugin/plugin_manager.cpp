@@ -1180,6 +1180,17 @@ int ANOMALY_CALL ProxyFilterMatch(
         : 0;
 }
 
+int ANOMALY_CALL ProxyButtonOverLastItem(void* user, AnomalyStringViewV1 id) {
+    const auto* context = UiProxyContext(user);
+    auto callback = AcquireUiCallback(context);
+    if (context != nullptr && context->scope != nullptr && !callback) return 0;
+    return context != nullptr &&
+            HasUiField<decltype(AnomalyUiServiceV1::button_over_last_item)>(
+                context->service, offsetof(AnomalyUiServiceV1, button_over_last_item)) &&
+            context->service->button_over_last_item != nullptr
+        ? context->service->button_over_last_item(context->service->user, id) : 0;
+}
+
 std::uint32_t ANOMALY_CALL ProxyFrameState(void* user) {
     const auto* context = UiProxyContext(user);
     auto callback = AcquireUiCallback(context);
@@ -1536,6 +1547,11 @@ AnomalyUiServiceV1 MakeUiProxy(PluginUiProxyContext* context) noexcept {
             context->service, offsetof(AnomalyUiServiceV1, draw_screen_text)) &&
         context->service->draw_screen_text != nullptr) {
         proxy.draw_screen_text = ProxyDrawScreenText;
+    }
+    if (HasUiField<decltype(AnomalyUiServiceV1::button_over_last_item)>(
+            context->service, offsetof(AnomalyUiServiceV1, button_over_last_item)) &&
+        context->service->button_over_last_item != nullptr) {
+        proxy.button_over_last_item = ProxyButtonOverLastItem;
     }
     proxy.struct_size = static_cast<std::uint32_t>(advertised_size);
     return proxy;

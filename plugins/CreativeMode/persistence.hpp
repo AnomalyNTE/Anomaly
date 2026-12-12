@@ -72,10 +72,16 @@ class Persistence {
     "scaleHandles": {
       "type": "boolean"
     },
+    "localMove": {
+      "type": "boolean"
+    },
+    "alignSurface": {
+      "type": "boolean"
+    },
     "category": {
       "type": "integer",
       "minimum": 0,
-      "maximum": 7
+      "maximum": 9
     },
     "editorEnabled": {
       "type": "boolean"
@@ -97,6 +103,9 @@ class Persistence {
     "blueprintRelative": {
       "type": "boolean"
     },
+    "blueprintCombine": {
+      "type": "boolean"
+    },
     "previewYaw": {
       "type": "number"
     },
@@ -109,6 +118,60 @@ class Persistence {
       "type": "number",
       "minimum": 0.25,
       "maximum": 4
+    },
+    "favorites": {
+      "type": "array",
+      "maxItems": 128,
+      "items": {
+        "type": "string",
+        "maxLength": 512
+      }
+    },
+    "recentAssets": {
+      "type": "array",
+      "maxItems": 32,
+      "items": {
+        "type": "string",
+        "maxLength": 512
+      }
+    },
+    "favoriteFolders": {
+      "type": "array",
+      "maxItems": 32,
+      "items": {
+        "type": "string",
+        "maxLength": 512
+      }
+    },
+    "recentBlueprints": {
+      "type": "array",
+      "maxItems": 32,
+      "items": {
+        "type": "string",
+        "maxLength": 4096
+      }
+    },
+    "folderSortByCount": {
+      "type": "boolean"
+    },
+    "brushRandomYaw": {
+      "type": "boolean"
+    },
+    "brushRandomScale": {
+      "type": "boolean"
+    },
+    "freeCamSpeed": {
+      "type": "number",
+      "minimum": 0.1,
+      "maximum": 10
+    },
+    "freeCamSensitivity": {
+      "type": "number",
+      "minimum": 0.05,
+      "maximum": 2
+    },
+    "freeCamStream": {
+      "type": "boolean"
     },
     "snap": {
       "type": "boolean"

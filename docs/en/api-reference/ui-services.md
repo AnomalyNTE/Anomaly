@@ -108,6 +108,7 @@ typedef struct AnomalyUiServiceV1 {
 | `begin_window(title, open, flags)` / `end_window()` | Begins / ends a window, returns whether it is expanded |
 | `text` / `button` / `button_enabled` / `checkbox` / `slider_float` / `color_edit4` / `input_*` | Basic widgets and bounded input |
 | `checkbox_square` | Optional square check box. Sets `*value` to 1 when checked or 0 when cleared and returns 1 when the value changes. Check `struct_size` and the function pointer before calling |
+| `button_over_last_item` | Optional `on_draw` hot spot over the preceding non-interactive item, such as a texture. Does not draw or advance layout; returns 1 on mouse press. Supply a stable ID unique in the current window, including distinct IDs for repeated uses of one texture. Check `struct_size` and the function pointer. Ordinary texture draws remain non-interactive |
 | `same_line` / `set_cursor_pos_x` | Compact inline widgets and local horizontal positioning |
 | `text_link(label, url)` | Shows a left-clickable text link; accepts only `http://` or `https://`, and after the click the host requests the default browser once drawing has finished |
 | `begin_child` / `begin_table` / `begin_menu` / `begin_popup_modal` and the matching `end_*` | Scoped UI containers |

@@ -88,6 +88,7 @@ struct BlueprintPreview {
                 for (const auto& corner : items[i].corners) { low = std::min(low,corner[a]); high = std::max(high,corner[a]); }
                 items[i].center[a] = std::midpoint(low,high); items[i].extent[a] = (high-low)/2;
             }
+            items[i].anchor = items[i].has_local_anchor ? editor::TransformPoint(NativeTransform(items[i].item.pose),items[i].local_anchor) : items[i].center;
         }
     }
 };

@@ -1480,7 +1480,8 @@ std::string BuildSnapshot() {
          {"checkbox_square", offsetof(AnomalyUiServiceV1, checkbox_square)},
          {"button_selected", offsetof(AnomalyUiServiceV1, button_selected)},
          {"get_layout_metrics", offsetof(AnomalyUiServiceV1, get_layout_metrics)},
-         {"draw_screen_text", offsetof(AnomalyUiServiceV1, draw_screen_text)}},
+         {"draw_screen_text", offsetof(AnomalyUiServiceV1, draw_screen_text)},
+         {"button_over_last_item", offsetof(AnomalyUiServiceV1, button_over_last_item)}},
         false);
     AppendStruct(
         output,

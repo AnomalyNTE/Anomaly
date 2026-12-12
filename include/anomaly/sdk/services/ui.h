@@ -317,6 +317,10 @@ typedef struct AnomalyUiServiceV1 {
     void (ANOMALY_CALL *draw_screen_text)(
         void* user, float x, float y, AnomalyStringViewV1 text,
         uint32_t color_rgba, float font_size);
+    // Optional on_draw opt-in for a non-interactive item (e.g. a texture).
+    // Claims its rectangle without drawing or advancing layout. The caller
+    // supplies a stable ID unique in the current window. Returns 1 on press.
+    int (ANOMALY_CALL *button_over_last_item)(void* user, AnomalyStringViewV1 id);
 } AnomalyUiServiceV1;
 
 #ifdef __cplusplus
