@@ -381,6 +381,8 @@ struct Context {
     const AnomalyUe5AhudServiceV1* ahud{};
     const AnomalyUe5StreamingSourceServiceV1* streaming_source{};
     const AnomalyNtePlayerTeleportServiceV1* player_teleport{};
+    const AnomalyGameLifecycleServiceV1* game_lifecycle{};
+    AnomalyGenerationHandleV1 game_stop_cleanup{};
     Handle window_handle{}, toolbar_handle{}, ahud_subscription{};
     std::unique_ptr<CatalogNames> names;
     std::unique_ptr<Engine> engine;
@@ -495,6 +497,22 @@ struct Context {
     double renew_in{};
     bool active{}, prepared{}, bindings_valid{}, scanning{}, ready{}, camera_valid{}, preview_follow{};
 };
+bool RestoreTrackedNative(Context& c) noexcept {
+    bool success = true;
+    if (!c.engine) return true;
+    for (auto& edit : c.native_edits) {
+        try { c.engine->RestoreNative(edit); }
+        catch (...) { success = false; }
+    }
+    return success;
+}
+AnomalyStatusV1 ANOMALY_CALL RestoreTrackedNativeOnStop(void* raw) noexcept {
+    if (!raw) return {ANOMALY_STATUS_V1_INVALID_ARGUMENT, 0, {}};
+    auto& c = *static_cast<Context*>(raw);
+    return RestoreTrackedNative(c)
+        ? anomaly::sdk::Ok()
+        : AnomalyStatusV1{ANOMALY_STATUS_V1_FAILED, 0, StringView("CreativeMode native restoration failed")};
+}
 std::size_t SceneLimit(const Context& c) {
     const auto settings = c.editor_settings.load();
     return settings ? settings->object_limit : Limits::DefaultSceneItems;
@@ -2916,6 +2934,7 @@ AnomalyStatusV1 ANOMALY_CALL Load(const AnomalyHostApiV1* host, void** output) n
         c->player = Query<AnomalyNtePlayerServiceV1>(host, ANOMALY_NTE_PLAYER_SERVICE_V1_ID,
             offsetof(AnomalyNtePlayerServiceV1, camera_snapshot) + sizeof(AnomalyNtePlayerServiceV1::camera_snapshot));
         c->streaming_source = Query<AnomalyUe5StreamingSourceServiceV1>(host, ANOMALY_UE5_STREAMING_SOURCE_SERVICE_V1_ID);
+        c->game_lifecycle = Query<AnomalyGameLifecycleServiceV1>(host, ANOMALY_GAME_LIFECYCLE_SERVICE_V1_ID);
         c->player_teleport = Query<AnomalyNtePlayerTeleportServiceV1>(host, ANOMALY_NTE_PLAYER_TELEPORT_SERVICE_V1_ID,
             offsetof(AnomalyNtePlayerTeleportServiceV1, teleport) + sizeof(AnomalyNtePlayerTeleportServiceV1::teleport));
         const auto* objects = Query<AnomalyUe5ObjectsServiceV1>(host, ANOMALY_UE5_OBJECTS_SERVICE_V1_ID);
@@ -2938,6 +2957,13 @@ AnomalyStatusV1 ANOMALY_CALL Start(void* raw) noexcept {
     if (!raw) return {ANOMALY_STATUS_V1_INVALID_ARGUMENT, 0, {}};
     auto& c = *static_cast<Context*>(raw);
     try {
+        if (!c.game_lifecycle || !c.game_lifecycle->register_stop_cleanup || !c.game_lifecycle->unregister_stop_cleanup)
+            return {ANOMALY_STATUS_V1_UNAVAILABLE, 0, StringView("CreativeMode requires the game lifecycle service")};
+        if (!c.game_stop_cleanup.id) {
+            const auto status = c.game_lifecycle->register_stop_cleanup(c.game_lifecycle->user,
+                RestoreTrackedNativeOnStop, &c, &c.game_stop_cleanup);
+            if (status.code != ANOMALY_STATUS_V1_OK) return status;
+        }
         if (c.engine && !c.ahud_subscription.id) {
             c.ahud = Query<AnomalyUe5AhudServiceV1>(c.host,ANOMALY_UE5_AHUD_SERVICE_V1_ID);
             if (!c.ahud || !c.ahud->subscribe || !c.ahud->unsubscribe)
@@ -2990,12 +3016,25 @@ AnomalyStatusV1 ANOMALY_CALL Stop(void* raw, std::uint32_t) noexcept {
     c.editor_frame.store({}); c.drag_intent.store({}); c.drop_preview_intent.store({}); c.free_cam_intent.store({});
     c.gpu_capture.store({});
     c.assets.Stop();
+    if (c.game_lifecycle && c.game_stop_cleanup.id) {
+        static_cast<void>(c.game_lifecycle->unregister_stop_cleanup(c.game_lifecycle->user, c.game_stop_cleanup));
+        c.game_stop_cleanup = {};
+    }
+    c.native_edits.clear(); c.selected_native_ids.clear(); c.native_drag = {}; c.native_drag_clone = {};
     // Game/Render and scope-owned Worker callbacks have already drained.
     // Engine lifespans remove generated objects after their current lease.
     // The streaming override expires independently within 1500 ms.
     c.persistence.Flush(); return anomaly::sdk::Ok();
 }
-void ANOMALY_CALL Unload(void* raw) noexcept { try { delete static_cast<Context*>(raw); } catch (...) {} }
+void ANOMALY_CALL Unload(void* raw) noexcept {
+    if (!raw) return;
+    try {
+        auto* c = static_cast<Context*>(raw);
+        if (c->game_lifecycle && c->game_stop_cleanup.id)
+            static_cast<void>(c->game_lifecycle->unregister_stop_cleanup(c->game_lifecycle->user, c->game_stop_cleanup));
+        delete c;
+    } catch (...) {}
+}
 void ANOMALY_CALL Update(void* raw, double delta) noexcept {
     if (!raw) return;
     auto& c = *static_cast<Context*>(raw);
@@ -3012,8 +3051,10 @@ void ANOMALY_CALL Update(void* raw, double delta) noexcept {
             world = c.engine->WorldForActor(pawn.id ? pawn : controller);
         }
         const bool ready = world.id != 0;
+        const bool world_changed = !Same(world, c.world);
+        if (world_changed) RestoreTrackedNative(c);
         c.engine->SetWorld(world);
-        if (!Same(world, c.world)) {
+        if (world_changed) {
             c.items.clear(); c.preview.reset(); c.restore_queue.clear(); c.waiting_command.reset();
             c.blueprint_preview.reset(); c.discarded_previews.clear(); c.blueprint_error.clear();
             c.selection_assembly.reset(); c.selected_ids.clear(); c.spawn_selection.clear(); c.select_spawned = false; c.duplicate_chain = {}; c.drag_clone = {};

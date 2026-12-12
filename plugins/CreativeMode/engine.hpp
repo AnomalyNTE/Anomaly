@@ -2198,7 +2198,7 @@ public:
                             }
                         }
                     }
-                    if (edit.custom_data.empty()) {
+                    if (edit.kind != NativeKind::fastgeo_ism_instance && edit.custom_data.empty()) {
                         const auto comp_cd = Read<NativeArray>(entry.comp + fg_.custom_primitive_data_offset);
                         if (comp_cd.data && comp_cd.count > 0 && comp_cd.count <= static_cast<std::int32_t>(MaxCustomDataFloats)) {
                             edit.custom_data.resize(static_cast<std::size_t>(comp_cd.count));
@@ -2464,7 +2464,7 @@ private:
                 edit.original_collision = Call("/Script/Engine.PrimitiveComponent:GetCollisionEnabled", comp).Get<std::uint8_t>("ReturnValue");
             } catch (...) { edit.original_collision = 3; }
         }
-        if (edit.custom_data.empty()) {
+        if (edit.kind != NativeKind::ism_instance && edit.custom_data.empty()) {
             try {
                 const auto cpd_f = Property(Class(comp), {"CustomPrimitiveDataInternal", "StructProperty", 16, "CustomPrimitiveData"});
                 const auto arr = Read<NativeArray>(comp + cpd_f.offset);
@@ -3102,7 +3102,7 @@ private:
                         }
                     }
                 }
-                if (edit.custom_data.empty()) {
+                if (edit.kind != NativeKind::fastgeo_ism_instance && edit.custom_data.empty()) {
                     const auto comp_cd = Read<NativeArray>(chosen.comp + fg_.custom_primitive_data_offset);
                     if (comp_cd.data && comp_cd.count > 0 && comp_cd.count <= static_cast<std::int32_t>(MaxCustomDataFloats)) {
                         edit.custom_data.resize(static_cast<std::size_t>(comp_cd.count));
