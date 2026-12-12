@@ -6826,7 +6826,17 @@ void DrawModsMode(
     // Everything above the list is fixed: the page itself never scrolls, so the path, the
     // switches and the search box stay where they are while the covers move under them.
     ImGui::TextDisabled("%s", LauncherNarrow(directory).c_str());
+    if (LauncherChip(Text(translator, anomaly::MessageId::LauncherModsRefresh))) {
+        refresh_mods();
+    }
+    ImGui::SameLine();
+    if (LauncherChip(Text(translator, anomaly::MessageId::LauncherModsOpenFolder))) {
+        std::error_code error;
+        std::filesystem::create_directories(directory, error);
+        ShellExecuteW(nullptr, L"open", directory.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    }
     if (!mod_settings.compatibility) {
+        ImGui::SameLine();
         ImGui::BeginDisabled(snapshot.busy || updates.Saving());
         if (LauncherChip(Text(translator, anomaly::MessageId::LauncherModsChooseDirectory))) {
             if (const auto selected = ChooseGameDirectory(window, directory, translator,
@@ -6850,20 +6860,6 @@ void DrawModsMode(
         }
         ImGui::EndDisabled();
         ImGui::EndDisabled();
-        ImGui::SameLine();
-        ImGui::AlignTextToFramePadding();
-        ImGui::PushTextWrapPos(0.0f);
-        ImGui::TextDisabled("%s", Text(translator, anomaly::MessageId::LauncherModsDirectoryHint));
-        ImGui::PopTextWrapPos();
-    }
-    if (LauncherChip(Text(translator, anomaly::MessageId::LauncherModsRefresh))) {
-        refresh_mods();
-    }
-    ImGui::SameLine();
-    if (LauncherChip(Text(translator, anomaly::MessageId::LauncherModsOpenFolder))) {
-        std::error_code error;
-        std::filesystem::create_directories(directory, error);
-        ShellExecuteW(nullptr, L"open", directory.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
     }
     ImGui::SameLine();
     if (LauncherChip(Text(translator, anomaly::MessageId::LauncherModsImport))) {

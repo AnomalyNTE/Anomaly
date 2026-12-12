@@ -40,8 +40,8 @@ replaced while the game runs; see [Runtime loading and hot swap](#runtime-loadin
 
 ## Layout
 
-In hot-loading mode, **Choose mod folder** below the current path selects a custom directory;
-**Use default folder** restores the game's `Paks\~mods`. Both work while the game is running without
+In hot-loading mode, **Choose folder** to the right of **Open folder** selects a custom directory;
+**Restore default** restores the game's `Paks\~mods`. Both work while the game is running without
 a restart. Runtime unmounts the old folder's mods before mounting the new selection and watching
 the new directory. Launcher management, imports, downloads and the in-game Mod Manager share this
 path. Existing files stay in place. If an old mount cannot be released, switching waits and reports
