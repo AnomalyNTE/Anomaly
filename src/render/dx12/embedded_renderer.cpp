@@ -30,6 +30,16 @@
 namespace ue5mem::embedded {
 namespace {
 
+// Another overlay may resize through a different DXGI entry point. A new
+// buffer can have the same address, dimensions and format as the old one.
+// Tag the resource itself without keeping a reference across Present.
+std::optional<UINT64> BackBufferEpoch(ID3D12Resource* buffer) noexcept {
+    UINT64 observed{};
+    UINT size = sizeof(observed);
+    if (FAILED(buffer->GetPrivateData(kBackBufferEpoch, &size, &observed))) return std::nullopt;
+    return observed;
+}
+
 // Says why the overlay is not on screen.
 //
 // Embedded start-up used to be entirely silent: a dozen separate conditions
@@ -133,10 +143,16 @@ namespace anomaly::frame_aux {
 namespace {
 constexpr GUID kTraceTag{
     0x6cc5c02b, 0x6e47, 0x4a08, {0xae, 0xa0, 0x35, 0xe2, 0x73, 0x18, 0x44, 0xc1}};
+using ue5mem::embedded::kBoundWriter;
+using ue5mem::embedded::kWriterRecording;
 struct TraceState {
     UINT64 epoch{};
     UINT mask{}, touched{};
+    UINT64 recording{};
+    std::uintptr_t display_buffer{}; // Identity only, never dereferenced.
+    bool presentable{};
 };
+
 constexpr UINT kCells = static_cast<UINT>(kBlockCells * kBlockCells);
 // Quantize a block's lowest horizontal AC projection to the even/odd lattice.
 // Its longer spatial wavelength survives more resampling. Distribute the
@@ -480,16 +496,15 @@ bool CreateReadbackBuffer(
 
 bool PreparePixelProbe(
     EmbeddedState& state,
-    const FrameContext& frame,
+    ID3D12Resource* resource,
     std::uint64_t capture_generation) noexcept {
     auto& probe = state.pixel_probe;
-    if (probe.pending || probe.command_recorded ||
-        state.device == nullptr || frame.back_buffer == nullptr) {
+    if (probe.pending || probe.command_recorded || state.device == nullptr) {
         return false;
     }
     if (!SmokeProbeReady(probe.policy)) return false;
 
-    const D3D12_RESOURCE_DESC back_buffer = frame.back_buffer->GetDesc();
+    const D3D12_RESOURCE_DESC back_buffer = resource->GetDesc();
     if (capture_generation == 0 ||
         back_buffer.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
         back_buffer.SampleDesc.Count != 1 ||
@@ -564,10 +579,7 @@ void CopyBackBuffer(
         &destination, 0, 0, 0, &source, &source_box);
 }
 
-bool ReleaseBackBuffersForResize(EmbeddedState& state) {
-    // ResizeBuffers fails while anything still references a back buffer, and on
-    // D3D11 the overlay's render target view is that reference.
-    Release(state.d3d11_render_target);
+bool DrainFramesForResize(EmbeddedState& state) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     for (auto& frame : state.frames) {
         const auto now = std::chrono::steady_clock::now();
@@ -585,15 +597,13 @@ bool ReleaseBackBuffersForResize(EmbeddedState& state) {
     SynchronizeSmokeProbeCapture(state.pixel_probe.policy, capture_generation);
     static_cast<void>(CompletePixelProbe(state, capture_generation));
     ReleasePixelProbeResources(state.pixel_probe);
-    for (auto& frame : state.frames) {
-        Release(frame.back_buffer);
-        frame.fence_value = 0;
-    }
+    for (auto& frame : state.frames) frame.fence_value = 0;
     return true;
 }
 
 bool SameComObject(IUnknown* left, IUnknown* right) noexcept {
-    if (left == nullptr || right == nullptr) return left == right;
+    if (left == right) return true;
+    if (left == nullptr || right == nullptr) return false;
     IUnknown* left_identity{};
     IUnknown* right_identity{};
     const bool compared = SUCCEEDED(left->QueryInterface(IID_PPV_ARGS(&left_identity))) &&
@@ -632,10 +642,21 @@ void SelectPendingResizeQueue(
     IUnknown* const* present_queues,
     bool validate_present_queues) noexcept {
     ClearPendingResizeQueue(state);
-    if (!validate_present_queues) return;
-    const UINT queue_count = present_queue_count != 0
-        ? present_queue_count
-        : static_cast<UINT>(state.frames.size());
+    if (state.render_api != EmbeddedRenderApi::D3D12) return;
+    if (!validate_present_queues) {
+        state.pending_resize_queue = AcquirePresentationQueue(
+            state.source_swap_chain, kEmbeddedCreationQueue);
+        return;
+    }
+    // Zero preserves DXGI's current count. A previous resize may still be
+    // waiting for its first Present, so the renderer's frame count can lag.
+    UINT queue_count = present_queue_count;
+    if (queue_count == 0) {
+        DXGI_SWAP_CHAIN_DESC description{};
+        if (SUCCEEDED(state.source_swap_chain->GetDesc(&description))) {
+            queue_count = description.BufferCount;
+        }
+    }
     if (queue_count == 0 || present_queues == nullptr) {
         state.pending_resize_queue_valid = false;
         return;
@@ -662,65 +683,51 @@ void SelectPendingResizeQueue(
     state.pending_resize_queue = selected;
 }
 
-enum class ResizeQueueAdoption : std::uint8_t {
-    Invalid,
-    Preserved,
-    Changed,
-};
-
-bool InvalidatePluginUiDevice(EmbeddedState& state) noexcept {
-    if (!state.plugin_ui_device_active) return true;
-    std::unique_lock plugin_lock(*state.plugin_mutex, std::try_to_lock);
-    if (!plugin_lock.owns_lock()) return false;
-    if (state.plugins != nullptr) state.plugins->OnUiDeviceLost();
-    state.plugin_ui_device_active = false;
-    return true;
+// The DXGI creation binding is valid after a known plain ResizeBuffers only.
+// An unseen resize may be ResizeBuffers1 with a different queue per buffer.
+Microsoft::WRL::ComPtr<ID3D12CommandQueue> BufferQueue(
+    EmbeddedState& state, ID3D12Resource* buffer) noexcept {
+    Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue;
+    queue.Attach(AcquirePresentationQueue(buffer));
+    if (!queue) {
+        queue = state.frame_aux.BufferWriter(buffer);
+        if (queue) BindBufferQueue(buffer, queue.Get());
+    }
+    return queue;
 }
 
-bool RebuildPluginUiDevice(EmbeddedState& state) noexcept {
-    if (!state.platform_ui_initialized) return true;
-    std::unique_lock plugin_lock(*state.plugin_mutex, std::try_to_lock);
-    if (!plugin_lock.owns_lock() || state.plugins == nullptr) return false;
-    // Keep the flag set on an acknowledgement failure so ReleaseGraphics can
-    // invalidate the generation before destroying the backend objects.
-    state.plugin_ui_device_active = true;
-    return state.plugins->OnUiDeviceRebuilt();
-}
-
-ResizeQueueAdoption AdoptPendingResizeQueue(EmbeddedState& state) noexcept {
-    if (!state.pending_resize_queue_valid) {
-        ClearPendingResizeQueue(state);
-        return ResizeQueueAdoption::Invalid;
-    }
-    if (state.pending_resize_queue == nullptr ||
-        SameComObject(state.pending_resize_queue, state.render_queue)) {
-        ClearPendingResizeQueue(state);
-        return ResizeQueueAdoption::Preserved;
-    }
-    if (state.dx12_initialized) {
-        if (!InvalidatePluginUiDevice(state)) return ResizeQueueAdoption::Invalid;
-        state.shader_descriptors.ReleaseReserved();
-        ImGui_ImplDX12_Shutdown();
-        state.dx12_initialized = false;
-    }
-    Release(state.render_queue);
-    state.render_queue = std::exchange(state.pending_resize_queue, nullptr);
-    state.pending_resize_queue_valid = true;
-    return ResizeQueueAdoption::Changed;
+void InitializeD3D12Glass(const EmbeddedState& state, UINT descriptor_increment) {
+    // The glass pipelines bake in the RTV format. Keep their descriptors in
+    // the reserved slots of the host heap across format changes.
+    auto cpu = state.shader_heap->GetCPUDescriptorHandleForHeapStart();
+    auto gpu = state.shader_heap->GetGPUDescriptorHandleForHeapStart();
+    cpu.ptr += static_cast<SIZE_T>(kEmbeddedShaderResourceDescriptorCapacity) * descriptor_increment;
+    gpu.ptr += static_cast<UINT64>(kEmbeddedShaderResourceDescriptorCapacity) * descriptor_increment;
+    static_cast<void>(anomaly::glass::InitializeRendererD3D12(
+        state.device, state.render_target_format, true, cpu.ptr, gpu.ptr, descriptor_increment));
 }
 
 bool ReconfigureFramesAfterResize(
     EmbeddedState& state,
     const DXGI_SWAP_CHAIN_DESC& description,
-    bool force_renderer_reconfigure) {
-    const bool frame_layout_changed = description.BufferCount != state.frames.size() ||
-        description.BufferDesc.Format != state.render_target_format;
-    if (!frame_layout_changed && !force_renderer_reconfigure) return true;
+    Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue) {
+    const bool format_changed = description.BufferDesc.Format != state.render_target_format;
+    const bool frame_layout_changed = description.BufferCount != state.frames.size() || format_changed;
+    const bool queue_changed = !SameComObject(queue.Get(), state.render_queue);
+    if (!frame_layout_changed && !queue_changed) return true;
+    // The caller holds the plugin lock for this entire device handoff.
     if (state.dx12_initialized) {
-        if (!InvalidatePluginUiDevice(state)) return false;
+        if (state.plugin_ui_device_active) {
+            state.plugins->OnUiDeviceLost();
+            state.plugin_ui_device_active = false;
+        }
         state.shader_descriptors.ReleaseReserved();
         ImGui_ImplDX12_Shutdown();
         state.dx12_initialized = false;
+    }
+    if (queue_changed) {
+        Release(state.render_queue);
+        state.render_queue = queue.Detach();
     }
     if (frame_layout_changed) {
         for (auto& frame : state.frames) Release(frame.allocator);
@@ -753,56 +760,64 @@ bool ReconfigureFramesAfterResize(
     if (!ImGui_ImplDX12_Init(&init_info)) return false;
     state.dx12_initialized = true;
     state.render_target_format = description.BufferDesc.Format;
-    return RebuildPluginUiDevice(state);
+    if (format_changed) {
+        InitializeD3D12Glass(state, state.device->GetDescriptorHandleIncrementSize(
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV));
+    }
+    state.plugin_ui_device_active = true;
+    return state.plugins->OnUiDeviceRebuilt();
 }
 
-bool RebuildBackBuffersAfterResize(
-    EmbeddedState& state, bool force_renderer_reconfigure = false) {
-    if (state.render_api == EmbeddedRenderApi::D3D11) {
-        // Only the render target view needs rebuilding; there is no descriptor
-        // heap and no per-frame context to reconfigure.
-        if (state.source_swap_chain == nullptr || state.d3d11_device == nullptr) return false;
-        ID3D11Texture2D* back_buffer{};
-        if (FAILED(state.source_swap_chain->GetBuffer(0, IID_PPV_ARGS(&back_buffer))) ||
-            back_buffer == nullptr) {
-            Release(back_buffer);
-            return false;
-        }
-        const HRESULT created = state.d3d11_device->CreateRenderTargetView(
-            back_buffer, nullptr, &state.d3d11_render_target);
-        Release(back_buffer);
-        if (FAILED(created) || state.d3d11_render_target == nullptr) return false;
-        RECT output_rect{};
-        if (state.window != nullptr && GetClientRect(state.window, &output_rect)) {
-            const LONG width = (std::max)(0L, output_rect.right - output_rect.left);
-            const LONG height = (std::max)(0L, output_rect.bottom - output_rect.top);
-            state.selected_area =
-                static_cast<std::uint64_t>(width) * static_cast<std::uint64_t>(height);
-        }
-        return true;
-    }
-    if (state.source_swap_chain == nullptr || state.device == nullptr ||
-        state.render_target_heap == nullptr) return false;
-    DXGI_SWAP_CHAIN_DESC description{};
-    if (FAILED(state.source_swap_chain->GetDesc(&description)) ||
-        !ReconfigureFramesAfterResize(
-            state, description, force_renderer_reconfigure)) return false;
-
+bool BindD3D12BackBuffers(EmbeddedState& state) {
+    // D3D12 descriptors do not own resources. Only the local GetBuffer
+    // references must be released before another overlay can resize.
+    std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, DXGI_MAX_SWAP_CHAIN_BUFFERS> buffers;
+    if (state.frames.size() > buffers.size()) return false;
+    const UINT64 epoch = ++state.back_buffer_epoch;
     auto render_target = state.render_target_heap->GetCPUDescriptorHandleForHeapStart();
     const UINT increment = state.device->GetDescriptorHandleIncrementSize(
         D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
-    for (UINT index = 0; index < description.BufferCount; ++index) {
-        auto& frame = state.frames[index];
-        if (FAILED(state.source_swap_chain->GetBuffer(
-                index, IID_PPV_ARGS(&frame.back_buffer)))) {
-            for (auto& acquired : state.frames) Release(acquired.back_buffer);
-            return false;
-        }
-        frame.render_target = render_target;
-        state.device->CreateRenderTargetView(
-            frame.back_buffer, nullptr, frame.render_target);
+    for (UINT index = 0; index < state.frames.size(); ++index) {
+        auto& buffer = buffers[index];
+        if (FAILED(state.source_swap_chain->GetBuffer(index, IID_PPV_ARGS(&buffer))) ||
+            FAILED(buffer->SetPrivateData(kBackBufferEpoch, sizeof(epoch), &epoch))) return false;
+        const auto bound = BufferQueue(state, buffer.Get());
+        state.frames[index].queue_confirmed = SameComObject(bound.Get(), state.render_queue);
+        state.frames[index].render_target = render_target;
+        state.device->CreateRenderTargetView(buffer.Get(), nullptr, render_target);
         render_target.ptr += increment;
     }
+    static_cast<void>(state.frame_aux.Initialize(state.device, state.render_queue,
+        state.source_swap_chain, std::span(buffers).first(state.frames.size()),
+        state.render_target_format, epoch));
+    state.back_buffers_pending = false;
+    return true;
+}
+
+bool RebuildBackBuffersAfterResize(
+    EmbeddedState& state, Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue) {
+    if (!state.back_buffers_pending && (!state.frame_aux.Release() || !DrainFramesForResize(state))) {
+        return false;
+    }
+
+    // Defer the handoff while Game or Lifecycle owns the UI.
+    // No device objects have been invalidated, so the next Present can retry.
+    std::unique_lock plugin_lock(*state.plugin_mutex, std::try_to_lock);
+    if (!plugin_lock.owns_lock()) return false;
+    DXGI_SWAP_CHAIN_DESC description{};
+    const bool configured = SUCCEEDED(state.source_swap_chain->GetDesc(&description)) &&
+        ReconfigureFramesAfterResize(state, description, std::move(queue));
+    plugin_lock.unlock();
+    if (!configured || !BindD3D12BackBuffers(state)) {
+        static_cast<void>(ReleaseGraphics(state, RendererLifecycle::Cold));
+        return false;
+    }
+    static_cast<void>(state.source_swap_chain->SetPrivateDataInterface(
+        kEmbeddedPresentationQueue, state.render_queue));
+    return true;
+}
+
+void UpdateOutputArea(EmbeddedState& state) {
     RECT output_rect{};
     if (state.window != nullptr && GetClientRect(state.window, &output_rect)) {
         const LONG width = (std::max)(0L, output_rect.right - output_rect.left);
@@ -810,7 +825,10 @@ bool RebuildBackBuffersAfterResize(
         state.selected_area =
             static_cast<std::uint64_t>(width) * static_cast<std::uint64_t>(height);
     }
-    return true;
+}
+
+bool HasRenderer(RendererLifecycle lifecycle) noexcept {
+    return lifecycle == RendererLifecycle::Ready || lifecycle == RendererLifecycle::WaitingForQueue;
 }
 
 void UpdateMenuCursor(EmbeddedState& state, bool active) {
@@ -846,6 +864,49 @@ void UpdateMenuCursor(EmbeddedState& state, bool active) {
     state.menu_cursor_active = false;
     // The game owns the native cursor once menu capture ends. Synthesizing a
     // cursor message here races its WndProc and causes visible flicker.
+}
+
+void ReportRenderEvent(const EmbeddedState& state, const char* event, const char* message,
+                       HRESULT result = S_OK) noexcept {
+    if (!state.diagnostics.logger) return;
+    try {
+        anomaly::LogDetails details;
+        details.thread_domain = anomaly::LogThreadDomain::Render;
+        details.event_id = event;
+        details.fields.push_back({"buffer_epoch", std::to_string(state.back_buffer_epoch)});
+        details.fields.push_back({"submissions", std::to_string(state.execute_hook_calls.load())});
+        details.fields.push_back({"menu_collapsed", anomaly::HostUiMenusCollapsed() ? "1" : "0"});
+        details.fields.push_back({"all_hidden", anomaly::HostUiAllHidden() ? "1" : "0"});
+        if (FAILED(result)) details.fields.push_back({"hresult", std::to_string(result)});
+        static_cast<void>(state.diagnostics.logger->Log(anomaly::LogLevel::Info, "render",
+            message, std::move(details)));
+    } catch (...) {
+    }
+}
+
+void SuspendForMissingQueue(EmbeddedState& state, const char* reason) {
+    if (state.renderer.load() == RendererLifecycle::WaitingForQueue) return;
+    state.renderer = RendererLifecycle::WaitingForQueue;
+    UpdateMenuCursor(state, false);
+    SuspendEmbeddedInput(state);
+    ReportRenderEvent(state, "render.queue_wait", reason);
+}
+
+// Only the Present owner may query DXGI. If both Present and Resize are
+// forwarded elsewhere, ordinary proxy textures have no display flag and
+// cannot identify themselves to the barrier observer until we see GetBuffer.
+constexpr ULONGLONG kBufferProbeIntervalMs = 250;
+
+void ObserveReplacementBuffers(EmbeddedState& state) {
+    DXGI_SWAP_CHAIN_DESC desc{};
+    if (FAILED(state.source_swap_chain->GetDesc(&desc))) return;
+    for (UINT i = 0; i < desc.BufferCount; ++i) {
+        Microsoft::WRL::ComPtr<ID3D12Resource> buffer;
+        if (FAILED(state.source_swap_chain->GetBuffer(i, IID_PPV_ARGS(&buffer)))) continue;
+        if (!BackBufferEpoch(buffer.Get())) {
+            static_cast<void>(state.frame_aux.BufferWriter(buffer.Get()));
+        }
+    }
 }
 
 std::uint64_t SwapChainArea(IDXGISwapChain* swap_chain) {
@@ -989,12 +1050,30 @@ bool InitializeGraphicsD3D12(EmbeddedState& state, IDXGISwapChain* swap_chain) {
         return false;
     }
     state.renderer = RendererLifecycle::Discovering;
-    ID3D12CommandQueue* queue = AcquirePresentationQueue(swap_chain);
-    if (queue == nullptr) {
-        std::scoped_lock lock(state.queue_mutex);
-        queue = state.queue_capture.Acquire(GetCurrentThreadId());
+    IDXGISwapChain3* swap_chain3{};
+    Microsoft::WRL::ComPtr<ID3D12Resource> current;
+    if (FAILED(swap_chain->QueryInterface(IID_PPV_ARGS(&swap_chain3))) ||
+        FAILED(swap_chain->GetBuffer(swap_chain3->GetCurrentBackBufferIndex(),
+            IID_PPV_ARGS(&current))) || BackBufferEpoch(current.Get()) == kUnsupportedQueueEpoch) {
+        Release(swap_chain3);
+        state.renderer = RendererLifecycle::Cold;
+        return false;
+    }
+    ID3D12CommandQueue* queue = BufferQueue(state, current.Get()).Detach();
+    bool captured{};
+    if (queue == nullptr && state.back_buffer_epoch == 0) {
+        // Preserve the initial late-attachment path. A captured queue is
+        // never evidence of the original creation queue after a resize.
+        Microsoft::WRL::ComPtr<ID3D12CommandQueue> creation;
+        creation.Attach(AcquirePresentationQueue(swap_chain, kEmbeddedCreationQueue));
+        if (!creation) {
+            std::scoped_lock lock(state.queue_mutex);
+            queue = state.queue_capture.Acquire(GetCurrentThreadId());
+            captured = queue != nullptr;
+        }
     }
     if (queue == nullptr) {
+        Release(swap_chain3);
         // Normal for the first frames, permanent if the submission hook never
         // delivers. Repeat with the live evidence so the two cases can be told
         // apart: the counters say whether the hook ran at all, the target
@@ -1022,7 +1101,6 @@ bool InitializeGraphicsD3D12(EmbeddedState& state, IDXGISwapChain* swap_chain) {
         return false;
     }
 
-    IDXGISwapChain3* swap_chain3{};
     ID3D12Device* device{};
     ID3D12Device* source_device{};
     if (SUCCEEDED(swap_chain->GetDevice(IID_PPV_ARGS(&source_device)))) {
@@ -1030,8 +1108,7 @@ bool InitializeGraphicsD3D12(EmbeddedState& state, IDXGISwapChain* swap_chain) {
     }
     Release(source_device);
     DXGI_SWAP_CHAIN_DESC description{};
-    if (FAILED(swap_chain->QueryInterface(IID_PPV_ARGS(&swap_chain3))) ||
-        device == nullptr || !QueueUsesDevice(queue, device) ||
+    if (device == nullptr || !QueueUsesDevice(queue, device) ||
         FAILED(swap_chain->GetDesc(&description)) || description.BufferCount == 0 ||
         description.OutputWindow == nullptr) {
         ReportEmbeddedGate(
@@ -1106,22 +1183,15 @@ bool InitializeGraphicsD3D12(EmbeddedState& state, IDXGISwapChain* swap_chain) {
     }
 
     state.frames.resize(description.BufferCount);
-    auto render_target = state.render_target_heap->GetCPUDescriptorHandleForHeapStart();
-    const UINT increment = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
-    for (UINT index = 0; index < description.BufferCount; ++index) {
-        auto& frame = state.frames[index];
+    for (auto& frame : state.frames) {
         if (FAILED(device->CreateCommandAllocator(
-                D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&frame.allocator))) ||
-            FAILED(swap_chain->GetBuffer(index, IID_PPV_ARGS(&frame.back_buffer)))) {
+                D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&frame.allocator)))) {
             Release(queue);
             Release(device);
             Release(swap_chain3);
             static_cast<void>(ReleaseGraphics(state, RendererLifecycle::DeviceLost));
             return false;
         }
-        frame.render_target = render_target;
-        device->CreateRenderTargetView(frame.back_buffer, nullptr, frame.render_target);
-        render_target.ptr += increment;
     }
     if (FAILED(device->CreateCommandList(
             0, D3D12_COMMAND_LIST_TYPE_DIRECT, state.frames[0].allocator, nullptr,
@@ -1178,22 +1248,12 @@ bool InitializeGraphicsD3D12(EmbeddedState& state, IDXGISwapChain* swap_chain) {
     state.render_target_format = description.BufferDesc.Format;
     state.dx12_initialized = true;
     state.render_api = EmbeddedRenderApi::D3D12;
-    // Same material, recorded into this frame's command list using the top
-    // reserved descriptor slots of state.shader_heap so zero descriptor-heap
-    // switches occur during glass captures or surface draws.
-    D3D12_CPU_DESCRIPTOR_HANDLE glass_srv_cpu =
-        state.shader_heap->GetCPUDescriptorHandleForHeapStart();
-    glass_srv_cpu.ptr +=
-        static_cast<SIZE_T>(kEmbeddedShaderResourceDescriptorCapacity) *
-        shader_descriptor_increment;
-    D3D12_GPU_DESCRIPTOR_HANDLE glass_srv_gpu =
-        state.shader_heap->GetGPUDescriptorHandleForHeapStart();
-    glass_srv_gpu.ptr +=
-        static_cast<UINT64>(kEmbeddedShaderResourceDescriptorCapacity) *
-        shader_descriptor_increment;
-    static_cast<void>(anomaly::glass::InitializeRendererD3D12(
-        state.device, state.render_target_format, true,
-        glass_srv_cpu.ptr, glass_srv_gpu.ptr, shader_descriptor_increment));
+    if (captured) BindBufferQueues(swap_chain, queue);
+    if (!BindD3D12BackBuffers(state)) {
+        static_cast<void>(ReleaseGraphics(state, RendererLifecycle::DeviceLost));
+        return false;
+    }
+    InitializeD3D12Glass(state, shader_descriptor_increment);
     return CompleteGraphicsInitialization(state);
 }
 
@@ -1313,26 +1373,12 @@ bool CompleteGraphicsInitialization(EmbeddedState& state) {
     return true;
 }
 
-// Binds a render target view to back buffer zero.
-//
-// Split out because the view has to be dropped before ResizeBuffers and rebuilt
-// afterwards; holding a reference to a back buffer is what makes a resize fail.
-bool CreateD3D11RenderTarget(EmbeddedState& state) {
-    if (state.d3d11_device == nullptr || state.source_swap_chain == nullptr) return false;
-    ID3D11Texture2D* back_buffer{};
-    if (FAILED(state.source_swap_chain->GetBuffer(0, IID_PPV_ARGS(&back_buffer))) ||
-        back_buffer == nullptr) {
-        Release(back_buffer);
-        return false;
-    }
-    const HRESULT created = state.d3d11_device->CreateRenderTargetView(
-        back_buffer, nullptr, &state.d3d11_render_target);
-    Release(back_buffer);
-    return SUCCEEDED(created) && state.d3d11_render_target != nullptr;
-}
+using RenderTarget11 = Microsoft::WRL::ComPtr<ID3D11RenderTargetView>;
 
-void ReleaseD3D11RenderTarget(EmbeddedState& state) noexcept {
-    Release(state.d3d11_render_target);
+bool AcquireD3D11Target(IDXGISwapChain* chain, ID3D11Device* device, RenderTarget11& target) {
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
+    return SUCCEEDED(chain->GetBuffer(0, IID_PPV_ARGS(&texture))) &&
+        SUCCEEDED(device->CreateRenderTargetView(texture.Get(), nullptr, &target));
 }
 
 // Brings the overlay up on a swap chain owned by a D3D11 device.
@@ -1340,7 +1386,7 @@ void ReleaseD3D11RenderTarget(EmbeddedState& state) noexcept {
 // Far smaller than the D3D12 path because the immediate context is the entire
 // submission model: no command queue to capture, no allocators, no fences, no
 // resource barriers, and one render target view instead of a descriptor heap.
-bool InitializeGraphicsD3D11(EmbeddedState& state, IDXGISwapChain* swap_chain) {
+bool InitializeGraphicsD3D11(EmbeddedState& state, IDXGISwapChain* swap_chain, RenderTarget11& target) {
     if (state.plugins == nullptr || state.quarantined_plugin_owner != nullptr ||
         PlatformUiQuarantined(state.plugins)) {
         ReportEmbeddedGate(state, "plugin host unavailable or quarantined");
@@ -1380,6 +1426,13 @@ bool InitializeGraphicsD3D11(EmbeddedState& state, IDXGISwapChain* swap_chain) {
         state.renderer = RendererLifecycle::Cold;
         return false;
     }
+    // A shader-input-only chain can be visible and as large as the game's
+    // window. Verify the first frame before installing input or publishing UI.
+    if (!AcquireD3D11Target(swap_chain, device, target)) {
+        Release(device);
+        state.renderer = RendererLifecycle::Cold;
+        return false;
+    }
     state.d3d11_device = device;
     device->GetImmediateContext(&state.d3d11_context);
     swap_chain->AddRef();
@@ -1387,8 +1440,8 @@ bool InitializeGraphicsD3D11(EmbeddedState& state, IDXGISwapChain* swap_chain) {
     state.window = description.OutputWindow;
     state.render_target_format = description.BufferDesc.Format;
     state.selected_area = static_cast<std::uint64_t>(width) * static_cast<std::uint64_t>(height);
-    if (state.d3d11_context == nullptr || !CreateD3D11RenderTarget(state)) {
-        ReportEmbeddedGate(state, "could not bind a render target to the D3D11 back buffer");
+    if (state.d3d11_context == nullptr) {
+        ReportEmbeddedGate(state, "could not acquire the D3D11 immediate context");
         static_cast<void>(ReleaseGraphics(state, RendererLifecycle::DeviceLost));
         return false;
     }
@@ -1422,7 +1475,7 @@ bool InitializeGraphicsD3D11(EmbeddedState& state, IDXGISwapChain* swap_chain) {
     return CompleteGraphicsInitialization(state);
 }
 
-bool InitializeGraphics(EmbeddedState& state, IDXGISwapChain* swap_chain) {
+bool InitializeGraphics(EmbeddedState& state, IDXGISwapChain* swap_chain, RenderTarget11& target) {
     if (swap_chain == nullptr) return false;
     // Asking the swap chain settles which API owns the back buffer. Guessing
     // wrong here is what left the overlay waiting forever for a command queue
@@ -1432,7 +1485,7 @@ bool InitializeGraphics(EmbeddedState& state, IDXGISwapChain* swap_chain) {
         SUCCEEDED(swap_chain->GetDevice(IID_PPV_ARGS(&probe))) && probe != nullptr;
     Release(probe);
     return is_d3d12 ? InitializeGraphicsD3D12(state, swap_chain)
-                    : InitializeGraphicsD3D11(state, swap_chain);
+                    : InitializeGraphicsD3D11(state, swap_chain, target);
 }
 
 }  // namespace
@@ -1440,17 +1493,16 @@ bool InitializeGraphics(EmbeddedState& state, IDXGISwapChain* swap_chain) {
 }  // namespace ue5mem::embedded
 
 namespace anomaly::frame_aux {
-bool Channel::Initialize(ID3D12Device* device, ID3D12CommandQueue* queue,
-                      std::span<ID3D12Resource* const> buffers, DXGI_FORMAT format) noexcept {
-    if (!Prepared()) return false;
+bool Channel::Initialize(ID3D12Device* device, ID3D12CommandQueue* queue, IDXGISwapChain* swap_chain,
+                         std::span<const Com<ID3D12Resource>> buffers,
+                         DXGI_FORMAT format, UINT64 epoch) noexcept {
+    if (!Prepared() || buffers.size() > 8) return false;
     std::scoped_lock lock(mutex_);
     if (active_) return true;
-    if (initialization_attempted_) return false;
-    initialization_attempted_ = true;
     diagnostic_.format = format;
     diagnostic_.buffer_count = static_cast<UINT>(buffers.size());
     diagnostic_.buffer = buffers.empty() ? D3D12_RESOURCE_DESC{} : buffers[0]->GetDesc();
-    if (!device || !queue || buffers.empty() || buffers.size() > 8) {
+    if (!device || !queue || !swap_chain || buffers.empty()) {
         Fail("initialize-arguments", E_INVALIDARG);
         return false;
     }
@@ -1526,7 +1578,7 @@ bool Channel::Initialize(ID3D12Device* device, ID3D12CommandQueue* queue,
         auto srv = srv_->GetCPUDescriptorHandleForHeapStart();
         for (std::size_t i = 0; i < buffers.size(); ++i) {
             auto& frame = frames_[i];
-            frame.buffer = buffers[i];
+            frame.buffer_id = reinterpret_cast<std::uintptr_t>(buffers[i].Get());
             frame.aux_upload = buffer(D3D12_HEAP_TYPE_UPLOAD, (kCells + 64) * sizeof(float),
                 D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_FLAG_NONE, "Create/aux-upload");
             frame.aux = buffer(D3D12_HEAP_TYPE_DEFAULT, (kCells + 64) * sizeof(float),
@@ -1539,7 +1591,7 @@ bool Channel::Initialize(ID3D12Device* device, ID3D12CommandQueue* queue,
             view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
             view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
             view.Texture2D.MipLevels = 1;
-            device->CreateShaderResourceView(frame.buffer.Get(), &view, srv);
+            device->CreateShaderResourceView(buffers[i].Get(), &view, srv);
             srv.ptr += srv_increment_;
             Check(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
                                                  IID_PPV_ARGS(&frame.allocator)), "CreateCommandAllocator");
@@ -1548,7 +1600,8 @@ bool Channel::Initialize(ID3D12Device* device, ID3D12CommandQueue* queue,
                                             IID_PPV_ARGS(&frame.list)), "CreateCommandList");
             Check(frame.list->Close(), "Close/initialize");
         }
-        ++epoch_;
+        swap_chain_ = swap_chain;
+        epoch_ = epoch;
         next_fence_ = 1;
         active_ = true;
         active_queue_ = queue;
@@ -1676,20 +1729,20 @@ bool ReleaseGraphics(
         CloseHandle(state.fence_event);
         state.fence_event = nullptr;
     }
-    for (auto& frame : state.frames) {
-        Release(frame.back_buffer);
-        Release(frame.allocator);
-    }
+    for (auto& frame : state.frames) Release(frame.allocator);
     state.frames.clear();
     Release(state.fence);
     Release(state.command_list);
     Release(state.shader_heap);
     Release(state.render_target_heap);
     Release(state.device);
-    ReleaseD3D11RenderTarget(state);
     Release(state.d3d11_context);
     Release(state.d3d11_device);
     state.render_api = EmbeddedRenderApi::None;
+    state.back_buffers_pending = false;
+    state.present_thread = 0;
+    state.last_present_count.reset();
+    state.submitted_present_count.reset();
     ClearPendingResizeQueue(state);
     Release(state.render_queue);
     Release(state.swap_chain);
@@ -1700,16 +1753,42 @@ bool ReleaseGraphics(
     return true;
 }
 
-void RenderEmbedded(IDXGISwapChain* swap_chain, UINT flags) {
+void RenderEmbedded(IDXGISwapChain* swap_chain, UINT flags,
+                    ID3D12CommandQueue* submission, std::uintptr_t presented_buffer) {
     auto* state = g_state.load(std::memory_order_acquire);
     if (state == nullptr || (flags & DXGI_PRESENT_TEST) != 0) return;
+    if (!submission) state->present_calls.fetch_add(1, std::memory_order_relaxed);
     const bool sampled = state->performance.SampleRender();
     PerformanceTimer total_timer(
         state->performance, EmbeddedPerformanceStage::RenderTotal, sampled);
     {
     const auto lock_started = sampled ? std::chrono::steady_clock::now()
                                       : std::chrono::steady_clock::time_point{};
-    std::unique_lock render_lock(state->render_mutex);
+    std::unique_lock render_lock(state->render_mutex, std::defer_lock);
+    UINT present_count{};
+    if (submission) {
+        // Normally the count has advanced by exactly one since entry to
+        // the last Present. Only fill in when DXGI advanced again without
+        // us. Stay on the render owner, never wait on an unrelated submit.
+        if (presented_buffer) state->display_submissions.fetch_add(1, std::memory_order_relaxed);
+        if (!render_lock.try_lock() || !HasRenderer(state->renderer.load()) ||
+            state->present_thread != GetCurrentThreadId()) return;
+        if (!presented_buffer) {
+            state->next_buffer_probe_ms = GetTickCount64() + kBufferProbeIntervalMs;
+        } else {
+            state->render_thread_submissions.fetch_add(1, std::memory_order_relaxed);
+        }
+        swap_chain = state->source_swap_chain;
+        if (!state->last_present_count || FAILED(swap_chain->GetLastPresentCount(&present_count)) ||
+            present_count - *state->last_present_count < 2 ||
+            state->submitted_present_count == present_count) return;
+        if (!presented_buffer) {
+            ObserveReplacementBuffers(*state);
+            return; // Registration never authorizes a draw.
+        }
+    } else {
+        render_lock.lock();
+    }
     if (sampled) {
         state->performance.Record(
             EmbeddedPerformanceStage::RenderLockWait,
@@ -1720,66 +1799,101 @@ void RenderEmbedded(IDXGISwapChain* swap_chain, UINT flags) {
     const RendererLifecycle lifecycle = state->renderer.load();
     if (lifecycle == RendererLifecycle::ResizePending ||
         lifecycle == RendererLifecycle::Stopping || lifecycle == RendererLifecycle::Stopped) return;
-    if (lifecycle == RendererLifecycle::Ready && state->source_swap_chain != swap_chain) {
+    // Present and Present1 can arrive through different forwarding
+    // interfaces of the same chain. Retain the selected buffer provider.
+    if (HasRenderer(lifecycle) && !SameComObject(state->source_swap_chain, swap_chain)) {
         if (!PreferSwapChain(*state, swap_chain)) return;
         // A failed release means the previous UI/device generation is still
         // owned by an in-flight callback. Do not initialize a second
         // generation against the same PluginManager or ImGui context.
         if (!ReleaseGraphics(*state, RendererLifecycle::Cold)) return;
     }
-    if (state->renderer.load() != RendererLifecycle::Ready &&
-        !InitializeGraphics(*state, swap_chain)) return;
-    if (state->source_swap_chain != swap_chain) return;
-
-    if (state->render_api == EmbeddedRenderApi::D3D12 && state->frame_aux.Prepared()) {
-        std::array<ID3D12Resource*, 8> buffers{};
-        if (state->frames.size() <= buffers.size()) {
-            for (std::size_t i = 0; i < state->frames.size(); ++i) buffers[i] = state->frames[i].back_buffer;
-            static_cast<void>(state->frame_aux.Initialize(state->device, state->render_queue,
-                std::span<ID3D12Resource* const>(buffers.data(), state->frames.size()), state->render_target_format));
+    RenderTarget11 target11;
+    if (!HasRenderer(state->renderer.load()) &&
+        !InitializeGraphics(*state, swap_chain, target11)) return;
+    swap_chain = state->source_swap_chain;
+    if (!submission) {
+        state->selected_presents.fetch_add(1, std::memory_order_relaxed);
+        if (state->render_api == EmbeddedRenderApi::D3D12) {
+            state->next_buffer_probe_ms = GetTickCount64() + kBufferProbeIntervalMs;
+            state->present_thread = GetCurrentThreadId();
+            state->last_present_count.reset();
+            if (SUCCEEDED(swap_chain->GetLastPresentCount(&present_count))) {
+                state->last_present_count = present_count;
+            }
+            // A forwarding overlay can return to the ordinary Present path
+            // in the very frame we just drew on the direct queue.
+            const auto submitted = std::exchange(state->submitted_present_count, std::nullopt);
+            if (submitted && submitted == state->last_present_count) return;
         }
     }
-
-    unsigned toggle_key = state->config.platform_toggle_key;
-    unsigned hide_all_key = state->config.platform_hide_all_key;
-    if (state->diagnostics.settings_snapshot) {
-        const auto settings = state->diagnostics.settings_snapshot();
-        if (settings.ready) {
-            toggle_key = settings.values.input_menu_toggle;
-            hide_all_key = settings.values.input_hide_all_toggle;
-        }
-    }
-    const auto hotkeys = ConsumeEmbeddedMenuHotkeys(
-        *state, toggle_key, hide_all_key, PlatformUiCapturingHotkey());
-    if (hotkeys.toggle_hide_all) {
-        anomaly::SetHostUiAllHidden(!anomaly::HostUiAllHidden());
-        if (anomaly::HostUiAllHidden()) state->ime.Reset();
-    }
-    if (hotkeys.toggle_menu) {
-        const bool expanding = anomaly::HostUiMenusCollapsed();
-        anomaly::SetHostUiMenusCollapsed(!expanding);
-        // The shell's own close button marks the management window closed, and
-        // that state is persisted. Collapsing is not the same as closing, so a
-        // hotkey that only flipped the collapse flag could never bring a closed
-        // shell back -- not in that session and not in any later one, because
-        // start-up reads the persisted state and collapses again. Reopening here
-        // is what makes the hotkey a way back in.
-        if (expanding) static_cast<void>(RevealPlatformUi());
-    }
-    static_cast<void>(ApplyHostUiManagementExpansionRequest());
 
     // D3D11 submits through the immediate context, so none of the back buffer
     // index, fence wait, allocator reset or pixel probe below applies to it.
     const bool immediate_mode = state->render_api == EmbeddedRenderApi::D3D11;
+    Microsoft::WRL::ComPtr<ID3D12Resource> back_buffer;
     FrameContext* frame_context{};
     std::uint64_t capture_generation{};
     bool probing = false;
     if (immediate_mode) {
+        // Unlike a D3D12 descriptor, the view itself keeps buffer zero alive.
+        if (!target11 && !AcquireD3D11Target(swap_chain, state->d3d11_device, target11)) {
+            static_cast<void>(ReleaseGraphics(*state, RendererLifecycle::DeviceLost));
+            return;
+        }
         setup_timer.Stop();
     } else {
         const UINT index = state->swap_chain->GetCurrentBackBufferIndex();
+        if (FAILED(swap_chain->GetBuffer(index, IID_PPV_ARGS(&back_buffer)))) return;
+        if (submission && reinterpret_cast<std::uintptr_t>(back_buffer.Get()) != presented_buffer) return;
+        const auto epoch = BackBufferEpoch(back_buffer.Get());
+        if (epoch == kUnsupportedQueueEpoch) {
+            SuspendForMissingQueue(*state, "Waiting for a supported ResizeBuffers queue set");
+            return;
+        }
+        const bool missed_resize = !state->back_buffers_pending && epoch != state->back_buffer_epoch;
+        if (state->back_buffers_pending || missed_resize) {
+            auto queue = BufferQueue(*state, back_buffer.Get());
+            if (!QueueUsesDevice(queue.Get(), state->device)) {
+                SuspendForMissingQueue(*state, missed_resize
+                    ? "Waiting for a writer after an external buffer replacement"
+                    : "Waiting for a writer after ResizeBuffers");
+                return;
+            }
+            if (submission && !SameComObject(queue.Get(), submission)) return;
+            if (!RebuildBackBuffersAfterResize(*state, std::move(queue))) return;
+            ReportRenderEvent(*state, "render.buffers_rebound", missed_resize
+                ? "Rebound externally replaced buffers" : "Rebound buffers after ResizeBuffers");
+            if (missed_resize) {
+                UpdateOutputArea(*state);
+                RearmSmokeProbeAfterResize(state->pixel_probe.policy);
+            }
+        }
         if (index >= state->frames.size()) return;
         frame_context = &state->frames[index];
+        if (!frame_context->queue_confirmed) {
+            // A missed ResizeBuffers1 may supply a different queue per index.
+            auto writer = BufferQueue(*state, back_buffer.Get());
+            if (!writer) {
+                SuspendForMissingQueue(*state, "Waiting for the current buffer's presentation queue");
+                return;
+            }
+            if (!SameComObject(writer.Get(), state->render_queue)) {
+                // Retire the entire set, exactly as for an observed mixed
+                // ResizeBuffers1. The next replacement has fresh resources.
+                BindBufferQueues(swap_chain, nullptr, false);
+                static_cast<void>(state->frame_aux.Release());
+                SuspendForMissingQueue(*state, "Mixed presentation queues on replacement buffers");
+                return;
+            }
+            frame_context->queue_confirmed = true;
+        }
+        if (submission && !SameComObject(submission, state->render_queue)) return;
+        if (state->renderer.load() == RendererLifecycle::WaitingForQueue) {
+            state->renderer = RendererLifecycle::Ready;
+            if (state->input_installed) state->ime.RequestApply();
+            ReportRenderEvent(*state, "render.queue_resumed", "Back buffer queue confirmed");
+        }
         capture_generation = CaptureGeneration(*state);
         SynchronizeSmokeProbeCapture(state->pixel_probe.policy, capture_generation);
         static_cast<void>(CompletePixelProbe(*state, capture_generation));
@@ -1797,8 +1911,40 @@ void RenderEmbedded(IDXGISwapChain* swap_chain, UINT flags) {
             return;
         }
         probing = capture_generation != 0 &&
-            PreparePixelProbe(*state, *frame_context, capture_generation);
+            PreparePixelProbe(*state, back_buffer.Get(), capture_generation);
         reset_timer.Stop();
+    }
+
+    unsigned toggle_key = state->config.platform_toggle_key;
+    unsigned hide_all_key = state->config.platform_hide_all_key;
+    if (state->diagnostics.settings_snapshot) {
+        const auto settings = state->diagnostics.settings_snapshot();
+        if (settings.ready) {
+            toggle_key = settings.values.input_menu_toggle;
+            hide_all_key = settings.values.input_hide_all_toggle;
+        }
+    }
+    const auto hotkeys = ConsumeEmbeddedMenuHotkeys(
+        *state, toggle_key, hide_all_key, PlatformUiCapturingHotkey());
+    if (hotkeys.toggle_hide_all) {
+        anomaly::SetHostUiAllHidden(!anomaly::HostUiAllHidden());
+        if (state->input_installed) state->ime.RequestApply();
+    }
+    if (hotkeys.toggle_menu) {
+        const bool expanding = anomaly::HostUiMenusCollapsed();
+        anomaly::SetHostUiMenusCollapsed(!expanding);
+        // The shell's own close button marks the management window closed, and
+        // that state is persisted. Collapsing is not the same as closing, so a
+        // hotkey that only flipped the collapse flag could never bring a closed
+        // shell back -- not in that session and not in any later one, because
+        // start-up reads the persisted state and collapses again. Reopening here
+        // is what makes the hotkey a way back in.
+        if (expanding) static_cast<void>(RevealPlatformUi());
+    }
+    const bool expanded = ApplyHostUiManagementExpansionRequest();
+    if (hotkeys.toggle_menu || hotkeys.toggle_hide_all || expanded) {
+        ReportRenderEvent(*state, "render.visibility", expanded ? "Management window requested" :
+            hotkeys.toggle_menu ? "Menu toggled" : "All overlays toggled");
     }
 
     PerformanceTimer ui_timer(
@@ -1925,10 +2071,6 @@ void RenderEmbedded(IDXGISwapChain* swap_chain, UINT flags) {
     if (immediate_mode) {
         PerformanceTimer command_timer(
             state->performance, EmbeddedPerformanceStage::RenderCommands, sampled);
-        if (state->d3d11_context == nullptr || state->d3d11_render_target == nullptr) {
-            static_cast<void>(ReleaseGraphics(*state, RendererLifecycle::DeviceLost));
-            return;
-        }
         // The game leaves its own targets bound. Binding the back buffer for the
         // overlay draw and nothing else is the whole of the D3D11 submission:
         // the immediate context is already ordered behind the game's work.
@@ -1940,8 +2082,7 @@ void RenderEmbedded(IDXGISwapChain* swap_chain, UINT flags) {
         ID3D11DepthStencilView* previous_depth{};
         state->d3d11_context->OMGetRenderTargets(
             D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, previous_targets, &previous_depth);
-        ID3D11RenderTargetView* targets[]{state->d3d11_render_target};
-        state->d3d11_context->OMSetRenderTargets(1, targets, nullptr);
+        state->d3d11_context->OMSetRenderTargets(1, target11.GetAddressOf(), nullptr);
         ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
         state->d3d11_context->OMSetRenderTargets(
             D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, previous_targets, previous_depth);
@@ -1954,43 +2095,43 @@ void RenderEmbedded(IDXGISwapChain* swap_chain, UINT flags) {
             state->performance, EmbeddedPerformanceStage::RenderCommands, sampled);
         if (probing) {
         auto to_copy = Transition(
-            frame.back_buffer, D3D12_RESOURCE_STATE_PRESENT,
+            back_buffer.Get(), D3D12_RESOURCE_STATE_PRESENT,
             D3D12_RESOURCE_STATE_COPY_SOURCE);
         state->command_list->ResourceBarrier(1, &to_copy);
         CopyBackBuffer(
-            state->command_list, frame.back_buffer,
+            state->command_list, back_buffer.Get(),
             state->pixel_probe.before_overlay, state->pixel_probe.footprint);
         auto to_render_target = Transition(
-            frame.back_buffer, D3D12_RESOURCE_STATE_COPY_SOURCE,
+            back_buffer.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
             D3D12_RESOURCE_STATE_RENDER_TARGET);
         state->command_list->ResourceBarrier(1, &to_render_target);
     } else {
         auto to_render_target = Transition(
-            frame.back_buffer, D3D12_RESOURCE_STATE_PRESENT,
+            back_buffer.Get(), D3D12_RESOURCE_STATE_PRESENT,
             D3D12_RESOURCE_STATE_RENDER_TARGET);
         state->command_list->ResourceBarrier(1, &to_render_target);
     }
     state->command_list->OMSetRenderTargets(1, &frame.render_target, FALSE, nullptr);
     ID3D12DescriptorHeap* heaps[]{state->shader_heap};
     state->command_list->SetDescriptorHeaps(1, heaps);
-    anomaly::glass::BeginD3D12Frame(state->command_list, frame.back_buffer,
+    anomaly::glass::BeginD3D12Frame(state->command_list, back_buffer.Get(),
         frame.render_target, state->shader_heap);
     ImGui_ImplDX12_RenderDrawData(ImGui::GetDrawData(), state->command_list);
     if (probing) {
         auto to_copy = Transition(
-            frame.back_buffer, D3D12_RESOURCE_STATE_RENDER_TARGET,
+            back_buffer.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET,
             D3D12_RESOURCE_STATE_COPY_SOURCE);
         state->command_list->ResourceBarrier(1, &to_copy);
         CopyBackBuffer(
-            state->command_list, frame.back_buffer,
+            state->command_list, back_buffer.Get(),
             state->pixel_probe.after_overlay, state->pixel_probe.footprint);
         auto to_present = Transition(
-            frame.back_buffer, D3D12_RESOURCE_STATE_COPY_SOURCE,
+            back_buffer.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
             D3D12_RESOURCE_STATE_PRESENT);
         state->command_list->ResourceBarrier(1, &to_present);
     } else {
         auto to_present = Transition(
-            frame.back_buffer, D3D12_RESOURCE_STATE_RENDER_TARGET,
+            back_buffer.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET,
             D3D12_RESOURCE_STATE_PRESENT);
         state->command_list->ResourceBarrier(1, &to_present);
     }
@@ -2023,7 +2164,13 @@ void RenderEmbedded(IDXGISwapChain* swap_chain, UINT flags) {
         return;
     }
     submit_timer.Stop();
+    if (submission) {
+        state->submitted_present_count = present_count;
+        state->next_buffer_probe_ms = GetTickCount64() + kBufferProbeIntervalMs;
     }
+    }
+    state->last_ui_vertices.store(ImGui::GetDrawData()->TotalVtxCount, std::memory_order_relaxed);
+    state->submitted_frames.fetch_add(1, std::memory_order_relaxed);
     }
     // Lifecycle mutations are submitted only after the render mutex and the
     // plugin draw lock have been released, so a slow reload cannot block
@@ -2039,19 +2186,19 @@ bool BeforeResize(
     auto* state = g_state.load(std::memory_order_acquire);
     if (state == nullptr) return false;
     std::scoped_lock lock(state->render_mutex);
-    if (state->source_swap_chain != swap_chain ||
-        state->renderer.load() != RendererLifecycle::Ready) return false;
-    if (!state->frame_aux.Release(100)) return false;
+    // An overlay may forward ResizeBuffers1 on another interface of the
+    // same chain. Preserve its queue handoff even when the pointers differ.
+    const auto lifecycle = state->renderer.load();
+    if (!HasRenderer(lifecycle) || !SameComObject(state->source_swap_chain, swap_chain)) return false;
     SelectPendingResizeQueue(
         *state, present_queue_count, present_queues, validate_present_queues);
+    state->renderer_before_resize = lifecycle;
     state->renderer = RendererLifecycle::ResizePending;
-    if (!ReleaseBackBuffersForResize(*state)) {
-        // An invalid ResizeBuffers1 queue set is terminal for this renderer
-        // generation. Keep the validation result for AfterResize so it can
-        // retire the generation even when the underlying DXGI call fails.
-        if (!state->pending_resize_queue_valid) return true;
+    // Keep the old auxiliary channel usable if the main fence times out
+    // and DXGI refuses the resize because another overlay still holds a view.
+    if (!DrainFramesForResize(*state) || !state->frame_aux.Release(100)) {
         ClearPendingResizeQueue(*state);
-        state->renderer = RendererLifecycle::Ready;
+        state->renderer = lifecycle;
         return false;
     }
     return true;
@@ -2062,33 +2209,28 @@ bool AfterResize(bool affected, HRESULT result) {
     auto* state = g_state.load(std::memory_order_acquire);
     if (state == nullptr) return false;
     std::scoped_lock lock(state->render_mutex);
-    if (!state->pending_resize_queue_valid) {
-        ClearPendingResizeQueue(*state);
-        static_cast<void>(ReleaseGraphics(*state, RendererLifecycle::Stopped));
-        return false;
-    }
-    bool queue_changed{};
-    if (SUCCEEDED(result)) {
-        const ResizeQueueAdoption queue = AdoptPendingResizeQueue(*state);
-        if (queue == ResizeQueueAdoption::Invalid) {
-            static_cast<void>(ReleaseGraphics(*state, RendererLifecycle::Stopped));
-            return false;
+    if (state->render_api == EmbeddedRenderApi::D3D12) {
+        // DXGI leaves the old buffers and queues intact on failure, even
+        // when an overlay supplied an unusable ResizeBuffers1 queue array.
+        // A successful mixed-queue resize can be followed by a normal one.
+        if (SUCCEEDED(result)) {
+            state->submitted_present_count.reset();
+            BindBufferQueues(state->source_swap_chain, state->pending_resize_queue,
+                state->pending_resize_queue_valid);
+        } else {
+            ReportRenderEvent(*state, "render.resize_failed", "Keeping the previous back buffers", result);
         }
-        queue_changed = queue == ResizeQueueAdoption::Changed;
-        if (queue_changed) BindPresentationQueue(state->source_swap_chain, state->render_queue);
-    } else {
-        ClearPendingResizeQueue(*state);
+        // Resume on the render owner, including after a failed resize that
+        // kept the old buffers but retired the auxiliary channel.
+        state->back_buffers_pending = true;
     }
-    if (RebuildBackBuffersAfterResize(*state, queue_changed)) {
-        // Keep a successful Resize gated until the bridge has published its
-        // callback. That establishes the coordinator's Resize epoch before a
-        // post-Resize Present is allowed to complete the next pixel probe.
-        if (FAILED(result)) state->renderer = RendererLifecycle::Ready;
-        return SUCCEEDED(result);
-    }
-    static_cast<void>(ReleaseGraphics(
-        *state, SUCCEEDED(result) ? RendererLifecycle::Cold : RendererLifecycle::DeviceLost));
-    return false;
+    ClearPendingResizeQueue(*state);
+    if (SUCCEEDED(result)) UpdateOutputArea(*state);
+    // Keep a successful Resize gated until the bridge has published its
+    // callback. That establishes the coordinator's Resize epoch before a
+    // post-Resize Present is allowed to complete the next pixel probe.
+    if (FAILED(result)) state->renderer = state->renderer_before_resize;
+    return SUCCEEDED(result);
 }
 
 void FinishResizeEvidenceHandoff(bool successful) noexcept {
@@ -2102,7 +2244,9 @@ void FinishResizeEvidenceHandoff(bool successful) noexcept {
         // Present must perform another before/after overlay readback even
         // when this capture generation had already reported pixels.
         RearmSmokeProbeAfterResize(state->pixel_probe.policy);
-        state->renderer = RendererLifecycle::Ready;
+        // A suspended renderer can return input to the UI only once the
+        // render owner has actually confirmed the replacement queue.
+        state->renderer = state->renderer_before_resize;
     } catch (...) {
         state->renderer = RendererLifecycle::DeviceLost;
     }
@@ -2111,44 +2255,125 @@ void FinishResizeEvidenceHandoff(bool successful) noexcept {
 }  // namespace ue5mem::embedded
 
 namespace anomaly::frame_aux {
+Microsoft::WRL::ComPtr<ID3D12CommandQueue> Channel::BufferWriter(
+    ID3D12Resource* resource) noexcept {
+    UINT64 recording{};
+    UINT size = sizeof(recording);
+    Com<ID3D12CommandQueue> writer;
+    {
+        std::scoped_lock lock(mutex_);
+        if (FAILED(resource->GetPrivateData(kWriterRecording, &size, &recording))) {
+            // This exact resource came from GetBuffer. Mark it for observation
+            // even if a proxy created it without ALLOW_DISPLAY. Zero never
+            // identifies a submitted list.
+            static_cast<void>(resource->SetPrivateData(kWriterRecording, sizeof(recording), &recording));
+            return {};
+        }
+        if (!recording || recording == kBoundWriter) return {};
+        const auto& entry = writers_[recording % writers_.size()];
+        if (entry.recording != recording) return {};
+        writer = entry.queue;
+    }
+    Com<ID3D12CommandQueue> native;
+    native.Attach(ue5mem::embedded::AcquireNativeD3D12Interface<ID3D12CommandQueue>(writer.Get()));
+    return native;
+}
+
 void Channel::ResetList(ID3D12GraphicsCommandList* list) noexcept {
-    if (active_.load(std::memory_order_relaxed)) list->SetPrivateData(kTraceTag, 0, nullptr);
+    list->SetPrivateData(kTraceTag, 0, nullptr);
 }
 void Channel::Observe(ID3D12GraphicsCommandList* list, UINT count,
-                   const D3D12_RESOURCE_BARRIER* barriers) noexcept {
-    if (!active_.load(std::memory_order_relaxed)) return;
-    std::scoped_lock lock(mutex_);
-    if (!active_) return;
-    for (const auto& frame : frames_)
-        if (list == frame.list.Get()) return;
-    UINT touched{}, ready{};
-    for (UINT n = 0; n < count; ++n) {
-        const auto& b = barriers[n];
-        if (b.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION) continue;
-        for (std::size_t i = 0; i < frames_.size(); ++i) {
-            if (b.Transition.pResource != frames_[i].buffer.Get()) continue;
-            touched |= 1u << i;
-            ready &= ~(1u << i);
-            if (b.Flags == D3D12_RESOURCE_BARRIER_FLAG_NONE &&
-                (b.Transition.Subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES ||
-                 b.Transition.Subresource == 0) &&
-                (b.Transition.StateBefore == D3D12_RESOURCE_STATE_RENDER_TARGET ||
-                 b.Transition.StateBefore == D3D12_RESOURCE_STATE_COPY_DEST ||
-                 b.Transition.StateBefore == D3D12_RESOURCE_STATE_RESOLVE_DEST ||
-                 b.Transition.StateBefore == D3D12_RESOURCE_STATE_UNORDERED_ACCESS) &&
-                b.Transition.StateAfter == D3D12_RESOURCE_STATE_PRESENT)
-                ready |= 1u << i;
+                      const D3D12_RESOURCE_BARRIER* barriers) noexcept {
+    ObserveTransitions(list, [&](auto visit) {
+        for (UINT n = 0; n < count; ++n) {
+            const auto& b = barriers[n];
+            if (b.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION) continue;
+            const auto& t = b.Transition;
+            if (t.Subresource != D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES && t.Subresource != 0) continue;
+            const bool wrote = b.Flags != D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY &&
+                (t.StateBefore == D3D12_RESOURCE_STATE_RENDER_TARGET ||
+                 t.StateBefore == D3D12_RESOURCE_STATE_COPY_DEST ||
+                 t.StateBefore == D3D12_RESOURCE_STATE_RESOLVE_DEST ||
+                 t.StateBefore == D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            visit(t.pResource, wrote, t.StateBefore == D3D12_RESOURCE_STATE_PRESENT,
+                b.Flags != D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY &&
+                t.StateAfter == D3D12_RESOURCE_STATE_PRESENT);
         }
-    }
-    // Most game barriers concern unrelated resources. Avoid driver private-data
-    // lookups on that hot path, including command lists that never touch a frame.
-    if (!touched) return;
+    });
+}
+
+#ifdef __ID3D12GraphicsCommandList7_INTERFACE_DEFINED__
+void Channel::ObserveEnhanced(ID3D12GraphicsCommandList7* list, UINT count,
+                              const D3D12_BARRIER_GROUP* groups) noexcept {
+    ObserveTransitions(list, [&](auto visit) {
+        for (UINT n = 0; n < count; ++n) {
+            const auto& group = groups[n];
+            if (group.Type != D3D12_BARRIER_TYPE_TEXTURE) continue;
+            for (UINT i = 0; i < group.NumBarriers; ++i) {
+                const auto& b = group.pTextureBarriers[i];
+                const auto first = b.Subresources.IndexOrFirstMipLevel;
+                if (first != D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES && first != 0) continue;
+                const bool wrote = b.SyncAfter != D3D12_BARRIER_SYNC_SPLIT &&
+                    (b.AccessBefore & (D3D12_BARRIER_ACCESS_RENDER_TARGET |
+                        D3D12_BARRIER_ACCESS_COPY_DEST | D3D12_BARRIER_ACCESS_RESOLVE_DEST |
+                        D3D12_BARRIER_ACCESS_UNORDERED_ACCESS));
+                visit(b.pResource, wrote, b.LayoutBefore == D3D12_BARRIER_LAYOUT_PRESENT,
+                    b.SyncAfter != D3D12_BARRIER_SYNC_SPLIT &&
+                    b.LayoutAfter == D3D12_BARRIER_LAYOUT_PRESENT);
+            }
+        }
+    });
+}
+#endif
+
+template <class Enumerate>
+void Channel::ObserveTransitions(ID3D12GraphicsCommandList* list, Enumerate enumerate) noexcept {
+    if (list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) return;
+    std::unique_lock lock(mutex_, std::defer_lock);
+    // One recording can contain separate barriers for the game and another
+    // overlay. Share its ticket across all writes until ResetList.
     TraceState trace{};
-    UINT size = sizeof(trace);
-    list->GetPrivateData(kTraceTag, &size, &trace);
-    if (trace.epoch != epoch_) trace = {epoch_, 0, 0};
-    trace.touched |= touched;
-    trace.mask = (trace.mask & ~touched) | ready;
+    bool loaded{};
+    enumerate([&](ID3D12Resource* resource, bool wrote, bool from_present, bool to_present) {
+        if (!wrote && !from_present && !to_present) return;
+        // COMMON aliases PRESENT. Filter off-screen resources before taking
+        // the channel lock, including while the shader is unavailable.
+        UINT64 ticket{};
+        UINT size = sizeof(ticket);
+        if (FAILED(resource->GetPrivateData(kWriterRecording, &size, &ticket))) {
+            D3D12_HEAP_FLAGS flags{};
+            if (FAILED(resource->GetHeapProperties(nullptr, &flags)) ||
+                !(flags & D3D12_HEAP_FLAG_ALLOW_DISPLAY)) return;
+        }
+        if (!loaded) {
+            if (!lock.owns_lock()) lock.lock();
+            for (const auto& frame : frames_) if (list == frame.list.Get()) return;
+            size = sizeof(trace);
+            list->GetPrivateData(kTraceTag, &size, &trace);
+            if (trace.epoch != epoch_) {
+                trace.epoch = epoch_;
+                trace.touched = trace.mask = 0;
+            }
+            loaded = true;
+        }
+        // Leaving PRESENT cancels an earlier return to it even before
+        // the first writer has been associated with this buffer.
+        trace.display_buffer = reinterpret_cast<std::uintptr_t>(resource);
+        trace.presentable = to_present;
+        if (wrote && ticket != kBoundWriter) {
+            if (!trace.recording) trace.recording = next_recording_++;
+            static_cast<void>(resource->SetPrivateData(kWriterRecording,
+                sizeof(trace.recording), &trace.recording));
+        }
+        if (!active_) return;
+        for (std::size_t i = 0; i < frames_.size(); ++i) {
+            if (reinterpret_cast<std::uintptr_t>(resource) != frames_[i].buffer_id) continue;
+            trace.touched |= 1u << i;
+            trace.mask &= ~(1u << i);
+            if (wrote && to_present) trace.mask |= 1u << i;
+        }
+    });
+    if (!loaded) return;
     const auto result = list->SetPrivateData(kTraceTag, sizeof(trace), &trace);
     if (FAILED(result)) {
         active_ = false;
@@ -2159,23 +2384,28 @@ void Channel::Observe(ID3D12GraphicsCommandList* list, UINT count,
 void Channel::Execute(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* lists,
                    void(STDMETHODCALLTYPE* execute)(ID3D12CommandQueue*, UINT,
                                                     ID3D12CommandList* const*),
-                   bool embed) noexcept {
-    if (queue != active_queue_.load(std::memory_order_acquire)) {
-        execute(queue, count, lists);
-        return;
-    }
-    std::scoped_lock lock(mutex_);
+                   bool embed, std::uintptr_t* presented_buffer) noexcept {
+    std::unique_lock lock(mutex_, std::defer_lock);
+    if (queue == active_queue_.load(std::memory_order_acquire)) lock.lock();
     execute(queue, count, lists);
-    if (!active_ || !embed || !block_data_ || queue != queue_.Get() || unfenced_) return;
+    if (!embed) return;
     UINT mask{};
     for (UINT n = 0; n < count; ++n) {
         TraceState trace{};
         UINT size = sizeof(trace);
-        if (SUCCEEDED(lists[n]->GetPrivateData(kTraceTag, &size, &trace)) &&
-            trace.epoch == epoch_) {
+        if (FAILED(lists[n]->GetPrivateData(kTraceTag, &size, &trace))) continue;
+        if (presented_buffer && trace.display_buffer) {
+            *presented_buffer = trace.presentable ? trace.display_buffer : 0;
+        }
+        if (trace.recording && queue->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT) {
+            if (!lock.owns_lock()) lock.lock();
+            writers_[trace.recording % writers_.size()] = {trace.recording, queue};
+        }
+        if (lock.owns_lock() && trace.epoch == epoch_) {
             mask = (mask & ~trace.touched) | trace.mask;
         }
     }
+    if (!lock.owns_lock() || !mask || queue != queue_.Get() || !active_ || !block_data_ || unfenced_) return;
     for (std::size_t i = 0; i < frames_.size(); ++i) {
         if (!(mask & (1u << i))) continue;
         auto& frame = frames_[i];
@@ -2183,6 +2413,11 @@ void Channel::Execute(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* 
             ++skipped_busy;
             continue;
         }
+        // A resize can replace the resource between recording and submission.
+        // Never use a cached address or a descriptor from a previous buffer set.
+        Com<ID3D12Resource> buffer;
+        if (FAILED(swap_chain_->GetBuffer(static_cast<UINT>(i), IID_PPV_ARGS(&buffer))) ||
+            ue5mem::embedded::BackBufferEpoch(buffer.Get()) != epoch_) continue;
         auto result = frame.allocator->Reset();
         if (FAILED(result)) {
             active_ = false;
@@ -2218,7 +2453,7 @@ void Channel::Execute(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* 
                                     D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             list->ResourceBarrier(1, &ready);
         }
-        auto before = Transition(frame.buffer.Get(), D3D12_RESOURCE_STATE_PRESENT,
+        auto before = Transition(buffer.Get(), D3D12_RESOURCE_STATE_PRESENT,
                                  D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         list->ResourceBarrier(1, &before);
         auto srv = srv_->GetGPUDescriptorHandleForHeapStart();
@@ -2235,7 +2470,7 @@ void Channel::Execute(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* 
         D3D12_RESOURCE_BARRIER copying[]{
             Transition(frame.output.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                        D3D12_RESOURCE_STATE_COPY_SOURCE),
-            Transition(frame.buffer.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            Transition(buffer.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                        D3D12_RESOURCE_STATE_COPY_DEST)};
         list->ResourceBarrier(2, copying);
         D3D12_TEXTURE_COPY_LOCATION from{};
@@ -2243,13 +2478,13 @@ void Channel::Execute(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* 
         from.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
         from.PlacedFootprint = footprint_;
         D3D12_TEXTURE_COPY_LOCATION to{};
-        to.pResource = frame.buffer.Get();
+        to.pResource = buffer.Get();
         to.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
         list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
         D3D12_RESOURCE_BARRIER after[]{
             Transition(frame.output.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-            Transition(frame.buffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+            Transition(buffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
                        D3D12_RESOURCE_STATE_PRESENT)};
         list->ResourceBarrier(2, after);
         result = list->Close();
@@ -2280,7 +2515,7 @@ void CaptureCommandQueue(ID3D12CommandQueue* queue) {
     auto* state = g_state.load(std::memory_order_acquire);
     if (state == nullptr) return;
     state->execute_hook_calls.fetch_add(1, std::memory_order_relaxed);
-    if (queue == nullptr || state->renderer.load(std::memory_order_acquire) == RendererLifecycle::Ready) {
+    if (queue == nullptr || HasRenderer(state->renderer.load(std::memory_order_acquire))) {
         return;
     }
     const D3D12_COMMAND_LIST_TYPE type = queue->GetDesc().Type;
@@ -2299,7 +2534,7 @@ void HandlePresentResult(IDXGISwapChain* swap_chain, HRESULT result) {
     auto* state = g_state.load(std::memory_order_acquire);
     if (state == nullptr) return;
     std::scoped_lock lock(state->render_mutex);
-    if (state->source_swap_chain == swap_chain) {
+    if (SameComObject(state->source_swap_chain, swap_chain)) {
         static_cast<void>(ReleaseGraphics(*state, RendererLifecycle::DeviceLost));
     }
 }
@@ -2308,8 +2543,10 @@ void HandlePresentResult(IDXGISwapChain* swap_chain, HRESULT result) {
 
 namespace anomaly::frame_aux {
 bool Channel::Release(DWORD timeout_ms) noexcept {
-    active_ = false;
     std::scoped_lock lock(mutex_);
+    // A timed-out resize can still use the previous buffers. Teardown
+    // must prevent further submissions even on a deferred drain.
+    if (!timeout_ms) active_ = false;
     const bool removed = device_ && FAILED(device_->GetDeviceRemovedReason());
     if (!removed && fence_) {
         UINT64 last{};
@@ -2325,7 +2562,10 @@ bool Channel::Release(DWORD timeout_ms) noexcept {
             if (!ready) return false;
         }
     }
+    active_ = false;
     active_queue_ = nullptr;
+    writers_ = {};
+    swap_chain_.Reset();
     frames_.clear();
     pipeline_.Reset();
     root_.Reset();
@@ -2334,7 +2574,6 @@ bool Channel::Release(DWORD timeout_ms) noexcept {
     queue_.Reset();
     device_.Reset();
     unfenced_ = false;
-    initialization_attempted_ = false;
     return true;
 }
 }  // namespace anomaly::frame_aux

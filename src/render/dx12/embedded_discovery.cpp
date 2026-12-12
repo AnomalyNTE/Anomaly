@@ -74,6 +74,14 @@ HookTargets DiscoverD3D12HookTargets() {
             auto** command_table = *reinterpret_cast<void***>(commands);
             targets.reset_command_list = command_table[10];
             targets.resource_barrier = command_table[26];
+#ifdef __ID3D12GraphicsCommandList7_INTERFACE_DEFINED__
+            ID3D12GraphicsCommandList7* enhanced{};
+            if (SUCCEEDED(commands->QueryInterface(IID_PPV_ARGS(&enhanced)))) {
+                // ID3D12GraphicsCommandList7::Barrier follows DispatchMesh.
+                targets.enhanced_barrier = (*reinterpret_cast<void***>(enhanced))[80];
+                enhanced->Release();
+            }
+#endif
             commands->Close();
         }
     }

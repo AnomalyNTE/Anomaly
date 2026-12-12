@@ -23,6 +23,10 @@ extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(
 namespace ue5mem::embedded {
 namespace {
 
+// A resume can be posted before the HWND thread processes the suspension.
+// Preserve the release in message order even if the renderer is Ready again.
+constexpr WPARAM kSuspendInput = 1;
+
 bool IsMouseMessage(UINT message) noexcept {
     return message >= WM_MOUSEFIRST && message <= WM_MOUSELAST;
 }
@@ -88,7 +92,9 @@ void ClearInputMailbox(
     mailbox.last_published_mouse_y = 0.0F;
     mailbox.pending_wheel_delta = 0;
     mailbox.mouse_position_published = false;
-    mailbox.reset_pending = true;
+    mailbox.last_foreground = false;
+    mailbox.last_full_async_reconcile_ms = 0;
+    mailbox.reset_pending = reason != anomaly::InputResetReason::None;
     mailbox.reset_reason = reason;
 }
 
@@ -277,8 +283,6 @@ DrainedInputFrame DrainInputFrame(EmbeddedState& state) noexcept {
             const anomaly::InputResetReason reason = mailbox.reset_reason;
             mailbox.reset_pending = false;
             mailbox.reset_reason = anomaly::InputResetReason::None;
-            mailbox.last_foreground = false;
-            mailbox.last_full_async_reconcile_ms = 0;
             return {{}, reason};
         }
         if (!need_full_scan) {
@@ -299,8 +303,6 @@ DrainedInputFrame DrainInputFrame(EmbeddedState& state) noexcept {
         const anomaly::InputResetReason reason = mailbox.reset_reason;
         mailbox.reset_pending = false;
         mailbox.reset_reason = anomaly::InputResetReason::None;
-        mailbox.last_foreground = false;
-        mailbox.last_full_async_reconcile_ms = 0;
         return {{}, reason};
     }
 
@@ -421,14 +423,15 @@ LRESULT CALLBACK EmbeddedWindowProc(HWND window, UINT message, WPARAM wparam, LP
     if (state != nullptr && window == state->window) {
         // Restoration also runs while Render is stopping, before this subclass
         // and the ImGui context are released.
-        if (state->ime.Message() != 0 && message == state->ime.Message())
-            return state->ime.Apply(anomaly::HostUiMenusCaptureMouse()) ? TRUE : FALSE;
+        if (state->ime.Message() != 0 && message == state->ime.Message()) {
+            const bool ready = wparam != kSuspendInput && state->renderer.load() == RendererLifecycle::Ready;
+            if (!ready) state->consumed_game_keys.fill(false);
+            return state->ime.Apply(ready && anomaly::HostUiMenusCaptureMouse()) ? TRUE : FALSE;
+        }
         if (IsFocusLossMessage(message, wparam)) { state->ime.Reset(false); state->consumed_game_keys.fill(false); }
         else if (message == WM_SETFOCUS) state->ime.RequestApply();
     }
-    if (state != nullptr && state->renderer.load() == RendererLifecycle::Ready) {
-        RecordEmbeddedInputMessage(*state, message, wparam, lparam);
-    }
+    if (state != nullptr) RecordEmbeddedInputMessage(*state, message, wparam, lparam);
     if (state != nullptr && state->renderer.load() == RendererLifecycle::Ready &&
         ImGui::GetCurrentContext() != nullptr) {
         // A locked window remains visible while menus are collapsed, but it
@@ -512,6 +515,17 @@ LRESULT CALLBACK EmbeddedWindowProc(HWND window, UINT message, WPARAM wparam, LP
 
 }  // namespace
 
+void SuspendEmbeddedInput(EmbeddedState& state) {
+    // No input frames are published while suspended. Reset the service now
+    // and force a physical key scan on the first frame back.
+    {
+        std::scoped_lock lock(state.input_mailbox.mutex);
+        ClearInputMailbox(state.input_mailbox, anomaly::InputResetReason::None);
+    }
+    if (state.input_installed) PostMessageW(state.window, state.ime.Message(), kSuspendInput, 0);
+    if (state.plugins) state.plugins->ResetInput(anomaly::InputResetReason::Explicit);
+}
+
 void RecordEmbeddedInputMessage(
     EmbeddedState& state, UINT message, WPARAM wparam, LPARAM lparam) noexcept {
     const bool focus_loss = IsFocusLossMessage(message, wparam);
@@ -521,6 +535,7 @@ void RecordEmbeddedInputMessage(
     try {
         EmbeddedInputMailbox& mailbox = state.input_mailbox;
         std::scoped_lock lock(mailbox.mutex);
+        if (state.renderer.load() != RendererLifecycle::Ready) return;
         if (focus_loss) {
             ClearInputMailbox(mailbox, anomaly::InputResetReason::FocusLost);
             return;

@@ -65,17 +65,26 @@ class Channel final {
     // Worker supplies an owned, current key plus the wall clock; nullopt disables
     // the payload.
     void UpdateKey(const std::optional<std::string>& key, std::int64_t unix_seconds) noexcept;
-    bool Initialize(ID3D12Device* device, ID3D12CommandQueue* queue,
-                    std::span<ID3D12Resource* const> buffers, DXGI_FORMAT format) noexcept;
+    bool Initialize(ID3D12Device* device, ID3D12CommandQueue* queue, IDXGISwapChain* swap_chain,
+                    std::span<const Microsoft::WRL::ComPtr<ID3D12Resource>> buffers,
+                    DXGI_FORMAT format, UINT64 epoch) noexcept;
     void Observe(ID3D12GraphicsCommandList* list, UINT count,
                  const D3D12_RESOURCE_BARRIER* barriers) noexcept;
+#ifdef __ID3D12GraphicsCommandList7_INTERFACE_DEFINED__
+    void ObserveEnhanced(ID3D12GraphicsCommandList7* list, UINT count,
+                         const D3D12_BARRIER_GROUP* groups) noexcept;
+#endif
     void ResetList(ID3D12GraphicsCommandList* list) noexcept;
+    // The recording/submission callbacks also identify a replacement buffer's
+    // writer when DXGI did not pass its queue through our resize callback.
+    [[nodiscard]] Microsoft::WRL::ComPtr<ID3D12CommandQueue> BufferWriter(
+        ID3D12Resource* resource) noexcept;
     // Serializes original + auxiliary submission on the selected direct queue,
     // so another capture submission cannot slip between the two.
     void Execute(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* lists,
                  void(STDMETHODCALLTYPE* execute)(ID3D12CommandQueue*, UINT,
                                                   ID3D12CommandList* const*),
-                 bool embed = true) noexcept;
+                 bool embed = true, std::uintptr_t* presented_buffer = nullptr) noexcept;
     // Only Resize/stop may wait. false retains resources until a later drain.
     bool Release(DWORD timeout_ms = 0) noexcept;
     [[nodiscard]] bool Prepared() const noexcept {
@@ -84,18 +93,29 @@ class Channel final {
     std::atomic_uint64_t submitted{}, skipped_busy{}, failed{};
 
    private:
+    template <class Enumerate>
+    void ObserveTransitions(ID3D12GraphicsCommandList* list, Enumerate enumerate) noexcept;
     void Fail(const char* operation, HRESULT result) noexcept;
     template <class T>
     using Com = Microsoft::WRL::ComPtr<T>;
     struct Frame {
-        Com<ID3D12Resource> buffer, output;
+        std::uintptr_t buffer_id{}; // Barrier filter only. Never dereferenced.
+        Com<ID3D12Resource> output;
         Com<ID3D12CommandAllocator> allocator;
         Com<ID3D12GraphicsCommandList> list;
         UINT64 fence{};
         Com<ID3D12Resource> aux, aux_upload;
         UINT64 aux_generation{};
     };
-    std::atomic_bool active_{};
+    struct Submission {
+        UINT64 recording{};
+        Com<ID3D12CommandQueue> queue;
+    };
+    // Only queue references survive submission. Eviction merely postpones
+    // discovery until the game writes the buffer again.
+    std::array<Submission, DXGI_MAX_SWAP_CHAIN_BUFFERS> writers_{};
+    UINT64 next_recording_{1};
+    bool active_{};
     std::atomic<ID3D12CommandQueue*> active_queue_{};
     std::mutex mutex_;
     Diagnostic diagnostic_;
@@ -106,6 +126,7 @@ class Channel final {
     std::vector<std::uint8_t> compute_;
     Com<ID3D12Device> device_;
     Com<ID3D12CommandQueue> queue_;
+    Com<IDXGISwapChain> swap_chain_;
     Com<ID3D12DescriptorHeap> srv_;
     Com<ID3D12RootSignature> root_;
     Com<ID3D12PipelineState> pipeline_;
@@ -115,7 +136,6 @@ class Channel final {
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint_{};
     UINT64 epoch_{}, next_fence_{1};
     bool unfenced_{};
-    bool initialization_attempted_{};
 };
 }  // namespace anomaly::frame_aux
 
@@ -234,9 +254,9 @@ void Release(T*& value) {
 
 struct FrameContext {
     ID3D12CommandAllocator* allocator{};
-    ID3D12Resource* back_buffer{};
     D3D12_CPU_DESCRIPTOR_HANDLE render_target{};
     UINT64 fence_value{};
+    bool queue_confirmed{};
 };
 
 struct PixelProbeState {
@@ -293,6 +313,7 @@ enum class RendererLifecycle : std::uint8_t {
     Cold,
     Discovering,
     Ready,
+    WaitingForQueue, // UI device retained, but window input belongs to the game.
     ResizePending,
     DeviceLost,
     Stopping,
@@ -308,6 +329,7 @@ enum class EmbeddedRenderApi : std::uint8_t { None, D3D12, D3D11 };
 
 struct HookTargets {
     void* resource_barrier{};
+    void* enhanced_barrier{};
     void* reset_command_list{};
     void* create_swap_chain{};
     void* create_swap_chain_for_hwnd{};
@@ -354,6 +376,7 @@ struct EmbeddedState {
     ID3D12CommandQueue* render_queue{};
     ID3D12CommandQueue* pending_resize_queue{};
     bool pending_resize_queue_valid{true};
+    RendererLifecycle renderer_before_resize{RendererLifecycle::Ready};
     IDXGISwapChain* source_swap_chain{};
     IDXGISwapChain3* swap_chain{};
     ID3D12Device* device{};
@@ -364,6 +387,12 @@ struct EmbeddedState {
     ID3D12Fence* fence{};
     HANDLE fence_event{};
     std::vector<FrameContext> frames;
+    UINT64 back_buffer_epoch{};
+    bool back_buffers_pending{};
+    std::atomic<DWORD> present_thread{};
+    std::atomic<ULONGLONG> next_buffer_probe_ms{};
+    std::optional<UINT> last_present_count;
+    std::optional<UINT> submitted_present_count;
     // Set once the swap chain's API is known, and the switch every per-frame
     // path branches on. D3D11 needs none of the queue, fence, allocator or
     // descriptor-heap machinery above it: the immediate context is the whole
@@ -371,7 +400,6 @@ struct EmbeddedState {
     EmbeddedRenderApi render_api{EmbeddedRenderApi::None};
     ID3D11Device* d3d11_device{};
     ID3D11DeviceContext* d3d11_context{};
-    ID3D11RenderTargetView* d3d11_render_target{};
     bool dx11_initialized{};
     DXGI_FORMAT render_target_format{DXGI_FORMAT_UNKNOWN};
     UINT64 next_fence_value{1};
@@ -392,6 +420,11 @@ struct EmbeddedState {
     // stops the overlay entirely. These counters separate "the submission hook
     // never fires" from "it fires but never with a direct queue" in a log.
     std::atomic<std::uint64_t> execute_hook_calls{};
+    // The worker can distinguish a missing Present, a different swap chain
+    // and a skipped draw without taking the render lock.
+    std::atomic<std::uint64_t> present_calls{}, selected_presents{}, submitted_frames{};
+    std::atomic<std::uint64_t> display_submissions{}, render_thread_submissions{};
+    std::atomic<int> last_ui_vertices{};
     std::atomic<std::uint64_t> execute_direct_queues{};
     std::atomic<std::uint32_t> observed_queue_types{};
     HWND previous_capture{};
@@ -424,6 +457,7 @@ inline constexpr std::uint64_t kRendererHookGeneration = 1;
 
 [[nodiscard]] bool InstallEmbeddedInput(EmbeddedState& state) noexcept;
 [[nodiscard]] bool RestoreEmbeddedInput(EmbeddedState& state) noexcept;
+void SuspendEmbeddedInput(EmbeddedState& state);
 void RecordEmbeddedInputMessage(
     EmbeddedState& state, UINT message, WPARAM wparam, LPARAM lparam) noexcept;
 struct EmbeddedMenuHotkeyActions {
@@ -439,7 +473,8 @@ void PublishEmbeddedUiCapture(EmbeddedState& state) noexcept;
 
 [[nodiscard]] const AnomalyUiServiceV1* EmbeddedUiServiceTable() noexcept;
 
-void RenderEmbedded(IDXGISwapChain* swap_chain, UINT flags);
+void RenderEmbedded(IDXGISwapChain* swap_chain, UINT flags,
+                    ID3D12CommandQueue* submission = nullptr, std::uintptr_t presented_buffer = 0);
 [[nodiscard]] bool BeforeResize(
     IDXGISwapChain* swap_chain,
     UINT present_queue_count = 0,

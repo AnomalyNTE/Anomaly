@@ -21,6 +21,7 @@
 #include <stop_token>
 #include <thread>
 #include <stdexcept>
+#include <utility>
 
 namespace ue5mem::embedded {
 
@@ -64,6 +65,11 @@ using ResourceBarrierFn = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, U
 using ResetCommandListFn = HRESULT(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*,
     ID3D12CommandAllocator*, ID3D12PipelineState*);
 static ResourceBarrierFn g_resource_barrier{};
+#ifdef __ID3D12GraphicsCommandList7_INTERFACE_DEFINED__
+using EnhancedBarrierFn = void(STDMETHODCALLTYPE*)(
+    ID3D12GraphicsCommandList7*, UINT32, const D3D12_BARRIER_GROUP*);
+static EnhancedBarrierFn g_enhanced_barrier{};
+#endif
 static ResetCommandListFn g_reset_command_list{};
 // Kept so a stalled start-up can report whether the detour installed here is
 // still the one in place. Internal linkage: nothing outside this file reads it.
@@ -563,6 +569,18 @@ void STDMETHODCALLTYPE HookResourceBarrier(ID3D12GraphicsCommandList* list, UINT
     }
 }
 
+#ifdef __ID3D12GraphicsCommandList7_INTERFACE_DEFINED__
+void STDMETHODCALLTYPE HookEnhancedBarrier(ID3D12GraphicsCommandList7* list, UINT32 count,
+                                          const D3D12_BARRIER_GROUP* groups) {
+    auto callback = AcquireRendererHookLease();
+    g_enhanced_barrier(list, count, groups);
+    if (g_present_active.Get() || g_frame_aux_active.Get()) return;
+    if (auto* state = callback ? g_state.load(std::memory_order_acquire) : nullptr) {
+        state->frame_aux.ObserveEnhanced(list, count, groups);
+    }
+}
+#endif
+
 HRESULT STDMETHODCALLTYPE HookResetCommandList(ID3D12GraphicsCommandList* list,
     ID3D12CommandAllocator* allocator, ID3D12PipelineState* pipeline) {
     auto callback = AcquireRendererHookLease();
@@ -632,9 +650,21 @@ void STDMETHODCALLTYPE HookExecuteCommandLists(
     if (callback) CaptureCommandQueue(queue);
     const auto original_started = sampled ? std::chrono::steady_clock::now()
                                           : std::chrono::steady_clock::time_point{};
-    if (state != nullptr && state->frame_aux.Prepared() && !g_frame_aux_active.Get()) {
+    if (state != nullptr && !g_frame_aux_active.Get()) {
         const EmbeddedPresentScope frame_aux_scope(g_frame_aux_active);
-        state->frame_aux.Execute(queue, count, lists, g_execute_command_lists, !g_present_active.Get());
+        std::uintptr_t presented_buffer{};
+        const bool outside_present = !g_present_active.Get();
+        state->frame_aux.Execute(queue, count, lists, g_execute_command_lists, outside_present, &presented_buffer);
+        const bool probe = outside_present && !presented_buffer &&
+            state->present_thread.load(std::memory_order_relaxed) == GetCurrentThreadId() &&
+            GetTickCount64() >= state->next_buffer_probe_ms.load(std::memory_order_relaxed) &&
+            queue->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT;
+        if (presented_buffer || probe) {
+            // Execute has released the channel lock. RenderEmbedded checks
+            // the selected swap chain and its DXGI counter before drawing.
+            const EmbeddedPresentScope present_scope(g_present_active);
+            if (present_scope.Outermost()) RenderEmbedded(nullptr, 0, queue, presented_buffer);
+        }
     } else g_execute_command_lists(queue, count, lists);
     if (sampled) {
         const auto completed = std::chrono::steady_clock::now();
@@ -787,21 +817,85 @@ std::optional<Payload> Wrap(std::string_view key, std::uint32_t unix_seconds,
 namespace ue5mem::embedded {
 namespace {
 
+// Observe progress from the worker. A single "ready" event only proves the
+// first swap chain initialized. Log changes of state, never one line per frame.
+struct RenderProgress {
+    std::chrono::steady_clock::time_point last_check{std::chrono::steady_clock::now()};
+    std::uint64_t presents{}, selected{}, frames{}, submissions{}, display{}, render_thread{};
+    std::string_view previous;
+
+    void Poll(const EmbeddedState& state, std::chrono::steady_clock::time_point now) noexcept {
+        if (!state.diagnostics.logger || now - last_check < std::chrono::seconds(2)) return;
+        last_check = now;
+        const auto delta = [](const auto& counter, std::uint64_t& last) {
+            const auto value = counter.load(std::memory_order_relaxed);
+            return value - std::exchange(last, value);
+        };
+        const auto calls = delta(state.present_calls, presents);
+        const auto chosen = delta(state.selected_presents, selected);
+        const auto drawn = delta(state.submitted_frames, frames);
+        const auto commands = delta(state.execute_hook_calls, submissions);
+        const auto buffers = delta(state.display_submissions, display);
+        const auto owned = delta(state.render_thread_submissions, render_thread);
+        const auto vertices = state.last_ui_vertices.load(std::memory_order_relaxed);
+        std::string_view status;
+        if (drawn) {
+            status = !vertices ? "empty UI draw data" :
+                calls ? "drawing" : "drawing on buffer submission";
+        } else if (calls) {
+            status = chosen ? "no overlay submissions" : "no selected swap chain";
+        } else if (!commands) {
+            status = "no graphics callbacks";
+        } else if (!presents) {
+            status = "waiting for first Present";
+        } else if (!buffers) {
+            status = "no display transitions";
+        } else {
+            status = owned ? "no matching Present" : "no display submissions on render thread";
+        }
+        if (status == previous) return;
+        previous = status;
+        try {
+            anomaly::LogDetails details;
+            details.thread_domain = anomaly::LogThreadDomain::Worker;
+            details.event_id = "render.progress";
+            details.fields = {{"presents", std::to_string(calls)}, {"selected", std::to_string(chosen)},
+                {"frames", std::to_string(drawn)}, {"commands", std::to_string(commands)},
+                {"display", std::to_string(buffers)}, {"render_thread", std::to_string(owned)},
+                {"vertices", std::to_string(vertices)},
+                {"menu_collapsed", anomaly::HostUiMenusCollapsed() ? "1" : "0"},
+                {"all_hidden", anomaly::HostUiAllHidden() ? "1" : "0"}};
+            static_cast<void>(state.diagnostics.logger->Log(anomaly::LogLevel::Info,
+                "render", std::string(status), std::move(details)));
+        } catch (...) {
+        }
+    }
+};
+
 bool InstallHooks() {
     if (g_hooks != nullptr) return false;
     const HookTargets targets = DiscoverD3D12HookTargets();
     if (!targets) return false;
     g_execute_command_lists_target = targets.execute_command_lists;
     g_hooks = std::make_unique<anomaly::HookManager>(anomaly::CreateMinHookBackend());
-    const auto* state = g_state.load(std::memory_order_acquire);
-    if (state != nullptr && state->frame_aux.Prepared()) {
-        if (targets.resource_barrier == nullptr || targets.reset_command_list == nullptr ||
-            !g_hooks->Create(std::string(kRendererHookOwner), kRendererHookGeneration,
+    // A replacement buffer needs submission tracking even when the
+    // optional auxiliary shader is unavailable.
+    if (targets.resource_barrier != nullptr && targets.reset_command_list != nullptr) {
+        if (!g_hooks->Create(std::string(kRendererHookOwner), kRendererHookGeneration,
                 "frame_aux-resource-barrier", targets.resource_barrier,
                 reinterpret_cast<void*>(HookResourceBarrier), reinterpret_cast<void**>(&g_resource_barrier)) ||
             !g_hooks->Create(std::string(kRendererHookOwner), kRendererHookGeneration,
                 "frame_aux-reset-command-list", targets.reset_command_list,
                 reinterpret_cast<void*>(HookResetCommandList), reinterpret_cast<void**>(&g_reset_command_list))) return false;
+#ifdef __ID3D12GraphicsCommandList7_INTERFACE_DEFINED__
+        // Optional on older runtimes. Keep the legacy path available even
+        // when another graphics layer does not expose a distinct Barrier.
+        if (targets.enhanced_barrier != nullptr) {
+            static_cast<void>(g_hooks->Create(std::string(kRendererHookOwner), kRendererHookGeneration,
+                "frame_aux-enhanced-barrier", targets.enhanced_barrier,
+                reinterpret_cast<void*>(HookEnhancedBarrier), reinterpret_cast<void**>(&g_enhanced_barrier)));
+        }
+#endif
     }
     const bool installed = g_hooks->Create(
                std::string(kRendererHookOwner), kRendererHookGeneration, "create-swap-chain",
@@ -881,6 +975,9 @@ bool InstallHooks() {
     g_resize_buffers1 = nullptr;
     g_execute_command_lists = nullptr;
     g_resource_barrier = nullptr;
+#ifdef __ID3D12GraphicsCommandList7_INTERFACE_DEFINED__
+    g_enhanced_barrier = nullptr;
+#endif
     g_reset_command_list = nullptr;
     g_create_swap_chain = nullptr;
     g_create_swap_chain_for_hwnd = nullptr;
@@ -1211,6 +1308,7 @@ void RunEmbeddedPlatform(
     // Kept local on purpose: the diagnostics struct is also read from other threads, so the
     // worker must not assign into it while the session runs.
     bool profile_hook_retry_active = true;
+    RenderProgress progress;
     auto last_account_refresh = std::chrono::steady_clock::time_point{};
     while (!stop_token.stop_requested()) {
         const bool sampled = state.performance.Enabled();
@@ -1261,6 +1359,7 @@ void RunEmbeddedPlatform(
         const auto account_now = std::chrono::steady_clock::now();
         if (account_now - last_account_refresh >= std::chrono::milliseconds(250)) {
             last_account_refresh = account_now;
+            progress.Poll(state, account_now);
             // The payload carries the seal time, so hand over the wall clock and
             // let the channel re-seal when its bucket rolls over.
             const auto wall_clock = std::chrono::duration_cast<std::chrono::seconds>(

@@ -5,6 +5,7 @@
 #include <dxgi.h>
 #include <wrl/client.h>
 
+#include <cstdint>
 #include <unordered_map>
 
 namespace ue5mem::embedded {
@@ -15,6 +16,26 @@ inline constexpr GUID kStreamlineNativeInterface{
     0xadec44e2, 0x61f0, 0x45c3, {0xad, 0x9f, 0x1b, 0x37, 0x37, 0x92, 0x84, 0xff}};
 inline constexpr GUID kEmbeddedPresentationQueue{
     0xd6906f7b, 0x24a6, 0x44c9, {0x82, 0x35, 0xd2, 0xc4, 0xf1, 0x98, 0x5d, 0x13}};
+inline constexpr GUID kEmbeddedCreationQueue{
+    0x7d9295ca, 0xec22, 0x4d3d, {0xb8, 0x8e, 0xa3, 0xbe, 0x82, 0xf2, 0x3b, 0xac}};
+
+// Buffer epochs start at one. A zero tag excludes only the buffers from
+// an unsupported ResizeBuffers1, including when another layer replaces them.
+inline constexpr GUID kBackBufferEpoch{
+    0xb59169c7, 0x0ac4, 0x47ac, {0x93, 0xe8, 0x5f, 0x32, 0xb8, 0x70, 0x69, 0x92}};
+inline constexpr UINT64 kUnsupportedQueueEpoch{};
+
+// Unbound buffers carry the most recent recording ticket. Bound buffers
+// need no writer discovery, including proxy textures without ALLOW_DISPLAY.
+inline constexpr GUID kWriterRecording{
+    0x160b3379, 0x4c39, 0x4ea5, {0x87, 0x97, 0xc4, 0x9d, 0xa7, 0x44, 0x8b, 0x11}};
+inline constexpr UINT64 kBoundWriter = UINT64_MAX;
+
+inline void BindBufferQueue(ID3D12Resource* buffer, ID3D12CommandQueue* queue) noexcept {
+    if (SUCCEEDED(buffer->SetPrivateDataInterface(kEmbeddedPresentationQueue, queue))) {
+        static_cast<void>(buffer->SetPrivateData(kWriterRecording, sizeof(kBoundWriter), &kBoundWriter));
+    }
+}
 
 // Returns an owned reference. Native queues must receive native command lists;
 // creating the latter with a proxy device would mix the two interface families.
@@ -35,23 +56,48 @@ template <typename T>
     return result;
 }
 
+// A queue supplied to ResizeBuffers1 belongs to those particular buffers.
+// Store it on the resources too: a resize outside our callbacks invalidates
+// the binding automatically, even if DXGI reuses the same addresses.
+inline void BindBufferQueues(IDXGISwapChain* swap_chain, ID3D12CommandQueue* queue,
+                             bool supported = true) noexcept {
+    static_cast<void>(swap_chain->SetPrivateDataInterface(kEmbeddedPresentationQueue, queue));
+    if (!queue && supported) return;
+    DXGI_SWAP_CHAIN_DESC desc{};
+    if (FAILED(swap_chain->GetDesc(&desc))) return;
+    for (UINT i = 0; i < desc.BufferCount; ++i) {
+        Microsoft::WRL::ComPtr<ID3D12Resource> buffer;
+        if (SUCCEEDED(swap_chain->GetBuffer(i, IID_PPV_ARGS(&buffer)))) {
+            if (!supported) {
+                static_cast<void>(buffer->SetPrivateData(kBackBufferEpoch,
+                    sizeof(kUnsupportedQueueEpoch), &kUnsupportedQueueEpoch));
+            } else {
+                BindBufferQueue(buffer.Get(), queue);
+            }
+        }
+    }
+}
+
 inline void BindPresentationQueue(IDXGISwapChain* swap_chain, IUnknown* device) noexcept {
     if (swap_chain == nullptr) return;
     auto* queue = AcquireNativeD3D12Interface<ID3D12CommandQueue>(device);
     if (queue == nullptr) return; // DXGI also accepts D3D11 devices here.
     if (queue->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT) {
-        // DXGI owns this reference until the chain is destroyed/rebound.
-        static_cast<void>(swap_chain->SetPrivateDataInterface(kEmbeddedPresentationQueue, queue));
+        // A ResizeBuffers1 queue only applies to that set of buffers. Plain
+        // ResizeBuffers uses the original creation queue again.
+        static_cast<void>(swap_chain->SetPrivateDataInterface(kEmbeddedCreationQueue, queue));
+        BindBufferQueues(swap_chain, queue);
     }
     queue->Release();
 }
 
+template <typename T>
 [[nodiscard]] inline ID3D12CommandQueue* AcquirePresentationQueue(
-    IDXGISwapChain* swap_chain) noexcept {
+    T* owner, REFGUID binding = kEmbeddedPresentationQueue) noexcept {
     ID3D12CommandQueue* queue{};
     UINT size = sizeof(queue);
-    if (swap_chain == nullptr || FAILED(swap_chain->GetPrivateData(
-            kEmbeddedPresentationQueue, &size, &queue))) return nullptr;
+    if (owner == nullptr || FAILED(owner->GetPrivateData(
+            binding, &size, &queue))) return nullptr;
     return queue; // GetPrivateData AddRefs interfaces stored by SetPrivateDataInterface.
 }
 
