@@ -14,6 +14,7 @@
 #include <d3d12.h>
 #include <atomic>
 #include <deque>
+#include <exception>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -560,6 +561,31 @@ void PruneUnmodifiedNative(Context& c) {
     std::erase_if(c.native_edits, [&](const NativeEdit& edit) {
         return !Contains(c.selected_native_ids, edit.id) && !IsNativeModified(edit);
     });
+}
+std::size_t RestoreNativeTargets(Context& c, std::span<const std::uint64_t> ids, bool all) {
+    std::exception_ptr failure;
+    for (auto& edit : c.native_edits) {
+        if (!all && !Contains(ids, edit.id)) continue;
+        try {
+            c.engine->RestoreNative(edit);
+        } catch (...) {
+            if (!failure) failure = std::current_exception();
+            continue;
+        }
+        std::erase(c.selected_native_ids, edit.id);
+        edit.id = 0;
+    }
+    const auto restored = std::erase_if(c.native_edits, [](const NativeEdit& edit) { return !edit.id; });
+    c.native_drag = {};
+    if (all && c.native_edits.empty()) c.next_native_group_id = 1;
+    PruneSingleNativeGroups(c);
+    if (!failure) PruneUnmodifiedNative(c);
+    c.ground_cache = {};
+    c.editor_frame.store({});
+    ++c.edit_revision;
+    ++c.scene_revision;
+    if (failure) std::rethrow_exception(failure);
+    return restored;
 }
 std::uint32_t NativeSelectionSingleGroup(const std::vector<NativeEdit>& edits, std::span<const std::uint64_t> ids) {
     if (ids.size() < 2) return 0;
@@ -1445,7 +1471,8 @@ void BeginHistoryReplay(Context& c,bool redo) {
                 } else {
                     if (found->hidden && !target.hidden) c.engine->SetNativeHidden(*found, false);
                     if (!SamePose(found->pose, target.pose)) c.engine->MoveNative(*found, target.pose);
-                    if (found->custom_data != target.custom_data) static_cast<void>(c.engine->SetNativeCustomData(*found, target.custom_data));
+                    if (found->custom_data != target.custom_data && !c.engine->SetNativeCustomData(*found, target.custom_data))
+                        throw std::runtime_error(c.localizer.Text("error.native_write", "Could not apply native object changes"));
                     if (!found->hidden && target.hidden) c.engine->SetNativeHidden(*found, true);
                 }
                 found->group = target.group;
@@ -1483,7 +1510,16 @@ void BeginHistoryReplay(Context& c,bool redo) {
         const bool metadata = entry->MetadataOnly();
         if (!metadata) ClearSelection(c);
         c.history_replay = HistoryReplay{std::move(*entry),redo,metadata};
-    } catch (...) { c.history.Interrupted(*entry,HistorySnapshot(c),redo); throw; }
+    } catch (...) {
+        c.history.Interrupted(*entry,HistorySnapshot(c),redo);
+        if (!entry->native_changes.empty()) {
+            c.ground_cache = {};
+            c.editor_frame.store({});
+            ++c.edit_revision;
+            ++c.scene_revision;
+        }
+        throw;
+    }
 }
 void TickHistory(Context& c) {
     if (!c.history_replay) return;
@@ -2518,22 +2554,8 @@ void ExecuteAction(Context& c, const Command& command) {
         std::vector<std::uint64_t> target_ids;
         if (command.id) target_ids.push_back(command.id);
         else target_ids = c.selected_native_ids;
-        std::size_t restored{};
-        for (const auto id : target_ids) {
-            const auto found = std::find_if(c.native_edits.begin(), c.native_edits.end(), [&](const NativeEdit& e) { return e.id == id; });
-            if (found == c.native_edits.end()) continue;
-            try { c.engine->RestoreNative(*found); } catch (...) {}
-            std::erase(c.selected_native_ids, found->id);
-            c.native_edits.erase(found);
-            ++restored;
-        }
+        const auto restored = RestoreNativeTargets(c, target_ids, false);
         if (!restored) break;
-        c.native_drag = {};
-        PruneSingleNativeGroups(c);
-        PruneUnmodifiedNative(c);
-        c.ground_cache = {};
-        c.editor_frame.store({});
-        ++c.edit_revision; ++c.scene_revision;
         if (restored == 1) {
             EditFeedback(c, c.localizer.Text("native.restored_feedback", "Native scene object restored"));
         } else {
@@ -2544,17 +2566,7 @@ void ExecuteAction(Context& c, const Command& command) {
         break;
     }
     case Action::restore_all_native: {
-        std::size_t restored{};
-        for (auto& edit : c.native_edits) {
-            try { c.engine->RestoreNative(edit); ++restored; } catch (...) {}
-        }
-        c.native_edits.clear();
-        c.selected_native_ids.clear();
-        c.native_drag = {};
-        c.next_native_group_id = 1;
-        c.ground_cache = {};
-        c.editor_frame.store({});
-        ++c.edit_revision; ++c.scene_revision;
+        const auto restored = RestoreNativeTargets(c, {}, true);
         const auto count_str = std::to_string(restored);
         const std::array args{std::string_view(count_str)};
         EditFeedback(c, c.localizer.Format("native.restored_all_feedback", "Restored {0} native scene objects", args));
@@ -2610,7 +2622,7 @@ void ExecuteAction(Context& c, const Command& command) {
             if (found == c.native_edits.end() || !c.engine->NativeAlive(*found)) continue;
             auto next = found->custom_data;
             if (command.custom_data_index < 0) {
-                next.clear();
+                next = found->original_custom_data;
             } else {
                 const auto idx = static_cast<std::size_t>(command.custom_data_index);
                 if (next.size() <= idx) next.resize(idx + 1, 0.0f);

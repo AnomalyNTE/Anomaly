@@ -59,7 +59,15 @@ struct HistoryEntry {
         });
     }
     std::size_t Bytes() const {
-        auto size = sizeof(*this)+changes.capacity()*sizeof(HistoryChange)+(selection_before.capacity()+selection_after.capacity())*sizeof(std::uint64_t)+native_changes.capacity()*sizeof(HistoryNativeChange);
+        auto size = sizeof(*this) + changes.capacity() * sizeof(HistoryChange) +
+            native_changes.capacity() * sizeof(HistoryNativeChange) +
+            (selection_before.capacity() + selection_after.capacity() +
+             native_selection_before.capacity() + native_selection_after.capacity()) * sizeof(std::uint64_t);
+        const auto native_bytes = [](const NativeEdit& edit) {
+            return edit.asset.capacity() + 1 + edit.actor_name.capacity() + 1 +
+                (edit.custom_data.capacity() + edit.original_custom_data.capacity()) * sizeof(float);
+        };
+        for (const auto& change : native_changes) size += native_bytes(change.before) + native_bytes(change.after);
         const auto item_bytes = [](const Item& item) {
             return item.asset.capacity()+1+item.subgroups.capacity()*sizeof(std::uint32_t)+item.custom_data.capacity()*sizeof(float);
         };
@@ -102,6 +110,8 @@ inline HistoryEntry HistoryDifference(EditKind kind,const HistoryState& before,c
 }
 inline HistoryState HistoryEndpoint(const HistoryEntry& entry,bool after) {
     HistoryState result; result.selection = after ? entry.selection_after : entry.selection_before; result.root = after ? entry.root_after : entry.root_before;
+    result.native_selection = after ? entry.native_selection_after : entry.native_selection_before;
+    for (const auto& change : entry.native_changes) result.native_edits.push_back(after ? change.after : change.before);
     if (const auto& names = after ? entry.names_after : entry.names_before) result.names = *names;
     for (const auto& change : entry.changes) if (const auto& item = after ? change.after : change.before) result.objects.push_back({change.id,*item});
     return result;
@@ -131,12 +141,18 @@ public:
         // portion on the opposite stack, rather than losing either direction.
         std::unordered_set<std::uint64_t> ids; for (const auto& change : entry.changes) ids.insert(change.id);
         std::erase_if(actual.objects,[&](const auto& object) { return !ids.contains(object.id); });
+        std::erase_if(actual.native_edits, [&](const NativeEdit& edit) {
+            return std::none_of(entry.native_changes.begin(), entry.native_changes.end(),
+                [&](const HistoryNativeChange& change) { return SameNativeKey(edit, change.before); });
+        });
         auto before = HistoryEndpoint(entry,false),after = HistoryEndpoint(entry,true);
         if (!entry.names_before) before.names = after.names = actual.names;
         auto remaining = redo ? HistoryDifference(entry.kind,actual,after) : HistoryDifference(entry.kind,before,actual);
         auto completed = redo ? HistoryDifference(entry.kind,before,actual) : HistoryDifference(entry.kind,actual,after);
-        if (!remaining.changes.empty() || remaining.names_before) Push(redo ? redo_ : undo_,std::move(remaining));
-        if (!completed.changes.empty() || completed.names_before) Push(redo ? undo_ : redo_,std::move(completed));
+        if (!remaining.changes.empty() || !remaining.native_changes.empty() || remaining.names_before)
+            Push(redo ? redo_ : undo_,std::move(remaining));
+        if (!completed.changes.empty() || !completed.native_changes.empty() || completed.names_before)
+            Push(redo ? undo_ : redo_,std::move(completed));
     }
     std::size_t UndoCount() const { return undo_.size(); }
     std::size_t RedoCount() const { return redo_.size(); }

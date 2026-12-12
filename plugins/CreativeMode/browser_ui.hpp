@@ -161,7 +161,8 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
         const std::vector<float>& current_custom_data,
         bool& open_flag,
         bool editable_flag,
-        bool can_reset_any,
+        bool can_reset,
+        const std::string& reset_label,
         auto&& on_set_variant,
         auto&& on_reset_variant) {
         const bool has_custom = !current_custom_data.empty();
@@ -178,7 +179,7 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                 TextLocalized("variant.section", "Color / style variant") +
                 "###var-sec-" + id_prefix;
         }
-        if (selected_button(header, has_custom || can_reset_any, -1.0f)) open_flag = !open_flag;
+        if (selected_button(header, has_custom || can_reset, -1.0f)) open_flag = !open_flag;
         if (!open_flag) return;
         // Three columns keep every cell wider than a CJK glyph; the host wraps a
         // button label to its cell width and a one-glyph cell splits the UTF-8 bytes.
@@ -205,7 +206,7 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                 on_set_variant(std::min(32, cur_variant + 1));
             }
         }
-        if (button(TextLocalized("variant.reset", "Reset") + "###var-rst-" + id_prefix, editable_flag && (has_custom || can_reset_any), -1.0f)) {
+        if (button(reset_label + "###var-rst-" + id_prefix, editable_flag && can_reset, -1.0f)) {
             on_reset_variant();
         }
         if (has_custom && current_custom_data.size() > 1) {
@@ -644,7 +645,7 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                                 }
                             };
                             draw_variant_selector("browse", r.catalog_custom_data, r.variant_picker_open,
-                                view->ready && AssetPath(s.asset), false,
+                                view->ready && AssetPath(s.asset), !r.catalog_custom_data.empty(), TextLocalized("variant.reset", "Reset"),
                                 [&](int variant) {
                                     if (variant <= 0 && r.catalog_custom_data.size() <= 1) {
                                         r.catalog_custom_data.clear();
@@ -1076,7 +1077,8 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                             }
                         }
                         draw_variant_selector("scene", selected->item.custom_data, r.scene_variant_picker_open,
-                            editable && !any_locked && !view->selected_ids.empty(), any_sel_var,
+                            editable && !any_locked && !view->selected_ids.empty(), any_sel_var || !selected->item.custom_data.empty(),
+                            TextLocalized("variant.reset", "Reset"),
                             [&](int variant) {
                                 Command cmd{Action::set_custom_data, view->world, s, r.selected};
                                 cmd.custom_data_index = 0;
@@ -1131,8 +1133,8 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                     const bool nat_any_cloneable = std::any_of(selected_natives.begin(), selected_natives.end(), [](const NativeEdit* e) {
                         return AssetPath(e->asset);
                     });
-                    const bool nat_any_variant = std::any_of(selected_natives.begin(), selected_natives.end(), [](const NativeEdit* e) {
-                        return !e->custom_data.empty();
+                    const bool can_restore_variant = std::any_of(selected_natives.begin(), selected_natives.end(), [](const NativeEdit* e) {
+                        return e->custom_data != e->original_custom_data;
                     });
                     const std::uint64_t nat_head_id = selected_natives.front()->id ^ (static_cast<std::uint64_t>(selected_natives.size()) << 32);
                     if (!r.drag.Active() && (r.native_pose_revision != view->edit_revision || r.native_pose_id != nat_head_id)) {
@@ -1231,10 +1233,10 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                         }
                     }
                     {
-                        const std::vector<float> empty_cd;
                         const auto& lead_cd = selected_native ? selected_native->custom_data : selected_natives.front()->custom_data;
-                        draw_variant_selector("native", lead_cd.empty() ? empty_cd : lead_cd, r.native_variant_picker_open,
-                            view->ready && !view->has_preview && !view->restoring, nat_any_variant,
+                        draw_variant_selector("native", lead_cd, r.native_variant_picker_open,
+                            view->ready && !view->has_preview && !view->restoring, can_restore_variant,
+                            TextLocalized("native.restore_variant", "Restore original style"),
                             [&](int variant) {
                                 Command cmd{Action::set_native_custom_data, view->world, s};
                                 cmd.custom_data_index = 0;

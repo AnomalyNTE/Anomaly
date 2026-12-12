@@ -661,17 +661,16 @@ private:
                 const auto existing = std::find_if(c_.native_edits.begin(), c_.native_edits.end(), [&](const NativeEdit& e) {
                     return SameNativeKey(e, candidate);
                 });
-                std::uint64_t id{};
-                if (existing != c_.native_edits.end()) {
-                    id = existing->id;
-                } else if (track) {
+                // New entries use the independent scan result, even if tracking reallocates.
+                const bool tracked = existing != c_.native_edits.end();
+                const NativeEdit& src = tracked ? *existing : candidate;
+                if (!tracked && track) {
                     candidate.id = c_.next_native_id++;
-                    id = candidate.id;
                     c_.native_edits.push_back(candidate);
                     added_any = true;
                 }
+                const auto id = src.id;
                 if (id && track && !Contains(tracked_ids, id)) tracked_ids.push_back(id);
-                const NativeEdit& src = (existing != c_.native_edits.end()) ? *existing : candidate;
                 auto entry = NativeEditJson(src);
                 entry["id"] = id ? Json(id) : Json(nullptr);
                 entry["tracked"] = id != 0;
@@ -915,32 +914,16 @@ private:
         if (name == "native.restore") {
             const bool all = args.value("all", false);
             std::vector<std::uint64_t> target_ids;
-            if (all) {
-                target_ids.reserve(c_.native_edits.size());
-                for (const auto& edit : c_.native_edits) target_ids.push_back(edit.id);
-            } else {
+            if (!all) {
                 target_ids = NativeTargetIds(args, true);
                 Check(!target_ids.empty(), "mcp.error_ids", "Invalid or missing object IDs");
             }
-            if (!target_ids.empty()) {
+            if (!c_.native_edits.empty()) {
                 BeginEdit(c_, EditKind::restore);
                 try {
-                    for (const auto id : target_ids) {
-                        const auto found = std::find_if(c_.native_edits.begin(), c_.native_edits.end(), [&](const NativeEdit& e) { return e.id == id; });
-                        if (found == c_.native_edits.end()) continue;
-                        try { c_.engine->RestoreNative(*found); } catch (...) {}
-                        std::erase(c_.selected_native_ids, found->id);
-                        c_.native_edits.erase(found);
-                    }
-                    c_.native_drag = {};
-                    if (all) c_.next_native_group_id = 1;
-                    PruneSingleNativeGroups(c_);
-                    PruneUnmodifiedNative(c_);
+                    RestoreNativeTargets(c_, target_ids, all);
                 } catch (...) { FinishEdit(c_); throw; }
                 FinishEdit(c_);
-                c_.ground_cache = {};
-                c_.editor_frame.store({});
-                ++c_.edit_revision; ++c_.scene_revision;
             }
             return StatusInfo();
         }

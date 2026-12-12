@@ -552,6 +552,8 @@
     "variant.section_active": "配色变体 (#{0})",
     "variant.default": "默认",
     "variant.reset": "恢复默认",
+    "native.restore_variant": "恢复原始配色",
+    "error.native_write": "无法应用原生物体更改",
     "variant.params": "变体参数：{0}",
     "native.selected_multi": "原生：已选 {0} 个物体",
     "native.selected_group": "原生编组 #{0}（{1} 个物体）",

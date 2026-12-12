@@ -7,6 +7,7 @@
 #include <chrono>
 #include <atomic>
 #include <cstring>
+#include <initializer_list>
 #include <map>
 #include <set>
 #include <stdexcept>
@@ -835,17 +836,21 @@ public:
             throw;
         }
     }
-    bool Alive(const LiveItem& item) {
-        const auto actor = Resolve(item.actor);
-        if (!actor) return false;
+    bool ValidObject(Address object) {
+        if (!object) return false;
         if (TryBindOptional(is_valid_state_, "/Script/Engine.KismetSystemLibrary:IsValid", {
                 {"Object", "ObjectProperty", 8}, {"ReturnValue", "BoolProperty", 1}
             })) {
-            if (!Call("/Script/Engine.KismetSystemLibrary:IsValid", Require("/Script/Engine.Default__KismetSystemLibrary"),
-                [&](Parameters& p) { p.Put("Object", actor); }).Get<bool>("ReturnValue")) return false;
+            return Call("/Script/Engine.KismetSystemLibrary:IsValid", Require("/Script/Engine.Default__KismetSystemLibrary"),
+                [&](Parameters& p) { p.Put("Object", object); }).Get<bool>("ReturnValue");
         }
-        return !Call("/Script/Engine.Actor:IsActorBeingDestroyed", actor).Get<bool>("ReturnValue");
+        return true;
     }
+    bool ActorAlive(Handle handle) {
+        const auto actor = Resolve(handle);
+        return ValidObject(actor) && !Call("/Script/Engine.Actor:IsActorBeingDestroyed", actor).Get<bool>("ReturnValue");
+    }
+    bool Alive(const LiveItem& item) { return ActorAlive(item.actor); }
     void Destroy(const LiveItem& item) {
         if (const auto actor = Resolve(item.actor); actor && Alive(item)) Call("/Script/Engine.Actor:K2_DestroyActor", actor);
     }
@@ -1243,13 +1248,7 @@ public:
     }
     bool NativeAlive(const NativeEdit& edit) {
         if (IsFastGeo(edit.kind)) return FastGeoAliveComp(edit) != 0;
-        const auto comp = Resolve(edit.component);
-        if (!comp) return false;
-        if (edit.actor.id) {
-            const auto actor = Resolve(edit.actor);
-            if (!actor || Call("/Script/Engine.Actor:IsActorBeingDestroyed", actor).Get<bool>("ReturnValue")) return false;
-        }
-        return true;
+        return ValidObject(Resolve(edit.component)) && (!edit.actor.id || ActorAlive(edit.actor));
     }
     std::optional<std::pair<Vector, Vector>> TraceGroundForNative(NativeEdit& edit, std::span<Address> extra_ignored) {
         if (!EnsureNativeEdit() || !NativeAlive(edit)) return std::nullopt;
@@ -2022,14 +2021,13 @@ public:
             }
         }
         // Pass 2: FastGeo containers within sphere.
-        if (fastgeo_ready_) {
+        if (fastgeo_ready_ && level_world_.size) {
             const auto current_world = World();
             const auto fg_class = Find("/Script/FastGeoStreaming.FastGeoContainer");
-            const auto object_array = profile_.Address("ue5.GUObjectArray");
-            if (current_world && fg_class && object_array) {
-                const auto total = Read<std::int32_t>(object_array + Offset("objects.numElements"));
-                const auto chunks_count = Read<std::int32_t>(object_array + Offset("objects.numChunks"));
-                const auto chunks_ptr = Read<Address>(object_array + Offset("objects.chunks"));
+            if (current_world && fg_class) {
+                const auto total = Member<std::int32_t>(registry_, "objects.countOffset");
+                const auto chunks_count = Member<std::int32_t>(registry_, "objects.numChunksOffset");
+                const auto chunks_ptr = Member<Address>(registry_, "objects.itemsOffset");
                 if (total > 0 && chunks_count > 0 && chunks_ptr) {
                     std::vector<Address> containers(4096);
                     std::size_t found_count{};
@@ -2156,7 +2154,7 @@ public:
         }
         result.total_matched = found.size();
         std::sort(found.begin(), found.end(), [](const AreaEntry& a, const AreaEntry& b) {
-            if (std::abs(a.dist_sq - b.dist_sq) > 1.0) return a.dist_sq < b.dist_sq;
+            if (a.dist_sq != b.dist_sq) return a.dist_sq < b.dist_sq;
             if (a.comp != b.comp) return a.comp < b.comp;
             return a.hit_item < b.hit_item;
         });
@@ -2232,6 +2230,12 @@ public:
     }
     void MoveNative(NativeEdit& edit, const Pose& pose, bool rebuild_physics = true) {
         if (!pose.Valid() || !EnsureNativeEdit()) return;
+        if (edit.hidden && IsIsmNative(edit.kind)) {
+            // History replay can change the pose while the instance is still parked.
+            edit.pose = pose;
+            RefreshNativeBounds(edit, NativeWorldTransform(edit, pose));
+            return;
+        }
         if (IsFastGeo(edit.kind)) {
             MoveFastGeoNative(edit, pose, rebuild_physics);
             return;
@@ -2315,9 +2319,10 @@ public:
                 if (stride == 0 || stride > MaxCustomDataFloats) return false;
                 std::vector<float> buf(stride, 0.0f);
                 for (std::size_t i = 0; i < std::min(stride, next.size()); ++i) buf[i] = next[i];
-                if (!WriteNativeBytes(cd_arr.data + static_cast<Address>(edit.instance_index) * stride * sizeof(float),
-                                      buf.data(), stride * sizeof(float))) return false;
-                FastGeoRebuildRender(comp, *vt, !edit.hidden);
+                const auto destination = cd_arr.data + static_cast<Address>(edit.instance_index) * stride * sizeof(float);
+                WriteFastGeoFields({{destination, buf.data(), stride * sizeof(float)}});
+                // Only this instance is parked. Other instances share the render proxy.
+                FastGeoRebuildRender(comp, *vt, true);
                 NormalizeCustomData(buf);
                 edit.custom_data = std::move(buf);
                 return true;
@@ -2327,7 +2332,7 @@ public:
             const auto count = static_cast<std::size_t>(comp_cd.count);
             std::vector<float> buf(count, 0.0f);
             for (std::size_t i = 0; i < std::min(count, next.size()); ++i) buf[i] = next[i];
-            if (!WriteNativeBytes(comp_cd.data, buf.data(), count * sizeof(float))) return false;
+            WriteFastGeoFields({{comp_cd.data, buf.data(), count * sizeof(float)}});
             FastGeoRebuildRender(comp, *vt, !edit.hidden);
             NormalizeCustomData(buf);
             edit.custom_data = std::move(buf);
@@ -2376,13 +2381,15 @@ public:
         return true;
     }
     void RestoreNative(NativeEdit& edit) {
-        if (!NativeAlive(edit) || !EnsureNativeEdit()) return;
+        if (!NativeAlive(edit)) return;
+        if (!EnsureNativeEdit()) LocalizedStatus("error.native_write", "Could not apply native object changes");
         if (IsFastGeo(edit.kind)) {
             RestoreFastGeoNative(edit);
             return;
         }
         if (edit.hidden) SetNativeHidden(edit, false);
-        if (edit.custom_data != edit.original_custom_data) static_cast<void>(SetNativeCustomData(edit, edit.original_custom_data));
+        if (edit.custom_data != edit.original_custom_data && !SetNativeCustomData(edit, edit.original_custom_data))
+            LocalizedStatus("error.native_write", "Could not apply native object changes");
         MoveNative(edit, edit.original_pose);
         if (edit.kind == NativeKind::static_mesh && edit.mobility_changed) {
             if (const auto comp = Resolve(edit.component)) {
@@ -2835,12 +2842,54 @@ private:
             InvokeVoid1(vt.fin_create_phys, comp);
         }
     }
-    void FastGeoUpdateIsmBounds(Address comp, const Transform& comp_tf, const Vector& lmin, const Vector& lmax) {
+    struct FastGeoField {
+        Address address;
+        const void* value;
+        std::size_t size;
+    };
+    void WriteFastGeoFields(std::initializer_list<FastGeoField> fields) {
+        // A transform and its bounds must be published together. Snapshot all
+        // fields before touching the first one, including the packed box flag.
+        std::array<std::uint8_t, sizeof(editor::Matrix44) + 2 * sizeof(MeshBounds) + sizeof(NativeBox)> previous;
+        static_assert(2 * sizeof(Transform) + sizeof(MeshBounds) <= sizeof(previous));
+        static_assert(MaxCustomDataFloats * sizeof(float) <= sizeof(previous));
+        std::size_t offset{};
+        for (const auto& field : fields) {
+            if (field.size > previous.size() - offset ||
+                core_.read_memory(core_.user, field.address, {previous.data() + offset, field.size}).code != 0)
+                LocalizedStatus("error.memory", "Engine object memory is unavailable");
+            offset += field.size;
+        }
+        offset = 0;
+        for (auto it = fields.begin(); it != fields.end(); ++it) {
+            offset += it->size;
+            if (WriteNativeBytes(it->address, it->value, it->size)) continue;
+            // A failed copy may already have written part of its destination.
+            for (auto undo = it + 1; undo != fields.begin();) {
+                --undo;
+                offset -= undo->size;
+                if (!WriteNativeBytes(undo->address, previous.data() + offset, undo->size)) {
+                    std::array<std::uint8_t, sizeof(previous)> actual;
+                    if (core_.read_memory(core_.user, undo->address, {actual.data(), undo->size}).code != 0 ||
+                        std::memcmp(actual.data(), previous.data() + offset, undo->size) != 0)
+                        faulted_ = true;
+                }
+            }
+            LocalizedStatus("error.native_write", "Could not apply native object changes");
+        }
+    }
+    void WriteFastGeoInstance(Address comp, const NativeEdit& edit, const editor::Matrix44& matrix) {
         const auto inst = Read<NativeArray>(comp + fg_.ism_instances_offset);
-        if (!inst.data || inst.count <= 0 || inst.count > 8192) return;
+        if (!inst.data || inst.count > 8192 || edit.instance_index < 0 || edit.instance_index >= inst.count)
+            LocalizedStatus("error.stale", "This placed object no longer exists");
         std::vector<editor::Matrix44> mats(static_cast<std::size_t>(inst.count));
         if (core_.read_memory(core_.user, inst.data, {reinterpret_cast<std::uint8_t*>(mats.data()),
-                mats.size() * sizeof(editor::Matrix44)}).code != 0) return;
+                mats.size() * sizeof(editor::Matrix44)}).code != 0)
+            LocalizedStatus("error.memory", "Engine object memory is unavailable");
+        mats[edit.instance_index] = matrix;
+        const auto& comp_tf = edit.fastgeo_comp_tf;
+        const auto& lmin = edit.local_min;
+        const auto& lmax = edit.local_max;
         const auto m_parent = editor::TransformToMatrix(comp_tf);
         bool any_visible{};
         Vector loc_lo{1e30, 1e30, 1e30}, loc_hi{-1e30, -1e30, -1e30};
@@ -2890,9 +2939,13 @@ private:
         const auto lb = make_bounds(loc_lo, loc_hi);
         const auto wb = make_bounds(wld_lo, wld_hi);
         const NativeBox precomp{wld_lo, wld_hi, 1};
-        WriteNativeBytes(comp + fg_.local_bounds_offset, &lb, sizeof(lb));
-        WriteNativeBytes(comp + fg_.world_bounds_offset, &wb, sizeof(wb));
-        WriteNativeBytes(comp + fg_.ism_precomputed_bounds_offset, &precomp, 49);
+        const auto instance = inst.data + static_cast<std::size_t>(edit.instance_index) * fg_.ism_instance_stride;
+        WriteFastGeoFields({
+            {instance, &matrix, sizeof(matrix)},
+            {comp + fg_.local_bounds_offset, &lb, sizeof(lb)},
+            {comp + fg_.world_bounds_offset, &wb, sizeof(wb)},
+            {comp + fg_.ism_precomputed_bounds_offset, &precomp, offsetof(NativeBox, is_valid) + sizeof(precomp.is_valid)}
+        });
     }
     struct FastGeoPickItem {
         NativeEdit edit;
@@ -3142,12 +3195,21 @@ private:
         if (!vt || !vt->render_valid) return;
         const auto tf = NativeWorldTransform(edit, pose);
         if (edit.kind == NativeKind::fastgeo_static_mesh) {
+            NativeEdit updated;
+            updated.local_min = edit.local_min;
+            updated.local_max = edit.local_max;
+            RefreshNativeBounds(updated, tf);
+            const MeshBounds wb{updated.center, updated.extent, editor::geometry::Length(updated.extent)};
+            WriteFastGeoFields({
+                {comp + fg_.transform1_offset, &tf, sizeof(tf)},
+                {comp + fg_.transform2_offset, &tf, sizeof(tf)},
+                {comp + fg_.world_bounds_offset, &wb, sizeof(wb)}
+            });
             edit.pose = pose;
-            RefreshNativeBounds(edit, tf);
-            WriteNativeBytes(comp + fg_.transform1_offset, &tf, sizeof(tf));
-            WriteNativeBytes(comp + fg_.transform2_offset, &tf, sizeof(tf));
-            const MeshBounds wb{edit.center, edit.extent, editor::geometry::Length(edit.extent)};
-            WriteNativeBytes(comp + fg_.world_bounds_offset, &wb, sizeof(wb));
+            edit.center = updated.center;
+            edit.extent = updated.extent;
+            edit.anchor = updated.anchor;
+            edit.corners = updated.corners;
             FastGeoRebuildRender(comp, *vt, !edit.hidden);
             if (rebuild_physics && edit.fastgeo_has_physics) {
                 FastGeoDestroyPhysics(comp, *vt);
@@ -3157,11 +3219,7 @@ private:
             const auto inv_parent = editor::InvertAffineMatrix(editor::TransformToMatrix(edit.fastgeo_comp_tf));
             if (!inv_parent) return;
             const auto m_local = editor::MultiplyMatrix(editor::TransformToMatrix(tf), *inv_parent);
-            const auto inst = Read<NativeArray>(comp + fg_.ism_instances_offset);
-            if (!inst.data || edit.instance_index < 0 || edit.instance_index >= inst.count) return;
-            WriteNativeBytes(inst.data + static_cast<std::size_t>(edit.instance_index) * fg_.ism_instance_stride,
-                             &m_local, sizeof(m_local));
-            FastGeoUpdateIsmBounds(comp, edit.fastgeo_comp_tf, edit.local_min, edit.local_max);
+            WriteFastGeoInstance(comp, edit, m_local);
             FastGeoRebuildRender(comp, *vt, true);
             if (rebuild_physics && edit.fastgeo_has_physics) {
                 FastGeoDestroyPhysics(comp, *vt);
@@ -3188,8 +3246,6 @@ private:
         } else {
             const auto inv_parent = editor::InvertAffineMatrix(editor::TransformToMatrix(edit.fastgeo_comp_tf));
             if (!inv_parent) return;
-            const auto inst = Read<NativeArray>(comp + fg_.ism_instances_offset);
-            if (!inst.data || edit.instance_index < 0 || edit.instance_index >= inst.count) return;
             editor::Matrix44 m_local{};
             if (hidden) {
                 Pose parked = edit.pose;
@@ -3199,9 +3255,7 @@ private:
             } else {
                 m_local = editor::MultiplyMatrix(editor::TransformToMatrix(NativeWorldTransform(edit, edit.pose)), *inv_parent);
             }
-            WriteNativeBytes(inst.data + static_cast<std::size_t>(edit.instance_index) * fg_.ism_instance_stride,
-                             &m_local, sizeof(m_local));
-            FastGeoUpdateIsmBounds(comp, edit.fastgeo_comp_tf, edit.local_min, edit.local_max);
+            WriteFastGeoInstance(comp, edit, m_local);
             FastGeoRebuildRender(comp, *vt, true);
             if (edit.fastgeo_has_physics) {
                 FastGeoDestroyPhysics(comp, *vt);
@@ -3211,21 +3265,18 @@ private:
         }
     }
     void RestoreFastGeoNative(NativeEdit& edit) {
-        if (edit.custom_data != edit.original_custom_data) static_cast<void>(SetNativeCustomData(edit, edit.original_custom_data));
+        if (edit.custom_data != edit.original_custom_data && !SetNativeCustomData(edit, edit.original_custom_data))
+            LocalizedStatus("error.native_write", "Could not apply native object changes");
         if (edit.kind == NativeKind::fastgeo_static_mesh) {
-            if (edit.hidden) SetFastGeoHidden(edit, false);
             MoveFastGeoNative(edit, edit.original_pose, true);
+            if (edit.hidden) SetFastGeoHidden(edit, false);
             return;
         }
         const auto comp = FastGeoAliveComp(edit);
         if (!comp) return;
         const auto* vt = ValidateFastGeoVtable(comp);
         if (!vt || !vt->render_valid) return;
-        const auto inst = Read<NativeArray>(comp + fg_.ism_instances_offset);
-        if (!inst.data || edit.instance_index < 0 || edit.instance_index >= inst.count) return;
-        WriteNativeBytes(inst.data + static_cast<std::size_t>(edit.instance_index) * fg_.ism_instance_stride,
-                         &edit.original_instance_matrix, sizeof(edit.original_instance_matrix));
-        FastGeoUpdateIsmBounds(comp, edit.fastgeo_comp_tf, edit.local_min, edit.local_max);
+        WriteFastGeoInstance(comp, edit, edit.original_instance_matrix);
         FastGeoRebuildRender(comp, *vt, true);
         if (edit.fastgeo_has_physics) {
             FastGeoDestroyPhysics(comp, *vt);
