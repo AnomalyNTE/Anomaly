@@ -12,7 +12,7 @@ namespace anomaly {
 // Internal host service, not part of the plugin ABI. No diagnostics/log inputs.
 struct TelemetryOptions {
     bool enabled{true};
-    std::wstring endpoint{L"https://telemetry.anomalynte.com/v1/collect"};
+    std::wstring endpoint{L"https://anomaly.bananatelemetry.uk/v1/collect"};
     bool allow_loopback_http{};
     // Empty selects the per-Windows-user LocalAppData identity shared by installations.
     // Its creation time is the first telemetry-enabled start (UTC, whole seconds);
