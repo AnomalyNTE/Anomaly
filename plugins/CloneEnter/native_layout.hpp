@@ -63,6 +63,7 @@ inline Layout native_layout;
 inline anomaly::sdk::ProfileSnapshot compatibility;
 inline bool LoadCompatibility(const AnomalyHostApiV1* host) noexcept {
     try {
+        // "layout" 只用于判定布局，匹配点避开换肤器会改写的 GetAppearance 入口，不能作为函数地址调用。
         if (!compatibility.Load(host,"compatibility.profile.json",{"nte", "HTGame.exe", ".text", "clone-enter-v1"}, {"ProcessEvent.entry"}, false, "layout")) return false;
         Layout parsed;
         parsed.kModifiersArrayOffset=compatibility.Value("kModifiersArrayOffset",65536);
