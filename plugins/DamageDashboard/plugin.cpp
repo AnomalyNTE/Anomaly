@@ -852,7 +852,6 @@ constexpr const char* kPluginVersion = "2.7.1";
 constexpr std::uint32_t kConfigSchemaVersion = 4;
 
 const char* kConfigSchemaJson = R"JSON({
-  "$schema": "http://json-schema.org/draft-07/schema#",
   "type": "object",
   "additionalProperties": false,
   "properties": {

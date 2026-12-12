@@ -1,12 +1,9 @@
 {
-  "$schema": "http://json-schema.org/draft-07/schema#",
-  "$id": "https://anomaly.dev/schemas/plugin-profile.schema.json",
   "title": "Anomaly Plugin Compatibility Profile",
   "type": "object",
   "additionalProperties": false,
   "required": ["schemaVersion", "game", "module", "section", "contract", "layout", "symbols"],
   "properties": {
-    "$schema": { "type": "string", "maxLength": 512 },
     "schemaVersion": { "const": 1 },
     "game": { "$ref": "#/definitions/id" },
     "module": { "type": "string", "minLength": 1, "maxLength": 255, "pattern": "^[A-Za-z0-9_.-]+$" },

@@ -174,7 +174,7 @@ function New-SpdxSbom {
         dataLicense = 'CC0-1.0'
         SPDXID = 'SPDXRef-DOCUMENT'
         name = "Anomaly-$Version-$componentSlug"
-        documentNamespace = "https://anomaly.dev/spdx/$Version/$componentSlug/$SourceCommit"
+        documentNamespace = "https://anomalynte.org/spdx/$Version/$componentSlug/$SourceCommit"
         creationInfo = [pscustomobject]@{
             created = $created
             creators = @('Tool: Anomaly tools/release_artifacts.ps1')

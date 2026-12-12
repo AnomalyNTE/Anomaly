@@ -1,6 +1,4 @@
 {
-  "$schema": "http://json-schema.org/draft-07/schema#",
-  "$id": "https://anomaly.dev/schemas/repository-config.schema.json",
   "title": "Anomaly Repository Configuration v1",
   "type": "object",
   "additionalProperties": false,

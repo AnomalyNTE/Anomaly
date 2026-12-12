@@ -1,5 +1,4 @@
 {
-  "$schema": "https://anomaly.dev/schemas/plugin-profile.schema.json",
   "schemaVersion": 1,
   "game": "nte",
   "module": "HTGame.exe",

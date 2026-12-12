@@ -11,7 +11,6 @@ namespace {
 // 设置文档的 JSON Schema：与 SerializeSettings 的键一一对应。
 // dungeon_table 是写配置时自动生成的「序号对照表」，只读参考，读取时忽略。
 constexpr const char* kSchemaJson = R"JSON({
-  "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
   "additionalProperties": false,
   "required": ["enabled", "configured", "auto_run_pending", "stages", "dungeon", "timing"],
