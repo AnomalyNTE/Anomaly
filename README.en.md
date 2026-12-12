@@ -71,14 +71,14 @@ If Anomaly is useful to you, you can support the project's continued maintenance
 - 🪟 **In-game management UI**: press `Insert` to open the Chinese or English UI and manage plugin enablement, disabling, reload, and settings in one place.
 - 🌐 **Third-party plugin downloads**: browse and install community plugins under **Plugins > Available**, upgrade them under **Updates**, and add trusted plugin sources yourself.
 - 🔥 **Hot mod loading**: in hot mode, enabling, swapping, or removing a mod takes effect immediately — appearances are refreshed in place, resources that cannot be rebound fall back to the **Mod Manager** plugin's world reload, and the game never restarts.
-- 🔌 **Practical built-in plugins**: the package ships 42 user-facing plugins covering coordinates and health, world map markers, entity ESP, combat statistics, equipment management and remote shopping, camera tools, GTA-style fast travel, FPS unlocking, skins and model replacement, vehicles, world building, scene switching, audio replacement, and automation scripts — all disabled by default and enabled on demand.
+- 🔌 **Practical built-in plugins**: the package ships 43 user-facing plugins covering coordinates and health, world map markers, entity ESP, combat statistics, equipment management and remote shopping, camera tools, GTA-style fast travel, FPS unlocking, skins and model replacement, vehicles, world building, scene switching, audio replacement, and automation scripts — all disabled by default and enabled on demand.
 - 🤖 **Automation tasks**: Resource Auto Pickup, Combat Resource Points, Clone Enter, WalletCollector, and 999 Nights Script can teleport, fight, or pick up automatically, and you can stop them at any time from the plugin window.
 - 🧩 **Open plugin framework**: a pure C ABI v1 SDK and unified V1 services, so a plugin project needs neither the runtime source nor the C++ ABI.
 - 🔍 **Memory analysis and developer tools**: inspect process modules, PE sections, and memory regions, with a byte signature scan, an offline TestHost, and other developer tools.
 
 ### 🔌 Built-in plugins
 
-The runtime package ships **42** user-facing built-in plugins, all disabled by default and enabled on demand. Each plugin is described in detail under [built-in plugins](docs/en/user-guide/built-in-plugins.md).
+The runtime package ships **43** user-facing built-in plugins, all disabled by default and enabled on demand. Each plugin is described in detail under [built-in plugins](docs/en/user-guide/built-in-plugins.md).
 
 **UI and information**
 
@@ -150,6 +150,7 @@ The runtime package ships **42** user-facing built-in plugins, all disabled by d
 | **AutoFish** | Automatic casting, hooking, and reeling with continuous fishing, bait restocking, and selling past a threshold |
 | **AutoTaxi** | Completes taxi orders automatically and shows the completion count the game confirms |
 | **AutoClaw** | Picks a doll in the active machine, auto-submits one capture after you pay a round, and shows the server's response |
+| **Volleyball Win** | Finish the current volleyball match with full-star objectives using a button or a configurable hotkey (default `X`) |
 | **Free Fly** | WASD flight and noclip with Space to ascend and Ctrl to descend; the toggle hotkey is configurable |
 
 ### 🌐 Third-party plugins

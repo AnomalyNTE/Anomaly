@@ -1,0 +1,65 @@
+{
+  "schemaVersion": 1,
+  "game": "nte",
+  "module": "HTGame.exe",
+  "section": ".text",
+  "contract": "volleyball-win-v1",
+  "layout": {
+    "registry.items": 16,
+    "registry.count": 36,
+    "registry.chunkSize": 65536,
+    "registry.itemStride": 24,
+    "registry.serial": 16,
+    "object.index": 12,
+    "object.class": 16,
+    "object.name": 24,
+    "struct.super": 64,
+    "struct.propertyLink": 112,
+    "field.class": 8,
+    "field.className": 0,
+    "field.name": 32,
+    "property.size": 52,
+    "property.offset": 68,
+    "property.next": 72,
+    "function.count": 180,
+    "function.size": 182,
+    "world.gameInstance": 560,
+    "gameInstance.localPlayers": 56,
+    "localPlayer.controller": 48,
+    "controller.playerState": 720,
+    "match.recordSize": 96,
+    "match.characterSize": 16,
+    "match.ballGround": 2,
+    "map.size": 80,
+    "map.elements": 0,
+    "map.inlineBits": 16,
+    "map.secondaryBits": 32,
+    "map.bitCount": 40,
+    "map.bitCapacity": 44,
+    "map.freeCount": 52,
+    "map.stride": 32,
+    "map.value": 8
+  },
+  "symbols": [
+    {
+      "name": "GObjects",
+      "candidates": [
+        {
+          "pattern": "48 8B 05 ?? ?? ?? ?? 48 8B 0C C8 48 8B 04 D1 C3 33 C0 48 8B 00 C3",
+          "entry": "48 8B 05",
+          "values": {}
+        }
+      ]
+    },
+    {
+      "name": "GWorld",
+      "candidates": [
+        {
+          "pattern": "48 8B 1D ?? ?? ?? ?? 48 85 DB 74 ?? 41 B0 01",
+          "entry": "48 8B 1D",
+          "values": {}
+        }
+      ]
+    }
+  ]
+}

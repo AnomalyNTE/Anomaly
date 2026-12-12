@@ -1,0 +1,31 @@
+{
+  "schemaVersion": 1,
+  "locale": "zh-CN",
+  "messages": {
+    "window.title": "排球一键胜利",
+    "plugin.description": "进入排球比赛后，点击按钮或按自定义快捷键完成满星目标并结束比赛",
+    "status.ready": "进入排球比赛后，点击按钮或按快捷键即可结算",
+    "status.running": "正在结算比赛…",
+    "status.success": "比赛已结束，已确认获胜比分",
+    "status.world": "等待本地玩家就绪",
+    "status.match": "请先进入一场进行中的排球比赛",
+    "status.character": "本地排球角色尚未就绪",
+    "status.incompatible": "排球接口或参数不匹配，未执行操作",
+    "status.profile": "排球兼容配置不可用或与游戏不匹配",
+    "status.score": "需满足我方 0 至 6 分、对方 0 至 4 分",
+    "status.record": "无法确认本局角色记录，未补分",
+    "status.failed": "未能确认比赛结果，请在游戏中查看",
+    "status.waiting": "等待游戏服务就绪",
+    "hotkey.none": "未绑定",
+    "hotkey.function": "F{0}",
+    "hotkey.space": "空格键",
+    "hotkey.shift": "Shift",
+    "hotkey.ctrl": "Ctrl",
+    "hotkey.alt": "Alt",
+    "hotkey.other": "按键 {0}",
+    "hotkey.capture": "按下新快捷键，按 Esc 取消",
+    "hotkey.label": "快捷键：{0}",
+    "hotkey.conflict": "该按键不可用，请选择其他按键",
+    "action.finish": "满星结束比赛"
+  }
+}

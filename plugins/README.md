@@ -23,6 +23,7 @@
 - `WalletCollector`
 - `NteFreeFly`
 - `AutoFish`
+- `VolleyballWin`
 - `SkinChanger`
 - `ModelScale`
 - `UiButtons`

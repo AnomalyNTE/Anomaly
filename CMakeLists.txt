@@ -2302,6 +2302,14 @@ if(ANOMALY_BUILD_BUILTIN_PLUGINS)
         PACKAGE_NAME HauntedHouse
         OUTPUT_DIRECTORY "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/builtin-plugins/HauntedHouse")
     target_link_libraries(anomaly_builtin_haunted_house PRIVATE nlohmann_json::nlohmann_json)
+
+    anomaly_add_plugin(anomaly_builtin_volleyball_win
+        SOURCES plugins/VolleyballWin/plugin.cpp
+        MANIFEST plugins/VolleyballWin/manifest.json
+        PACKAGE_NAME VolleyballWin
+        OUTPUT_DIRECTORY "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/builtin-plugins/VolleyballWin")
+    target_link_libraries(anomaly_builtin_volleyball_win PRIVATE nlohmann_json::nlohmann_json)
+
     # Test packages exist only when ANOMALY_BUILD_TEST_PLUGINS is on, so every list that
     # reaches their targets is built from the targets that actually exist.
     set(ANOMALY_BUILTIN_PLUGIN_TARGETS
@@ -2312,7 +2320,7 @@ if(ANOMALY_BUILD_BUILTIN_PLUGINS)
         anomaly_builtin_fake_uid anomaly_builtin_camera_tools anomaly_builtin_teleport_camera
         anomaly_builtin_camera_blur_fix anomaly_builtin_better_pose anomaly_builtin_fps_unlocker
         anomaly_builtin_remote_shop
-        anomaly_builtin_haunted_house
+        anomaly_builtin_haunted_house anomaly_builtin_volleyball_win
         anomaly_builtin_wallet_collector anomaly_builtin_box_auto anomaly_builtin_combat_box
         anomaly_builtin_clone_enter anomaly_builtin_auto_daily anomaly_builtin_scene_loader
         anomaly_builtin_nte_quick_ultimate

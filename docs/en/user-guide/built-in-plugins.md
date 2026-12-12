@@ -410,6 +410,20 @@ The default target is `dumper-7.dll`. Put the target DLL into `Anomaly\plugins\D
 
 The plugin is only available in **developer mode** (`audience` is `developer`, and it also checks the developer mode switch at runtime). The multiplier, duration and the three function keys (boost once / continuous boost / restore now) are all adjustable in the window and persist as soon as they change; the three function keys are unbound by default. Time dilation is a local world setting, so server-authoritative results (damage, skill cooldowns and so on) do not get faster.
 
+## Volleyball Win
+
+Enable **Volleyball Win** (`anomaly.volleyball-win`) under **Plugins > Installed**. During a volleyball
+match, click **Finish with full stars** or press the default hotkey `X`. Each press applies only to the current match.
+
+Your team must have 0–6 points and the opposing team 0–4. Outside that range, the plugin displays
+the limits and leaves the match unchanged. Otherwise, it updates your character’s match record for
+the full-star objectives, picks a random final score between the opponent’s current score and 4,
+then brings your team to 7 points for a lead of at least 3. Check the game’s results screen for the
+final star rating and rewards.
+
+Click **Hotkey** and press a new key to save it, or press `Esc` to cancel. If the key is already in use,
+choose another key or use **Finish with full stars**.
+
 ## autofish
 
 `autofish` (`b1ank.autofish`) supports automatic casting at ordinary fishing spots, reeling in after a bite, following the green bar while reeling, and continuous fishing. Open the fishing interface and aim at the water first; after changing fishing spots, cast once manually, then turn on **Enable autofish**.
