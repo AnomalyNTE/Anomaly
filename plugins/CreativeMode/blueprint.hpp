@@ -39,6 +39,7 @@ struct Writer {
         for (unsigned i = 0; i < size; ++i) bytes.push_back(static_cast<std::uint8_t>(value >> (8*i)));
     }
     void Double(double value) { Integer(std::bit_cast<std::uint64_t>(value),8); }
+    void Float(float value) { Integer(std::bit_cast<std::uint32_t>(value),4); }
 };
 struct Reader {
     std::span<const std::uint8_t> bytes;
@@ -50,6 +51,7 @@ struct Reader {
         return result;
     }
     double Double() { return std::bit_cast<double>(Integer(8)); }
+    float Float() { return std::bit_cast<float>(static_cast<std::uint32_t>(Integer(4))); }
     std::string Path() {
         const auto length = Integer(2); Require(length <= 512 && length <= bytes.size()-offset);
         std::string path(reinterpret_cast<const char*>(bytes.data()+offset),static_cast<std::size_t>(length));
@@ -68,7 +70,7 @@ struct Decompressor {
 };
 // v4 is section-based: adding an optional section does not alter the object
 // records. Counts, asset indices and group IDs always use 32-bit wire fields.
-enum class Section : std::uint32_t { scene = 1,assets = 2,objects = 3,groups = 4,locks = 5,hidden = 6 };
+enum class Section : std::uint32_t { scene = 1,assets = 2,objects = 3,groups = 4,locks = 5,hidden = 6,custom_data = 7 };
 inline void AppendSection(Writer& output,Section kind,const Writer& body) {
     Require(body.bytes.size() <= MaximumBytes);
     output.Integer(static_cast<std::uint32_t>(kind),4); output.Integer(body.bytes.size(),4);
@@ -130,6 +132,23 @@ inline std::vector<std::uint8_t> Encode(const Blueprint& blueprint) {
         for (std::size_t i = 0; i < blueprint.items.size(); ++i) if (blueprint.items[i].hidden) hidden.Integer(i,4);
         AppendSection(raw,Section::hidden,hidden);
     }
+    std::vector<std::pair<std::uint32_t,std::vector<float>>> cdata_records;
+    for (std::size_t i = 0; i < blueprint.items.size(); ++i) {
+        auto cd = blueprint.items[i].custom_data;
+        Require(ValidCustomData(cd));
+        NormalizeCustomData(cd);
+        if (!cd.empty()) cdata_records.emplace_back(static_cast<std::uint32_t>(i),std::move(cd));
+    }
+    if (!cdata_records.empty()) {
+        Writer cdata;
+        cdata.Integer(cdata_records.size(),4);
+        for (const auto& [item_index,values] : cdata_records) {
+            cdata.Integer(item_index,4);
+            cdata.Integer(values.size(),2);
+            for (const float v : values) cdata.Float(v);
+        }
+        AppendSection(raw,Section::custom_data,cdata);
+    }
     Require(raw.bytes.size() <= MaximumBytes);
     Compressor compressor; SIZE_T size{};
     static_cast<void>(Compress(compressor.handle,raw.bytes.data(),raw.bytes.size(),nullptr,0,&size));
@@ -155,7 +174,7 @@ inline Blueprint Decode(std::span<const std::uint8_t> file) {
         payload = unpacked;
     } else Require(payload.size() == raw_size);
     Require(Checksum(payload) == checksum);
-    std::array<std::span<const std::uint8_t>,6> sections; Reader directory{payload};
+    std::array<std::span<const std::uint8_t>,7> sections; Reader directory{payload};
     while (directory.offset < payload.size()) {
         const auto kind = directory.Integer(4),length = directory.Integer(4);
         Require(length <= payload.size()-directory.offset);
@@ -227,6 +246,27 @@ inline Blueprint Decode(std::span<const std::uint8_t> file) {
             result.items[static_cast<std::size_t>(index)].hidden = true;
         }
         Require(hidden.offset == hidden.bytes.size());
+    }
+    if (!sections[6].empty()) {
+        Reader cdata{sections[6]};
+        const auto rec_count = cdata.Integer(4);
+        Require(rec_count <= count);
+        std::vector<bool> seen(static_cast<std::size_t>(count));
+        for (std::size_t n = 0; n < rec_count; ++n) {
+            const auto item_index = cdata.Integer(4);
+            const auto val_count = cdata.Integer(2);
+            Require(item_index < count && !seen[static_cast<std::size_t>(item_index)] && val_count && val_count <= MaxCustomDataFloats);
+            seen[static_cast<std::size_t>(item_index)] = true;
+            auto& target = result.items[static_cast<std::size_t>(item_index)].custom_data;
+            target.resize(static_cast<std::size_t>(val_count));
+            for (std::size_t v = 0; v < val_count; ++v) {
+                const float f = cdata.Float();
+                Require(std::isfinite(f));
+                target[v] = f;
+            }
+            NormalizeCustomData(target);
+        }
+        Require(cdata.offset == cdata.bytes.size());
     }
     return result;
 }
