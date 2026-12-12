@@ -3192,6 +3192,19 @@ void DrawLauncherMissingCoverMark(
         ImGui::GetColorU32(ink), glyph);
 }
 
+void DrawLauncherModPreview(const ImTextureID texture, const float width, const float height,
+    const std::string& title) {
+    if (!ImGui::BeginTooltip()) return;
+    if (texture != 0) {
+        const float scale = (std::min)(Scale(720.0f) / width, Scale(270.0f) / height);
+        ImGui::Image(texture, ImVec2(width * scale, height * scale));
+    } else {
+        ImGui::TextDisabled("%s", Tr(anomaly::MessageId::LauncherMsgLoadingPreview).c_str());
+    }
+    ImGui::TextDisabled("%s", title.c_str());
+    ImGui::EndTooltip();
+}
+
 // Draws a mod's cover inside a slot: whole, centred, aspect preserved, and on a placeholder until
 // the icon has been decoded. A grid cell is the same slot a list row uses, just wider, so nothing
 // is cropped to fill it: the artwork is shown as the author drew it.
@@ -3201,7 +3214,9 @@ void DrawLauncherModCoverImage(
     ImTextureID texture{};
     float image_width = 0.0f;
     float image_height = 0.0f;
-    if (const auto* icon = LauncherModIcon(entry); icon != nullptr && icon->texture != nullptr) {
+    const auto* icon = LauncherModIcon(entry);
+    const bool has_cover = icon != nullptr && icon->texture != nullptr;
+    if (has_cover) {
         texture = reinterpret_cast<ImTextureID>(icon->texture.Get());
         image_width = static_cast<float>(icon->width);
         image_height = static_cast<float>(icon->height);
@@ -3222,8 +3237,13 @@ void DrawLauncherModCoverImage(
     const ImVec2 image_size(image_width * scale, image_height * scale);
     const ImVec2 top_left(slot_min.x + (slot_size.x - image_size.x) * 0.5f,
         slot_min.y + (slot_size.y - image_size.y) * 0.5f);
-    ImGui::GetWindowDrawList()->AddImage(texture, top_left,
-        ImVec2(top_left.x + image_size.x, top_left.y + image_size.y));
+    const ImVec2 bottom_right(top_left.x + image_size.x, top_left.y + image_size.y);
+    ImGui::GetWindowDrawList()->AddImage(texture, top_left, bottom_right);
+    // A category's button also includes its caption. Only the artwork opens the preview.
+    if (has_cover && ImGui::IsItemHovered() && ImGui::IsMouseHoveringRect(top_left, bottom_right)) {
+        DrawLauncherModPreview(texture, image_width, image_height,
+            entry.display_name.empty() ? entry.name : entry.display_name);
+    }
 }
 
 void DrawLauncherModCover(const LauncherModEntry& entry) {
@@ -6250,27 +6270,11 @@ void DrawBrowseMode(
                 ImVec2(box_origin.x + offset.x + width, box_origin.y + offset.y + height));
         }
         if (ImGui::IsItemHovered()) {
-            ImGui::BeginTooltip();
-            if (auto* large = LauncherThumbTexture(item.large_url); large != nullptr) {
-                float height = Scale(270.0f);
-                float width = Scale(480.0f);
-                if (const auto size = g_thumb_sizes.find(item.large_url);
-                    size != g_thumb_sizes.end() && size->second.second > 0) {
-                    width = height * static_cast<float>(size->second.first) /
-                        static_cast<float>(size->second.second);
-                    if (width > Scale(720.0f)) {
-                        width = Scale(720.0f);
-                        height = width * static_cast<float>(size->second.second) /
-                            static_cast<float>(size->second.first);
-                    }
-                }
-                ImGui::Image(reinterpret_cast<ImTextureID>(large), ImVec2(width, height));
-            } else {
-                ImGui::TextDisabled("%s",
-                    Tr(anomaly::MessageId::LauncherMsgLoadingPreview).c_str());
-            }
-            ImGui::TextDisabled("%s", item.name.c_str());
-            ImGui::EndTooltip();
+            auto* large = LauncherThumbTexture(item.large_url);
+            const auto size = g_thumb_sizes.find(item.large_url);
+            const auto [width, height] = size != g_thumb_sizes.end() ? size->second : std::pair{480, 270};
+            DrawLauncherModPreview(reinterpret_cast<ImTextureID>(large),
+                static_cast<float>(width), static_cast<float>(height), item.name);
         }
         ImGui::SameLine();
         ImGui::BeginGroup();
