@@ -1092,49 +1092,6 @@ std::shared_ptr<ThemeLayoutCache> LoadThemeLayoutCache(
         (channel(color.blue) << 16U) | (channel(color.alpha * alpha) << 24U);
 }
 
-// The shell root window, recorded while it draws so the render loop can keep it
-// behind every plugin window.
-ImGuiWindow* g_platform_shell_root = nullptr;
-bool g_platform_shell_visible = false;
-
-// Rectangles of the plugin windows drawn on top last frame. The shell's
-// geometric hits consult this instead of ImGui's hover ownership: a plugin
-// window being present must not disable the shell's own controls, but a pointer
-// inside one of these rectangles must not reach through it either.
-std::vector<ImRect> g_plugin_window_rects;
-ULONGLONG g_plugin_window_rects_stamp_ms = 0;
-
-[[nodiscard]] bool PointerOverShell() noexcept;
-
-void RecordPluginWindowRects() {
-    g_plugin_window_rects.clear();
-    if (!g_platform_shell_visible || g_platform_shell_root == nullptr) return;
-    ImGuiContext* const context = ImGui::GetCurrentContext();
-    if (context == nullptr) return;
-    for (ImGuiWindow* const window : context->Windows) {
-        if (window == nullptr || !window->Active || window->Hidden) continue;
-        if ((window->Flags & ImGuiWindowFlags_Tooltip) != 0) continue;
-        if (window->RootWindow != window) continue;
-        if (window == g_platform_shell_root) continue;
-        // Only plugin-owned top-level windows occlude the shell. ImGui internals
-        // (e.g. Debug##Default) are not windows the user can see on top.
-        if (window->Name == nullptr ||
-            std::strstr(window->Name, "anomaly-plugin:") == nullptr) {
-            continue;
-        }
-        g_plugin_window_rects.push_back(window->Rect());
-    }
-    g_plugin_window_rects_stamp_ms = GetTickCount64();
-}
-
-[[nodiscard]] bool PointerOverShell() noexcept {
-    const ImVec2 pointer = ImGui::GetIO().MousePos;
-    for (const ImRect& rect : g_plugin_window_rects) {
-        if (rect.Contains(pointer)) return false;
-    }
-    return true;
-}
-
 class PlatformUi final : public std::enable_shared_from_this<PlatformUi> {
 public:
     PlatformUi(
@@ -1868,15 +1825,12 @@ public:
         const bool visible = ui->begin_window(
             ui->user, {title.data(), title.size()}, nullptr,
             ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoCollapse |
-                ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoMove |
-                ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoScrollbar |
-                ImGuiWindowFlags_NoScrollWithMouse) != 0;
+                ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
+                ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse) != 0;
         ImGui::PopStyleVar();
         if (visible) {
             const ImVec2 management_window_origin = ImGui::GetWindowPos();
             const ImVec2 management_window_size = ImGui::GetWindowSize();
-            g_platform_shell_root = ImGui::GetCurrentWindow()->RootWindow;
-            g_platform_shell_visible = !notice_pending && !ManagementShellCollapsed();
             management_shell_locked_ = anomaly::HostUiCurrentWindowLocked();
             UpdateLayout();
             // Unanswered: draw no shell, only the card.
@@ -4479,7 +4433,7 @@ private:
                 Offset(origin, width, one_row ? row_height : row_height * 2.0f));
             if (ImGui::IsMouseClicked(ImGuiMouseButton_Left) &&
                 drag_bounds.Contains(pointer) && !ImGui::IsAnyItemHovered() &&
-                PointerOverShell()) {
+                ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows)) {
                 plugin_topbar_drag_ = true;
             }
             if (plugin_topbar_drag_) {
@@ -5166,7 +5120,10 @@ private:
         ImGui::InvisibleButton("tile", ImVec2(hit_width, size.y));
         const bool hovered = ImGui::IsItemHovered();
         const ImVec2 mouse = ImGui::GetIO().MousePos;
-        const bool shell_owns_pointer = PointerOverShell();
+        // The tile can already own the active ID. Still use ImGui's window
+        // ordering for geometric hits on the star and switch.
+        const bool shell_owns_pointer = ImGui::IsWindowHovered(
+            ImGuiHoveredFlags_ChildWindows | ImGuiHoveredFlags_AllowWhenBlockedByActiveItem);
         const bool pointer_on_switch =
             mouse.x >= switch_position.x && mouse.x <= switch_position.x + switch_size.x &&
             mouse.y >= switch_position.y && mouse.y <= switch_position.y + switch_size.y;
@@ -5609,7 +5566,7 @@ private:
             // the pointer actually travels: a press that lands near the cards must
             // never be mistaken for a window grab.
             plugin_grid_drag_ = !plugin_press_in_strip_ && inside_grid &&
-                !inside_cards && !over_pager && PointerOverShell();
+                !inside_cards && !over_pager;
             plugin_grid_drag_origin_ = press;
         }
         if (plugin_grid_drag_) {
@@ -10105,14 +10062,6 @@ void PreparePlatformUiResources() noexcept {
 }
 
 void DrawPlatformUi() {
-    g_platform_shell_root = nullptr;
-    g_platform_shell_visible = false;
-    // A frame that never ran the plugin sync (minimized host, suppressed route,
-    // embedded loop skipped) must not keep occluding the shell with old rects.
-    if (!g_plugin_window_rects.empty() && g_plugin_window_rects_stamp_ms != 0 &&
-        GetTickCount64() - g_plugin_window_rects_stamp_ms > 2000ULL) {
-        g_plugin_window_rects.clear();
-    }
     if (anomaly::HostUiAllHidden()) return;
     std::shared_ptr<PlatformUi> ui;
     {
@@ -10133,17 +10082,6 @@ bool PlatformUiCapturingHotkey() noexcept {
     } catch (...) {
         return false;
     }
-}
-
-// Called from the embedded frame loop right after plugins.Draw(): the shell's
-// occlusion rectangles must describe the plugin windows drawn this frame, and a
-// suppressed draw or hidden/collapsed shell clears them without scanning windows.
-void SyncPlatformPluginWindowRects(const bool plugins_drawn) {
-    if (!plugins_drawn || !g_platform_shell_visible) {
-        g_plugin_window_rects.clear();
-        return;
-    }
-    RecordPluginWindowRects();
 }
 
 void FlushPlatformUiActions() {
@@ -10640,16 +10578,8 @@ void RunPlatform(
             std::scoped_lock lock(*plugin_mutex);
             DrawPlatformUi();
             // No plugin draw before the notice is accepted.
-            const bool plugin_draw_suppressed = anomaly::HostUiPluginDrawSuppressed();
-            if (!plugin_draw_suppressed) {
+            if (!anomaly::HostUiPluginDrawSuppressed()) {
                 plugins.Draw(ImGui::GetCurrentContext());
-            }
-            SyncPlatformPluginWindowRects(!plugin_draw_suppressed);
-            // Plugin windows always sit above the framework shell: clicking the
-            // shell must not raise it over them, so the shell goes to the display
-            // back every frame, children first after their root.
-            if (g_platform_shell_root != nullptr && !plugin_draw_suppressed) {
-                ImGui::BringWindowToDisplayBack(g_platform_shell_root);
             }
         }
         ImGui::Render();
