@@ -193,6 +193,28 @@ On the Pink Paw map the plugin also broadcasts compatible coordinate messages, f
 
 The extra draw distance defaults to `0`, which means the game default draw distance is used entirely; the plugin imposes no artificial upper bound. The view FOV defaults to `0`, which means **the camera is left completely alone**: the input box then shows the game's current view FOV as read by the plugin (measured at `80` in this game; it stays `0` until a value has been read), and the step buttons start from that number instead of jumping from `0` to the minimum. Entering `0` or clicking **Restore game default** returns to that state and writes the read game FOV back; any other value is clamped to between `15` and `170` degrees and written back to the camera continuously while the plugin runs. The free camera and "stream the scene around the camera" are off by default, and the activation key is `F6`. With that option enabled, the plugin only makes the scene stream in at the local PlayerController's free camera position and rotation while the free camera is active; when it is off, the game's original streaming position is fully preserved.
 
+## Teleport Camera
+
+Enable **Teleport Camera** (`anomaly.teleport-camera`) under **Plugins > Installed** and choose a distant
+destination that opens the transfer screen. The transition is inspired by the way GTA switches
+between characters. The camera rises to 30, 150 and 600 metres above the player,
+glides to the destination and descends in three stages. After a jump of more than 30 metres, the plugin
+waits up to one second for the transfer screen to activate. Moving more than 3 metres from the landing
+point cancels that wait. A new long jump updates the departure point. Vertical transfers also adjust
+the camera to the destination's elevation. The camera may pass through a roof when landing indoors.
+
+During longer loads, the plugin holds an aerial frame in video memory without reading the pixels back
+to the CPU or writing them to disk. Two drifting cloud layers change colour with the in-game day and
+night cycle. The plugin skips these layers in rain, heavy cloud or when weather data is unavailable.
+If capture or HUD drawing is unavailable, the live camera keeps hovering. The camera descends when
+the transfer screen closes. If the screen never signals that it has closed, the plugin stops waiting
+about 35 seconds after the flight begins.
+
+Disable the original `NTETeleportCamera` mod first. Restart the game once if its HUD blueprint is already
+loaded. The plugin supports hot reload. Disabling or reloading it mid-flight restores the view and interface.
+If the game had already paused world rendering and the same loading screen is still active, the plugin
+restores that pause once the interface is visible again. The next qualifying transfer starts a new sequence.
+
 ## WalletCollector
 
 | | |

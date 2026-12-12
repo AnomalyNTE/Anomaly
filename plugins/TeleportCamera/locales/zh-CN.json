@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "locale": "zh-CN",
+  "messages": {
+    "window.title": "传送运镜",
+    "plugin.description": "远距离传送采用 GTA 风格的运镜，镜头分三段升空，飞越城市，在加载期间悬停，随后俯冲回角色身后\n使用前请停用 NTETeleportCamera 模组",
+    "status.unavailable": "传送运镜未能验证游戏接口，已保留原版传送画面",
+    "status.live": "高空截图不可用，悬停期间将保留实时画面",
+    "status.anchor": "无法在 {0} 创建额外的场景加载源，运镜将继续",
+    "status.landed": "传送运镜已完成，镜头已交还角色",
+    "status.interrupted": "传送运镜在 {0} 中断，正在恢复游戏画面"
+  }
+}

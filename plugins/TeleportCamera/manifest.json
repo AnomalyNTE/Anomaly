@@ -1,0 +1,32 @@
+{
+  "schemaVersion": 2,
+  "id": "anomaly.teleport-camera",
+  "name": "Teleport Camera",
+  "description": "Adds a GTA-style camera transition to fast travel. The camera rises in three stages, glides over the city and dives back behind your character. Disable the NTETeleportCamera mod before use.",
+  "author": "Anomaly",
+  "license": "AGPL-3.0-only",
+  "version": "1.0.0",
+  "entry": "plugin.dll",
+  "api": {"major": 1, "minMinor": 0, "maxMinor": 0},
+  "games": ["nte"],
+  "builds": ["nte-*"],
+  "loadPhase": "game-ready",
+  "services": [
+    {"id": "anomaly.core", "minVersion": 1},
+    {"id": "anomaly.game-lifecycle", "minVersion": 1},
+    {"id": "anomaly.localization", "minVersion": 1},
+    {"id": "anomaly.profile", "minVersion": 1},
+    {"id": "anomaly.json", "minVersion": 1},
+    {"id": "anomaly.interop.signature", "minVersion": 1},
+    {"id": "anomaly.ue5.objects", "minVersion": 1, "optional": true},
+    {"id": "anomaly.ue5.names", "minVersion": 1, "optional": true},
+    {"id": "anomaly.ue5.process-event", "minVersion": 1, "optional": true},
+    {"id": "anomaly.ue5.ahud", "minVersion": 1, "optional": true},
+    {"id": "anomaly.nte.player", "minVersion": 1, "optional": true},
+    {"id": "anomaly.ue5.world", "minVersion": 1, "optional": true}
+  ],
+  "capabilities": [
+    "ui", "json", "memory-read", "interop-signature", "game-events",
+    "ue5-objects", "ue5-names", "ue5-ahud", "nte-player-snapshot", "ue5-world"
+  ]
+}

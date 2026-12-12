@@ -71,14 +71,14 @@ If Anomaly is useful to you, you can support the project's continued maintenance
 - 🪟 **In-game management UI**: press `Insert` to open the Chinese or English UI and manage plugin enablement, disabling, reload, and settings in one place.
 - 🌐 **Third-party plugin downloads**: browse and install community plugins under **Plugins > Available**, upgrade them under **Updates**, and add trusted plugin sources yourself.
 - 🔥 **Hot mod loading**: in hot mode, enabling, swapping, or removing a mod takes effect immediately — appearances are refreshed in place, resources that cannot be rebound fall back to the **Mod Manager** plugin's world reload, and the game never restarts.
-- 🔌 **Practical built-in plugins**: the package ships 41 user-facing plugins covering coordinates and health, world map markers, entity ESP, combat statistics, equipment management and remote shopping, camera and FPS unlocking, skins and model replacement, vehicles, world building, scene switching, audio replacement, and automation scripts — all disabled by default and enabled on demand.
+- 🔌 **Practical built-in plugins**: the package ships 42 user-facing plugins covering coordinates and health, world map markers, entity ESP, combat statistics, equipment management and remote shopping, camera tools, GTA-style fast travel, FPS unlocking, skins and model replacement, vehicles, world building, scene switching, audio replacement, and automation scripts — all disabled by default and enabled on demand.
 - 🤖 **Automation tasks**: Resource Auto Pickup, Combat Resource Points, Clone Enter, WalletCollector, and 999 Nights Script can teleport, fight, or pick up automatically, and you can stop them at any time from the plugin window.
 - 🧩 **Open plugin framework**: a pure C ABI v1 SDK and unified V1 services, so a plugin project needs neither the runtime source nor the C++ ABI.
 - 🔍 **Memory analysis and developer tools**: inspect process modules, PE sections, and memory regions, with a byte signature scan, an offline TestHost, and other developer tools.
 
 ### 🔌 Built-in plugins
 
-The runtime package ships **41** user-facing built-in plugins, all disabled by default and enabled on demand. Each plugin is described in detail under [built-in plugins](docs/en/user-guide/built-in-plugins.md).
+The runtime package ships **42** user-facing built-in plugins, all disabled by default and enabled on demand. Each plugin is described in detail under [built-in plugins](docs/en/user-guide/built-in-plugins.md).
 
 **UI and information**
 
@@ -99,6 +99,7 @@ The runtime package ships **41** user-facing built-in plugins, all disabled by d
 | **FPS Unlocker** | Removes the UE frame rate cap, remembers the toggle, and restores the original cap when switched off |
 | **Camera Blur Fix** | Removes camera fading for the player, NPCs, and crowds, including pitch-based fading and close-range hiding |
 | **Camera Tools** | View distance and FOV adjustment, forced camera rotation blocking, free camera, and optional scene loading around it |
+| **Teleport Camera** | Replaces the fast travel loading screen with a GTA-style transition. The camera rises in three stages, flies over the city and dives back behind your character |
 | **Model Scale** | Rescales the local character mesh without touching movement or collision |
 | **SkinChanger Lite** | Character accessories, glider, awakened appearance, custom license plates, and the current vehicle's appearance |
 | **NaiLong** | Engine-native model replacement for the player and nearby NPCs with 36-bone source-rig skinning, restored when out of range |

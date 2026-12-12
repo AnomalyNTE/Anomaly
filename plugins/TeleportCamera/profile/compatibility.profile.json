@@ -1,0 +1,52 @@
+{
+  "schemaVersion": 1,
+  "game": "nte",
+  "module": "HTGame.exe",
+  "section": ".text",
+  "contract": "teleport-camera-v1",
+  "layout": {
+    "ObjectIndex": 12,
+    "ObjectClass": 16,
+    "ObjectName": 24,
+    "Super": 64,
+    "PropertyLink": 112,
+    "FieldClass": 8,
+    "FieldClassName": 0,
+    "FieldName": 32,
+    "PropertySize": 52,
+    "PropertyOffset": 68,
+    "PropertyNext": 72,
+    "FunctionFlags": 176,
+    "FunctionCount": 180,
+    "FunctionSize": 182,
+    "RegistryCount": 36,
+    "RegistryItems": 16,
+    "ItemStride": 24,
+    "Serial": 16,
+    "ChunkSize": 65536,
+    "RegistryLoad": 0,
+    "RegistrySubtract": 16
+  },
+  "symbols": [
+    {
+      "name": "Objects",
+      "candidates": [
+        {
+          "pattern": "48 8B 05 ?? ?? ?? ?? 48 8B 0C C8 48 8B 04 D1 C3 33 C0 48 8B 00 C3",
+          "entry": "48 8B 05",
+          "values": {}
+        }
+      ]
+    },
+    {
+      "name": "FreeString",
+      "candidates": [
+        {
+          "pattern": "48 85 C9 74 2E 53 48 83 EC 20 48 8B D9 48 8B 0D ?? ?? ?? ?? 48 85 C9 75 0C E8 ?? ?? ?? ?? 48 8B 0D ?? ?? ?? ?? 48 8B 01 48 8B D3 FF 50 48 48 83 C4 20 5B C3",
+          "entry": "48 85 C9 74 2E 53 48 83 EC 20 48 8B D9 48 8B 0D",
+          "values": {}
+        }
+      ]
+    }
+  ]
+}

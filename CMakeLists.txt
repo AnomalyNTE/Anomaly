@@ -1631,6 +1631,13 @@ if(ANOMALY_BUILD_BUILTIN_PLUGINS)
         MANIFEST plugins/CameraTools/manifest.json
         PACKAGE_NAME CameraTools
         OUTPUT_DIRECTORY "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/builtin-plugins/CameraTools")
+    anomaly_add_plugin(anomaly_builtin_teleport_camera
+        SOURCES plugins/TeleportCamera/plugin.cpp
+        MANIFEST plugins/TeleportCamera/manifest.json
+        PACKAGE_NAME TeleportCamera
+        OUTPUT_DIRECTORY "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/builtin-plugins/TeleportCamera")
+    target_compile_options(anomaly_builtin_teleport_camera PRIVATE /utf-8)
+    target_link_libraries(anomaly_builtin_teleport_camera PRIVATE anomaly_miniz)
     anomaly_add_plugin(anomaly_builtin_camera_blur_fix
         SOURCES plugins/CameraBlurFix/plugin.cpp
         MANIFEST plugins/CameraBlurFix/manifest.json
@@ -2302,7 +2309,7 @@ if(ANOMALY_BUILD_BUILTIN_PLUGINS)
         anomaly_builtin_mod_manager
         anomaly_builtin_nte_position anomaly_builtin_nte_teleport anomaly_builtin_nte_vehicle
         anomaly_builtin_entity_esp anomaly_builtin_pink_paw_heist_esp
-        anomaly_builtin_fake_uid anomaly_builtin_camera_tools
+        anomaly_builtin_fake_uid anomaly_builtin_camera_tools anomaly_builtin_teleport_camera
         anomaly_builtin_camera_blur_fix anomaly_builtin_better_pose anomaly_builtin_fps_unlocker
         anomaly_builtin_remote_shop
         anomaly_builtin_haunted_house

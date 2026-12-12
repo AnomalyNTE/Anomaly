@@ -8,6 +8,7 @@
 - `NteVehicle`
 - `FakeUID`
 - `CameraTools`
+- `TeleportCamera`
 - `CameraBlurFix`
 - `FpsUnlocker`
 - `BetterPose`
