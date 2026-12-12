@@ -21,7 +21,7 @@ flowchart TD
     Graph --> Platform["Windows 平台服务"]
     Graph --> Dispatch["Lifecycle / Game / Render / Worker Dispatcher"]
     Graph --> Hook["HookManager"]
-    Graph --> Render["D3D12 渲染 / 输入 / UI"]
+    Graph --> Render["D3D11 / D3D12 渲染、输入与 UI"]
     Graph --> PluginHost["插件 Catalog 与 Runtime"]
     Graph --> Diagnostics["日志 / 指标 / 管道 / 恢复"]
     Graph --> Repository["Repository index / 网络 worker / 更新事务"]
@@ -39,9 +39,9 @@ flowchart TD
 | 层 | 拥有 | 不得依赖 |
 | --- | --- | --- |
 | Bootstrap | 系统 DLL 转发、runtime 发现、启动请求 | 配置、扫描、Hook、插件、UI |
-| Runtime 内核 | `RuntimeSession`、生命周期状态、service graph、停止传播 | UE5/NTE 符号、D3D12 细节、插件实现 |
+| Runtime 内核 | `RuntimeSession`、生命周期状态、service graph、停止传播 | UE5/NTE 符号、Direct3D 细节、插件实现 |
 | 平台服务 | 模块、内存、文件、日志、worker 原语 | NTE 语义、插件策略 |
-| 插件宿主 | Catalog、兼容性、状态机、Scope、热重载 | D3D12 后端、固定 NTE 地址 |
+| 插件宿主 | Catalog、兼容性、状态机、Scope、热重载 | Direct3D 后端、固定 NTE 地址 |
 | Repository / 更新 | 签名 index、有界 bundle、staging、rollback | 游戏对象、渲染提交、插件回调 |
 | 渲染 / 输入 / UI | 交换链生命周期、输入路由、UI 服务 | 插件发现、包 I/O、游戏更新调度 |
 | UE5 适配器 | 引擎通用的 world/object/name 与游戏线程锚点 | NTE 专用字段、插件管理 |
@@ -57,7 +57,7 @@ flowchart TD
 | Bootstrap | 在 loader lock 之外解析并启动 runtime | 长循环与插件回调 |
 | Lifecycle | 服务 / 插件状态转换、reload 提交、停止 | 直接访问游戏对象或渲染提交 |
 | Game | UE5 / NTE tick 与 world 事件 | 包扫描与同步文件 I/O |
-| Render | D3D12 提交、UI 绘制、纹理上传 | DLL 加载、插件发现、游戏更新 |
+| Render | D3D11 / D3D12 提交、UI 绘制、纹理上传 | DLL 加载、插件发现、游戏更新 |
 | Worker | 哈希、扫描、解析、压缩、后台计算 | 仅在 game/render 线程有效的指针 |
 | Diagnostics | 解析请求与采集快照 | 直接 game/render 变更（应改用 dispatch） |
 
@@ -100,10 +100,12 @@ Core 在 `AnomalyStart` 内、启动任何服务或 Hook 前取得按 PID 命名
 src/bootstrap/dwmapi/   极薄代理入口、导出转发与 Runtime 引导
 src/runtime/            RuntimeSession、ServiceGraph 与线程域 Dispatcher
 src/services/           结构化日志、可靠存储等 game-agnostic 服务
-src/platform/windows/   模块、内存、Pattern 与配置实现
+src/platform/           Windows 模块、内存、Pattern、配置与 Web 服务实现
 src/diagnostics/        管道、命令分析、CrashReporter 与恢复
 src/hook/               Owner-scoped HookManager 与 MinHook backend
-src/render/dx12/        Discovery、Bridge、Renderer 与 Input 生命周期
+src/render/             DXGI 桥接、输入、帧调度、UI 资源管理与玻璃效果采样计划
+src/render/dx11/        D3D11 设备、即时上下文提交、纹理上传与玻璃效果绘制
+src/render/dx12/        D3D12 设备发现、命令队列、同步、纹理传输与玻璃效果绘制
 src/ui/                 宿主 UI 服务、管理界面与 Win32 平台宿主
 src/plugin/             Catalog、依赖、Scope、Runtime、Shadow 与热重载
 src/repository/         Index、签名、bundle、网络 worker 与原子更新事务
@@ -117,7 +119,7 @@ src/game/nte/           NTE Profile 选择、降级与高层服务接线
 Game\Binaries\Win64\
   dwmapi.dll                     入口与系统导出跳板
   Anomaly\
-    Anomaly.Core.dll             分析、内存 API、D3D12 ImGui、插件宿主
+    Anomaly.Core.dll             分析、内存 API、D3D11 / D3D12 ImGui、插件宿主
     anomaly.ini                  平台、Profile 目录与开发覆盖配置
     plugin-repositories.json     第三方插件频道与逐频道启用状态
     repository.json              Profile 更新源与 trust root

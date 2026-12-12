@@ -10,7 +10,7 @@ namespace ue5mem::embedded {
 
 struct EmbeddedState;
 
-// The factory is local to the D3D12 host. Its result crosses into
+// Both embedded backends share the same resource registry. Its result crosses into
 // PluginManager only through the backend-neutral internal interface.
 [[nodiscard]] std::shared_ptr<anomaly::UiResourceRenderBackend>
 CreateEmbeddedUiResourceRenderBackend(EmbeddedState& state) noexcept;

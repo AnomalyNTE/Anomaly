@@ -33,7 +33,7 @@ docs(sdk): document the config schema migration flow
 - `src/platform/`、`src/services/`、`src/diagnostics/` 保持**游戏无关**，不依赖 NTE 布局。
 - `src/game/ue5/` 负责已验证的通用 UE 符号；`src/game/nte/` 负责按来源优先级选择活动 Profile 与 Feature Gate。新偏移 / 签名必须有 **Profile、validator 与降级行为**，不能硬编码在插件或 UI 中。
 - `src/plugin/` 负责 Catalog、包、generation、Scope、热重载与故障隔离。每个插件可见资源都要记录在 `PluginScope`，回调不越出 generation lease。
-- `src/render/dx12/` 与 `src/ui/` 的 Render 回调**不得**扫描包、加载 DLL、等待生命周期任务或做同步 I/O。
+- `src/render/` 与 `src/ui/` 的 Render 回调**不得**扫描包、加载 DLL、等待生命周期任务或做同步 I/O。
 - `include/anomaly/sdk/` 是公开 DLL 边界：仅纯 C ABI、定宽类型、opaque handle、清晰所有权与 version / `struct_size` 检查。不得暴露 STL、异常、RTTI、裸 UE 对象、`ImGuiContext*` 或内部头文件。
 
 完整的模块、线程与变更影响图见[架构概览](architecture.md)与 `.agents/architecture.md`。

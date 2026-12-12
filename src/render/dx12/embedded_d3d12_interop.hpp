@@ -6,6 +6,7 @@
 #include <wrl/client.h>
 
 #include <cstdint>
+#include <optional>
 #include <unordered_map>
 
 namespace ue5mem::embedded {
@@ -24,6 +25,13 @@ inline constexpr GUID kEmbeddedCreationQueue{
 inline constexpr GUID kBackBufferEpoch{
     0xb59169c7, 0x0ac4, 0x47ac, {0x93, 0xe8, 0x5f, 0x32, 0xb8, 0x70, 0x69, 0x92}};
 inline constexpr UINT64 kUnsupportedQueueEpoch{};
+
+inline std::optional<UINT64> BackBufferEpoch(ID3D12Resource* buffer) noexcept {
+    UINT64 observed{};
+    UINT size = sizeof(observed);
+    if (FAILED(buffer->GetPrivateData(kBackBufferEpoch, &size, &observed))) return std::nullopt;
+    return observed;
+}
 
 // Unbound buffers carry the most recent recording ticket. Bound buffers
 // need no writer discovery, including proxy textures without ALLOW_DISPLAY.

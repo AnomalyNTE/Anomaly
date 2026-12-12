@@ -1,6 +1,9 @@
 #include "embedded_ui_resource_render_backend.hpp"
 
 #include "embedded_host_internal.hpp"
+#include "dx11/ui_resource_backend.hpp"
+#include "dx12/ui_resource_backend.hpp"
+#include "dx12/gpu_texture_readback.hpp"
 
 #include "anomaly/platform_ui_layout.hpp"
 #include "anomaly/platform_ui_theme.hpp"
@@ -10,16 +13,11 @@
 #include <backends/imgui_impl_dx11.h>
 #include <backends/imgui_impl_dx12.h>
 
-#include <wrl/client.h>
-#include "shared_texture_import.hpp"
-#include "gpu_texture_readback.hpp"
-
 #include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <limits>
 #include <memory>
 #include <unordered_map>
@@ -33,38 +31,6 @@ constexpr std::uint64_t kUiTextureCacheBudgetBytes = 128ULL * 1024ULL * 1024ULL;
 
 [[nodiscard]] bool IsUsableDimension(const float value) noexcept {
     return std::isfinite(value) && value > 0.0F;
-}
-
-// Texture cache admission accounts for the logical RGBA texture and the
-// temporary row-pitch-padded upload resource. The latter is returned once its
-// copy submission fence completes. D3D11 has no such staging resource: the
-// pixels are handed to CreateTexture2D directly, so it accounts for nothing.
-[[nodiscard]] bool EstimateTextureUploadBytes(
-    const anomaly::UiTextureRequest& request, std::uint64_t* upload_bytes,
-    const bool immediate_upload) noexcept {
-    if (upload_bytes == nullptr || request.width == 0 || request.height == 0) return false;
-    if (immediate_upload) {
-        *upload_bytes = 0;
-        return true;
-    }
-    constexpr std::uint64_t pitch_alignment = D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
-    constexpr std::uint64_t placement_alignment = D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT;
-    const std::uint64_t row_bytes = static_cast<std::uint64_t>(request.width) * 4U;
-    if (row_bytes == 0 || row_bytes > (std::numeric_limits<std::uint64_t>::max)() -
-            (pitch_alignment - 1U)) {
-        return false;
-    }
-    const std::uint64_t row_pitch =
-        ((row_bytes + pitch_alignment - 1U) / pitch_alignment) * pitch_alignment;
-    if (request.height > (std::numeric_limits<std::uint64_t>::max)() / row_pitch) return false;
-    const std::uint64_t aligned_rows = row_pitch * request.height;
-    if (aligned_rows > (std::numeric_limits<std::uint64_t>::max)() -
-            (placement_alignment - 1U)) {
-        return false;
-    }
-    *upload_bytes = ((aligned_rows + placement_alignment - 1U) / placement_alignment) *
-        placement_alignment;
-    return *upload_bytes != 0;
 }
 
 [[nodiscard]] const ImWchar* GlyphRangeFor(
@@ -94,29 +60,18 @@ struct LeaseReference final {
 
 struct TextureEntry final {
     std::vector<LeaseReference> leases;
-    Microsoft::WRL::ComPtr<ID3D12Resource> texture;
-    Microsoft::WRL::ComPtr<ID3D12Resource> upload;
-    // D3D11 keeps the texture and its view instead; the view pointer is what
-    // ImGui draws with, standing in for the D3D12 descriptor below.
-    Microsoft::WRL::ComPtr<ID3D11Texture2D> d3d11_texture;
-    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> d3d11_view;
+    dx11::Texture dx11;
+    dx12::Texture dx12;
 
-    // Whether this entry already holds something drawable. Which member proves
-    // that differs by API, and testing the wrong one silently turns the
-    // "already uploaded" check into a miss, re-uploading every single frame.
-    [[nodiscard]] bool Resident(const bool immediate) const noexcept {
-        return immediate ? d3d11_view != nullptr : gpu.ptr != 0;
+    [[nodiscard]] ImTextureID Id(bool immediate) const noexcept {
+        return immediate ? reinterpret_cast<ImTextureID>(dx11.view.Get())
+                         : static_cast<ImTextureID>(dx12.gpu.ptr);
     }
-    D3D12_CPU_DESCRIPTOR_HANDLE cpu{};
-    D3D12_GPU_DESCRIPTOR_HANDLE gpu{};
+
     std::uint64_t byte_size{};
-    std::uint64_t upload_byte_size{};
-    std::uint64_t release_fence{};
-    std::uint64_t upload_fence{};
     std::uint64_t device_generation{};
     std::uint32_t width{};
     std::uint32_t height{};
-    D3D12_RESOURCE_STATES read_state{D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
 };
 
 struct FontEntry final {
@@ -219,18 +174,14 @@ public:
                 return false;
             }
             const auto found = textures_.find(resource->resource_id);
-            const ImTextureID texture_id = ImmediateMode()
-                ? reinterpret_cast<ImTextureID>(found == textures_.end()
-                      ? nullptr : found->second.d3d11_view.Get())
-                : static_cast<ImTextureID>(
-                      found == textures_.end() ? 0 : found->second.gpu.ptr);
-            if (found == textures_.end() || texture_id == ImTextureID{} ||
-                found->second.device_generation != device_generation_) {
+            if (found == textures_.end() || found->second.device_generation != device_generation_) {
                 return false;
             }
+            const ImTextureID texture_id = found->second.Id(ImmediateMode());
+            if (texture_id == ImTextureID{}) return false;
             TrackLease(found->second.leases, scope, handle);
-            found->second.release_fence =
-                (std::max)(found->second.release_fence, state_.next_fence_value);
+            found->second.dx12.release_fence =
+                (std::max)(found->second.dx12.release_fence, state_.dx12.next_fence_value);
             const float resolved_width = IsUsableDimension(width)
                 ? width : static_cast<float>(found->second.width);
             const float resolved_height = IsUsableDimension(height)
@@ -270,17 +221,15 @@ public:
             if (found == textures_.end() || found->second.device_generation != device_generation_) {
                 return false;
             }
-            const ImTextureID texture_id = ImmediateMode()
-                ? reinterpret_cast<ImTextureID>(found->second.d3d11_view.Get())
-                : static_cast<ImTextureID>(found->second.gpu.ptr);
+            const ImTextureID texture_id = found->second.Id(ImmediateMode());
             if (texture_id == ImTextureID{}) return false;
             ImDrawList* const draw_list = request.behind ? ImGui::GetBackgroundDrawList()
                 : request.on_top                            ? ImGui::GetForegroundDrawList()
                                                             : ImGui::GetWindowDrawList();
             if (draw_list == nullptr) return false;
             TrackLease(found->second.leases, scope, handle);
-            found->second.release_fence =
-                (std::max)(found->second.release_fence, state_.next_fence_value);
+            found->second.dx12.release_fence =
+                (std::max)(found->second.dx12.release_fence, state_.dx12.next_fence_value);
             const ImVec4 tint(
                 static_cast<float>(request.tint_rgba & 0xffU) / 255.0F,
                 static_cast<float>((request.tint_rgba >> 8U) & 0xffU) / 255.0F,
@@ -412,7 +361,7 @@ public:
             if (resource->state == anomaly::UiResourceState::Ready &&
                 resource->device_generation == generation && existing != textures_.end() &&
                 existing->second.device_generation == generation &&
-                existing->second.Resident(ImmediateMode())) {
+                existing->second.Id(ImmediateMode()) != ImTextureID{}) {
                 return;
             }
             if (resource->state != anomaly::UiResourceState::Queued &&
@@ -434,8 +383,9 @@ public:
                 static_cast<std::uint64_t>(state->request.width)*state->request.height*4U :
                 state->request.encoded_bytes.size();
             std::uint64_t maximum_upload_bytes{};
-            if (!shared && !EstimateTextureUploadBytes(
-                    state->request, &maximum_upload_bytes, ImmediateMode())) {
+            // D3D11 hands the pixels directly to the device, without a staging allocation.
+            if (!shared && (state->request.width == 0 || state->request.height == 0 ||
+                    (!ImmediateMode() && !dx12::EstimateUploadBytes(state->request, maximum_upload_bytes)))) {
                 static_cast<void>(registry.MarkTextureFailed(scope, handle));
                 return;
             }
@@ -470,7 +420,7 @@ public:
                 return;
             }
             entry.byte_size = byte_size;
-            resident_texture_bytes_ += byte_size + entry.upload_byte_size;
+            resident_texture_bytes_ += byte_size + entry.dx12.upload_byte_size;
             if (!MarkTextureReadyForLeases(
                     registry, resource_id, entry, generation,
                     state->request.width, state->request.height)) {
@@ -569,23 +519,23 @@ private:
             has_pending_readbacks_.store(false, std::memory_order_release);
         }
         for (const auto& request : pending) {
-            if (request->Cancelled() || request->scope->SourcesFrozen() || ImmediateMode() || !state_.device || !state_.render_queue) { request->Publish(); continue; }
+            if (request->Cancelled() || request->scope->SourcesFrozen() || ImmediateMode() || !state_.dx12.device || !state_.dx12.render_queue) { request->Publish(); continue; }
             PrepareTexture(registry,request->scope,request->handle);
             const auto resource = registry.ResourceState(request->scope,request->handle);
             const auto found = resource ? textures_.find(resource->resource_id) : textures_.end();
-            if (found == textures_.end() || !found->second.texture || active_readbacks_.size() >= 2) { request->Publish(); continue; }
+            if (found == textures_.end() || !found->second.dx12.texture || active_readbacks_.size() >= 2) { request->Publish(); continue; }
             // Raw UI uploads are recorded into the host frame list. Their copy
             // must finish before this separate readback submission can sample it.
-            if (found->second.upload_fence && state_.fence && state_.fence->GetCompletedValue() < found->second.upload_fence) {
+            if (found->second.dx12.upload_fence && state_.dx12.fence && state_.dx12.fence->GetCompletedValue() < found->second.dx12.upload_fence) {
                 std::scoped_lock lock(readbacks_mutex_);
                 readbacks_.push_back(request);
                 has_pending_readbacks_.store(true, std::memory_order_release);
                 continue;
             }
             const auto gpu = std::make_shared<TextureReadbackGpu>();
-            const bool submitted = gpu->Submit(state_.device,state_.render_queue,found->second.texture.Get(),found->second.read_state);
+            const bool submitted = gpu->Submit(state_.dx12.device,state_.dx12.render_queue,found->second.dx12.texture.Get(),found->second.dx12.read_state);
             if (gpu->submitted) active_readbacks_.push_back(gpu);
-            if (gpu->unfenced) state_.submission_unfenced = true;
+            if (gpu->unfenced) state_.dx12.submission_unfenced = true;
             if (!submitted) { request->Publish(); continue; }
             request->Publish([gpu,weak = std::weak_ptr(request)](std::span<std::uint8_t> destination) {
                 const auto owner = weak.lock(); return owner && gpu->Read(destination,*owner);
@@ -605,30 +555,23 @@ private:
             return false;
         }
         if (ImmediateMode()) {
-            return state_.dx11_initialized && state_.d3d11_device != nullptr;
+            return state_.dx11.initialized && state_.dx11.device != nullptr;
         }
-        return state_.dx12_initialized && state_.device != nullptr &&
-            state_.shader_heap != nullptr;
+        return state_.dx12.initialized && state_.dx12.device != nullptr &&
+            state_.dx12.shader_heap != nullptr;
     }
 
     [[nodiscard]] bool CanUploadTexture() const noexcept {
         if (!CanTouchImGui()) return false;
         if (ImmediateMode()) return true;
-        return state_.command_list != nullptr && state_.shader_descriptors.Available() != 0;
+        return state_.dx12.command_list != nullptr && state_.dx12.shader_descriptors.Available() != 0;
     }
 
     [[nodiscard]] bool CanRebuildFontAtlas() const noexcept {
         if (!CanTouchImGui()) return false;
         // Nothing is in flight to wait for when submission is immediate.
         if (ImmediateMode()) return true;
-        if (state_.fence == nullptr || FAILED(state_.device->GetDeviceRemovedReason())) {
-            return false;
-        }
-        const std::uint64_t completed = state_.fence->GetCompletedValue();
-        for (const FrameContext& frame : state_.frames) {
-            if (frame.fence_value != 0 && completed < frame.fence_value) return false;
-        }
-        return true;
+        return dx12::CanRebuildFontAtlas(state_.dx12);
     }
 
     static void TrackLease(
@@ -742,170 +685,21 @@ private:
         return marked;
     }
 
-    // Creates an immutable texture directly from the decoded pixels. There is
-    // no staging resource to account for, no copy to record and no fence to
-    // wait on before the view can be drawn with.
-    [[nodiscard]] bool CreateTextureD3D11(
-        TextureEntry& entry, const anomaly::UiTextureRequest& request) noexcept {
-        if (state_.d3d11_device == nullptr) return false;
-        D3D11_TEXTURE2D_DESC description{};
-        description.Width = request.width;
-        description.Height = request.height;
-        description.MipLevels = 1;
-        description.ArraySize = 1;
-        description.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-        description.SampleDesc.Count = 1;
-        description.Usage = D3D11_USAGE_IMMUTABLE;
-        description.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-        D3D11_SUBRESOURCE_DATA data{};
-        data.pSysMem = request.encoded_bytes.data();
-        data.SysMemPitch = request.width * 4U;
-        if (FAILED(state_.d3d11_device->CreateTexture2D(
-                &description, &data, entry.d3d11_texture.ReleaseAndGetAddressOf()))) {
-            return false;
-        }
-        D3D11_SHADER_RESOURCE_VIEW_DESC view{};
-        view.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-        view.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-        view.Texture2D.MipLevels = 1;
-        if (FAILED(state_.d3d11_device->CreateShaderResourceView(
-                entry.d3d11_texture.Get(), &view,
-                entry.d3d11_view.ReleaseAndGetAddressOf()))) {
-            entry.d3d11_texture.Reset();
-            return false;
-        }
-        entry.upload_byte_size = 0;
-        entry.release_fence = 0;
-        entry.upload_fence = 0;
-        return true;
-    }
-
     [[nodiscard]] bool CreateTexture(
         TextureEntry& entry, const anomaly::UiTextureRequest& request,
         const std::uint64_t maximum_upload_bytes) noexcept {
-        if (request.format == anomaly::UiTextureFormat::SharedD3D12) {
-            if (ImmediateMode() || state_.device == nullptr || !request.shared_d3d12_handle) return false;
-            DXGI_FORMAT view_format{};
-            if (FAILED(OpenSharedTexture(state_.device,request.shared_d3d12_handle.get(),
-                    request.width,request.height,entry.texture,view_format))) return false;
-            if (!state_.shader_descriptors.Allocate(&entry.cpu,&entry.gpu)) return false;
-            if (request.flags & ANOMALY_GPU_TEXTURE_V1_ALL_SHADER_STAGES)
-                entry.read_state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE|D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-            const auto view = SharedTextureView(view_format,
-                (request.flags & ANOMALY_GPU_TEXTURE_V1_FORCE_OPAQUE) != 0);
-            state_.device->CreateShaderResourceView(entry.texture.Get(),&view,entry.cpu);
-            entry.release_fence = state_.next_fence_value;
-            entry.upload_byte_size = 0;
-            entry.upload_fence = 0;
-            return true;
-        }
-        if (request.width == 0 || request.height == 0 || request.encoded_bytes.empty() ||
-            static_cast<std::uint64_t>(request.width) * request.height * 4U !=
-                request.encoded_bytes.size()) {
+        if (request.format != anomaly::UiTextureFormat::SharedD3D12) {
+            if (request.width == 0 || request.height == 0 || request.encoded_bytes.empty() ||
+                static_cast<std::uint64_t>(request.width) * request.height * 4U !=
+                    request.encoded_bytes.size()) {
+                return false;
+            }
+            if (ImmediateMode()) return dx11::CreateTexture(state_.dx11.device, entry.dx11, request);
+        } else if (ImmediateMode()) {
             return false;
         }
-        if (ImmediateMode()) return CreateTextureD3D11(entry, request);
-        if (state_.device == nullptr || state_.command_list == nullptr) return false;
-
-        D3D12_CPU_DESCRIPTOR_HANDLE cpu{};
-        D3D12_GPU_DESCRIPTOR_HANDLE gpu{};
-        if (!state_.shader_descriptors.Allocate(&cpu, &gpu)) return false;
-        entry.cpu = cpu;
-        entry.gpu = gpu;
-
-        D3D12_HEAP_PROPERTIES default_heap{};
-        default_heap.Type = D3D12_HEAP_TYPE_DEFAULT;
-        D3D12_RESOURCE_DESC texture{};
-        texture.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-        texture.Width = request.width;
-        texture.Height = request.height;
-        texture.DepthOrArraySize = 1;
-        texture.MipLevels = 1;
-        texture.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-        texture.SampleDesc.Count = 1;
-        texture.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-        if (FAILED(state_.device->CreateCommittedResource(
-                &default_heap, D3D12_HEAP_FLAG_NONE, &texture,
-                D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
-                IID_PPV_ARGS(entry.texture.ReleaseAndGetAddressOf())))) {
-            return false;
-        }
-
-        D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
-        UINT rows{};
-        UINT64 row_bytes{};
-        UINT64 upload_bytes{};
-        state_.device->GetCopyableFootprints(
-            &texture, 0, 1, 0, &footprint, &rows, &row_bytes, &upload_bytes);
-        const std::uint64_t source_row_bytes = static_cast<std::uint64_t>(request.width) * 4U;
-        if (rows != request.height || row_bytes != source_row_bytes ||
-            footprint.Footprint.RowPitch < source_row_bytes || upload_bytes == 0 ||
-            upload_bytes > maximum_upload_bytes ||
-            upload_bytes > static_cast<UINT64>((std::numeric_limits<SIZE_T>::max)())) {
-            return false;
-        }
-
-        D3D12_HEAP_PROPERTIES upload_heap{};
-        upload_heap.Type = D3D12_HEAP_TYPE_UPLOAD;
-        D3D12_RESOURCE_DESC upload{};
-        upload.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        upload.Width = upload_bytes;
-        upload.Height = 1;
-        upload.DepthOrArraySize = 1;
-        upload.MipLevels = 1;
-        upload.SampleDesc.Count = 1;
-        upload.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-        if (FAILED(state_.device->CreateCommittedResource(
-                &upload_heap, D3D12_HEAP_FLAG_NONE, &upload,
-                D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
-                IID_PPV_ARGS(entry.upload.ReleaseAndGetAddressOf())))) {
-            return false;
-        }
-        ++pending_upload_count_;
-
-        const D3D12_RANGE read_range{};
-        void* mapped{};
-        if (FAILED(entry.upload->Map(0, &read_range, &mapped)) || mapped == nullptr) return false;
-        const auto* source = request.encoded_bytes.data();
-        auto* upload_destination = static_cast<std::uint8_t*>(mapped) + footprint.Offset;
-        for (std::uint32_t row{}; row < request.height; ++row) {
-            std::memcpy(
-                upload_destination + static_cast<std::size_t>(row) * footprint.Footprint.RowPitch,
-                source + static_cast<std::size_t>(row) * source_row_bytes,
-                static_cast<std::size_t>(source_row_bytes));
-        }
-        const D3D12_RANGE written_range{0, static_cast<SIZE_T>(upload_bytes)};
-        entry.upload->Unmap(0, &written_range);
-
-        D3D12_TEXTURE_COPY_LOCATION destination{};
-        destination.pResource = entry.texture.Get();
-        destination.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-        destination.SubresourceIndex = 0;
-        D3D12_TEXTURE_COPY_LOCATION source_location{};
-        source_location.pResource = entry.upload.Get();
-        source_location.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-        source_location.PlacedFootprint = footprint;
-        state_.command_list->CopyTextureRegion(
-            &destination, 0, 0, 0, &source_location, nullptr);
-
-        D3D12_RESOURCE_BARRIER barrier{};
-        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        barrier.Transition.pResource = entry.texture.Get();
-        barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-        barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
-        barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-        state_.command_list->ResourceBarrier(1, &barrier);
-
-        D3D12_SHADER_RESOURCE_VIEW_DESC view{};
-        view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-        view.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-        view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-        view.Texture2D.MipLevels = 1;
-        state_.device->CreateShaderResourceView(entry.texture.Get(), &view, entry.cpu);
-        entry.release_fence = state_.next_fence_value;
-        entry.upload_fence = state_.next_fence_value;
-        entry.upload_byte_size = upload_bytes;
-        return true;
+        return dx12::CreateTexture(state_.dx12, entry.dx12, request, maximum_upload_bytes,
+            pending_upload_count_);
     }
 
     void RebuildFontAtlas(anomaly::UiResourceRegistry& registry) noexcept {
@@ -967,14 +761,14 @@ private:
 
     [[nodiscard]] bool IsFenceComplete(const TextureEntry& entry) const noexcept {
         if (ImmediateMode()) return true;
-        return entry.release_fence == 0 ||
-            (state_.fence != nullptr && state_.fence->GetCompletedValue() >= entry.release_fence);
+        return entry.dx12.release_fence == 0 ||
+            (state_.dx12.fence != nullptr && state_.dx12.fence->GetCompletedValue() >= entry.dx12.release_fence);
     }
 
     [[nodiscard]] bool IsUploadFenceComplete(const TextureEntry& entry) const noexcept {
         if (ImmediateMode()) return true;
-        return entry.upload_fence == 0 ||
-            (state_.fence != nullptr && state_.fence->GetCompletedValue() >= entry.upload_fence);
+        return entry.dx12.upload_fence == 0 ||
+            (state_.dx12.fence != nullptr && state_.dx12.fence->GetCompletedValue() >= entry.dx12.upload_fence);
     }
 
     void ReleaseResidentBytes(const std::uint64_t byte_size) noexcept {
@@ -983,18 +777,18 @@ private:
     }
 
     void ReleaseUpload(TextureEntry& entry) noexcept {
-        if (entry.upload != nullptr) {
-            entry.upload.Reset();
+        if (entry.dx12.upload != nullptr) {
+            entry.dx12.upload.Reset();
             if (pending_upload_count_ != 0) --pending_upload_count_;
         }
-        ReleaseResidentBytes(entry.upload_byte_size);
-        entry.upload_byte_size = 0;
-        entry.upload_fence = 0;
+        ReleaseResidentBytes(entry.dx12.upload_byte_size);
+        entry.dx12.upload_byte_size = 0;
+        entry.dx12.upload_fence = 0;
     }
 
     void ReclaimCompletedUploads() noexcept {
         const auto reclaim = [this](TextureEntry& entry) {
-            if (entry.upload != nullptr && IsUploadFenceComplete(entry)) ReleaseUpload(entry);
+            if (entry.dx12.upload != nullptr && IsUploadFenceComplete(entry)) ReleaseUpload(entry);
         };
         for (auto& [resource_id, entry] : textures_) {
             static_cast<void>(resource_id);
@@ -1016,7 +810,7 @@ private:
 
     void ReclaimRetiredTextures() noexcept {
         for (auto iterator = retired_textures_.begin(); iterator != retired_textures_.end();) {
-            if (iterator->upload != nullptr && IsUploadFenceComplete(*iterator)) {
+            if (iterator->dx12.upload != nullptr && IsUploadFenceComplete(*iterator)) {
                 ReleaseUpload(*iterator);
             }
             if (IsFenceComplete(*iterator)) {
@@ -1054,18 +848,18 @@ private:
     }
 
     void ReleaseTexture(TextureEntry& entry) noexcept {
-        entry.d3d11_view.Reset();
-        entry.d3d11_texture.Reset();
-        if (entry.cpu.ptr != 0 || entry.gpu.ptr != 0) {
-            static_cast<void>(state_.shader_descriptors.Free(entry.cpu, entry.gpu));
-            entry.cpu = {};
-            entry.gpu = {};
+        entry.dx11.view.Reset();
+        entry.dx11.texture.Reset();
+        if (entry.dx12.cpu.ptr != 0 || entry.dx12.gpu.ptr != 0) {
+            static_cast<void>(state_.dx12.shader_descriptors.Free(entry.dx12.cpu, entry.dx12.gpu));
+            entry.dx12.cpu = {};
+            entry.dx12.gpu = {};
         }
         ReleaseUpload(entry);
-        entry.texture.Reset();
+        entry.dx12.texture.Reset();
         ReleaseResidentBytes(entry.byte_size);
         entry.byte_size = 0;
-        entry.release_fence = 0;
+        entry.dx12.release_fence = 0;
     }
 
     EmbeddedState& state_;

@@ -21,7 +21,7 @@ flowchart TD
     Graph --> Platform["Windows platform services"]
     Graph --> Dispatch["Lifecycle / Game / Render / Worker Dispatcher"]
     Graph --> Hook["HookManager"]
-    Graph --> Render["D3D12 render / input / UI"]
+    Graph --> Render["D3D11 / D3D12 rendering, input and UI"]
     Graph --> PluginHost["Plugin catalog and Runtime"]
     Graph --> Diagnostics["Logging / metrics / pipes / recovery"]
     Graph --> Repository["Repository index / network worker / update transactions"]
@@ -39,9 +39,9 @@ Dependencies flow **downward** along declared interfaces. The Runtime kernel pub
 | Layer | Owns | Must not depend on |
 | --- | --- | --- |
 | Bootstrap | System DLL forwarding, runtime discovery, launch requests | Configuration, scanning, hooks, plugins, UI |
-| Runtime kernel | `RuntimeSession`, lifecycle state, service graph, stop propagation | UE5/NTE symbols, D3D12 details, plugin implementations |
+| Runtime kernel | `RuntimeSession`, lifecycle state, service graph, stop propagation | UE5/NTE symbols, Direct3D details, plugin implementations |
 | Platform services | Modules, memory, files, logging, worker primitives | NTE semantics, plugin policy |
-| Plugin host | Catalog, compatibility, state machine, Scope, hot reload | D3D12 backend, fixed NTE addresses |
+| Plugin host | Catalog, compatibility, state machine, Scope, hot reload | Direct3D backends, fixed NTE addresses |
 | Repository / updates | Signed index, bounded bundle, staging, rollback | Game objects, render submission, plugin callbacks |
 | Render / input / UI | Swap chain lifecycle, input routing, UI services | Plugin discovery, package I/O, game update scheduling |
 | UE5 adapter | Engine-generic world/object/name and game thread anchors | NTE-specific fields, plugin management |
@@ -57,7 +57,7 @@ Every public callback is annotated with a **single affinity**. Dispatch tasks ca
 | Bootstrap | Resolve and start the runtime outside the loader lock | Long loops and plugin callbacks |
 | Lifecycle | Service / plugin state transitions, reload commit, stop | Direct access to game objects or render submission |
 | Game | UE5 / NTE tick and world events | Package scanning and synchronous file I/O |
-| Render | D3D12 submission, UI drawing, texture uploads | DLL loading, plugin discovery, game updates |
+| Render | D3D11 / D3D12 submission, UI drawing, texture uploads | DLL loading, plugin discovery, game updates |
 | Worker | Hashing, scanning, parsing, compression, background computation | Pointers valid only on the game/render thread |
 | Diagnostics | Parsing requests and collecting snapshots | Direct game/render mutation (use dispatch instead) |
 
@@ -87,10 +87,12 @@ The plugin ABI keeps a very small lifecycle kernel and obtains independently ver
 src/bootstrap/dwmapi/   Ultra-thin proxy entry, export forwarding, and Runtime bootstrap
 src/runtime/            RuntimeSession, ServiceGraph, and thread domain dispatchers
 src/services/           Structured logging, reliable storage, and other game-agnostic services
-src/platform/windows/   Module, memory, Pattern, and configuration implementations
+src/platform/           Windows modules, memory, pattern matching, configuration, and web services
 src/diagnostics/        Pipes, command analysis, CrashReporter, and recovery
 src/hook/               Owner-scoped HookManager and the MinHook backend
-src/render/dx12/        Discovery, Bridge, Renderer, and Input lifecycle
+src/render/             DXGI bridge, input, frame scheduling, UI resources, and glass capture planning
+src/render/dx11/        D3D11 device, immediate context submission, texture uploads, and glass rendering
+src/render/dx12/        D3D12 discovery, command queues, synchronization, texture transfers, and glass rendering
 src/ui/                 Host UI services, management UI, and the Win32 platform host
 src/plugin/             Catalog, dependencies, Scope, Runtime, Shadow, and hot reload
 src/repository/         Index, signatures, bundle, network worker, and atomic update transactions
@@ -104,7 +106,7 @@ src/game/nte/           NTE Profile selection, degrade, and high-level service w
 Game\Binaries\Win64\
   dwmapi.dll                     Entry point and system export trampoline
   Anomaly\
-    Anomaly.Core.dll             Analysis, memory API, D3D12 ImGui, plugin host
+    Anomaly.Core.dll             Analysis, memory API, D3D11 / D3D12 ImGui, plugin host
     anomaly.ini                  Platform, Profile directory, and development override configuration
     plugin-repositories.json     Third-party plugin channels and per-channel enablement state
     repository.json              Profile update source and trust root

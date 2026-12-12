@@ -33,7 +33,7 @@ The following rules come from [`AGENTS.md`](../../../AGENTS.md) and are the floo
 - `src/platform/`, `src/services/`, and `src/diagnostics/` stay **game-agnostic** and do not depend on the NTE layout.
 - `src/game/ue5/` owns validated generic UE symbols; `src/game/nte/` selects the active Profile and Feature Gate by source priority. New offsets / signatures require a **Profile, a validator, and degrade behavior**, and cannot be hardcoded in a plugin or the UI.
 - `src/plugin/` owns the Catalog, packages, generation, Scope, hot reload, and fault isolation. Every resource visible to a plugin is recorded in `PluginScope`, and a callback never runs past its generation lease.
-- Render callbacks in `src/render/dx12/` and `src/ui/` **must not** scan packages, load DLLs, wait on lifecycle tasks, or perform synchronous I/O.
+- Render callbacks in `src/render/` and `src/ui/` **must not** scan packages, load DLLs, wait on lifecycle tasks, or perform synchronous I/O.
 - `include/anomaly/sdk/` is the public DLL boundary: pure C ABI only, with fixed-width types, opaque handles, clear ownership, and version / `struct_size` validation. Do not expose STL, exceptions, RTTI, raw UE objects, `ImGuiContext*`, or internal headers.
 
 For the complete module, threading, and change-impact map, see the [architecture overview](architecture.md) and `.agents/architecture.md`.

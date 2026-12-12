@@ -1,4 +1,4 @@
-#include "render/dx12/embedded_host_internal.hpp"
+#include "render/embedded_host_internal.hpp"
 
 #include "anomaly/host_ui_service.hpp"
 

@@ -1,5 +1,5 @@
 #include "render/dx12/embedded_d3d12_interop.hpp"
-#include "render/dx12/embedded_present_scope.hpp"
+#include "render/embedded_present_scope.hpp"
 
 #include <dxgi1_4.h>
 #include <wrl/client.h>

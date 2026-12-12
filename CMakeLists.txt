@@ -321,6 +321,9 @@ add_library(anomaly_imgui STATIC
     src/ui/shaders/glass_surface.hlsl
     src/ui/host_ui_service.cpp
     src/ui/liquid_glass.cpp
+    src/render/liquid_glass_internal.cpp
+    src/render/dx11/liquid_glass.cpp
+    src/render/dx12/liquid_glass.cpp
     src/ui/platform_ui_theme.cpp
     "${imgui_SOURCE_DIR}/imgui.cpp"
     "${imgui_SOURCE_DIR}/imgui_draw.cpp"
@@ -331,7 +334,7 @@ add_library(anomaly_imgui STATIC
     "${imgui_SOURCE_DIR}/backends/imgui_impl_dx12.cpp"
 )
 target_include_directories(anomaly_imgui PUBLIC "${imgui_SOURCE_DIR}"
-    PRIVATE include "${GENERATED_DIR}")
+    PRIVATE include src "${GENERATED_DIR}")
 target_compile_definitions(anomaly_imgui PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(anomaly_imgui PRIVATE /W3 /EHsc)
 target_link_libraries(anomaly_imgui PUBLIC d3d11 d3d12 dxgi dxguid)
@@ -517,8 +520,8 @@ add_custom_command(
 )
 
 add_library(ue5mem_memory STATIC
-    src/platform/windows/memory.cpp
-    src/platform/windows/pattern.cpp)
+    src/platform/memory.cpp
+    src/platform/pattern.cpp)
 target_include_directories(ue5mem_memory PUBLIC include)
 target_compile_definitions(
     ue5mem_memory PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
@@ -535,7 +538,7 @@ target_compile_definitions(
 target_compile_options(anomaly_i18n PRIVATE /W4 /permissive- /EHsc /utf-8)
 target_link_libraries(anomaly_i18n PRIVATE nlohmann_json::nlohmann_json)
 
-add_library(anomaly_config STATIC src/platform/windows/config.cpp)
+add_library(anomaly_config STATIC src/platform/config.cpp)
 target_include_directories(anomaly_config PUBLIC include)
 target_compile_definitions(
     anomaly_config PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
@@ -555,8 +558,8 @@ target_compile_definitions(
 target_compile_options(anomaly_bootstrap_client PRIVATE /W4 /permissive- /EHsc)
 
 add_library(anomaly_internal_memory_services STATIC
-    src/platform/windows/module_memory_service.cpp
-    src/platform/windows/pattern_service.cpp)
+    src/platform/module_memory_service.cpp
+    src/platform/pattern_service.cpp)
 target_include_directories(anomaly_internal_memory_services PUBLIC include)
 target_compile_definitions(
     anomaly_internal_memory_services PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
@@ -669,20 +672,20 @@ target_link_libraries(
     PUBLIC anomaly_symbol_resolver anomaly_hook_manager anomaly_minhook_backend anomaly_ue5_ftext
     PRIVATE anomaly_blake3 anomaly_memory_files bcrypt)
 
-add_library(anomaly_memory_files STATIC src/platform/windows/memory_files.cpp)
+add_library(anomaly_memory_files STATIC src/platform/memory_files.cpp)
 target_include_directories(anomaly_memory_files PUBLIC include)
 target_compile_definitions(anomaly_memory_files PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(anomaly_memory_files PRIVATE /W4 /permissive- /EHsc)
 target_link_libraries(anomaly_memory_files PUBLIC anomaly_minhook_backend)
 
-add_library(anomaly_websocket_server STATIC src/platform/windows/websocket_server.cpp)
+add_library(anomaly_websocket_server STATIC src/platform/websocket_server.cpp)
 target_include_directories(anomaly_websocket_server PUBLIC include)
 target_compile_definitions(
     anomaly_websocket_server PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(anomaly_websocket_server PRIVATE /W4 /permissive- /EHsc)
 target_link_libraries(anomaly_websocket_server PUBLIC Ws2_32 bcrypt)
 
-add_library(anomaly_web_server STATIC src/platform/windows/web_server.cpp)
+add_library(anomaly_web_server STATIC src/platform/web_server.cpp)
 target_include_directories(anomaly_web_server PUBLIC include)
 target_compile_definitions(
     anomaly_web_server PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
@@ -1119,12 +1122,18 @@ add_library(anomaly_core SHARED
     src/runtime/manual_map_exception.cpp
     src/ui/platform_host.cpp
     "${PLATFORM_UI_RESOURCES_RC}"
-    src/render/dx12/embedded_bridge.cpp
+    src/render/embedded_bridge.cpp
     src/game/nte/nte_esc_menu_bridge.cpp
     src/render/dx12/embedded_discovery.cpp
-    src/render/dx12/embedded_input.cpp
-    src/render/dx12/embedded_renderer.cpp
-    src/render/dx12/embedded_ui_resource_render_backend.cpp
+    src/render/embedded_input.cpp
+    src/render/embedded_renderer.cpp
+    src/render/dx11/renderer.cpp
+    src/render/dx12/renderer.cpp
+    src/render/dx12/frame_aux.cpp
+    src/render/dx12/frame_aux_payload.cpp
+    src/render/embedded_ui_resource_render_backend.cpp
+    src/render/dx11/ui_resource_backend.cpp
+    src/render/dx12/ui_resource_backend.cpp
     src/ui/embedded_ui.cpp
 )
 set_target_properties(anomaly_core PROPERTIES
