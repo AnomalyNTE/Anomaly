@@ -444,13 +444,63 @@ std::vector<std::string> ReadModContainerIndex(const std::filesystem::path& file
     for (auto& asset : ReadIndex(file).assets) paths.push_back(std::move(asset.path));
     return paths;
 }
+std::vector<std::string> ReadModContainerPackages(const std::filesystem::path& file) {
+    std::set<std::string> packages;
+    for (auto path : ReadModContainerIndex(file)) {
+        path = NormalizePakModKey(std::move(path));
+        if (!path.ends_with(".uasset") && !path.ends_with(".umap")) continue;
+        if (const auto content = path.find("/ht/content/"); content != std::string::npos)
+            path = "/game/" + path.substr(content + 12);
+        else if (const auto engine = path.find("/engine/content/"); engine != std::string::npos)
+            path = "/engine/" + path.substr(engine + 16);
+        else if (const auto plugin_content = path.find("/content/"); plugin_content != std::string::npos) {
+            const auto root = path.rfind('/', plugin_content - 1);
+            if (root == std::string::npos) throw std::runtime_error("legacy pak package mount is unavailable");
+            path = path.substr(root, plugin_content - root) + '/' + path.substr(plugin_content + 9);
+        }
+        if (path.empty() || path.front() != '/' || path.find("..") != std::string::npos)
+            throw std::runtime_error("legacy pak package mount is unavailable");
+        packages.insert(path.substr(0, path.rfind('.')));
+    }
+    return {packages.begin(), packages.end()};
+}
+namespace {
+void ApplyPakModSelections(std::vector<PakModCatalogEntry>& catalog, const nlohmann::json& states,
+    const bool compatibility) {
+    // Preserve the most specific override for each file, including unambiguous moved folders.
+    std::map<std::string, std::size_t> names;
+    for (const auto& row : catalog) ++names[PakModSelectionName(row.key)];
+    const PakModSelections selections(states);
+    for (auto& row : catalog) {
+        const auto name = PakModSelectionName(row.key);
+        row.enabled = !row.restricted && !(row.hot_only && compatibility) &&
+            std::any_of(row.selection_paths.begin(), row.selection_paths.end(), [&](const auto& path) {
+                return selections.Enabled(path, name, names[name] == 1);
+            });
+    }
+}
+} // namespace
+
 std::shared_ptr<const std::vector<PakModCatalogEntry>> PakModCatalogCache::Read(
     const std::filesystem::path& directory, const nlohmann::json& settings) {
+    if (directory.empty()) throw std::runtime_error("mod directory unavailable");
     const auto root = std::filesystem::absolute(directory).lexically_normal();
-    const auto states = settings.value("modStates", nlohmann::json::object());
+    const auto states = ReadPakModStates(settings);
     ValidatePakModStates(states);
+    const bool compatibility = PakModCompatibilityMode(settings);
+    const auto refresh_selection = [&] {
+        if (states_ == states && compatibility_ == compatibility) return;
+        // Visitors can still hold the old snapshot while another thread saves a choice.
+        if (snapshot_.use_count() != 1) snapshot_ = std::make_shared<std::vector<PakModCatalogEntry>>(*snapshot_);
+        ApplyPakModSelections(*snapshot_, states, compatibility);
+        states_ = states;
+        compatibility_ = compatibility;
+    };
     dirty_ = changes_.Changed(root) || dirty_;
-    if (snapshot_ && directory_ == root && !dirty_ && states_ == states) return snapshot_;
+    if (snapshot_ && directory_ == root && !dirty_) {
+        refresh_selection();
+        return snapshot_;
+    }
     // Keep invalidation pending if metadata or index inspection throws.
     dirty_ = true;
     ++metadata_scans_;
@@ -478,11 +528,14 @@ std::shared_ptr<const std::vector<PakModCatalogEntry>> PakModCatalogCache::Read(
                 files.emplace(it->path(), std::pair{it->last_write_time(), it->file_size()});
         }
     }
-    if (snapshot_ && directory_ == root && files_ == files && states_ == states) {
+    if (snapshot_ && directory_ == root && files_ == files) {
+        refresh_selection();
         dirty_ = false;
         return snapshot_;
     }
-    auto snapshot = std::make_shared<const std::vector<PakModCatalogEntry>>(ReadPakModCatalog(root, settings));
+    auto snapshot = std::make_shared<std::vector<PakModCatalogEntry>>(ReadPakModCatalog(root, settings));
+    ++revision_;
+    compatibility_ = compatibility;
     directory_ = root;
     files_ = std::move(files);
     states_ = states;
@@ -491,7 +544,7 @@ std::shared_ptr<const std::vector<PakModCatalogEntry>> PakModCatalogCache::Read(
     return snapshot_;
 }
 std::vector<PakModCatalogEntry> ReadPakModCatalog(const std::filesystem::path& directory, const nlohmann::json& settings) {
-    const auto states = settings.value("modStates", nlohmann::json::object()); ValidatePakModStates(states);
+    const auto states = ReadPakModStates(settings); ValidatePakModStates(states);
     std::map<std::string, PakModCatalogEntry> found;
     if (!std::filesystem::exists(directory)) return {};
     if (GetFileAttributesW(directory.c_str()) & FILE_ATTRIBUTE_REPARSE_POINT)
@@ -502,7 +555,6 @@ std::vector<PakModCatalogEntry> ReadPakModCatalog(const std::filesystem::path& d
         std::string logical, extension;
         std::filesystem::path file;
         bool disabled{};
-        std::string key;
     };
     std::vector<Container> containers;
     std::vector<std::pair<std::string, std::filesystem::path>> metadata;
@@ -539,7 +591,6 @@ std::vector<PakModCatalogEntry> ReadPakModCatalog(const std::filesystem::path& d
         const auto root = layout.Root(container.logical);
         const auto stem = container.logical.substr(0, container.logical.size() - container.extension.size());
         const auto key = NormalizePakModKey(root.empty() ? stem + ".pak" : root + "/");
-        container.key = key;
         auto& row = found[key]; row.key = key;
         row.name = PakModFolderName(root.empty() ? std::string_view(stem) : std::string_view(root));
         if (const auto slash = root.rfind('/'); slash != std::string::npos)
@@ -548,6 +599,11 @@ std::vector<PakModCatalogEntry> ReadPakModCatalog(const std::filesystem::path& d
         row.disabled_files = row.disabled_files || container.disabled;
         row.restricted = row.restricted || PakModNameRestricted(container.logical);
         row.containers.push_back(container.file);
+        if (!container.disabled) {
+            const auto path = NormalizePakModKey(stem + ".pak");
+            if (row.selection_paths.empty() || row.selection_paths.back() != path)
+                row.selection_paths.push_back(path);
+        }
         try {
             auto index = ReadIndex(container.file);
             for (auto& asset : index.assets) AddAsset(row, std::move(asset));
@@ -563,33 +619,12 @@ std::vector<PakModCatalogEntry> ReadPakModCatalog(const std::filesystem::path& d
         if (row != found.end() && !row->second.restricted)
             row->second.restricted = RestrictedModMetadata(file);
     }
-    // A selection is stored under the mod's path, so a folder moved by hand leaves it behind: a mod
-    // that no saved entry reaches any more would read as enabled again, and the variants the player
-    // switched off to break a resource conflict would come back with it. The mod name survives the
-    // move, so it is what the leftover entry is matched on -- but only while it names one mod.
-    std::map<std::string, std::size_t> names;
-    for (const auto& entry : found) ++names[PakModSelectionName(entry.first)];
-    // Resolve each container with the same precedence as the runtime. A current per-file key
-    // for one container must not suppress inherited selections for its siblings.
-    for (const auto& container : containers) {
-        if (container.disabled) continue;
-        auto selection_path = container.logical;
-        if (container.extension == ".utoc" || container.extension == ".anomod")
-            selection_path.replace(selection_path.size() - container.extension.size(), container.extension.size(), ".pak");
-        bool enabled;
-        if (PakModSelectionApplied(states, selection_path)) enabled = PakModEnabled(states, selection_path);
-        else {
-            const auto name = PakModSelectionName(container.key);
-            enabled = PakModInheritedSelection(states, name, names[name] == 1).value_or(true);
-        }
-        found.at(container.key).enabled |= enabled;
-    }
     std::vector<PakModCatalogEntry> result;
     for (auto& [key, row] : found) {
         ClassifyResources(row);
-        if (row.restricted || (row.hot_only && PakModCompatibilityMode(settings))) row.enabled = false;
         result.push_back(std::move(row));
     }
+    ApplyPakModSelections(result, states, PakModCompatibilityMode(settings));
     return result;
 }
 bool PakModsConflict(const PakModCatalogEntry& a, const PakModCatalogEntry& b) {
@@ -639,13 +674,14 @@ void SelectPakMod(nlohmann::json& settings, const std::vector<PakModCatalogEntry
     if (enabled && selected->restricted) throw std::runtime_error("mod is restricted");
     // A forced selection keeps every conflicting mod: a patch that ships the same body as the mod it
     // patches has to load beside it, and the engine's effective read priority selects shared paths.
+    auto& states = EditPakModStates(settings);
     if (enabled && !PakModForceLoad(settings))
         for (const auto& row : catalog) if (PakModsConflict(*selected, row)) {
-            DropMovedPakModSelections(settings["modStates"], catalog, row.key);
-            SetPakModEnabled(settings["modStates"], row.key, false);
+            DropMovedPakModSelections(states, catalog, row.key);
+            SetPakModEnabled(states, row.key, false);
         }
-    DropMovedPakModSelections(settings["modStates"], catalog, selected->key);
-    SetPakModEnabled(settings["modStates"], selected->key, enabled);
+    DropMovedPakModSelections(states, catalog, selected->key);
+    SetPakModEnabled(states, selected->key, enabled);
 }
 void UpdatePakModSettings(const std::vector<std::filesystem::path>& paths,
     const std::function<void(nlohmann::json&)>& update) {
@@ -664,7 +700,7 @@ void UpdatePakModSettings(const std::vector<std::filesystem::path>& paths,
         update(settings); settings["schemaVersion"] = 1;
         static_cast<void>(PakModCompatibilityMode(settings)); static_cast<void>(settings.value("enabled", true));
         static_cast<void>(PakModForceLoad(settings));
-        ValidatePakModStates(settings.value("modStates", nlohmann::json::object()));
+        ValidatePakModStates(ReadPakModStates(settings));
         writes.emplace_back(path, settings.dump(2) + '\n');
     }
     for (const auto& [path, text] : writes) {

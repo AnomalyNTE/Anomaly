@@ -84,6 +84,7 @@ struct CoreContext {
     bool pak_settings_valid{};
     bool pak_compatibility_mode{};
     bool pak_startup_enabled{true};
+    bool pak_process_startup{};
     std::shared_ptr<anomaly::RepositoryCoordinator> repository;
     std::string repository_diagnostics{
         "{\"schemaVersion\":1,\"state\":\"unavailable\",\"reason\":\"not-started\"}"};
@@ -850,6 +851,7 @@ DWORD PreparePakMods(
         }
         options.compatibility_mode = context->pak_compatibility_mode;
         options.startup_enabled = context->pak_startup_enabled;
+        options.process_startup = context->pak_process_startup;
         options.mod_directory = ResolvePaksDirectory(context->game_module) / L"~mods";
         options.engine_base_directory = ModuleDirectory(context->game_module);
         options.log = [context](
@@ -929,20 +931,24 @@ DWORD PreparePakMods(
                 [](wchar_t value) { return static_cast<wchar_t>(std::towlower(value)); });
             return key;
         };
-        auto compatibility_mod_root = path_key(options.mod_directory);
-        if (!compatibility_mod_root.ends_with(L'/')) compatibility_mod_root += L'/';
+        auto native_mod_root = path_key(options.mod_directory);
+        if (!native_mod_root.ends_with(L'/')) native_mod_root += L'/';
         auto compatibility_cache_root = path_key(compatibility_directory);
         if (!compatibility_cache_root.ends_with(L'/')) compatibility_cache_root += L'/';
         const auto compatibility_base = options.engine_base_directory;
-        options.prepare_compatibility = [bind, memory_services, compatibility, compatibility_directory,
-            compatibility_mod_root, compatibility_cache_root, compatibility_base, path_key, property_migration](const std::filesystem::path& candidate) {
+        const auto reload_baseline = [bind, memory_services, native_mod_root, compatibility_cache_root,
+            compatibility_base, path_key](const std::vector<std::filesystem::path>& candidates,
+                const std::filesystem::path& mod_directory) {
             anomaly::Ue5PakBinding binding{};
             if (!bind(binding)) throw std::runtime_error("pak compatibility binding unavailable");
             const anomaly::LiveSymbolMemory memory(memory_services);
             const auto engine = anomaly::FindUe5PakPlatformFile(binding, memory);
             const auto mounted = anomaly::MountedUe5PakFiles(binding, engine, memory);
             if (!mounted) throw std::runtime_error("mounted game package baseline unavailable");
-            const auto candidate_key = path_key(candidate);
+            std::set<std::wstring> candidate_keys;
+            for (const auto& candidate : candidates) candidate_keys.insert(path_key(candidate));
+            auto compatibility_mod_root = path_key(mod_directory);
+            if (!compatibility_mod_root.ends_with(L'/')) compatibility_mod_root += L'/';
             std::vector<std::filesystem::path> official;
             for (const auto& item : *mounted) {
                 auto path = std::filesystem::path(item.filename);
@@ -950,13 +956,51 @@ DWORD PreparePakMods(
                 path = std::filesystem::absolute(path).lexically_normal();
                 // Windows spelling differences must not let a mounted mod become its own baseline.
                 const auto key = path_key(path);
-                if (key.starts_with(compatibility_mod_root) || key.starts_with(compatibility_cache_root) ||
-                    key == candidate_key || anomaly::FindMemoryFile(path)) continue;
+                if (key.starts_with(compatibility_mod_root) || key.starts_with(native_mod_root) ||
+                    key.starts_with(compatibility_cache_root) ||
+                    candidate_keys.contains(key) || anomaly::FindMemoryFile(path)) continue;
                 official.push_back(std::move(path));
             }
+            return std::pair{binding, official};
+        };
+        options.startup_open = [weak_session] {
+            const auto session = weak_session.lock();
+            return session && session->Dispatchers().BoundThread(anomaly::ExecutionDomain::Game) == std::thread::id{};
+        };
+        options.prepare_hot_compatibility = [compatibility, compatibility_directory, reload_baseline, property_migration](
+            const std::filesystem::path& candidate, const std::vector<std::filesystem::path>& sources,
+            const std::filesystem::path& mod_directory) {
+            const auto [binding, official] = reload_baseline(sources, mod_directory);
             auto codecs = anomaly::Ue5PakContainerCodecs(binding);
             codecs.property_migration = property_migration;
-            return compatibility->Prepare(candidate, official, compatibility_directory, codecs);
+            return compatibility->Prepare(candidate, official, compatibility_directory, codecs,
+                anomaly::Ue5ModCompatibilityPolicy::Hot, sources);
+        };
+        options.remember_world_packages = [compatibility, bind](const std::filesystem::path& source) {
+            anomaly::Ue5PakBinding binding{};
+            if (!bind(binding)) throw std::runtime_error("pak compatibility binding unavailable");
+            auto codecs = anomaly::Ue5PakContainerCodecs(binding);
+            codecs.legacy_packages = anomaly::ReadModContainerPackages;
+            compatibility->RememberForWorldReload(source, codecs);
+        };
+        options.prepare_world_reload = [compatibility, reload_baseline](
+            const std::vector<std::filesystem::path>& candidates, const std::filesystem::path& mod_directory) {
+            const auto [binding, official] = reload_baseline(candidates, mod_directory);
+            auto codecs = anomaly::Ue5PakContainerCodecs(binding);
+            codecs.legacy_packages = anomaly::ReadModContainerPackages;
+            return compatibility->PackagesForWorldReload(candidates, official, codecs);
+        };
+        options.prepare_world_compatibility = [compatibility, compatibility_directory, reload_baseline, property_migration](
+            const std::filesystem::path& candidate, const std::vector<std::filesystem::path>& sources,
+            const std::filesystem::path& mod_directory) {
+            const auto [binding, official] = reload_baseline(sources, mod_directory);
+            auto codecs = anomaly::Ue5PakContainerCodecs(binding);
+            codecs.property_migration = property_migration;
+            return compatibility->Prepare(candidate, official, compatibility_directory, codecs, anomaly::Ue5ModCompatibilityPolicy::WorldReload);
+        };
+        options.is_game_thread = [session = context->session] {
+            const auto owner = session.lock();
+            return owner && owner->Dispatchers().BoundThread(anomaly::ExecutionDomain::Game) == std::this_thread::get_id();
         };
         options.mount_pak = [bind](
             const std::uintptr_t engine,
@@ -1903,6 +1947,8 @@ extern "C" __declspec(dllexport) DWORD WINAPI AnomalyStart(
         core_context->log_directory = start_context.log_directory;
         core_context->game_module = start_context.game_module;
         core_context->pak_binding = control.pak_binding;
+        core_context->pak_process_startup = start_info->bootstrap_type == ANOMALY_BOOTSTRAP_TYPE_DWMAPI_PROXY &&
+            !control.pak_compatibility_mode.has_value();
         try {
             std::array<wchar_t, 32768> executable{};
             if (!GetModuleFileNameW(nullptr, executable.data(), static_cast<DWORD>(executable.size())))

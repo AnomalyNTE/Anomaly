@@ -641,7 +641,8 @@ anomaly::MessageId ProxyStateMessageId(
     return anomaly::MessageId::LauncherProxyStateUnavailable;
 }
 
-std::filesystem::path LauncherModsDirectory(const LauncherSnapshot& snapshot);
+std::filesystem::path LauncherModsDirectory(const LauncherSnapshot& snapshot,
+    const nlohmann::json* settings = nullptr);
 
 // The launcher's network helpers live with the GameBanana pages further down; the update check on
 // this side of them needs their declarations only. The status code is reported as well as the body
@@ -2501,7 +2502,8 @@ LRESULT WINAPI WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpara
 
 std::optional<std::filesystem::path> ChooseGameDirectory(
     HWND owner, const std::filesystem::path& current,
-    const anomaly::Translator& translator) {
+    const anomaly::Translator& translator,
+    const anomaly::MessageId title_id = anomaly::MessageId::LauncherDialogGameDirectory) {
     ComPtr<IFileOpenDialog> dialog;
     if (FAILED(CoCreateInstance(
             CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER,
@@ -2512,8 +2514,7 @@ std::optional<std::filesystem::path> ChooseGameDirectory(
     if (SUCCEEDED(dialog->GetOptions(&options))) {
         dialog->SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
     }
-    const std::wstring title = Utf8Wide(
-        translator.Text(anomaly::MessageId::LauncherDialogGameDirectory));
+    const std::wstring title = Utf8Wide(translator.Text(title_id));
     dialog->SetTitle(title.c_str());
     if (!current.empty()) {
         ComPtr<IShellItem> folder;
@@ -3352,7 +3353,7 @@ bool LauncherGameRunning() {
     return running;
 }
 
-std::filesystem::path LauncherModsDirectory(const LauncherSnapshot& snapshot) {
+std::filesystem::path LauncherDefaultModsDirectory(const LauncherSnapshot& snapshot) {
     const auto& root = snapshot.game_directory;
     if (root.empty()) return {};
     std::error_code error;
@@ -3470,6 +3471,16 @@ nlohmann::json LauncherPakSettings(const LauncherSnapshot& snapshot) {
     return nlohmann::json::object();
 }
 
+std::filesystem::path LauncherModsDirectory(const LauncherSnapshot& snapshot,
+    const nlohmann::json* settings) {
+    const auto directory = LauncherDefaultModsDirectory(snapshot);
+    if (directory.empty()) return {};
+    try {
+        return anomaly::ResolvePakModDirectory(
+            settings ? *settings : LauncherPakSettings(snapshot), directory);
+    } catch (...) { return {}; }
+}
+
 struct LauncherModSettingsCache final {
     std::filesystem::path game_directory;
     anomaly::launcher::NteClient client{anomaly::launcher::NteClient::MainlandChina};
@@ -3536,9 +3547,12 @@ void LauncherFindModCover(LauncherModEntry& entry, const std::filesystem::path& 
 
 void LauncherRefreshMods(
     const LauncherSnapshot& snapshot, std::vector<LauncherModEntry>& mods,
-    const nlohmann::json* loaded_settings = nullptr) {
+    const nlohmann::json* loaded_settings = nullptr, anomaly::PakModCatalogCache* cache = nullptr) {
     mods.clear();
-    const auto directory = LauncherModsDirectory(snapshot);
+    nlohmann::json settings;
+    try { settings = loaded_settings ? *loaded_settings : LauncherPakSettings(snapshot); }
+    catch (...) { return; }
+    const auto directory = LauncherModsDirectory(snapshot, &settings);
     std::error_code error;
     if (!std::filesystem::is_directory(directory, error)) return;
     struct Loose final {
@@ -3641,10 +3655,6 @@ void LauncherRefreshMods(
             if (entry.display_name.empty()) entry.display_name = source.display_name;
         }
         if (!entry.custom_name.empty()) entry.display_name = entry.custom_name;
-        if (const auto cached = g_mod_remote_versions.find(LauncherModStateKey(entry));
-            cached != g_mod_remote_versions.end()) {
-            entry.remote_version = cached->second;
-        }
         // Mods installed from the browse page have no mod.json; their source record still knows
         // the GameBanana id, which is enough to offer the "来源" button.
         const auto source = LauncherReadModSource(folder);
@@ -3673,16 +3683,11 @@ void LauncherRefreshMods(
             const auto cover = directory / (LauncherWiden(group.base) + extension);
             if (std::filesystem::is_regular_file(cover, error)) LauncherFindModCover(entry, cover);
         }
-        if (const auto cached = g_mod_remote_versions.find(LauncherModStateKey(entry));
-            cached != g_mod_remote_versions.end()) {
-            entry.remote_version = cached->second;
-        }
         mods.push_back(std::move(entry));
     }
     try {
-        const auto settings = loaded_settings ? *loaded_settings : LauncherPakSettings(snapshot);
-        static anomaly::PakModCatalogCache catalog_cache;
-        const auto catalog = catalog_cache.Read(directory, settings);
+        anomaly::PakModCatalogCache local;
+        const auto catalog = (cache ? *cache : local).Read(directory, settings);
         std::erase_if(mods, [&](const auto& entry) {
             const auto key = anomaly::NormalizePakModKey(LauncherModStateKey(entry));
             return std::any_of(catalog->begin(), catalog->end(), [&](const auto& row) {
@@ -3741,9 +3746,13 @@ void LauncherRefreshMods(
 
 // A safe extraction directory does not make an existing installation safe to overwrite:
 // junctions or file links under ~mods could redirect writes or renames outside the mod tree.
-bool LauncherModTreeSafe(const LauncherSnapshot& snapshot, const LauncherModEntry& entry) {
+bool LauncherModTreeSafe(const LauncherSnapshot& snapshot, const LauncherModEntry& entry,
+    const std::filesystem::path& mod_directory = {}) {
     try {
-        const auto root = std::filesystem::absolute(LauncherModsDirectory(snapshot)).lexically_normal();
+        const auto directory = mod_directory.empty() ? LauncherModsDirectory(snapshot) : mod_directory;
+        if (directory.empty()) return false;
+        const auto root = anomaly::PakModNormalizedPath(directory);
+        anomaly::ValidatePakModLocation(root, LauncherDefaultModsDirectory(snapshot));
         const auto relative = std::filesystem::absolute(entry.path).lexically_normal().lexically_relative(root);
         if (!anomaly::ValidatePluginPackageRelativePath(LauncherNarrow(relative)).Ok()) return false;
         const auto ordinary = [](const std::filesystem::path& path) {
@@ -3768,10 +3777,10 @@ bool LauncherModTreeSafe(const LauncherSnapshot& snapshot, const LauncherModEntr
 }
 
 bool LauncherSetModFilesEnabled(const LauncherSnapshot& snapshot, const LauncherModEntry& entry,
-    const bool enabled) {
-    if (!LauncherModTreeSafe(snapshot, entry)) return false;
+    const bool enabled, const std::filesystem::path& mod_directory = {}) {
+    const auto directory = mod_directory.empty() ? LauncherModsDirectory(snapshot) : mod_directory;
+    if (!LauncherModTreeSafe(snapshot, entry, directory)) return false;
     std::error_code error;
-    const auto directory = LauncherModsDirectory(snapshot);
     if (!std::filesystem::is_directory(directory, error)) return false;
     if (entry.directory) {
         // Renaming the folder does nothing: the engine scans Paks recursively, so a `.disabled`
@@ -3996,45 +4005,205 @@ bool LauncherWriteForceLoad(const LauncherSnapshot& snapshot, const bool enabled
     });
 }
 
-bool LauncherSetModEnabled(const LauncherSnapshot& snapshot, const LauncherModEntry& entry,
-    const bool enabled) {
-    const auto key = LauncherModStateKey(entry);
-    try {
-        const bool compatibility = LauncherCompatibilityMode(snapshot);
-        if (compatibility && LauncherGameRunning()) return false;
-        const auto settings = LauncherPakSettings(snapshot);
-        const auto catalog = anomaly::ReadPakModCatalog(LauncherModsDirectory(snapshot), settings);
-        const auto selected = std::find_if(catalog.begin(), catalog.end(), [&](const auto& row) {
-            return anomaly::NormalizePakModKey(row.key) == anomaly::NormalizePakModKey(key);
+bool LauncherWriteModsDirectory(const LauncherSnapshot& snapshot, const std::filesystem::path& directory) {
+    if (snapshot.game_directory.empty()) return false;
+    return LauncherWritePakSettings(snapshot, [&](auto& document) {
+        if (anomaly::PakModCompatibilityMode(document))
+            throw std::runtime_error("custom mod directories require hot loading mode");
+        if (directory.empty()) {
+            document.erase("modsDirectory");
+        } else {
+            document["modsDirectory"] = LauncherNarrow(directory);
+            const auto resolved = anomaly::ResolvePakModDirectory(document, LauncherDefaultModsDirectory(snapshot));
+            if (!std::filesystem::is_directory(resolved))
+                throw std::runtime_error("custom mod directory is unavailable");
+            if (_wcsicmp(resolved.c_str(), LauncherDefaultModsDirectory(snapshot).c_str()) == 0)
+                document.erase("modsDirectory");
+        }
+    });
+}
+
+bool LauncherSetModsEnabled(const LauncherSnapshot& snapshot, std::span<const LauncherModEntry> entries,
+    bool enabled, const std::filesystem::path& directory, bool compatibility, anomaly::PakModCatalogCache& cache) {
+    const auto settings = LauncherPakSettings(snapshot);
+    if (directory.empty() || LauncherModsDirectory(snapshot, &settings) != directory ||
+        anomaly::PakModCompatibilityMode(settings) != compatibility || (compatibility && LauncherGameRunning())) return false;
+    const auto catalog = cache.Read(directory, settings);
+    std::vector<const anomaly::PakModCatalogEntry*> selected;
+    std::vector<std::size_t> restore;
+    for (const auto& entry : entries) {
+        const auto key = anomaly::NormalizePakModKey(LauncherModStateKey(entry));
+        const auto row = std::find_if(catalog->begin(), catalog->end(), [&](const auto& item) { return item.key == key; });
+        if (row == catalog->end() || (enabled && (row->restricted || (compatibility && row->hot_only)))) return false;
+        if (enabled && row->disabled_files) restore.push_back(selected.size());
+        selected.push_back(&*row);
+    }
+    const auto write = [&](bool preparing) {
+        return LauncherWritePakSettings(snapshot, [&](auto& document) {
+            if (LauncherModsDirectory(snapshot, &document) != directory ||
+                anomaly::PakModCompatibilityMode(document) != compatibility)
+                throw std::runtime_error("mod directory or mode changed");
+            if (preparing) {
+                for (const auto index : restore) anomaly::SelectPakMod(document, *catalog, selected[index]->key, false);
+            } else {
+                for (const auto* row : selected) anomaly::SelectPakMod(document, *catalog, row->key, enabled);
+            }
         });
-        if (selected == catalog.end() || (enabled && (selected->restricted || (compatibility && selected->hot_only)))) return false;
-        const auto write = [&](bool value) {
-            return LauncherWritePakSettings(snapshot, [&](auto& document) {
-                const auto catalog = anomaly::ReadPakModCatalog(LauncherModsDirectory(snapshot), document);
-                anomaly::SelectPakMod(document, catalog, key, value);
-            });
-        };
-        if (compatibility) {
+    };
+    if (compatibility) {
+        // Use the same index for the whole batch. Only read file locations for
+        // conflicting variants when an exclusive enable actually displaces one.
+        std::optional<std::vector<LauncherModEntry>> all;
+        for (std::size_t i{}; i < entries.size(); ++i) {
             if (enabled && !anomaly::PakModForceLoad(settings)) {
-                std::vector<LauncherModEntry> all;
-                LauncherRefreshMods(snapshot, all);
-                for (const auto& other : catalog) if (anomaly::PakModsConflict(*selected, other)) {
-                    for (const auto& item : all)
-                        if (anomaly::NormalizePakModKey(LauncherModStateKey(item)) == anomaly::NormalizePakModKey(other.key) &&
-                            !LauncherSetModFilesEnabled(snapshot, item, false)) return false;
+                for (const auto& other : *catalog) if (anomaly::PakModsConflict(*selected[i], other)) {
+                    if (!all) LauncherRefreshMods(snapshot, all.emplace(), &settings, &cache);
+                    for (const auto& item : *all)
+                        if (anomaly::NormalizePakModKey(LauncherModStateKey(item)) == other.key &&
+                            !LauncherSetModFilesEnabled(snapshot, item, false, directory)) return false;
                 }
             }
-            if (!LauncherSetModFilesEnabled(snapshot, entry, enabled)) return false;
-        } else if (enabled) {
-            // Restore sidecars under OFF, then publish the complete exclusive selection.
-            if (!write(false) || !LauncherSetModFilesEnabled(snapshot, entry, true)) return false;
+            if (!LauncherSetModFilesEnabled(snapshot, entries[i], enabled, directory)) return false;
         }
-        return write(enabled);
+    } else if (!restore.empty()) {
+        // Only a physical .disabled marker requires the two-phase restoration.
+        if (!write(true)) return false;
+        for (const auto index : restore)
+            if (!LauncherSetModFilesEnabled(snapshot, entries[index], true, directory)) return false;
+    }
+    return write(false);
+}
+
+bool LauncherSetModEnabled(const LauncherSnapshot& snapshot, const LauncherModEntry& entry,
+    const bool enabled, anomaly::PakModCatalogCache* cache = nullptr,
+    const std::filesystem::path& directory = {}, std::optional<bool> compatibility = {}) {
+    try {
+        anomaly::PakModCatalogCache local;
+        return LauncherSetModsEnabled(snapshot, {&entry, 1}, enabled,
+            directory.empty() ? LauncherModsDirectory(snapshot) : directory,
+            compatibility ? *compatibility : LauncherCompatibilityMode(snapshot), cache ? *cache : local);
     } catch (...) { return false; }
+}
+
+// A single writer preserves click order, including rapid reversals. Only value copies cross
+// threads. The UI owns ImGui state, row selection and the remote-version cache.
+class LauncherModUpdates final {
+public:
+    struct Result {
+        std::uint64_t request{};
+        std::vector<LauncherModEntry> rows;
+        std::optional<std::map<std::string, bool>> switches;
+        std::uint64_t catalog_revision{};
+        nlohmann::json settings;
+        std::filesystem::path directory;
+        bool failed{};
+    };
+    struct Request {
+        std::uint64_t id{};
+        LauncherSnapshot snapshot;
+        std::filesystem::path directory;
+        bool compatibility{}, enabled{};
+        std::vector<LauncherModEntry> entries;
+        std::shared_ptr<anomaly::PakModCatalogCache> catalog;
+        std::uint64_t displayed_revision{};
+    };
+
+    void Submit(Request request) {
+        {
+            std::scoped_lock lock(mutex_);
+            pending_.push_back(std::move(request));
+            if (!pending_.back().entries.empty()) saving_ = true;
+        }
+        wake_.notify_one();
+    }
+    bool Saving() const { return saving_.load(); }
+    std::optional<Result> Take() {
+        std::scoped_lock lock(mutex_);
+        return std::exchange(result_, {});
+    }
+private:
+    void Run(std::stop_token stop) {
+        for (;;) {
+            Request request;
+            {
+                std::unique_lock lock(mutex_);
+                wake_.wait(lock, stop, [&] { return !pending_.empty(); });
+                if (pending_.empty()) return; // Drain submitted choices even on window close.
+                request = std::move(pending_.front());
+                pending_.pop_front();
+            }
+            Result result{request.id};
+            try {
+                auto& cache = *request.catalog;
+                const auto& snapshot = request.snapshot;
+                if (request.entries.size() == 1)
+                    result.failed = !LauncherSetModEnabled(snapshot, request.entries.front(), request.enabled,
+                        &cache, request.directory, request.compatibility);
+                else if (!request.entries.empty())
+                    result.failed = !LauncherSetModsEnabled(snapshot, request.entries, request.enabled,
+                        request.directory, request.compatibility, cache);
+                result.settings = LauncherPakSettings(snapshot);
+                result.directory = LauncherModsDirectory(snapshot, &result.settings);
+                if (!result.directory.empty()) {
+                    if (!request.entries.empty() && !request.compatibility && result.directory == request.directory &&
+                        !anomaly::PakModCompatibilityMode(result.settings)) {
+                        const auto current = cache.Read(result.directory, result.settings);
+                        if (cache.Revision() == request.displayed_revision) {
+                            auto& switches = result.switches.emplace();
+                            for (const auto& row : *current) switches.emplace(row.key, row.enabled);
+                        }
+                    }
+                    if (!result.switches) LauncherRefreshMods(snapshot, result.rows, &result.settings, &cache);
+                    result.catalog_revision = cache.Revision();
+                }
+            } catch (...) { result.failed = true; }
+            std::scoped_lock lock(mutex_);
+            result.failed |= result_ && result_->failed && result_->directory == result.directory;
+            result_ = std::move(result);
+            if (pending_.empty()) saving_ = false;
+        }
+    }
+    std::mutex mutex_;
+    std::condition_variable_any wake_;
+    std::deque<Request> pending_;
+    std::optional<Result> result_;
+    std::atomic<bool> saving_{};
+    std::jthread worker_{[this](std::stop_token stop) { Run(stop); }};
+};
+
+LauncherModUpdates& ModUpdates() {
+    static LauncherModUpdates queue;
+    return queue;
 }
 
 bool LauncherWriteCompatibilityMode(const LauncherSnapshot& snapshot, const bool compatibility) {
     if (LauncherGameRunning()) return false;
+    // Separate directories keep their own files. Only the shared default directory needs its
+    // selection converted between runtime settings and the engine's filename markers.
+    try {
+        auto hot_settings = LauncherPakSettings(snapshot);
+        hot_settings["mode"] = "hot";
+        const auto default_directory = LauncherDefaultModsDirectory(snapshot);
+        const auto hot_directory = anomaly::ResolvePakModDirectory(hot_settings, default_directory);
+        if (_wcsicmp(hot_directory.c_str(), default_directory.lexically_normal().c_str()) != 0) {
+            if (compatibility) anomaly::DisableRestrictedPakMods(default_directory);
+            if (!LauncherWriteLegacyBypass(snapshot, compatibility && LauncherReadBypassEnabled(snapshot)))
+                return false;
+            if (compatibility) {
+                // The engine will scan the default folder even while hot mode used another one.
+                // Apply its saved selection there without renaming files in the custom folder.
+                hot_settings.erase("modsDirectory");
+                std::vector<LauncherModEntry> mods;
+                LauncherRefreshMods(snapshot, mods, &hot_settings);
+                for (const auto& entry : mods)
+                    if (!LauncherSetModFilesEnabled(snapshot, entry,
+                            entry.enabled && !entry.hot_only, default_directory)) return false;
+            }
+            return LauncherWritePakSettings(snapshot, [&](auto& document) {
+                document["mode"] = compatibility ? "compatibility" : "hot";
+            });
+        }
+    } catch (...) { return false; }
     try { anomaly::DisableRestrictedPakMods(LauncherModsDirectory(snapshot)); }
     catch (...) { return false; }
     std::vector<LauncherModEntry> mods;
@@ -4046,7 +4215,7 @@ bool LauncherWriteCompatibilityMode(const LauncherSnapshot& snapshot, const bool
     // This keeps a disabled variant disabled when the engine takes over startup loading.
     if (!LauncherWritePakSettings(snapshot, [&](auto& document) {
             for (const auto& entry : mods)
-                if (!entry.hot_only) anomaly::SetPakModEnabled(document["modStates"], LauncherModStateKey(entry), entry.enabled);
+                if (!entry.hot_only) anomaly::SetPakModEnabled(anomaly::EditPakModStates(document), LauncherModStateKey(entry), entry.enabled);
         })) return false;
     for (const auto& entry : mods) {
         if (!LauncherSetModFilesEnabled(snapshot, entry, compatibility ? entry.enabled && !entry.hot_only : true))
@@ -4109,7 +4278,7 @@ LauncherOrganizeResult LauncherOrganizeModFolders(const LauncherSnapshot& snapsh
     // Publish the destination selections before moving files: the runtime can scan between the
     // rename and the next settings write. Preserve per-container overrides as well as inherited OFF.
     if (!moves.empty() && !LauncherWritePakSettings(snapshot, [&](auto& document) {
-            auto& states = document["modStates"];
+            auto& states = anomaly::EditPakModStates(document);
             if (states.is_null()) states = nlohmann::json::object();
             anomaly::ValidatePakModStates(states);
             const auto previous = states;
@@ -4136,7 +4305,7 @@ LauncherOrganizeResult LauncherOrganizeModFolders(const LauncherSnapshot& snapsh
         applied.push_back(std::move(move));
     }
     if (!applied.empty() && !LauncherWritePakSettings(snapshot, [&](auto& document) {
-            auto& states = document["modStates"];
+            auto& states = anomaly::EditPakModStates(document);
             anomaly::ValidatePakModStates(states);
             for (const auto& move : applied) {
                 const auto old_key = anomaly::NormalizePakModKey(move.old_key);
@@ -4193,7 +4362,7 @@ bool LauncherPrepareModWrite(const LauncherSnapshot& snapshot, const LauncherMod
         }
         if (std::filesystem::exists(target.path) && !LauncherModFilesAvailable(target))
             throw std::runtime_error("mod files are still in use");
-        anomaly::SetPakModEnabled(document["modStates"], LauncherModStateKey(target), false);
+        anomaly::SetPakModEnabled(anomaly::EditPakModStates(document), LauncherModStateKey(target), false);
     });
 }
 
@@ -4361,7 +4530,9 @@ std::string LauncherImportArchive(
         // Folder name: the archive stem, sanitised and converted properly (UTF-8 -> wide).
         std::wstring folder_name = LauncherSafeFolderName(LauncherNarrow(archive.stem()));
         if (folder_name.empty()) folder_name = L"imported-mod";
-        const auto target = LauncherModsDirectory(snapshot) / folder_name;
+        const auto directory = LauncherModsDirectory(snapshot);
+        if (directory.empty()) return Tr(anomaly::MessageId::LauncherModsInvalidPath);
+        const auto target = directory / folder_name;
         const bool target_existed = std::filesystem::exists(target, error);
         const auto target_mod = LauncherDirectoryMod(target);
         bool enable_after{};
@@ -4509,7 +4680,7 @@ bool LauncherRenameMod(
         }
         const auto prepare = [&] {
             return LauncherWritePakSettings(snapshot, [&](auto& document) {
-                auto& states = document["modStates"];
+                auto& states = anomaly::EditPakModStates(document);
                 if (states.is_null()) states = nlohmann::json::object();
                 anomaly::ValidatePakModStates(states);
                 const auto previous = states;
@@ -4527,7 +4698,7 @@ bool LauncherRenameMod(
         const auto finish = [&] {
             if (anomaly::NormalizePakModKey(old_key) == anomaly::NormalizePakModKey(new_key)) return true;
             return LauncherWritePakSettings(snapshot, [&](auto& document) {
-                auto& states = document["modStates"];
+                auto& states = anomaly::EditPakModStates(document);
                 for (auto it = states.begin(); it != states.end();) {
                     const auto key = anomaly::NormalizePakModKey(it.key());
                     const auto old = anomaly::NormalizePakModKey(old_key);
@@ -4996,7 +5167,7 @@ std::string LauncherUpdateMod(
             return Tr(anomaly::MessageId::LauncherModsFileChangeFailed);
         const auto target_mod = LauncherDirectoryMod(target);
         if (!entry.directory && !LauncherWritePakSettings(snapshot, [&](auto& document) {
-                anomaly::SetPakModEnabled(document["modStates"], LauncherModStateKey(target_mod), false);
+                anomaly::SetPakModEnabled(anomaly::EditPakModStates(document), LauncherModStateKey(target_mod), false);
             })) return Tr(anomaly::MessageId::SettingsSaveFailed);
         std::filesystem::create_directories(target, error);
         if (error) return Tr(anomaly::MessageId::LauncherMsgNoCopiedFiles);
@@ -5634,8 +5805,9 @@ std::string LauncherInstallFromGameBanana(
         const auto& staging = extracted.directory;
 
         const std::wstring folder_name = LauncherSafeFolderName(display_name);
-        const auto target = LauncherModsDirectory(snapshot) /
-            (folder_name.empty() ? L"gamebanana-mod" : folder_name);
+        const auto directory = LauncherModsDirectory(snapshot);
+        if (directory.empty()) return Tr(anomaly::MessageId::LauncherModsInvalidPath);
+        const auto target = directory / (folder_name.empty() ? L"gamebanana-mod" : folder_name);
         const bool target_existed = std::filesystem::exists(target, error);
         const auto target_mod = LauncherDirectoryMod(target);
         bool enable_after{};
@@ -6552,8 +6724,36 @@ void DrawModsMode(
     // One image per frame keeps a list smooth; a grid shows a screen of cards at once, so it
     // decodes a few of them per frame and the covers appear within the first few frames.
     g_decode_budget = view.mods_grid ? 3 : 1;
+    static std::uint64_t revision{}, displayed_revision{};
+    static std::shared_ptr<anomaly::PakModCatalogCache> catalog;
+    static bool awaiting{};
+    auto& updates = ModUpdates();
+    const auto apply_rows = [&] {
+        for (auto& entry : mods) {
+            const auto key = LauncherModStateKey(entry);
+            entry.selected = selected_names.contains(key);
+            if (const auto found = g_mod_remote_versions.find(key); found != g_mod_remote_versions.end())
+                entry.remote_version = found->second;
+        }
+        refreshed = true;
+        last_refresh = ImGui::GetTime();
+    };
     const auto refresh_mods = [&] {
-        if (cached_game != snapshot.game_directory || cached_client != snapshot.selected_client) {
+        ++revision;
+        awaiting = false;
+        nlohmann::json settings;
+        try {
+            settings = LauncherPakSettings(snapshot);
+            mod_settings = RefreshLauncherModSettings(snapshot, true, &settings);
+        } catch (...) {
+            mod_settings.compatibility = true;
+            mod_settings.bypass = false;
+            mod_settings.force_load = false;
+        }
+        const auto next_directory = settings.is_object() ? LauncherModsDirectory(snapshot, &settings)
+                                                       : std::filesystem::path{};
+        if (cached_game != snapshot.game_directory || cached_client != snapshot.selected_client ||
+            directory != next_directory) {
             page = 0;
             grid_path.clear();
             selected_names.clear();
@@ -6565,33 +6765,60 @@ void DrawModsMode(
         }
         cached_game = snapshot.game_directory;
         cached_client = snapshot.selected_client;
-        directory = LauncherModsDirectory(snapshot);
+        directory = next_directory;
         if (directory.empty()) {
             mods.clear();
             refreshed = true;
             last_refresh = ImGui::GetTime();
             return;
         }
-        nlohmann::json settings;
-        try {
-            settings = LauncherPakSettings(snapshot);
-            mod_settings = RefreshLauncherModSettings(snapshot, true, &settings);
-        } catch (...) {
-            mod_settings.compatibility = true;
-            mod_settings.bypass = false;
-            mod_settings.force_load = false;
-        }
-        LauncherRefreshMods(snapshot, mods, &settings);
-        for (auto& entry : mods) entry.selected = selected_names.count(LauncherModStateKey(entry)) != 0;
-        refreshed = true;
-        last_refresh = ImGui::GetTime();
+        // Hand the populated index to the writer. A synchronous view change starts
+        // a fresh cache, so the UI never reads one in use by a background request.
+        catalog = std::make_shared<anomaly::PakModCatalogCache>();
+        LauncherRefreshMods(snapshot, mods, &settings, catalog.get());
+        displayed_revision = catalog->Revision();
+        apply_rows();
     };
+    const auto submit = [&](std::vector<LauncherModEntry> entries, bool enabled) {
+        if (!entries.empty()) import_message.clear();
+        updates.Submit({++revision, snapshot, directory, mod_settings.compatibility, enabled, std::move(entries),
+            catalog, displayed_revision});
+        awaiting = true;
+    };
+    if (auto result = updates.Take(); result && result->request == revision) {
+        awaiting = false;
+        if (result->directory != directory || !result->settings.is_object()) refreshed = false;
+        else {
+            mod_settings = RefreshLauncherModSettings(snapshot, true, &result->settings);
+            displayed_revision = result->catalog_revision;
+            if (result->switches) {
+                for (auto& entry : mods) {
+                    const auto key = anomaly::NormalizePakModKey(LauncherModStateKey(entry));
+                    if (const auto it = result->switches->find(key); it != result->switches->end()) entry.enabled = it->second;
+                }
+                last_refresh = ImGui::GetTime();
+            } else {
+                mods = std::move(result->rows);
+                apply_rows();
+            }
+        }
+        if (result->failed) import_message = Text(translator, anomaly::MessageId::SettingsSaveFailed);
+    }
     const bool refresh_requested = std::exchange(g_mods_refresh_requested, false);
     if (refresh_requested || !refreshed ||
-        cached_game != snapshot.game_directory || cached_client != snapshot.selected_client ||
-        (ImGui::GetTime() - last_refresh > 2.0 && !check_running)) refresh_mods();
+        cached_game != snapshot.game_directory || cached_client != snapshot.selected_client) refresh_mods();
+    else if (!awaiting && ImGui::GetTime() - last_refresh > 2.0 && !check_running) {
+        if (directory.empty()) refresh_mods();
+        else submit({}, false);
+    }
 
     if (directory.empty()) {
+        if (!snapshot.game_directory.empty() && !mod_settings.compatibility) {
+            ImGui::TextWrapped("%s", Text(translator, anomaly::MessageId::LauncherModsInvalidPath));
+            if (LauncherChip(Text(translator, anomaly::MessageId::LauncherModsResetDirectory)) &&
+                LauncherWriteModsDirectory(snapshot, {})) refresh_mods();
+            return;
+        }
         ImGui::TextWrapped("%s", Text(translator, anomaly::MessageId::LauncherStatusSelectGameDirectory));
         return;
     }
@@ -6599,6 +6826,36 @@ void DrawModsMode(
     // Everything above the list is fixed: the page itself never scrolls, so the path, the
     // switches and the search box stay where they are while the covers move under them.
     ImGui::TextDisabled("%s", LauncherNarrow(directory).c_str());
+    if (!mod_settings.compatibility) {
+        ImGui::BeginDisabled(snapshot.busy || updates.Saving());
+        if (LauncherChip(Text(translator, anomaly::MessageId::LauncherModsChooseDirectory))) {
+            if (const auto selected = ChooseGameDirectory(window, directory, translator,
+                    anomaly::MessageId::LauncherModsChooseDirectory)) {
+                if (LauncherWriteModsDirectory(snapshot, *selected)) {
+                    refresh_mods();
+                } else {
+                    import_message = Text(translator, anomaly::MessageId::SettingsSaveFailed);
+                }
+            }
+        }
+        ImGui::SameLine();
+        ImGui::BeginDisabled(_wcsicmp(directory.c_str(),
+            LauncherDefaultModsDirectory(snapshot).lexically_normal().c_str()) == 0);
+        if (LauncherChip(Text(translator, anomaly::MessageId::LauncherModsResetDirectory))) {
+            if (LauncherWriteModsDirectory(snapshot, {})) {
+                refresh_mods();
+            } else {
+                import_message = Text(translator, anomaly::MessageId::SettingsSaveFailed);
+            }
+        }
+        ImGui::EndDisabled();
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        ImGui::AlignTextToFramePadding();
+        ImGui::PushTextWrapPos(0.0f);
+        ImGui::TextDisabled("%s", Text(translator, anomaly::MessageId::LauncherModsDirectoryHint));
+        ImGui::PopTextWrapPos();
+    }
     if (LauncherChip(Text(translator, anomaly::MessageId::LauncherModsRefresh))) {
         refresh_mods();
     }
@@ -6800,19 +7057,18 @@ void DrawModsMode(
         }
         ImGui::SameLine();
         ImGui::BeginDisabled(selected_count == 0);
-        if (LauncherChip(Text(translator, anomaly::MessageId::LauncherModsBulkEnable))) {
-            for (const auto* entry : batch_scope) {
-                if (entry->selected && !entry->enabled) LauncherSetModEnabled(snapshot, *entry, true);
+        const auto toggle_batch = [&](bool enabled) {
+            std::vector<LauncherModEntry> entries;
+            for (auto* entry : batch_scope) if (entry->selected && entry->enabled != enabled &&
+                !(enabled && entry->hot_only && mod_settings.compatibility)) {
+                entries.push_back(*entry);
+                entry->enabled = enabled;
             }
-            refreshed = false;
-        }
+            if (!entries.empty()) submit(std::move(entries), enabled);
+        };
+        if (LauncherChip(Text(translator, anomaly::MessageId::LauncherModsBulkEnable))) toggle_batch(true);
         ImGui::SameLine();
-        if (LauncherChip(Text(translator, anomaly::MessageId::LauncherModsBulkDisable))) {
-            for (const auto* entry : batch_scope) {
-                if (entry->selected && entry->enabled) LauncherSetModEnabled(snapshot, *entry, false);
-            }
-            refreshed = false;
-        }
+        if (LauncherChip(Text(translator, anomaly::MessageId::LauncherModsBulkDisable))) toggle_batch(false);
         ImGui::SameLine();
         if (LauncherChip(Text(translator, anomaly::MessageId::LauncherModsBulkUninstall))) {
             pending_bulk_uninstall.clear();
@@ -6825,16 +7081,14 @@ void DrawModsMode(
         ImGui::EndDisabled();
     }
     ImGui::Separator();
-    const auto draw_switch = [&](const LauncherModEntry& target) {
+    const auto draw_switch = [&](LauncherModEntry& target) {
         bool enabled = target.enabled;
         ImGui::BeginDisabled(toggles_locked || (target.hot_only && mod_settings.compatibility));
         const bool changed = anomaly::glass::Switch(("##mod-enabled-" + LauncherModStateKey(target)).c_str(), &enabled);
         ImGui::EndDisabled();
         if (!changed) return;
-        if (!LauncherSetModEnabled(snapshot, target, enabled))
-            import_message = Text(translator, anomaly::MessageId::SettingsSaveFailed);
-        // Refresh next frame so the current rows keep valid references and their full scroll height.
-        refreshed = false;
+        submit({target}, enabled);
+        target.enabled = enabled;
     };
 
     // The settings dialog is filled the same way from both views: the list opens it from a button,
@@ -6903,7 +7157,7 @@ void DrawModsMode(
     const float card_inner = card_width - card_padding * 2.0f;
     const float category_caption_height = ImGui::GetTextLineHeight() * 2.0f;
     const ImVec2 card_cover(card_inner, card_inner * kLauncherModCoverAspect);
-    const auto draw_grid_card = [&](const LauncherModEntry& entry) {
+    const auto draw_grid_card = [&](LauncherModEntry& entry) {
         ImDrawList* const draw = ImGui::GetWindowDrawList();
         // Two channels: the frame is drawn after the content, into the channel that renders
         // behind it, because a surface painted first would still be under the cover but the
@@ -6936,7 +7190,7 @@ void DrawModsMode(
         ImGui::SameLine();
         bool row_selected = entry.selected;
         if (ImGui::Checkbox("##select", &row_selected)) {
-            const_cast<LauncherModEntry&>(entry).selected = row_selected;
+            entry.selected = row_selected;
             if (row_selected) selected_names.insert(LauncherModStateKey(entry));
             else selected_names.erase(LauncherModStateKey(entry));
         }
@@ -7082,7 +7336,7 @@ void DrawModsMode(
         std::vector<std::size_t> previous_headers;
         for (std::size_t index = page * page_size; index < page_end; ++index) {
             const auto node = layout.placement_nodes[index];
-            const auto& entry = *filtered[layout.placements[index]];
+            auto& entry = *filtered[layout.placements[index]];
             std::vector<std::size_t> headers;
             for (auto ancestor = node; ancestor != 0; ancestor = layout.nodes[ancestor].parent) {
                 const auto parent = layout.nodes[ancestor].parent;
@@ -7217,7 +7471,7 @@ void DrawModsMode(
             ImGui::SameLine();
             bool row_selected = entry.selected;
             if (ImGui::Checkbox(("##select-" + entry.name).c_str(), &row_selected)) {
-                const_cast<LauncherModEntry&>(entry).selected = row_selected;
+                entry.selected = row_selected;
                 if (row_selected) selected_names.insert(LauncherModStateKey(entry));
                 else selected_names.erase(LauncherModStateKey(entry));
             }
@@ -7583,12 +7837,13 @@ void DrawModMode(
     ImGui::SetCursorScreenPos(ImVec2(enable_switch_right + ImGui::GetStyle().ItemSpacing.x,
         switch_row_y));
     bool compatibility = settings.compatibility;
-    ImGui::BeginDisabled(snapshot.game_directory.empty() || game_running);
+    ImGui::BeginDisabled(snapshot.game_directory.empty() || game_running || ModUpdates().Saving());
     if (anomaly::glass::Switch(compatibility_label, &compatibility)) {
         if (LauncherWriteCompatibilityMode(snapshot, compatibility)) {
             settings.compatibility = compatibility;
             settings.bypass = LauncherReadBypassEnabled(snapshot);
             settings_error.clear();
+            g_mods_refresh_requested = true;
         } else {
             settings_error = Text(translator, anomaly::MessageId::LauncherModsModeSaveFailed);
         }

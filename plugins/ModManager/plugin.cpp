@@ -31,13 +31,14 @@ struct Row {
     std::vector<std::string> groups;  // the categories the mod replaces, one section per set of them
     std::string skins;                // the variants inside those categories, shown on the mod's row
     bool enabled{}, disabled{}, complete{};
+    std::uint64_t revision{};
     bool operator==(const Row&) const = default;
 };
 struct RowCollection { std::vector<Row> values; bool failed{}; };
 struct AssetCollection { std::set<std::string> values; bool failed{}; };
 enum class Kind { Toggle, ReloadWorld };
 struct Action { Kind kind; std::vector<std::string> keys; bool enabled{}; };
-struct Prepared { bool reload_world{}; std::vector<std::string> packages; };
+struct Prepared { bool reload_world{}; std::vector<std::string> packages; AnomalyGenerationHandleV1 transaction{}; };
 
 struct Context {
     Localizer localizer;
@@ -153,10 +154,14 @@ std::pair<std::vector<std::string>, std::string> SplitGroups(const std::string_v
 }
 void LocalizedStatus(std::string_view key, std::string_view fallback, std::string_view detail = {}) {
     const std::array<std::string_view, 1> args{detail};
-    auto text = detail.empty() ? g.localizer.Text(key, fallback) : g.localizer.Format(key, fallback, args);
+    auto text = fallback.find("{0}") == std::string_view::npos ? g.localizer.Text(key, fallback) : g.localizer.Format(key, fallback, args);
     std::scoped_lock lock(g.mutex); g.status = std::move(text);
 }
 void ReportMountFailure(AnomalyStatusV1 status) {
+    if (status.code == ANOMALY_STATUS_V1_CONFLICT) {
+        LocalizedStatus("status.world_reload_needed", "Selection saved; reload the world to apply mod logic");
+        return;
+    }
     if (status.message.size) {
         LocalizedStatus("status.mount_pending", "Could not apply all selected mods: {0}", Copy(status.message));
     } else {
@@ -177,7 +182,9 @@ int ANOMALY_CALL Collect(void* user, const AnomalyModEntryV1* entry) noexcept {
         auto folder = ParentFolder(*entry, key);
         result.values.push_back({std::move(key), Copy(entry->name), std::move(folder),
             classification.first, classification.second,
-            entry->enabled != 0, entry->disabled_files != 0, entry->index_complete != 0});
+            entry->enabled != 0, entry->disabled_files != 0, entry->index_complete != 0,
+            entry->struct_size >= offsetof(AnomalyModEntryV1, catalog_revision) + sizeof(entry->catalog_revision)
+                ? entry->catalog_revision : 0});
         return 1;
     } catch (...) { result.failed = true; return 0; }
 }
@@ -310,6 +317,7 @@ void ANOMALY_CALL Worker(void*, AnomalyGenerationHandleV1) noexcept {
         });
 
         if (listed && !compatibility) {
+            const bool replaced = !previous.empty() && !rows.empty() && previous.front().revision != rows.front().revision;
             std::unordered_map<std::string_view, bool> previous_enabled;
             previous_enabled.reserve(previous.size());
             for (const auto& old : previous) previous_enabled.emplace(old.key, old.enabled);
@@ -319,16 +327,21 @@ void ANOMALY_CALL Worker(void*, AnomalyGenerationHandleV1) noexcept {
             for (const auto& row : rows) {
                 current_keys.insert(row.key);
                 const auto old = previous_enabled.find(row.key);
-                const bool changed = g.catalog_seen && (old == previous_enabled.end() ? row.enabled : old->second != row.enabled);
-                if (!changed && g.visual_index.contains(row.key)) continue;
-                if (changed) if (const auto cached = g.visual_index.find(row.key); cached != g.visual_index.end())
+                // Mounts can precede this plugin while the original HUD is already resident.
+                // Reconcile enabled resources once on first discovery as well as on later changes.
+                const bool changed = !g.catalog_seen ? row.enabled :
+                    (old == previous_enabled.end() ? row.enabled : old->second != row.enabled);
+                const bool refresh = changed || (replaced && row.enabled);
+                if (!replaced && !changed && g.visual_index.contains(row.key)) continue;
+                if (refresh) if (const auto cached = g.visual_index.find(row.key); cached != g.visual_index.end())
                     g.pending_visual.insert(cached->second.begin(), cached->second.end());
                 AssetCollection assets;
                 if (!row.complete || g.mods->assets(g.mods->user, StringView(row.key), CollectAsset, &assets).code || assets.failed) {
-                    if (changed) index_failed = true;
+                    g.visual_index.erase(row.key);
+                    if (refresh) index_failed = true;
                     continue;
                 }
-                if (changed) g.pending_visual.insert(assets.values.begin(), assets.values.end());
+                if (refresh) g.pending_visual.insert(assets.values.begin(), assets.values.end());
                 g.visual_index[row.key] = std::move(assets.values);
             }
             if (g.catalog_seen) for (const auto& old : previous)
@@ -349,15 +362,20 @@ void ANOMALY_CALL Worker(void*, AnomalyGenerationHandleV1) noexcept {
         const bool reload = action && action->kind == Kind::ReloadWorld;
         if (reload) {
             if (!compatibility && services_ready) {
-                const auto mounted = g.mods->synchronize(g.mods->user);
-                if (!mounted.code) {
-                    prepared = Prepared{true, {}};
+                AssetCollection packages;
+                AnomalyGenerationHandleV1 transaction{};
+                const auto plan = g.mods->prepare_world_reload(g.mods->user, CollectAsset, &packages, &transaction);
+                if (!plan.code && !packages.failed) {
+                    prepared = Prepared{true, {packages.values.begin(), packages.values.end()}, transaction};
                     g.pending_visual.clear();
-                } else ReportMountFailure(mounted);
+                } else {
+                    if (transaction.id) g.mods->finish_world_reload(g.mods->user, transaction);
+                    LocalizedStatus("status.reload_prepare_failed", "World reload preparation failed: {0}", ErrorText(plan));
+                }
             } else LocalizedStatus("status.reload_unavailable", "World reload unavailable");
         }
 
-        bool auto_visual = !reload && !g.pending_visual.empty() && ok && (!busy || (action && action->kind == Kind::Toggle));
+        bool auto_visual = services_ready && listed && !reload && !g.pending_visual.empty() && ok && (!busy || (action && action->kind == Kind::Toggle));
         if (auto_visual && !action) {
             std::scoped_lock lock(g.mutex);
             if (g.busy) auto_visual = false; else g.busy = true;
@@ -374,7 +392,10 @@ void ANOMALY_CALL Worker(void*, AnomalyGenerationHandleV1) noexcept {
         }
         {
             std::scoped_lock lock(g.mutex);
-            if (g.stopping) return;
+            if (g.stopping) {
+                if (prepared && prepared->transaction.id) g.mods->finish_world_reload(g.mods->user, prepared->transaction);
+                return;
+            }
             if (listed && g.rows != rows) g.rows.swap(rows);
             if (prepared) { g.prepared = std::move(prepared); g.busy = true; }
             else if (action || auto_visual) g.busy = false;
@@ -410,10 +431,19 @@ void Request(Action action) {
 void ReportReload(Reload::Result result) {
     switch (result) {
     case Reload::Result::Waiting: LocalizedStatus("status.reload_wait", "Reloading world..."); break;
-    case Reload::Result::Reloaded: LocalizedStatus("status.reloaded", "World reloaded"); break;
+    case Reload::Result::Reloaded: LocalizedStatus("status.reloaded", "World reloaded; original mod packages applied"); break;
     case Reload::Result::DifferentWorld: LocalizedStatus("status.reload_changed", "Entered another scene; reload not confirmed"); break;
     case Reload::Result::Timeout: LocalizedStatus("status.reload_timeout", "World reload not confirmed"); break;
-    case Reload::Result::Retained: LocalizedStatus("status.reload_retained", "World reloaded; old game data is still resident"); break;
+    case Reload::Result::Retained: LocalizedStatus("status.reload_retained", "Old game data is still resident; restart the game to apply the saved mod selection"); break;
+    case Reload::Result::RestartRequired:
+        if (g.reload.Detail().empty()) LocalizedStatus("status.reload_restart", "Restart the game to apply startup or retained mod resources");
+        else LocalizedStatus("status.reload_restart_detail", "Restart the game to apply: {0}", g.reload.Detail());
+        break;
+    case Reload::Result::MountFailed:
+        if (g.reload.Detail().empty()) LocalizedStatus("status.reload_mount_no_detail", "World changed, but mod loading failed. Check the runtime log for details.");
+        else LocalizedStatus("status.reload_mount_failed", "World changed, but mod loading failed: {0}", g.reload.Detail());
+        break;
+    case Reload::Result::CameraBusy: LocalizedStatus("status.reload_camera_busy", "Finish the camera transition, then reload the world again"); break;
     default: LocalizedStatus("status.reload_unavailable", "World reload unavailable"); break;
     }
 }
@@ -434,9 +464,10 @@ void ANOMALY_CALL Update(void*, double) noexcept {
         if (prepared && !prepared->reload_world) {
             const auto result = g.visual.Run(prepared->packages);
             switch (result) {
-            case Visual::Result::Updated: LocalizedStatus("status.visual_updated", "Appearance refreshed"); break;
-            case Visual::Result::Partial: LocalizedStatus("status.visual_partial", "Appearance refreshed; world reload needed for: {0}", g.visual.Detail()); break;
+            case Visual::Result::Updated: LocalizedStatus("status.visual_updated", "Resources refreshed"); break;
+            case Visual::Result::Partial: LocalizedStatus("status.visual_partial", "Resources refreshed; world reload needed for: {0}", g.visual.Detail()); break;
             case Visual::Result::NotResident: LocalizedStatus("status.saved", "Applied"); break;
+            case Visual::Result::HudBusy: LocalizedStatus("status.hud_busy", "HUD unchanged; finish the camera transition and toggle the mod again"); break;
             case Visual::Result::Unsupported: LocalizedStatus("status.visual_unsupported", "Use world reload for: {0}", g.visual.Detail()); break;
             case Visual::Result::Unavailable: LocalizedStatus("status.visual_unavailable", "Local refresh unavailable; reload world"); break;
             default: LocalizedStatus("status.visual_failed", "Local refresh failed: {0}", g.visual.Detail()); break;
@@ -446,7 +477,7 @@ void ANOMALY_CALL Update(void*, double) noexcept {
         }
         if ((prepared && prepared->reload_world) || g.reload.Busy()) {
             const auto before = g.reload.State();
-            const auto result = prepared ? g.reload.Begin(now) : g.reload.Poll(now);
+            const auto result = prepared ? g.reload.Begin(now, prepared->packages, g.mods, prepared->transaction) : g.reload.Poll(now);
             if (prepared || before != result) ReportReload(result);
             if (!g.reload.Busy()) { std::scoped_lock lock(g.mutex); g.busy = g.prepared.has_value() || g.action.has_value(); }
         }
@@ -702,6 +733,7 @@ AnomalyStatusV1 ANOMALY_CALL Load(const AnomalyHostApiV1* api, void** context) n
         g.windows = host.Query<AnomalyWindowServiceV1>(ANOMALY_WINDOW_SERVICE_V1_ID).get();
         g.config = host.Query<AnomalyConfigServiceV1>(ANOMALY_CONFIG_SERVICE_V1_ID).get();
         if (!context || !g.mods || g.mods->struct_size < sizeof(*g.mods) || !g.mods->synchronize ||
+            !g.mods->prepare_world_reload || !g.mods->commit_world_reload || !g.mods->finish_world_reload ||
             !g.mods->assets || !g.mods->enumerate || !g.mods->set_enabled || !g.mods->compatibility_mode ||
             !g.scheduler || g.scheduler->struct_size < sizeof(*g.scheduler) ||
             !g.scheduler->schedule || !g.scheduler->cancel || !g.windows ||

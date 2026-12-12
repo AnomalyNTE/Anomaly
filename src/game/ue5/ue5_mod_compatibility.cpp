@@ -6,6 +6,7 @@
 #include <bcrypt.h>
 #include <blake3.h>
 #include <algorithm>
+#include <cctype>
 #include <cstring>
 #include <fstream>
 #include <limits>
@@ -186,12 +187,14 @@ struct Container {
     std::vector<Chunk> chunks;
     std::map<std::uint64_t, std::size_t> packages;
     std::map<std::uint64_t, StoreEntry> store;
+    std::map<std::uint64_t, std::string> package_names;
     std::set<std::uint64_t> optional_packages;
     std::vector<std::string> methods;
     std::uint32_t block_size{}, block_count{}, flags{};
     std::uint64_t partition_size{};
     std::size_t blocks_at{};
     std::array<std::uint8_t, 32> key{};
+    const std::string& PackageName(std::uint64_t id, const Ue5ContainerCodecs& codecs);
 
     Container(std::filesystem::path file, const Ue5ContainerCodecs& codecs) : path(std::move(file)) {
         toc = Range(path, 0, static_cast<std::size_t>(FileSize(path)));
@@ -366,7 +369,7 @@ struct Package {
     std::vector<Export> exports;
     std::string name;
 
-    Package(const Container& container, std::uint64_t package, const Ue5ContainerCodecs& codecs, bool full)
+    Package(const Container& container, std::uint64_t package, const Ue5ContainerCodecs& codecs, bool full, bool names_only = false)
         : id(package), dependencies(container.store.at(package).imports) {
         const auto chunk = container.packages.at(id);
         bytes = container.Read(chunk, codecs, full ? MaxMetadata : 65536);
@@ -391,13 +394,14 @@ struct Package {
         }
         if (ue5_version >= 1015) { // VERSE_CELLS
             const auto cell_import = r.Get<std::uint32_t>(), cell_export = r.Get<std::uint32_t>();
-            if (cell_import != bundle_at || cell_export != bundle_at)
+            if (!names_only && (cell_import != bundle_at || cell_export != bundle_at))
                 throw Invalid("Verse cell exports require a different compatibility contract");
         }
         if ((bundle_at - export_at) % 72) throw Invalid("invalid Zen export map size");
         names = Names(r);
         if (r.pos > public_at) throw Invalid("invalid Zen name batch boundary");
         name = Mapped(r.At<std::uint32_t>(8), r.At<std::uint32_t>(12));
+        if (names_only) return;
         for (auto at = public_at; at < import_at; at += 8) hashes.push_back(r.At<std::uint64_t>(at));
         for (auto at = import_at; at < export_at; at += 8) imports.push_back(r.At<std::uint64_t>(at));
         for (auto at = export_at; at < bundle_at; at += 72) {
@@ -413,7 +417,10 @@ struct Package {
         }
     }
     std::string Mapped(std::uint32_t index, std::uint32_t number) const {
-        if (index >= names.size() || number > MaxEntries) throw Invalid("invalid package name reference");
+        // FMappedName::Number is an instance suffix, not an entry count. Cooked
+        // world exports legitimately carry large numbers (including hashed names).
+        if (index >= names.size() || number == (std::numeric_limits<std::uint32_t>::max)())
+            throw Invalid("invalid package name reference");
         return names[index] + (number ? "_" + std::to_string(number - 1) : "");
     }
     std::string Name(Reader& r) const { const auto index = r.Get<std::uint32_t>(); return Mapped(index, r.Get<std::uint32_t>()); }
@@ -492,6 +499,11 @@ struct Package {
         const auto at = r.pos; r.Skip(static_cast<std::size_t>(e.size)); return r.bytes.subspan(at, static_cast<std::size_t>(e.size));
     }
 };
+
+const std::string& Container::PackageName(std::uint64_t id, const Ue5ContainerCodecs& codecs) {
+    if (const auto found = package_names.find(id); found != package_names.end()) return found->second;
+    return package_names.emplace(id, Package(*this, id, codecs, false, true).name).first->second;
+}
 
 struct DefinitionReference {
     Package::TypeReference type;
@@ -818,9 +830,12 @@ struct Ue5ModCompatibility::Impl {
         std::filesystem::path directory;
         std::vector<FileState> files;
         bool migration_provider{};
+        Ue5ModCompatibilityPolicy policy{};
         Ue5ModCompatibilityPlan plan;
     };
     std::map<std::filesystem::path, Prepared> prepared;
+    std::map<std::uint64_t, std::string> retired_packages;
+    std::set<std::string> retired_legacy;
     struct Cached {
         std::filesystem::file_time_type stamp;
         std::uintmax_t size{};
@@ -837,14 +852,105 @@ struct Ue5ModCompatibility::Impl {
     }
     Ue5ModCompatibilityPlan Run(const std::filesystem::path& candidate,
         const std::vector<std::filesystem::path>& official_containers,
-        const std::filesystem::path& output_directory, const Ue5ContainerCodecs& codecs);
+        const std::filesystem::path& output_directory, const Ue5ContainerCodecs& codecs, Ue5ModCompatibilityPolicy policy,
+        const std::vector<std::filesystem::path>& peers = {});
 };
 Ue5ModCompatibility::Ue5ModCompatibility() : impl_(std::make_unique<Impl>()) {}
 Ue5ModCompatibility::~Ue5ModCompatibility() = default;
 
+void Ue5ModCompatibility::RememberForWorldReload(const std::filesystem::path& file, const Ue5ContainerCodecs& codecs) {
+    auto path = file;
+    path.replace_extension(L".utoc");
+    if (!FindMemoryFile(path) && !std::filesystem::is_regular_file(path)) {
+        if (!codecs.legacy_packages) throw Invalid("legacy pak package index unavailable");
+        for (auto name : codecs.legacy_packages(file)) impl_->retired_legacy.insert(std::move(name));
+        return;
+    }
+    Container old(path, codecs);
+    for (const auto& [id, index] : old.packages)
+        if (!impl_->retired_packages.contains(id)) impl_->retired_packages.emplace(id, old.PackageName(id, codecs));
+}
+
+std::vector<std::string> Ue5ModCompatibility::PackagesForWorldReload(
+    const std::vector<std::filesystem::path>& candidates,
+    const std::vector<std::filesystem::path>& official_containers, const Ue5ContainerCodecs& codecs) {
+    std::vector<std::shared_ptr<Container>> containers;
+    std::set<std::uint64_t> affected;
+    std::set<std::string> legacy;
+    const auto folded = [](std::string name) {
+        std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        return name;
+    };
+    for (const auto& [id, name] : impl_->retired_packages) affected.insert(id);
+    for (const auto& name : impl_->retired_legacy) legacy.insert(folded(name));
+    for (const auto& candidate : candidates) {
+        auto path = candidate;
+        path.replace_extension(L".utoc");
+        if (!FindMemoryFile(path) && !std::filesystem::is_regular_file(path)) {
+            if (!codecs.legacy_packages) throw Invalid("legacy pak package index unavailable");
+            for (auto name : codecs.legacy_packages(candidate)) legacy.insert(folded(std::move(name)));
+            continue;
+        }
+        auto container = std::make_shared<Container>(path, codecs);
+        for (const auto& [id, index] : container->packages) affected.insert(id);
+        containers.push_back(std::move(container));
+    }
+    if (affected.empty() && legacy.empty()) return {};
+    bool baseline{};
+    for (auto path : official_containers) {
+        path.replace_extension(L".utoc");
+        if (!std::filesystem::is_regular_file(path)) continue;
+        auto container = impl_->Get(path, codecs);
+        baseline |= !container->store.empty();
+        containers.push_back(std::move(container));
+    }
+    if (!baseline) throw Invalid("no mounted game IoStore baseline available for world reload");
+    std::set<std::uint64_t> indexed;
+    if (!legacy.empty()) for (const auto& container : containers) for (const auto& [id, index] : container->packages) {
+        if (!indexed.insert(id).second) continue;
+        const auto& name = container->PackageName(id, codecs);
+        if (legacy.contains(folded(name))) affected.insert(id);
+    }
+    // Include every mounted layer, not just the winning bytes. A previously
+    // loaded Blueprint can still reference a class from an older base layer.
+    bool changed;
+    do {
+        changed = false;
+        for (const auto& container : containers) for (const auto& [id, entry] : container->store) {
+            if (!affected.contains(id) && std::any_of(entry.imports.begin(), entry.imports.end(),
+                    [&](auto dependency) { return affected.contains(dependency); })) {
+                affected.insert(id); changed = true;
+            }
+        }
+    } while (changed);
+    std::set<std::uint64_t> named;
+    std::set<std::string> paths = legacy;
+    for (const auto& container : containers) for (const auto& [id, index] : container->packages) {
+        if (affected.contains(id) && named.insert(id).second) {
+            try {
+                const auto& name = container->PackageName(id, codecs);
+                paths.erase(folded(name)); paths.insert(name);
+            }
+            catch (const Invalid& error) {
+                const auto filename = container->path.filename().u8string();
+                throw Invalid("world reload dependency " + std::to_string(id) + " in " +
+                    std::string(filename.begin(), filename.end()) + ": " + error.what());
+            }
+        }
+    }
+    for (const auto& [id, name] : impl_->retired_packages) if (named.insert(id).second) {
+        paths.erase(folded(name));
+        paths.insert(name);
+    }
+    if (named.size() != affected.size())
+        throw Invalid("world reload dependency contains an unavailable package");
+    return {paths.begin(), paths.end()};
+}
+
 Ue5ModCompatibilityPlan Ue5ModCompatibility::Impl::Run(const std::filesystem::path& candidate,
     const std::vector<std::filesystem::path>& official_containers, const std::filesystem::path& output_directory,
-    const Ue5ContainerCodecs& codecs) {
+    const Ue5ContainerCodecs& codecs, Ue5ModCompatibilityPolicy policy,
+    const std::vector<std::filesystem::path>& peers) {
     auto toc = candidate; toc.replace_extension(L".utoc");
     if (!FindMemoryFile(toc) && !std::filesystem::is_regular_file(toc)) return {}; // Legacy paks do not use Zen unversioned export bundles.
     Container mod(toc, codecs);
@@ -986,6 +1092,45 @@ Ue5ModCompatibilityPlan Ue5ModCompatibility::Impl::Run(const std::filesystem::pa
     std::function<bool(const Package::TypeReference&, const Package::TypeReference&, DefinitionKind, bool)> definition_compatible;
     std::function<bool(const Field&, const Field&)> field_compatible;
 
+    Ue5ModCompatibilityPlan plan;
+    const auto leaf_class_extension = [&](const Package& before, std::size_t before_index,
+                                         const Package& after, std::size_t after_index) {
+        // The class's own package supplies newly cooked defaults for its appended
+        // fields. External instances/subclasses still have old unversioned indices,
+        // so this path is limited to leaf Blueprints, never structs or enums.
+        if (ScriptName(before.Reference(before.exports[before_index].type), scripts) !=
+                "/Script/Engine/BlueprintGeneratedClass" ||
+            ScriptName(after.Reference(after.exports[after_index].type), scripts) !=
+                "/Script/Engine/BlueprintGeneratedClass") return false;
+        const auto has_instances = [&](const Container& container) {
+            for (const auto& [id, entry] : container.store) {
+                if (id == before.id || std::find(entry.imports.begin(), entry.imports.end(), before.id) == entry.imports.end())
+                    continue;
+                Package dependent(container, id, codecs, false);
+                for (const auto& e : dependent.exports) for (const auto object : {e.type, e.super}) {
+                    const auto reference = dependent.Reference(object);
+                    if (reference.package_id == before.id && before.FindExport(reference) == before_index)
+                        return true;
+                }
+            }
+            return false;
+        };
+        if (has_instances(mod)) return false;
+        std::set<const Container*> inspected;
+        for (const auto& container : baseline_containers)
+            if (inspected.insert(container.get()).second && has_instances(*container)) return false;
+        // Other mods are possible dependents, never authoritative game definitions.
+        // This also applies to sibling containers in one mod and memory-backed paks.
+        plan.checked_peers = true;
+        for (auto peer : peers) {
+            if (peer == candidate) continue;
+            peer.replace_extension(L".utoc");
+            if (!FindMemoryFile(peer) && !std::filesystem::is_regular_file(peer)) continue;
+            if (has_instances(Container(peer, codecs))) return false;
+        }
+        return true;
+    };
+
     baseline_field_stable = [&](const Field& field) {
         for (const auto& definition : field.definitions)
             if (!baseline_stable(definition.type, definition.kind)) return false;
@@ -1077,18 +1222,22 @@ Ue5ModCompatibilityPlan Ue5ModCompatibility::Impl::Run(const std::filesystem::pa
         const auto before = ReadSchema(before_package, before_index);
         const auto after = ReadSchema(after_package, after_index);
         bool compatible = before == after;
+        if (!compatible && before.parent == after.parent && before.fields.size() < after.fields.size() &&
+            std::equal(before.fields.begin(), before.fields.end(), after.fields.begin()))
+            compatible = leaf_class_extension(before_package, before_index, after_package, after_index);
         if (compatible) compatible = definition_compatible(before.parent, after.parent, DefinitionKind::Struct,
             checked_defaults.contains(after_package.Identity(after_index)));
         if (compatible) {
-            for (std::size_t i{}; i < before.fields.size(); ++i) {
-                if (!field_compatible(before.fields[i], after.fields[i])) { compatible = false; break; }
+            for (std::size_t i{}; i < after.fields.size(); ++i) {
+                const auto& old_field = i < before.fields.size() ? before.fields[i] : after.fields[i];
+                if (!field_compatible(old_field, after.fields[i])) { compatible = false; break; }
             }
         }
         active_schemas.erase(key);
         return compatible;
     };
 
-    for (const auto& [id, package] : classes) {
+    if (policy == Ue5ModCompatibilityPolicy::Hot) for (const auto& [id, package] : classes) {
         // New classes have no existing game schema to displace.
         const auto original = base.find(id);
         if (original == base.end()) continue;
@@ -1120,7 +1269,9 @@ Ue5ModCompatibilityPlan Ue5ModCompatibility::Impl::Run(const std::filesystem::pa
         if (dependent != id && std::find(store.imports.begin(), store.imports.end(), id) != store.imports.end()) {
             if (!checked_packages.contains(dependent)) retain.insert(id);
         }
-    if (retain.empty() && migrated.empty()) return {};
+    if (policy == Ue5ModCompatibilityPolicy::WorldReload && !retain.empty())
+        throw Invalid("native cooked defaults cannot be migrated without replacing mod logic; update the mod for this game version");
+    if (retain.empty() && migrated.empty()) return plan;
     // A mod child cooked against the rejected parent must not be paired with the
     // game's parent. Retain its baseline too; new dependent packages cannot be
     // safely separated and cause a pre-mount refusal instead of a loader fatal.
@@ -1135,7 +1286,6 @@ Ue5ModCompatibilityPlan Ue5ModCompatibility::Impl::Run(const std::filesystem::pa
     } while (changed);
     std::vector<RetainedPackage> retained;
     std::vector<RetainedChunk> bulk;
-    Ue5ModCompatibilityPlan plan;
     std::size_t retained_storage{};
     for (const auto id : retain) {
         if (!base.contains(id)) throw Invalid("cannot retain a mod-only vehicle package with unsupported defaults");
@@ -1166,7 +1316,7 @@ Ue5ModCompatibilityPlan Ue5ModCompatibility::Impl::Run(const std::filesystem::pa
         plan.converted_packages.push_back(package.name);
         retained.push_back({id, std::move(package.bytes), store, std::move(package.name)});
     }
-    if (retained.empty()) return {};
+    if (retained.empty()) return plan;
     // A retained package must not read mod bulk bytes with the original offsets or sizes.
     // Resolve every colliding chunk against the mounted baseline in the engine's read order.
     for (const auto& chunk : mod.chunks) {
@@ -1191,15 +1341,17 @@ Ue5ModCompatibilityPlan Ue5ModCompatibility::Impl::Run(const std::filesystem::pa
 
 Ue5ModCompatibilityPlan Ue5ModCompatibility::Prepare(const std::filesystem::path& candidate,
     const std::vector<std::filesystem::path>& official_containers, const std::filesystem::path& output_directory,
-    const Ue5ContainerCodecs& codecs) {
+    const Ue5ContainerCodecs& codecs, Ue5ModCompatibilityPolicy policy,
+    const std::vector<std::filesystem::path>& peers) {
     // .anomod registrations belong to a mount generation. Do not pin their memory
     // or file names in a session cache after that generation is released.
-    if (FindMemoryFile(candidate)) return impl_->Run(candidate, official_containers, output_directory, codecs);
+    if (FindMemoryFile(candidate))
+        return impl_->Run(candidate, official_containers, output_directory, codecs, policy, peers);
     const auto cached = impl_->prepared.find(candidate);
     if (cached != impl_->prepared.end()) {
         const auto& value = cached->second;
         if (value.official == official_containers && value.directory == output_directory &&
-            value.migration_provider == bool(codecs.property_migration) &&
+            value.migration_provider == bool(codecs.property_migration) && value.policy == policy &&
             std::all_of(value.files.begin(), value.files.end(), [](const auto& file) { return Impl::State(file.path) == file; }))
             return value.plan;
         impl_->prepared.erase(cached);
@@ -1215,16 +1367,19 @@ Ue5ModCompatibilityPlan Ue5ModCompatibility::Prepare(const std::filesystem::path
         path.replace_extension(L".pak"); inputs.insert(path);
         return true;
     };
-    if (!container(candidate)) return impl_->Run(candidate, official_containers, output_directory, codecs);
+    if (!container(candidate)) return impl_->Run(candidate, official_containers, output_directory, codecs, policy, peers);
     for (const auto& path : official_containers) {
         if (!container(path) || !container(path.parent_path() / L"global.utoc"))
-            return impl_->Run(candidate, official_containers, output_directory, codecs);
+            return impl_->Run(candidate, official_containers, output_directory, codecs, policy, peers);
     }
     std::vector<Impl::FileState> before;
     for (const auto& path : inputs) before.push_back(Impl::State(path));
-    auto plan = impl_->Run(candidate, official_containers, output_directory, codecs);
+    auto plan = impl_->Run(candidate, official_containers, output_directory, codecs, policy, peers);
+    // Only leaf decisions depend on the changing set of enabled siblings.
+    // Other plans stay reusable even in a large library.
+    if (plan.checked_peers) return plan;
     if (!std::all_of(before.begin(), before.end(), [](const auto& file) { return Impl::State(file.path) == file; })) return plan;
-    Impl::Prepared value{official_containers, output_directory, std::move(before), bool(codecs.property_migration), plan};
+    Impl::Prepared value{official_containers, output_directory, std::move(before), bool(codecs.property_migration), policy, plan};
     const auto source_inputs = inputs;
     if (!plan.overlay.empty() && !container(plan.overlay)) return plan;
     // Keep the stamps of the bytes inspected above, rather than stamping a newer

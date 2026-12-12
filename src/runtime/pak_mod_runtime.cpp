@@ -5,6 +5,7 @@
 #include "anomaly/mod_container.hpp"
 #include "anomaly/memory_files.hpp"
 #include "anomaly/thread_local_value.hpp"
+#include "anomaly/reliable_storage.hpp"
 
 #include <nlohmann/json.hpp>
 
@@ -46,6 +47,8 @@ struct DesiredPak {
     std::string fingerprint;
     std::filesystem::path mount_file;
     std::shared_ptr<const MemoryFileSet> memory_files;
+    bool pak_only{};
+    std::uint32_t mount_order{};
 };
 
 std::string Narrow(const std::filesystem::path& path) {
@@ -133,7 +136,29 @@ std::string ContainerFingerprint(const std::filesystem::path& pak) {
         result.push_back(':');
         result += std::to_string(std::filesystem::file_size(path));
     }
+    // UE numbers secondary data partitions consecutively, starting with _s1.
+    for (unsigned index = 1;; ++index) {
+        auto path = pak.parent_path() / (pak.stem().wstring() + L"_s" + std::to_wstring(index) + L".ucas");
+        if (!std::filesystem::exists(path)) break;
+        result += "/" + std::to_string(std::filesystem::last_write_time(path).time_since_epoch().count()) +
+            ":" + std::to_string(std::filesystem::file_size(path));
+    }
     return result;
+}
+
+// Keep the requested order for selection matching. Reserve one adjacent engine
+// priority for each overlay, staying in the positive range of both UE backends.
+void AssignMountOrders(std::vector<DesiredPak>& desired) {
+    std::vector<DesiredPak*> ordered;
+    for (auto& item : desired) ordered.push_back(&item);
+    std::stable_sort(ordered.begin(), ordered.end(), [](auto a, auto b) { return a->order < b->order; });
+    std::uint32_t next{};
+    auto ceiling = static_cast<std::uint32_t>(INT32_MAX) - static_cast<std::uint32_t>(ordered.size() * 2);
+    for (auto* item : ordered) {
+        item->mount_order = std::clamp(item->order, next, ceiling);
+        next = item->mount_order + 2;
+        ceiling += 2;
+    }
 }
 
 [[nodiscard]] std::string_view StateName(const PakModState state) noexcept {
@@ -153,15 +178,29 @@ struct PakModRuntime::Impl final {
     enum class CacheVerifyState : std::uint8_t { Unknown, Detoured, Unavailable };
 
     explicit Impl(PakModRuntimeOptions value) : options(std::move(value)) {
+        default_mod_directory = PakModNormalizedPath(options.mod_directory);
+        options.mod_directory = default_mod_directory;
         enabled = options.startup_enabled;
         reconcile_pending = !options.compatibility_mode;
         if (options.compatibility_mode) configuration_source = "engine-startup";
         if (options.settings_paths.empty()) options.settings_paths.push_back(ConfigPath());
+        if (!options.compatibility_mode && std::filesystem::exists(StartupPath())) {
+            ReliableStorage storage(StartupPath().parent_path().wstring());
+            const auto input = storage.Read(StartupPath().filename().wstring(), 4 * 1024 * 1024);
+            if (!input) throw std::runtime_error("cannot read full mod startup selection");
+            const auto* text = reinterpret_cast<const char*>(input.bytes.data());
+            startup_selection = nlohmann::json::parse(text, text + input.bytes.size());
+            if (startup_selection.value("schemaVersion", 0) != 1 || !startup_selection.at("mods").is_array())
+                throw std::runtime_error("invalid full mod startup selection");
+            check_startup_selection = !startup_selection.at("mods").empty();
+            restart_prepared = check_startup_selection;
+        }
     }
 
     ~Impl() { StopWorker(); }
 
     PakModRuntimeOptions options;
+    std::filesystem::path default_mod_directory;
     mutable std::mutex mutex;
     // Hold across planning, engine calls and state publication, including diagnostic commands.
     // A call-only lock leaves stale plans and container pointers alive across an unmount.
@@ -186,9 +225,26 @@ struct PakModRuntime::Impl final {
         std::filesystem::path file;
         std::uintptr_t container{};
         std::shared_ptr<const MemoryFileSet> memory_files;
+        std::vector<std::string> retained_packages;
     };
     std::map<std::string, CompatibilityAttachment, std::less<>> compatibility_containers;
     std::map<std::string, CompatibilityAttachment, std::less<>> memory_containers;
+    struct WorldReloadPlan {
+        AnomalyGenerationHandleV1 token{};
+        std::vector<DesiredPak> desired;
+        std::map<std::string, Ue5ModCompatibilityPlan> compatibility;
+        std::vector<std::shared_ptr<void>> inputs;
+        std::filesystem::path previous_directory;
+        std::shared_ptr<const PakModLayout> previous_layout;
+        bool committed{};
+    };
+    std::optional<WorldReloadPlan> world_reload;
+    std::uint64_t reload_sequence{};
+    std::atomic<bool> full_fidelity{}, world_reload_active{}, world_reload_pending{}, world_reload_failed{}, status_dirty{};
+    nlohmann::json startup_selection;
+    bool check_startup_selection{}, startup_pending{}, incomplete_history{}, deferred_peer{};
+    std::vector<DesiredPak> startup_choices;
+    std::atomic<bool> restart_prepared{};
     std::uintptr_t platform_file{};
     std::uint64_t mounts{};
     std::uint64_t unmounts{};
@@ -209,7 +265,8 @@ struct PakModRuntime::Impl final {
     mutable std::mutex publish_mutex;
     mutable std::string published_status;
     std::jthread worker;
-    AnomalyModsServiceV1 service{sizeof(service), 1, this, Mode, Enumerate, SetEnabled, Assets, Synchronize};
+    AnomalyModsServiceV1 service{sizeof(service), 1, this, Mode, Enumerate, SetEnabled, Assets, Synchronize,
+        PrepareWorldReload, CommitWorldReload, FinishWorldReload};
 
     static AnomalyStatusV1 ANOMALY_CALL Synchronize(void* user) noexcept {
         auto& self = *static_cast<Impl*>(user);
@@ -217,11 +274,13 @@ struct PakModRuntime::Impl final {
         try {
             std::scoped_lock operation(self.operation_mutex);
             if (self.stopped) return SyncError("mod runtime is stopped");
+            if (self.world_reload) return SyncError("world reload is in progress");
             const auto desired = self.ApplyLocked(true);
             std::scoped_lock lock(self.mutex);
             if (!self.last_error.empty()) return SyncError(self.last_error);
             if (!self.conflicting_mods.empty())
                 return SyncError("overlapping resources: " + *self.conflicting_mods.begin());
+            if ((self.full_fidelity || self.deferred_peer) && self.world_reload_pending) return ReloadRequired();
             std::size_t mounted{};
             for (const auto& entry : self.entries) if (entry.state == PakModState::Mounted) {
                 ++mounted;
@@ -229,7 +288,7 @@ struct PakModRuntime::Impl final {
                     return want.id == entry.id && want.file == entry.file && want.order == entry.order && want.fingerprint == entry.fingerprint;
                 })) return SyncError("could not replace or unmount " + entry.id + ": " + entry.message);
             }
-            if (mounted == desired.size()) return Error(ANOMALY_STATUS_V1_OK);
+            if (mounted == desired.size()) return self.world_reload_pending ? ReloadRequired() : Error(ANOMALY_STATUS_V1_OK);
             const auto missing = std::find_if(desired.begin(), desired.end(), [&](const auto& want) {
                 return !self.containers.contains(want.id);
             });
@@ -243,13 +302,18 @@ struct PakModRuntime::Impl final {
         catch (...) { return Error(ANOMALY_STATUS_V1_FAILED); }
     }
 
-    static AnomalyStatusV1 SyncError(std::string_view message) noexcept {
-        auto status = Error(ANOMALY_STATUS_V1_UNAVAILABLE);
+    static AnomalyStatusV1 SyncError(std::string_view message, std::uint32_t code = ANOMALY_STATUS_V1_UNAVAILABLE) noexcept {
+        auto status = Error(code);
         try {
             auto& buffer = g_sync_message.Get();
             buffer.assign(message);
             status.message = {buffer.data(), buffer.size()};
         } catch (...) {}
+        return status;
+    }
+    static AnomalyStatusV1 ReloadRequired() noexcept {
+        auto status = SyncError("reload the world to apply the selected mod scripts");
+        status.code = ANOMALY_STATUS_V1_CONFLICT;
         return status;
     }
 
@@ -261,15 +325,19 @@ struct PakModRuntime::Impl final {
     }
     static AnomalyStatusV1 Error(std::uint32_t code) { return {code, 0, {}}; }
     static std::uint32_t ANOMALY_CALL Mode(void* user) noexcept { return static_cast<Impl*>(user)->options.compatibility_mode ? 1u : 0u; }
-    std::shared_ptr<const std::vector<PakModCatalogEntry>> Catalog() {
+    std::shared_ptr<const std::vector<PakModCatalogEntry>> Catalog(std::uint64_t* revision = nullptr) {
         std::scoped_lock lock(operation_mutex);
         if (stopped) throw std::runtime_error("mod service stopped");
-        return catalog_cache.Read(options.mod_directory, ReadSettings());
+        const auto settings = ReadSettings();
+        auto catalog = catalog_cache.Read(ResolvePakModDirectory(settings, default_mod_directory), settings);
+        if (revision) *revision = catalog_cache.Revision();
+        return catalog;
     }
     static AnomalyStatusV1 ANOMALY_CALL Enumerate(void* user, AnomalyModVisitorV1 visitor, void* visitor_user) noexcept {
         if (!visitor) return Error(ANOMALY_STATUS_V1_INVALID_ARGUMENT);
         try {
-            const auto catalog = static_cast<Impl*>(user)->Catalog();
+            std::uint64_t revision{};
+            const auto catalog = static_cast<Impl*>(user)->Catalog(&revision);
             for (const auto& row : *catalog) {
                 if (row.restricted) continue;
                 std::string vehicles, groups;
@@ -278,7 +346,7 @@ struct PakModRuntime::Impl final {
                 const auto view = [](const std::string& s) { return AnomalyStringViewV1{s.data(), s.size()}; };
                 const AnomalyModEntryV1 entry{sizeof(entry), row.enabled, row.disabled_files, row.index_complete,
                     view(row.key), view(row.name), view(vehicles), view(row.analysis_error), view(groups),
-                    view(row.parent_folder)};
+                    view(row.parent_folder), revision};
                 if (!visitor(visitor_user, &entry)) break;
             }
             return Error(0);
@@ -287,11 +355,13 @@ struct PakModRuntime::Impl final {
     static AnomalyStatusV1 Change(Impl& self, const std::string& key, bool enabled) {
         std::scoped_lock lock(self.operation_mutex);
         if (self.stopped) return Error(ANOMALY_STATUS_V1_UNAVAILABLE);
+        if (self.world_reload) return SyncError("world reload is in progress");
         if (self.options.compatibility_mode) return Error(ANOMALY_STATUS_V1_CONFLICT);
         UpdatePakModSettings(self.options.settings_paths, [&](auto& document) {
             if (document.empty()) document = self.ReadSettings();
             if (PakModCompatibilityMode(document)) throw std::runtime_error("mode changed; restart required");
-            const auto catalog = self.catalog_cache.Read(self.options.mod_directory, document);
+            const auto catalog = self.catalog_cache.Read(
+                ResolvePakModDirectory(document, self.default_mod_directory), document);
             const auto selected = std::find_if(catalog->begin(), catalog->end(), [&](const auto& row) { return row.key == key; });
             if (selected == catalog->end()) throw std::runtime_error("mod no longer exists");
             if (enabled && selected->disabled_files) throw std::runtime_error("restore disabled filenames in Launcher first");
@@ -320,6 +390,182 @@ struct PakModRuntime::Impl final {
         } catch (...) { return Error(ANOMALY_STATUS_V1_FAILED); }
     }
 
+    static AnomalyStatusV1 ANOMALY_CALL PrepareWorldReload(void* user, AnomalyModAssetVisitorV1 visitor,
+        void* visitor_user, AnomalyGenerationHandleV1* token) noexcept {
+        if (!visitor || !token) return Error(ANOMALY_STATUS_V1_INVALID_ARGUMENT);
+        *token = {};
+        auto& self = *static_cast<Impl*>(user);
+        try {
+            std::vector<std::string> packages;
+            AnomalyGenerationHandleV1 prepared{};
+            {
+                std::scoped_lock operation(self.operation_mutex);
+                if (self.stopped || self.options.compatibility_mode || !self.options.prepare_world_reload || !self.options.is_game_thread)
+                    return Error(ANOMALY_STATUS_V1_UNAVAILABLE);
+                if (self.world_reload) return SyncError("world reload is already prepared");
+                WorldReloadPlan plan;
+                plan.previous_directory = self.options.mod_directory;
+                plan.previous_layout = self.layout_.load();
+                struct RestoreDirectory {
+                    Impl& self; WorldReloadPlan& plan; bool keep{};
+                    ~RestoreDirectory() {
+                        if (keep) return;
+                        { std::scoped_lock lock(self.mutex); self.options.mod_directory = plan.previous_directory; }
+                        self.layout_.store(plan.previous_layout);
+                    }
+                } restore{self, plan};
+                plan.desired = self.Desired();
+                if (!self.conflicting_mods.empty()) return SyncError("resolve overlapping mods before reloading the world");
+                if (const auto failure = self.PrepareMount(); !failure.empty()) return SyncError(failure);
+                std::set<std::filesystem::path> sources;
+                const auto mounted = self.Mounted();
+                for (auto& want : plan.desired) {
+                    const auto memory = self.memory_containers.find(want.id);
+                    const auto old = std::find_if(mounted.begin(), mounted.end(), [&](const auto& entry) {
+                        return entry.id == want.id && entry.file == want.file && entry.fingerprint == want.fingerprint;
+                    });
+                    if (memory != self.memory_containers.end() && old != mounted.end()) {
+                        want.mount_file = memory->second.file; want.memory_files = memory->second.memory_files;
+                    } else self.PrepareContainer(want);
+                    sources.insert(want.mount_file);
+                }
+                for (const auto& entry : mounted) sources.insert(self.MountedSource(entry));
+                if (self.options.mounted_files) {
+                    const auto native = self.options.mounted_files(self.platform_file);
+                    if (!native) return SyncError("mounted package list unavailable for world reload");
+                    const auto root = self.EngineDirectoryKey(self.options.mod_directory);
+                    const auto defaults = self.EngineDirectoryKey(self.default_mod_directory);
+                    for (const auto& entry : *native) {
+                        if (self.OwnsContainer(entry.container)) continue;
+                        const auto path = self.EnginePathKey(entry.filename);
+                        if ((path.starts_with(root) || path.starts_with(defaults)) &&
+                            std::none_of(sources.begin(), sources.end(), [&](const auto& source) {
+                                return self.EnginePathKey(source) == path;
+                            })) sources.insert(std::filesystem::path(path));
+                    }
+                }
+                // Keep the inspected file generation stable throughout travel. The native
+                // commit only touches prepared engine containers; no directory/catalog I/O.
+                std::set<std::filesystem::path> pinned;
+                const auto pin = [&](const std::filesystem::path& source) {
+                    if (FindMemoryFile(source)) return;
+                    auto stem = source.stem().wstring();
+                    std::transform(stem.begin(), stem.end(), stem.begin(), [](wchar_t c) { return std::towlower(c); });
+                    if (!std::filesystem::is_regular_file(source))
+                        throw std::runtime_error("a mounted mod was removed; restore its files before world reload");
+                    for (const auto& entry : std::filesystem::directory_iterator(source.parent_path())) {
+                        auto name = entry.path().filename().wstring();
+                        std::transform(name.begin(), name.end(), name.begin(), [](wchar_t c) { return std::towlower(c); });
+                        if (!name.starts_with(stem + L".") && !name.starts_with(stem + L"_s")) continue;
+                        const auto ext = LowerAscii(entry.path().extension().string());
+                        if (ext != ".pak" && ext != ".utoc" && ext != ".ucas" && ext != ".sig") continue;
+                        if (!pinned.insert(entry.path()).second) continue;
+                        const auto file = CreateFileW(entry.path().c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+                        if (file == INVALID_HANDLE_VALUE) throw std::runtime_error("cannot pin mod files for world reload");
+                        plan.inputs.emplace_back(file, [](void* handle) { CloseHandle(handle); });
+                    }
+                };
+                for (const auto& source : sources) pin(source);
+                const std::vector<std::filesystem::path> source_files(sources.begin(), sources.end());
+                if (self.options.prepare_world_compatibility) for (const auto& want : plan.desired) {
+                    auto conversion = self.options.prepare_world_compatibility(want.mount_file, source_files, self.options.mod_directory);
+                    if (!conversion.retained_packages.empty()) return SyncError("full reload cannot retain original-game script definitions");
+                    if (!conversion.overlay.empty()) pin(conversion.overlay);
+                    plan.compatibility.emplace(want.id, std::move(conversion));
+                }
+                try {
+                    if (self.incomplete_history)
+                        throw std::runtime_error("old mod package identities unavailable; restart required");
+                    packages = self.options.prepare_world_reload(source_files, self.options.mod_directory);
+                }
+                catch (...) {
+                    self.SaveStartupSelection(plan.desired);
+                    self.PublishStatus();
+                    throw;
+                }
+                prepared = plan.token = {++self.reload_sequence, 1};
+                restore.keep = true;
+                self.world_reload.emplace(std::move(plan));
+                self.world_reload_active = true;
+                self.status_dirty = true;
+            }
+            try {
+                for (const auto& path : packages) if (!visitor(visitor_user, {path.data(), path.size()})) {
+                    static_cast<void>(FinishWorldReload(user, prepared));
+                    return Error(ANOMALY_STATUS_V1_CANCELLED);
+                }
+            } catch (...) {
+                static_cast<void>(FinishWorldReload(user, prepared));
+                throw;
+            }
+            try {
+                std::scoped_lock operation(self.operation_mutex);
+                self.SaveStartupSelection(self.world_reload->desired);
+                self.PublishStatus();
+            } catch (...) { static_cast<void>(FinishWorldReload(user, prepared)); throw; }
+            *token = prepared;
+            return Error(0);
+        } catch (const std::exception& error) { return SyncError(error.what()); }
+        catch (...) { return Error(ANOMALY_STATUS_V1_FAILED); }
+    }
+
+    static AnomalyStatusV1 ANOMALY_CALL CommitWorldReload(void* user, AnomalyGenerationHandleV1 token) noexcept {
+        auto& self = *static_cast<Impl*>(user);
+        try {
+            if (!self.options.is_game_thread || !self.options.is_game_thread())
+                return Error(ANOMALY_STATUS_V1_UNAVAILABLE);
+            std::unique_lock operation(self.operation_mutex, std::try_to_lock);
+            if (!operation || self.stopped) return Error(ANOMALY_STATUS_V1_UNAVAILABLE);
+            if (!self.world_reload || self.world_reload->token.id != token.id || self.world_reload->token.generation != token.generation)
+                return Error(ANOMALY_STATUS_V1_NOT_FOUND);
+            if (self.world_reload->committed) return Error(ANOMALY_STATUS_V1_CONFLICT);
+            self.world_reload->committed = true;
+            self.check_startup_selection = self.startup_pending = self.deferred_peer = false;
+            // Enter the staged-selection mode before removing any masking overlay.
+            // A partial native failure must never resume ordinary hot reconciliation.
+            self.full_fidelity = true;
+            self.world_reload_pending = true;
+            self.world_reload_failed = true;
+            self.status_dirty = true;
+            bool released = true;
+            for (const auto& entry : self.Mounted()) if (!self.ReleaseEntry(entry)) released = false;
+            if (!released || !self.ReleaseOrphanedCompatibility()) return SyncError("could not release old containers for world reload", ANOMALY_STATUS_V1_FAILED);
+            self.ReleaseUnownedMounts(self.world_reload->desired);
+            for (const auto& want : self.world_reload->desired)
+                self.MountEntry(want, self.world_reload->compatibility[want.id]);
+            self.PruneRemoved(self.world_reload->desired);
+            const auto mounted = self.Mounted();
+            if (mounted.size() != self.world_reload->desired.size() ||
+                std::any_of(self.world_reload->desired.begin(), self.world_reload->desired.end(), [&](const auto& want) {
+                    return !self.containers.contains(want.id);
+                })) return SyncError("some original mod containers could not be mounted; retry world reload", ANOMALY_STATUS_V1_FAILED);
+            self.world_reload_pending = false;
+            self.world_reload_failed = false;
+            self.reconcile_pending = false;
+            return Error(0);
+        } catch (const std::exception& error) { return SyncError(error.what(), ANOMALY_STATUS_V1_FAILED); }
+        catch (...) { return Error(ANOMALY_STATUS_V1_FAILED); }
+    }
+
+    static AnomalyStatusV1 ANOMALY_CALL FinishWorldReload(void* user, AnomalyGenerationHandleV1 token) noexcept {
+        auto& self = *static_cast<Impl*>(user);
+        try {
+            std::scoped_lock operation(self.operation_mutex);
+            if (!self.world_reload || self.world_reload->token.id != token.id || self.world_reload->token.generation != token.generation)
+                return Error(ANOMALY_STATUS_V1_NOT_FOUND);
+            if (!self.world_reload->committed) {
+                { std::scoped_lock lock(self.mutex); self.options.mod_directory = self.world_reload->previous_directory; }
+                self.layout_.store(self.world_reload->previous_layout);
+            }
+            self.world_reload.reset();
+            self.world_reload_active = false;
+            self.reconcile_pending = true;
+            self.status_dirty = true;
+            return Error(0);
+        } catch (...) { return Error(ANOMALY_STATUS_V1_FAILED); }
+    }
+
     void Log(const LogLevel level, std::string_view message) noexcept {
         if (!options.log) return;
         try {
@@ -340,6 +586,41 @@ struct PakModRuntime::Impl final {
 
     [[nodiscard]] std::filesystem::path StatusPath() const {
         return options.runtime_root / L"state" / kPakModStatusName;
+    }
+
+    std::filesystem::path StartupPath() const {
+        return ConfigPath().parent_path().parent_path() / L"state" / L"pak-mod-startup.json";
+    }
+
+    void SaveStartupSelection(const std::vector<DesiredPak>& desired) {
+        // Disk stores intent only. An overlay also depends on the current game,
+        // native property contract and every partition, not just the mod's stamp.
+        if (desired.empty() && !std::filesystem::exists(StartupPath())) {
+            restart_prepared = false;
+            return;
+        }
+        nlohmann::json document{{"schemaVersion", 1}, {"mods", nlohmann::json::array()}};
+        for (const auto& want : desired)
+            document["mods"].push_back({{"id", want.id}, {"file", Narrow(want.file)}, {"order", want.order}});
+        const auto path = StartupPath();
+        std::filesystem::create_directories(path.parent_path());
+        ReliableStorage storage(path.parent_path().wstring());
+        const auto text = document.dump(2);
+        if (!storage.WriteAtomic(path.filename().wstring(), std::as_bytes(std::span(text))))
+            throw std::runtime_error("cannot save full mod startup selection");
+        restart_prepared = !desired.empty();
+    }
+
+    bool StartupOpen() const {
+        return options.process_startup && (!options.startup_open || options.startup_open());
+    }
+
+    Ue5ModCompatibilityPlan StartupCompatibility(const DesiredPak& want,
+        const std::vector<std::filesystem::path>& sources) {
+        auto plan = options.prepare_world_compatibility ?
+            options.prepare_world_compatibility(want.mount_file, sources, options.mod_directory) : Ue5ModCompatibilityPlan{};
+        if (!plan.retained_packages.empty()) throw std::runtime_error("startup selection cannot mask mod scripts");
+        return plan;
     }
 
     // The engine keeps a mounted container open, so a replacement can only land after the unmount
@@ -407,8 +688,7 @@ struct PakModRuntime::Impl final {
     }
 
     [[nodiscard]] std::string ModKey(const std::filesystem::path& file) const {
-        auto root = EnginePathKey(std::filesystem::absolute(options.mod_directory));
-        if (!root.ends_with(L'/')) root += L'/';
+        const auto root = EngineDirectoryKey(options.mod_directory);
         const auto path = EnginePathKey(file);
         if (!path.starts_with(root)) return {};
         const auto relative = NarrowText(path.substr(root.size()));
@@ -513,8 +793,7 @@ struct PakModRuntime::Impl final {
             std::scoped_lock lock(mutex);
             configuration_source = "manifest";
         }
-        auto mod_root = EnginePathKey(std::filesystem::absolute(options.mod_directory));
-        if (!mod_root.ends_with(L'/')) mod_root += L'/';
+        const auto mod_root = EngineDirectoryKey(options.mod_directory);
         std::set<std::filesystem::path> external_directories;
         std::uint32_t index{};
         for (const auto& item : *mods) {
@@ -542,6 +821,7 @@ struct PakModRuntime::Impl final {
                 throw std::runtime_error("manifest entry is missing: " + Narrow(file));
             }
             if (!IsContainerFile(file)) throw std::runtime_error("manifest entry is not a pak file");
+            ValidatePakModLocation(file, default_mod_directory);
             const auto path = EnginePathKey(std::filesystem::absolute(file));
             if (!path.starts_with(mod_root)) {
                 const auto directory = std::filesystem::path(path).parent_path();
@@ -572,14 +852,19 @@ struct PakModRuntime::Impl final {
         const auto settings = ReadSettings();
         if (PakModCompatibilityMode(settings) != options.compatibility_mode)
             throw std::runtime_error("pak loading mode changed; restart the game to apply it");
-        const auto states = settings.value("modStates", nlohmann::json::object());
+        const auto states = ReadPakModStates(settings);
         // Validate even when no containers exist; a corrupt selection must never unload the set.
         ValidatePakModStates(states);
         // A patch mod ships the same body as the mod it patches, so the player can ask for the
         // overlapping mounts to be kept: the engine's effective read priority selects shared paths.
         const bool force_load = PakModForceLoad(settings);
+        const auto directory = ResolvePakModDirectory(settings, default_mod_directory);
+        if (EnginePathKey(directory) != EnginePathKey(default_mod_directory) &&
+            !std::filesystem::is_directory(directory))
+            throw std::runtime_error("custom mod directory is unavailable: " + Narrow(directory));
         {
             std::scoped_lock lock(mutex);
+            options.mod_directory = directory;
             enabled = true;
             configuration_source = "scan";
             last_error.clear();
@@ -594,23 +879,23 @@ struct PakModRuntime::Impl final {
             desired.clear();
             CollectDirectory(desired);
         }
+        // Reserve slots before applying ON/OFF. Toggling one mod must not change
+        // higher priorities and remount every subsequent container.
+        AssignMountOrders(desired);
         // A selection is stored under the mod's path, so a folder moved by hand leaves it behind.
         // Resolving the leftover entry by mod name is what keeps a switched-off variant off: reading
         // it as enabled would mount it again, and the conflict it was switched off for would return.
         std::map<std::string, std::size_t> mod_names;
         for (const auto& key : mod_keys) ++mod_names[PakModSelectionName(key)];
+        const PakModSelections selections(states);
         std::erase_if(desired, [&](const DesiredPak& entry) {
             auto relative = Narrow(entry.file.lexically_relative(
                 std::filesystem::absolute(options.mod_directory).lexically_normal()));
             std::replace(relative.begin(), relative.end(), '\\', '/');
             if (LowerAscii(entry.file.extension().string()) == ".anomod")
                 relative.replace(relative.size() - 7, 7, ".pak");
-            if (PakModSelectionApplied(states, relative)) return !PakModEnabled(states, relative);
             const auto name = PakModSelectionName(ModKey(entry.file));
-            if (const auto inherited = PakModInheritedSelection(states, name, mod_names[name] == 1))
-                return !*inherited;
-            // No saved entry names this mod at all: a mod is mounted unless it was switched off.
-            return false;
+            return !selections.Enabled(NormalizePakModKey(std::move(relative)), name, mod_names[name] == 1);
         });
         // Validate only the effective mount set, after master switch and explicit manifest filtering.
         // An unselected variant on disk must never prevent disabling all mods.
@@ -657,8 +942,10 @@ struct PakModRuntime::Impl final {
             // selections and file replacements must still reach the engine in this pass.
             std::erase_if(desired, [&](const auto& pak) { return conflicting_mods.contains(ModKey(pak.file)); });
             for (const auto& entry : entries)
-                if (entry.state == PakModState::Mounted && conflicting_mods.contains(ModKey(entry.file)))
+                if (entry.state == PakModState::Mounted && conflicting_mods.contains(ModKey(entry.file))) {
                     desired.push_back({entry.id, entry.file, entry.order, entry.bytes, entry.stamp, entry.fingerprint});
+                    desired.back().mount_order = entry.mount_order;
+                }
         }
         if (!enabled) {
             desired.clear();
@@ -694,7 +981,10 @@ struct PakModRuntime::Impl final {
 
     void PrepareContainer(DesiredPak& desired) {
         desired.mount_file = desired.file;
-        if (LowerAscii(desired.file.extension().string()) != ".anomod") return;
+        if (LowerAscii(desired.file.extension().string()) != ".anomod") {
+            desired.pak_only = IsPakFileContainer(desired.file);
+            return;
+        }
         auto package = std::make_shared<ModContainerView>(desired.file);
         auto filename = desired.file.filename(); filename.replace_extension(L".pak");
         desired.mount_file = MemoryFileDirectory(desired.file.parent_path()) / filename;
@@ -710,9 +1000,9 @@ struct PakModRuntime::Impl final {
     PakModMountOutcome Mount(const DesiredPak& desired) {
         Ue5PakMountRequest request{};
         request.pak_file = desired.mount_file.wstring();
-        request.order = desired.order;
+        request.order = desired.mount_order;
         request.mount_point = options.mount_point;
-        request.pak_only = !desired.memory_files && IsPakFileContainer(desired.file);
+        request.pak_only = desired.pak_only;
 
         {
             // Announced before the engine call: if that call takes the process down, the last line
@@ -770,6 +1060,34 @@ struct PakModRuntime::Impl final {
         return key;
     }
 
+    std::wstring EngineDirectoryKey(const std::filesystem::path& directory) const {
+        auto key = EnginePathKey(directory);
+        if (!key.ends_with(L'/')) key += L'/';
+        return key;
+    }
+
+    bool OwnsContainer(std::uintptr_t container) const {
+        return std::any_of(containers.begin(), containers.end(), [&](const auto& own) {
+            return own.second == container;
+        }) || std::any_of(compatibility_containers.begin(), compatibility_containers.end(), [&](const auto& overlay) {
+            return overlay.second.container == container;
+        });
+    }
+
+    std::filesystem::path MountedSource(const PakModEntrySnapshot& entry) const {
+        const auto memory = memory_containers.find(entry.id);
+        return memory == memory_containers.end() ? entry.file : memory->second.file;
+    }
+
+    void RememberPackages(const std::filesystem::path& file) {
+        if (!options.remember_world_packages || world_reload || stopped) return;
+        try { options.remember_world_packages(file); }
+        catch (const std::exception& error) {
+            incomplete_history = true;
+            Log(LogLevel::Warning, "pak_mods.reload_history_incomplete " + std::string(error.what()));
+        }
+    }
+
     void ReleaseUnownedMounts(const std::vector<DesiredPak>& desired,
         const std::set<std::wstring>& preserved = {}) {
         const auto engine = Engine();
@@ -778,24 +1096,23 @@ struct PakModRuntime::Impl final {
         ++mounted_list_reads;
         const auto mounted = options.mounted_files(engine);
         if (!mounted) throw std::runtime_error("cannot read mounted pak list");
-        auto root = EnginePathKey(std::filesystem::absolute(options.mod_directory));
-        if (!root.ends_with(L'/')) root += L'/';
+        const auto root = EngineDirectoryKey(options.mod_directory);
+        const auto native_root = EngineDirectoryKey(default_mod_directory);
         std::set<std::wstring> requested;
         for (const auto& entry : desired) requested.insert(EnginePathKey(entry.file));
         for (const auto& file : *mounted) {
             // Strong references identify our own entries even when another mount uses an alias
             // of the same filename. Never infer ownership from the path alone.
-            if (std::any_of(containers.begin(), containers.end(), [&](const auto& own) {
-                    return own.second == file.container;
-                })) continue;
+            if (OwnsContainer(file.container)) continue;
             const auto path = EnginePathKey(file.filename);
-            if (!path.starts_with(root) && !requested.contains(path)) continue;
+            if (!path.starts_with(root) && !path.starts_with(native_root) && !requested.contains(path)) continue;
             if (preserved.contains(path)) continue;
             // Startup mounts of a conflicting mod are frozen too. Do not tear them down
             // merely to process an unrelated mod's replacement.
             if (conflicting_mods.contains(ModKey(std::filesystem::path(path)))) continue;
             // Unmount compares the stored filename literally. Use the native spelling, which
             // may be relative, and also remove startup mounts excluded by the saved selection.
+            RememberPackages(std::filesystem::path(path));
             if (!options.unmount_pak(engine, file.filename))
                 throw std::runtime_error("cannot release startup pak: " + NarrowText(file.filename));
             { std::scoped_lock lock(mutex); ++unmounts; }
@@ -877,8 +1194,41 @@ struct PakModRuntime::Impl final {
         static_cast<void>(ApplyLocked(force));
     }
 
+    Ue5ModCompatibilityPlan HotCompatibility(const std::filesystem::path& file,
+        const std::vector<std::filesystem::path>& sources) {
+        if (options.prepare_hot_compatibility) return options.prepare_hot_compatibility(file, sources, options.mod_directory);
+        if (options.prepare_compatibility) return options.prepare_compatibility(file, options.mod_directory);
+        return {};
+    }
+
+    // A new mod can turn a running leaf Blueprint into a parent. Installing
+    // the mask now would change its live schema, so defer the change to travel.
+    bool ExistingLeavesSafe(const std::vector<PakModEntrySnapshot>& mounted,
+        const std::vector<std::filesystem::path>& sources, const std::vector<DesiredPak>* desired = nullptr) {
+        for (const auto& entry : mounted) {
+            if (!entry.checked_peers) continue;
+            // Reordering an existing parent schedules a remount, but its old
+            // classes are still resident and must also be checked against new peers.
+            if (desired && std::none_of(desired->begin(), desired->end(), [&](const auto& want) {
+                    return want.file == entry.file && want.fingerprint == entry.fingerprint;
+                })) continue;
+            const auto old = compatibility_containers.find(entry.id);
+            const auto plan = HotCompatibility(MountedSource(entry), sources);
+            for (const auto& name : plan.retained_packages) {
+                if (old == compatibility_containers.end()) return false;
+                const auto& previous = old->second.retained_packages;
+                if (std::find(previous.begin(), previous.end(), name) == previous.end()) return false;
+            }
+        }
+        return true;
+    }
+
     std::vector<DesiredPak> ApplyLocked(bool force) {
         if (stopped) return {};
+        if (world_reload) {
+            if (status_dirty.exchange(false)) PublishStatus();
+            return {};
+        }
         // Consume each source independently, even on a forced pass. Nothing in the mounted set can
         // change on an ordinary idle poll, so avoid discovery, conflict checks and the engine pak lock.
         bool changed = mod_changes.Changed(options.mod_directory);
@@ -891,6 +1241,34 @@ struct PakModRuntime::Impl final {
         if (!force && !changed && !reconcile_pending) return {};
         reconcile_pending = true;
         ++reconcile_passes;
+        if (full_fidelity) {
+            // Original Blueprint schemas now own this session. A later selection
+            // must not reinstall original-game overlays or swap scripts mid-world.
+            try {
+                auto desired = Desired();
+                const auto mounted = Mounted();
+                const bool pending = world_reload_failed ||
+                    std::any_of(compatibility_containers.begin(), compatibility_containers.end(), [](const auto& item) { return !item.second.retained_packages.empty(); }) ||
+                    mounted.size() != desired.size() ||
+                    std::any_of(desired.begin(), desired.end(), [&](const auto& want) {
+                        return std::none_of(mounted.begin(), mounted.end(), [&](const auto& have) {
+                            return have.id == want.id && have.file == want.file && have.order == want.order &&
+                                have.fingerprint == want.fingerprint;
+                        });
+                    });
+                world_reload_pending = pending;
+                if (world_reload_failed) {
+                    std::scoped_lock lock(mutex);
+                    last_error = "full reload failed; retry world reload";
+                }
+                reconcile_pending = false;
+                PublishStatus();
+                return desired;
+            } catch (const std::exception& error) {
+                { std::scoped_lock lock(mutex); last_error = error.what(); }
+                PublishStatus(); return {};
+            }
+        }
         if (!ReleaseOrphanedCompatibility()) {
             { std::scoped_lock lock(mutex); last_error = "compatibility overlay unmount is still pending"; }
             PublishStatus();
@@ -903,13 +1281,61 @@ struct PakModRuntime::Impl final {
         // Before the first mount of the session, exactly like the signature requirement: the detour has
         // to be in place before the engine can schedule a verification for a container we mounted.
         std::vector<DesiredPak> desired;
+        const auto previous_directory = options.mod_directory;
+        const auto previous_layout = layout_.load();
         try {
             desired = Desired();
+            if (check_startup_selection) {
+                std::map<std::string, const nlohmann::json*> saved;
+                for (const auto& row : startup_selection.at("mods"))
+                    saved.emplace(row.at("id").get<std::string>(), &row);
+                startup_choices.clear();
+                for (const auto& item : desired) {
+                    const auto found = saved.find(item.id);
+                    if (found == saved.end()) continue;
+                    const auto& row = *found->second;
+                    if (row.at("file") == Narrow(item.file) && row.value("order", item.order) == item.order)
+                        startup_choices.push_back(item);
+                }
+                startup_selection.clear();
+                check_startup_selection = false;
+                restart_prepared = startup_pending = !startup_choices.empty();
+            }
+            if (startup_pending) {
+                // Platform discovery may retry, but never admit a newly selected generation
+                // or carry the startup privilege past the first Game dispatch.
+                const auto unchanged = [&](const DesiredPak& saved) {
+                    return std::any_of(desired.begin(), desired.end(), [&](const DesiredPak& item) {
+                        return item.id == saved.id && item.file == saved.file && item.order == saved.order &&
+                            item.fingerprint == saved.fingerprint;
+                    });
+                };
+                if (!StartupOpen() || !std::all_of(startup_choices.begin(), startup_choices.end(), unchanged)) {
+                    startup_pending = false;
+                    full_fidelity = world_reload_pending = true;
+                    PublishStatus();
+                    return desired;
+                }
+            }
+            const bool switching_directory = EnginePathKey(previous_directory) != EnginePathKey(options.mod_directory);
+            if (switching_directory) {
+                // Validate the new selection first, then drain every old mount before its directory
+                // can become the baseline for compatibility checks or share ids with the new set.
+                bool released = true;
+                for (const auto& entry : Mounted())
+                    if (!ReleaseEntry(entry)) released = false;
+                PruneRemoved({});
+                if (!released) throw std::runtime_error("cannot switch mod directory: engine refused to unmount an old container");
+                std::scoped_lock lock(mutex);
+                announced_mounts.clear();
+            }
         } catch (const std::exception& error) {
             {
                 std::scoped_lock lock(mutex);
+                options.mod_directory = previous_directory;
                 last_error = error.what();
             }
+            layout_.store(previous_layout);
             PublishStatus();
             return {};
         }
@@ -924,6 +1350,15 @@ struct PakModRuntime::Impl final {
             { std::scoped_lock lock(mutex); last_error = error.what(); }
             PublishStatus();
             return {};
+        }
+        deferred_peer = false;
+        const bool startup = startup_pending;
+        const bool staged_extras = startup && startup_choices.size() != desired.size();
+        if (startup) {
+            // One admission only. Even a partial failure must not reopen this window.
+            startup_pending = false;
+            full_fidelity = world_reload_pending = true;
+            desired = std::move(startup_choices);
         }
         std::vector<PakModEntrySnapshot> releases;
         std::vector<DesiredPak> to_mount;
@@ -940,7 +1375,7 @@ struct PakModRuntime::Impl final {
                 const bool same_file = existing != nullptr &&
                     existing->file == candidate.file && existing->stamp == candidate.stamp &&
                     existing->bytes == candidate.bytes && existing->order == candidate.order &&
-                    existing->fingerprint == candidate.fingerprint;
+                    existing->fingerprint == candidate.fingerprint && existing->mount_order == candidate.mount_order;
                 if (same_file && (existing->state == PakModState::Mounted ||
                                      existing->state == PakModState::Released ||
                                      (existing->native_fault && !force))) {
@@ -959,18 +1394,48 @@ struct PakModRuntime::Impl final {
             }
         }
         std::map<std::string, Ue5ModCompatibilityPlan> compatibility_plans;
+        std::vector<std::filesystem::path> sources;
         std::set<std::string> refused;
         std::set<std::wstring> preserved;
+        const auto refuse = [&](const DesiredPak& candidate, const std::exception& error) {
+            refused.insert(candidate.id);
+            preserved.insert(EnginePathKey(candidate.file));
+            RecordMountResult(candidate, {}, "compatibility preflight failed: " + std::string(error.what()),
+                "pak_mods.compatibility_refused");
+        };
+        // Open every memory-backed sibling before inspecting any candidate.
         for (auto& candidate : to_mount) {
             try {
                 PrepareContainer(candidate);
-                if (options.prepare_compatibility)
-                    compatibility_plans.emplace(candidate.id, options.prepare_compatibility(candidate.mount_file));
+                sources.push_back(candidate.mount_file);
+            } catch (const std::exception& error) { refuse(candidate, error); }
+        }
+        const auto mounted_before = Mounted();
+        for (const auto& entry : mounted_before) sources.push_back(MountedSource(entry));
+        for (const auto& candidate : to_mount) {
+            if (refused.contains(candidate.id)) continue;
+            try {
+                auto plan = startup ? StartupCompatibility(candidate, sources) : HotCompatibility(candidate.mount_file, sources);
+                compatibility_plans.emplace(candidate.id, std::move(plan));
+            } catch (const std::exception& error) { refuse(candidate, error); }
+        }
+        if (startup && !StartupOpen()) {
+            PublishStatus();
+            return desired;
+        }
+        if (!startup && !to_mount.empty()) {
+            try {
+                if (!ExistingLeavesSafe(mounted_before, sources, &desired)) {
+                    deferred_peer = true;
+                    world_reload_pending = true;
+                    reconcile_pending = false;
+                    PublishStatus();
+                    return desired;
+                }
             } catch (const std::exception& error) {
-                refused.insert(candidate.id);
-                preserved.insert(EnginePathKey(candidate.file));
-                RecordMountResult(candidate, {}, "compatibility preflight failed: " + std::string(error.what()),
-                    "pak_mods.compatibility_refused");
+                { std::scoped_lock lock(mutex); last_error = error.what(); }
+                PublishStatus();
+                return desired;
             }
         }
         try {
@@ -994,6 +1459,7 @@ struct PakModRuntime::Impl final {
             // A selection may replace A with B even when their ids and filenames differ. If A
             // cannot be removed, mounting B would leave both conflicting variants active.
             if (!release_failed && !refused.contains(candidate.id)) {
+                if (startup && !StartupOpen()) break;
                 MountEntry(candidate, compatibility_plans[candidate.id]);
                 if (compatibility_containers.contains(candidate.id) && !containers.contains(candidate.id)) break;
             }
@@ -1008,6 +1474,9 @@ struct PakModRuntime::Impl final {
             reconcile_pending = reconcile_pending || std::any_of(entries.begin(), entries.end(),
                 [](const auto& entry) { return entry.state == PakModState::Failed && !entry.native_fault; });
         }
+        world_reload_pending = staged_extras || (startup && Mounted().size() != desired.size()) ||
+            std::any_of(compatibility_containers.begin(), compatibility_containers.end(),
+                [](const auto& item) { return !item.second.retained_packages.empty(); });
         PublishStatus();
         return desired;
     }
@@ -1066,13 +1535,11 @@ struct PakModRuntime::Impl final {
         if (!compatibility.overlay.empty()) {
             Ue5PakMountRequest request;
             request.pak_file = compatibility.overlay.wstring();
-            // FPakPlatformFile and the package store use uint32, but the IoStore backend
-            // sorts int32. UINT32_MAX becomes -1 there and exposes the unsafe source bytes.
-            request.order = static_cast<std::uint32_t>((std::numeric_limits<std::int32_t>::max)());
+            request.order = desired.mount_order + 1;
             const auto overlay = options.mount_pak(platform_file, request);
             if (overlay.mounted) {
                 compatibility_containers.insert_or_assign(desired.id,
-                    CompatibilityAttachment{compatibility.overlay, overlay.container, compatibility.memory_files});
+                    CompatibilityAttachment{compatibility.overlay, overlay.container, compatibility.memory_files, compatibility.retained_packages});
                 outcome = Mount(desired);
                 if (outcome.mounted) {
                     outcome.detail = "prepared cooked package compatibility";
@@ -1091,6 +1558,9 @@ struct PakModRuntime::Impl final {
                 outcome.native_fault = overlay.native_fault;
             }
         } else outcome = Mount(desired);
+        // Capture while the inspected generation (including a memory-backed .anomod)
+        // is still accessible. A later OFF, deletion or replacement cannot erase it.
+        if (outcome.mounted && !full_fidelity) RememberPackages(desired.mount_file);
         if (outcome.mounted && desired.memory_files)
             memory_containers.insert_or_assign(desired.id, CompatibilityAttachment{desired.mount_file, outcome.container, desired.memory_files});
         else if (outcome.native_fault) {
@@ -1098,11 +1568,11 @@ struct PakModRuntime::Impl final {
             RetainMemoryFiles(compatibility.memory_files);
         }
         if (!outcome.mounted && outcome.detail.empty()) outcome.detail = "engine rejected the container";
-        RecordMountResult(desired, outcome, outcome.detail, "pak_mods.mount_failed");
+        RecordMountResult(desired, outcome, outcome.detail, "pak_mods.mount_failed", compatibility.checked_peers);
     }
 
     void RecordMountResult(const DesiredPak& desired, const PakModMountOutcome& outcome,
-        const std::string& detail, std::string_view failure_event) {
+        const std::string& detail, std::string_view failure_event, bool checked_peers = false) {
         const bool mounted = outcome.mounted;
         PakModState previous_state{PakModState::Pending};
         std::string previous_message;
@@ -1122,6 +1592,8 @@ struct PakModRuntime::Impl final {
                 existing->id = desired.id;
                 existing->file = desired.file;
                 existing->order = desired.order;
+                existing->mount_order = desired.mount_order;
+                existing->checked_peers = checked_peers;
                 existing->bytes = desired.bytes;
                 existing->stamp = desired.stamp;
                 existing->fingerprint = desired.fingerprint;
@@ -1170,7 +1642,13 @@ struct PakModRuntime::Impl final {
         result["schemaVersion"] = 1;
         result["pid"] = GetCurrentProcessId();
         result["mode"] = options.compatibility_mode ? "compatibility" : "hot";
+        result["modsDirectory"] = Narrow(options.mod_directory);
         result["residentAssetsReloaded"] = false;
+        result["fullFidelity"] = full_fidelity.load();
+        result["restartPrepared"] = restart_prepared.load();
+        result["worldReloadActive"] = world_reload_active.load();
+        result["worldReloadPending"] = world_reload_pending.load();
+        result["worldReloadFailed"] = world_reload_failed.load();
         result["enabled"] = enabled;
         result["available"] = platform_file != 0;
         result["source"] = configuration_source;
@@ -1189,6 +1667,8 @@ struct PakModRuntime::Impl final {
         result["mounts"] = mounts;
         result["unmounts"] = unmounts;
         if (!last_error.empty()) result["lastError"] = last_error;
+        else if (full_fidelity && world_reload_pending)
+            result["lastError"] = "mod selection is staged; reload the world to apply it";
         if (!forced_conflicts.empty()) result["forcedConflicts"] = forced_conflicts;
         if (!conflicting_mods.empty()) {
             result["conflicts"] = conflicting_mods;
@@ -1270,15 +1750,32 @@ struct PakModRuntime::Impl final {
         if (!IsContainerFile(file)) return Failure("container must be a pak file").dump();
         desired.id = DefaultId(file);
         desired.file = std::filesystem::absolute(file).lexically_normal();
+        ValidatePakModLocation(desired.file, default_mod_directory);
         static_cast<void>(BuildLayout());
         const auto catalog = catalog_cache.Read(options.mod_directory, ReadSettings());
         if (Restricted(desired.file, *catalog)) return Failure("mod is restricted").dump();
         if (!ReleaseOrphanedCompatibility()) return Failure("compatibility overlay cleanup is still pending").dump();
         desired.fingerprint = ContainerFingerprint(desired.file);
         desired.order = order == 0 ? options.base_order : order;
+        const auto mounted = Mounted();
+        std::uint32_t minimum{}, maximum = INT32_MAX - 1;
+        for (const auto& entry : mounted) {
+            if (entry.id == desired.id || entry.file == desired.file) continue;
+            if (entry.order <= desired.order) minimum = (std::max)(minimum, entry.mount_order + 2);
+            else {
+                if (entry.mount_order < 2) return Failure("no lower mod priority available").dump();
+                maximum = (std::min)(maximum, entry.mount_order - 2);
+            }
+        }
+        if (minimum > maximum) return Failure("cannot insert this priority without reordering mounted mods").dump();
+        desired.mount_order = std::clamp(desired.order, minimum, maximum);
         if (const auto failure = PrepareMount(); !failure.empty()) return Failure(failure).dump();
         PrepareContainer(desired);
-        const auto compatibility = options.prepare_compatibility ? options.prepare_compatibility(desired.mount_file) : Ue5ModCompatibilityPlan{};
+        std::vector<std::filesystem::path> sources{desired.mount_file};
+        for (const auto& entry : mounted) sources.push_back(MountedSource(entry));
+        const auto compatibility = HotCompatibility(desired.mount_file, sources);
+        if (!ExistingLeavesSafe(mounted, sources))
+            return Failure("new Blueprint dependent requires world reload").dump();
         ReleaseUnownedMounts({desired});
         // Replacing a mounted container needs the release first; the engine would otherwise hold
         // two containers under one path.
@@ -1418,7 +1915,10 @@ void PakModRuntime::Stop() noexcept {
     impl_->shutdown_complete = true;
 }
 
-PakModRuntimeOptions PakModRuntime::Options() const { return impl_->options; }
+PakModRuntimeOptions PakModRuntime::Options() const {
+    std::scoped_lock lock(impl_->operation_mutex);
+    return impl_->options;
+}
 
 std::string PakModRuntime::StatusJson() const { return impl_->SnapshotJson().dump(); }
 const AnomalyModsServiceV1* PakModRuntime::Service() const noexcept { return &impl_->service; }
@@ -1463,6 +1963,8 @@ std::string PakModRuntime::Execute(std::string_view arguments) noexcept {
         }
         std::scoped_lock operation_lock(impl_->operation_mutex);
         if (impl_->stopped) return Impl::Failure("pak runtime is stopped").dump();
+        if ((impl_->world_reload || impl_->full_fidelity || impl_->startup_pending || impl_->check_startup_selection) && command != "prime")
+            return Impl::Failure("use world reload to change the full-fidelity mod selection").dump();
         // Explicit diagnostic mutations are reconciled on the next watcher pass as before.
         if (command == "unmountall" || command == "unload" || command == "release" ||
             command == "unmount" || command == "mount") impl_->reconcile_pending = true;

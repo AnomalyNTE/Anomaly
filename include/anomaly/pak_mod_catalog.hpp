@@ -35,9 +35,12 @@ struct PakModCatalogEntry {
     bool enabled{}, disabled_files{}, index_complete{true}, restricted{}, hot_only{};
     std::vector<std::filesystem::path> containers;
     std::string analysis_error;
+    // Logical paths of enabled-on-disk containers. Re-evaluate selection without reopening indexes.
+    std::vector<std::string> selection_paths;
 };
 // Parses container indices; .anomod contents are validated before index parsing.
 std::vector<std::string> ReadModContainerIndex(const std::filesystem::path& file);
+std::vector<std::string> ReadModContainerPackages(const std::filesystem::path& file);
 std::vector<PakModCatalogEntry> ReadPakModCatalog(const std::filesystem::path& directory,
     const nlohmann::json& settings);
 bool PakModNameRestricted(std::string_view name);
@@ -52,15 +55,17 @@ class PakModCatalogCache {
 public:
     std::shared_ptr<const std::vector<PakModCatalogEntry>> Read(
         const std::filesystem::path& directory, const nlohmann::json& settings);
+    [[nodiscard]] std::uint64_t Revision() const noexcept { return revision_; }
     [[nodiscard]] std::uint64_t MetadataScans() const noexcept { return metadata_scans_; }
 private:
     DirectoryChangeMonitor changes_;
     bool dirty_{true};
-    std::uint64_t metadata_scans_{};
+    std::uint64_t metadata_scans_{}, revision_{};
     std::filesystem::path directory_;
     std::map<std::filesystem::path, std::pair<std::filesystem::file_time_type, std::uintmax_t>> files_;
     nlohmann::json states_;
-    std::shared_ptr<const std::vector<PakModCatalogEntry>> snapshot_;
+    bool compatibility_{};
+    std::shared_ptr<std::vector<PakModCatalogEntry>> snapshot_;
 };
 bool PakModsConflict(const PakModCatalogEntry& a, const PakModCatalogEntry& b);
 void SelectPakMod(nlohmann::json& settings, const std::vector<PakModCatalogEntry>& catalog,

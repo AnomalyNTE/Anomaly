@@ -1473,7 +1473,7 @@
       }
     },
     "AnomalyModEntryV1": {
-      "size": 112,
+      "size": 120,
       "alignment": 8,
       "offsets": {
         "struct_size": 0,
@@ -1485,11 +1485,12 @@
         "vehicles": 48,
         "analysis_error": 64,
         "resource_groups": 80,
-        "parent_folder": 96
+        "parent_folder": 96,
+        "catalog_revision": 112
       }
     },
     "AnomalyModsServiceV1": {
-      "size": 56,
+      "size": 80,
       "alignment": 8,
       "offsets": {
         "struct_size": 0,
@@ -1499,7 +1500,10 @@
         "enumerate": 24,
         "set_enabled": 32,
         "assets": 40,
-        "synchronize": 48
+        "synchronize": 48,
+        "prepare_world_reload": 56,
+        "commit_world_reload": 64,
+        "finish_world_reload": 72
       }
     },
     "AnomalyUe5AssetsServiceV1": {

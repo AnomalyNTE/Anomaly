@@ -117,6 +117,35 @@ typedef struct AnomalyPluginStateServiceV1 {
 
 ---
 
+## `anomaly.mods`
+
+Version 1, capability `mods`; see `anomaly/sdk/services/mods.h`. `synchronize` runs on Worker and
+verifies container selection without clearing resident UObjects.
+Hot mode returns `CONFLICT` when original-game script definitions remain or a selection awaits world reload.
+
+The optional `AnomalyModEntryV1.catalog_revision` changes with the root directory or container
+metadata. Check `struct_size >= offsetof(AnomalyModEntryV1, catalog_revision) + sizeof(entry.catalog_revision)`.
+Zero means unavailable. The value is local to the current service lifetime. An ON/OFF change
+alone leaves the revision unchanged.
+
+The optional V1 tail adds `prepare_world_reload`, `commit_world_reload` and `finish_world_reload`.
+Check `struct_size` through `finish_world_reload` before reading these fields. Worker preparation
+freezes a selection, pins its input generation and synchronously visits the package referencer closure;
+a zero visitor result cancels it. Commit runs on Game only after the requested old world has ended
+actors and the caller has retired affected package names. It mounts original mod containers without
+schema-retention overlays. Finish releases an unused/completed transaction on any thread. Tokens
+belong to the calling plugin generation and are revoked with its Scope.
+
+After commit, further changes are staged for another world reload. The caller must verify old object
+serials after the new world is ready; container mounting alone does not prove resource replacement.
+Preparation pins generated overlays as well as source files. It includes previously unloaded
+packages in the closure and saves the original selection for the next process-start bootstrap.
+Each process revalidates conversions. Missing game IoStore data prevents a legacy package
+from being treated as a complete closure.
+Restore retired names if commit returns `UNAVAILABLE` or `NOT_FOUND` before mutation.
+`FAILED` may indicate a partial swap. `CONFLICT` indicates an already committed transaction.
+A failed native commit must not be reported as an applied mod.
+
 ## `anomaly.localization`
 
 - **ID**: `"anomaly.localization"` · **Version** 1 · **capability** `ui`

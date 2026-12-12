@@ -14,7 +14,7 @@ namespace mod_manager {
 // UE setters; unsupported reference owners keep the world-reload route.
 class VisualReload {
 public:
-    enum class Result { Updated, Partial, NotResident, Unsupported, Unavailable, Failed };
+    enum class Result { Updated, Partial, NotResident, Unsupported, Unavailable, Failed, HudBusy };
     bool Bind(NativeAccess* native) {
         n_ = native;
         try {
@@ -204,7 +204,9 @@ public:
                     ValidateTextures(value.handle); tx.Pin(material); tx.dynamic.push_back(std::move(value));
                 }
             }
-            if (tx.components.empty() && tx.dynamic.empty() && tx.child_actors.empty()) {
+            CollectHudConsumers(tx, identity, uclass);
+            if (tx.components.empty() && tx.dynamic.empty() && tx.child_actors.empty() &&
+                tx.huds.empty() && tx.hud_classes.empty()) {
                 detail_ = n_->Name(tx.packages.front().old_package + n_->l.ObjectName);
                 return Result::Unsupported;
             }
@@ -241,6 +243,7 @@ public:
             PrepareConsumers(tx, replacements, dynamic_class);
             PrepareChildActorConsumers(tx, consumers, replacements, child_actor_component, actor_class);
             if (wheel_class) PrepareWheelConsumers(tx, wheel_consumers, replacements, wheel_class, uclass);
+            PrepareHudConsumers(tx, replacements);
             // UE setters rebuild the affected render and physics state themselves.
             tx.committing = true;
             Progress(7); // Apply native setters.
@@ -251,6 +254,8 @@ public:
             }
             tx.committed = true;
             return detail_.empty() ? Result::Updated : Result::Partial;
+        } catch (const HudBusy&) {
+            return Result::HudBusy;
         } catch (const Unsupported&) {
             return Result::Unsupported;
         } catch (const Failure& error) {
@@ -283,6 +288,7 @@ private:
             : where(value), failed_type(type), failed_base(base), depth(level), caller(call) {}
     };
     struct Unsupported {};
+    struct HudBusy {};
     struct Object { uintptr_t address{}, type{}, outer{}; uint32_t flags{}, kind{}; };
     struct AddressCollector { std::vector<uintptr_t> addresses; bool failed{}; };
     struct NativeFunctionRef { uintptr_t callable{}, context{}; };
@@ -316,6 +322,8 @@ private:
     struct WheelSetupChange { uintptr_t owner{}, address{}, original{}, replacement{}; };
     struct WheelInstanceChange { Handle component{}; uintptr_t owner{}, original{}, replacement{}; int32_t index{}; bool attempted{}; };
     struct ChildActorChange { Handle component{}; uintptr_t object{}, original{}, replacement{}; bool had_actor{}, attempted{}; };
+    struct HudChange { Handle controller{}, function{}; uintptr_t object{}, original{}, replacement{}; bool attempted{}; };
+    struct HudClassChange { uintptr_t address{}, original{}, replacement{}; };
     struct Transaction {
         VisualReload& owner;
         std::vector<uintptr_t> held;
@@ -327,6 +335,8 @@ private:
         std::vector<ChildActorChange> child_actors;
         std::vector<WheelSetupChange> wheel_setups;
         std::vector<WheelInstanceChange> wheels;
+        std::vector<HudChange> huds;
+        std::vector<HudClassChange> hud_classes;
         bool committing{}, committed{};
         explicit Transaction(VisualReload& value) : owner(value) {}
         void Pin(uintptr_t object) {
@@ -495,7 +505,7 @@ private:
         __try { reinterpret_cast<bool(__fastcall*)(uintptr_t, uintptr_t, bool)>(fn)(object, parent, false); return true; }
         __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
     }
-    // WheelSetups is a reflected TSubclassOf field; callers validate its owner, type, and offset first.
+    // Callers validate the reflected TSubclassOf field's owner, type, and offset first.
     bool WritePointer(uintptr_t address, uintptr_t value) const {
         const auto required = offsetof(AnomalyCoreServiceV1, write_memory) + sizeof(n_->core->write_memory);
         return address > 65536 && n_->core->struct_size >= required && n_->core->write_memory &&
@@ -653,6 +663,9 @@ private:
         uintptr_t child_actor_component, uintptr_t actor_class);
     void PrepareWheelConsumers(Transaction& tx, const std::vector<Object>& all, const ReplacementMap& map,
         uintptr_t wheel_class, uintptr_t uclass);
+    void CollectHudConsumers(Transaction& tx, const std::unordered_set<uintptr_t>& identity, uintptr_t uclass);
+    void PrepareHudConsumers(Transaction& tx, const ReplacementMap& map);
+    void ApplyHudConsumers(Transaction& tx, bool restore);
     void ApplyWheelConsumers(Transaction& tx, bool restore);
     std::vector<TextureParameter> TextureParameters(uintptr_t object) const;
     void ValidateTextures(Handle material) const;
@@ -1035,6 +1048,91 @@ inline void VisualReload::ApplyWheelConsumers(Transaction& tx, bool restore) {
     }
 }
 
+inline void VisualReload::CollectHudConsumers(
+    Transaction& tx, const std::unordered_set<uintptr_t>& identity, uintptr_t uclass) {
+    const auto hud_class = OptionalClass("HUD");
+    if (!hud_class || std::none_of(tx.packages.begin(), tx.packages.end(), [&](const auto& package) {
+        return std::any_of(package.assets.begin(), package.assets.end(), [&](const auto& asset) {
+            return Derived(asset.type, uclass) && Derived(asset.original, hud_class);
+        });
+    })) return;
+    Handle pawn{}, controller{};
+    if (n_->player->get_object_handles(n_->player->user, &pawn, &controller).code) throw Failure{};
+    const auto object = n_->Resolve(controller);
+    if (!object || !n_->IsA(object, Class("PlayerController"))) throw Failure{};
+    const auto hud = ObjectField(object, "MyHUD");
+    const auto original = hud ? ObjectType(hud) : 0;
+    if (original && identity.contains(original)) {
+        // Camera HUD mods can leave rendering paused if destroyed during their
+        // temporary view target. Let their existing script return control first.
+        uintptr_t view_target{};
+        if (!n_->Invoke(controller, "/Script/Engine.Controller:GetViewTarget", &view_target, sizeof(view_target),
+                "ReturnValue", "ObjectProperty", true, "/Script/Engine.Actor")) throw Unsupported{};
+        const auto player = n_->Resolve(pawn);
+        if (!player || view_target != player) throw HudBusy{};
+        const std::array<Parameter, 1> shape{{
+            {"NewHUDClass", "ClassProperty", 0, sizeof(uintptr_t), "/Script/CoreUObject.Class", {}, "/Script/Engine.HUD"}
+        }};
+        const auto function = n_->ValidateFunction(controller, "/Script/Engine.PlayerController:ClientSetHUD",
+            sizeof(uintptr_t), shape);
+        if (!Derived(original, hud_class) || !function.id) throw Unsupported{};
+        tx.Pin(object); tx.Pin(hud);
+        tx.huds.push_back({controller, function, object, original});
+    }
+    // GameMode CDOs survive world travel. Update their reflected HUDClass as well
+    // as the active mode so the next player/world does not respawn the retired HUD.
+    if (const auto mode_class = OptionalClass("GameModeBase")) {
+        std::vector<Object> modes;
+        std::unordered_map<uintptr_t, size_t> indexes;
+        AppendObjectsOfClass(mode_class, 0, modes, indexes, 0);
+        for (const auto& mode : modes) {
+            const auto value = ObjectField(mode.address, "HUDClass", "ClassProperty");
+            if (!value || !identity.contains(value)) continue;
+            const auto field = Property(mode.type, "HUDClass", "ClassProperty", sizeof(uintptr_t));
+            uintptr_t meta_class{};
+            if (!field || !n_->Read(field + n_->l.ClassPropertyMetaClass, meta_class) || meta_class != hud_class ||
+                !Derived(value, hud_class)) throw Unsupported{};
+            tx.Pin(mode.address);
+            tx.hud_classes.push_back({FieldAddress(mode.address, "HUDClass", "ClassProperty", sizeof(uintptr_t)), value});
+        }
+    }
+}
+
+inline void VisualReload::PrepareHudConsumers(Transaction& tx, const ReplacementMap& map) {
+    if (tx.huds.empty() && tx.hud_classes.empty()) return;
+    const auto hud_class = Class("HUD");
+    const auto replacement = [&](uintptr_t original) {
+        const auto fresh = map.Find(original);
+        if (!fresh || !Derived(fresh, hud_class)) throw Failure{};
+        return fresh;
+    };
+    for (auto& hud : tx.huds) hud.replacement = replacement(hud.original);
+    for (auto& field : tx.hud_classes) field.replacement = replacement(field.original);
+}
+
+inline void VisualReload::ApplyHudConsumers(Transaction& tx, bool restore) {
+    for (auto& field : tx.hud_classes) {
+        const auto target = restore ? field.original : field.replacement;
+        uintptr_t current{};
+        if (!n_->Read(field.address, current)) throw Failure{};
+        if (current == target) continue;
+        if (current != (restore ? field.replacement : field.original) || !WritePointer(field.address, target)) throw Failure{};
+    }
+    for (auto& hud : tx.huds) {
+        if (restore && !hud.attempted) continue;
+        progress_object_.store(hud.object, std::memory_order_relaxed);
+        auto target = restore ? hud.original : hud.replacement;
+        const auto current = ObjectField(hud.object, "MyHUD");
+        if (current && ObjectType(current) == target) continue;
+        hud.attempted = true;
+        // ClientSetHUD destroys the old actor and spawns one of the new class.
+        // Existing UObject memory is never reinterpreted using a different layout.
+        if (n_->events->invoke(n_->events->user, hud.controller, hud.function, &target, sizeof(target)).code) throw Failure{};
+        const auto fresh = ObjectField(hud.object, "MyHUD");
+        if (!fresh || fresh == current || ObjectType(fresh) != target) throw Failure{};
+    }
+}
+
 inline void VisualReload::ApplyConsumers(Transaction& tx, const ReplacementMap& map, bool restore) {
     const std::array<Parameter, 1> child_actor_shape{{
         {"InClass", "ClassProperty", 0, sizeof(uintptr_t), "/Script/CoreUObject.Class", {}, "/Script/Engine.Actor"}
@@ -1127,6 +1225,7 @@ inline void VisualReload::ApplyConsumers(Transaction& tx, const ReplacementMap& 
         }
     }
     ApplyWheelConsumers(tx, restore);
+    ApplyHudConsumers(tx, restore);
 }
 
 inline void VisualReload::Restore(Transaction& tx) noexcept {

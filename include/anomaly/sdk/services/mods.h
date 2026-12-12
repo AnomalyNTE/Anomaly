@@ -21,6 +21,9 @@ typedef struct AnomalyModEntryV1 {
     // Optional tail: the directory containing this mod, relative to ~mods, with '/' separators.
     // Empty for a mod directly under ~mods. Preserves the original folder name casing.
     AnomalyStringViewV1 parent_folder;
+    // Optional tail. Changes when the source directory or container set changes.
+    // Compare only within this service lifetime. Zero means unavailable.
+    uint64_t catalog_revision;
 } AnomalyModEntryV1;
 typedef int (ANOMALY_CALL *AnomalyModVisitorV1)(void* user, const AnomalyModEntryV1* entry);
 typedef int (ANOMALY_CALL *AnomalyModAssetVisitorV1)(void* user, AnomalyStringViewV1 package_path);
@@ -44,7 +47,20 @@ typedef struct AnomalyModsServiceV1 {
     // A failed preflight or mount leaves other candidates eligible after safe cleanup.
     // A failure's status.message is valid until the next synchronize call on this thread.
     // Does not clear resident UObjects. Compatibility mode returns CONFLICT.
+    // Hot mode also returns CONFLICT when selected scripts require world reload.
     AnomalyStatusV1 (ANOMALY_CALL *synchronize)(void* user);
+    // Optional V1 tail. Worker: freezes a full-fidelity mount selection and visits
+    // its package referencer closure. Returning zero cancels preparation. No UObject work.
+    AnomalyStatusV1 (ANOMALY_CALL *prepare_world_reload)(void* user,
+        AnomalyModAssetVisitorV1 visitor, void* visitor_user, AnomalyGenerationHandleV1* transaction);
+    // Game only, after the requested old world has ended actors: swaps the prepared
+    // containers without schema-retention overlays. Caller retires package names first.
+    // UNAVAILABLE / NOT_FOUND reject before mutation, so restore the retired names.
+    // FAILED can mean a partial swap. CONFLICT indicates an already committed token.
+    AnomalyStatusV1 (ANOMALY_CALL *commit_world_reload)(void* user, AnomalyGenerationHandleV1 transaction);
+    // Any thread: releases an unused/completed transaction. After commit, subsequent
+    // selection changes remain staged until the next full world reload in this process.
+    AnomalyStatusV1 (ANOMALY_CALL *finish_world_reload)(void* user, AnomalyGenerationHandleV1 transaction);
 } AnomalyModsServiceV1;
 #ifdef __cplusplus
 }

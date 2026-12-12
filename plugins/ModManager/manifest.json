@@ -2,7 +2,7 @@
   "schemaVersion": 2,
   "id": "anomaly.mod-manager",
   "name": "Mod Manager",
-  "description": "Shared mod selection, resource classification, in-place appearance refresh and world reload.",
+  "description": "Shared mod selection, resource classification, in-place resource refresh and world reload.",
   "author": "Anomaly",
   "license": "AGPL-3.0-only",
   "version": "1.0.0",

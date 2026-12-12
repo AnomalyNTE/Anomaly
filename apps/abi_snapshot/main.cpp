@@ -1756,7 +1756,8 @@ std::string BuildSnapshot() {
          {"vehicles", offsetof(AnomalyModEntryV1, vehicles)},
          {"analysis_error", offsetof(AnomalyModEntryV1, analysis_error)},
          {"resource_groups", offsetof(AnomalyModEntryV1, resource_groups)},
-         {"parent_folder", offsetof(AnomalyModEntryV1, parent_folder)}}, false);
+         {"parent_folder", offsetof(AnomalyModEntryV1, parent_folder)},
+         {"catalog_revision", offsetof(AnomalyModEntryV1, catalog_revision)}}, false);
     AppendStruct(output, "AnomalyModsServiceV1", sizeof(AnomalyModsServiceV1), alignof(AnomalyModsServiceV1),
         {{"struct_size", offsetof(AnomalyModsServiceV1, struct_size)},
          {"service_version", offsetof(AnomalyModsServiceV1, service_version)},
@@ -1765,7 +1766,10 @@ std::string BuildSnapshot() {
          {"enumerate", offsetof(AnomalyModsServiceV1, enumerate)},
          {"set_enabled", offsetof(AnomalyModsServiceV1, set_enabled)},
          {"assets", offsetof(AnomalyModsServiceV1, assets)},
-         {"synchronize", offsetof(AnomalyModsServiceV1, synchronize)}}, false);
+         {"synchronize", offsetof(AnomalyModsServiceV1, synchronize)},
+         {"prepare_world_reload", offsetof(AnomalyModsServiceV1, prepare_world_reload)},
+         {"commit_world_reload", offsetof(AnomalyModsServiceV1, commit_world_reload)},
+         {"finish_world_reload", offsetof(AnomalyModsServiceV1, finish_world_reload)}}, false);
     AppendStruct(output, "AnomalyUe5AssetsServiceV1", sizeof(AnomalyUe5AssetsServiceV1),
         alignof(AnomalyUe5AssetsServiceV1),
         {{"struct_size", offsetof(AnomalyUe5AssetsServiceV1, struct_size)},

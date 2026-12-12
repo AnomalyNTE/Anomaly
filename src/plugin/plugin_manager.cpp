@@ -1678,6 +1678,9 @@ struct PluginServiceContext {
     AnomalySchedulerServiceV1 scheduler{};
     AnomalyGameLifecycleServiceV1 game_lifecycle{};
     AnomalyModsServiceV1 mods{};
+    std::mutex mods_reload_mutex;
+    AnomalyGenerationHandleV1 mods_reload{};
+    std::uint64_t mods_reload_ledger{};
     AnomalyIpcServiceV1 ipc_service{};
     AnomalyCommandsServiceV1 commands{};
     AnomalyWebServiceV1 web{};
@@ -1999,7 +2002,7 @@ AnomalyStatusV1 InvokeStateIoService(void* user, Callback&& callback) noexcept {
 const AnomalyModsServiceV1* QueryModsProvider() noexcept {
     const auto* table = static_cast<const AnomalyModsServiceV1*>(anomaly::ProcessAdapterServices().Query(
         ANOMALY_MODS_SERVICE_V1_ID, ANOMALY_MODS_SERVICE_V1_VERSION));
-    return table && table->struct_size >= sizeof(*table) ? table : nullptr;
+    return table && table->struct_size >= offsetof(AnomalyModsServiceV1, synchronize) + sizeof(table->synchronize) ? table : nullptr;
 }
 template<class Callback>
 AnomalyStatusV1 InvokeModsService(void* user, Callback&& callback, bool worker_only = false) noexcept {
@@ -2035,6 +2038,72 @@ AnomalyStatusV1 ANOMALY_CALL ModsAssetsV1(void* user, AnomalyStringViewV1 key, A
 }
 AnomalyStatusV1 ANOMALY_CALL ModsSynchronizeV1(void* user) noexcept {
     return InvokeModsService(user, [&](const auto& p) { return p.synchronize(p.user); }, true);
+}
+
+AnomalyStatusV1 ANOMALY_CALL ModsPrepareWorldReloadV1(void* user, AnomalyModAssetVisitorV1 visitor,
+    void* visitor_user, AnomalyGenerationHandleV1* transaction) noexcept {
+    if (!visitor || !transaction) return StatusV1(ANOMALY_STATUS_V1_INVALID_ARGUMENT);
+    *transaction = {};
+    return InvokeModsService(user, [&](const auto& provider) {
+        auto& context = *static_cast<PluginServiceContext*>(user);
+        {
+            std::scoped_lock lock(context.mods_reload_mutex);
+            if (context.mods_reload.id) return StatusV1(ANOMALY_STATUS_V1_CONFLICT);
+        }
+        if (provider.struct_size < sizeof(provider) || !provider.prepare_world_reload || !provider.commit_world_reload || !provider.finish_world_reload)
+            return StatusV1(ANOMALY_STATUS_V1_UNAVAILABLE);
+        AnomalyGenerationHandleV1 token{};
+        const auto status = provider.prepare_world_reload(provider.user, visitor, visitor_user, &token);
+        if (status.code) return status;
+        std::uint64_t ledger{};
+        try {
+            ledger = context.scope->Register(anomaly::PluginResourceKind::Task, "mod-world-reload",
+                [owner = provider.user, token] {
+                    const auto* current = QueryModsProvider();
+                    if (current && current->struct_size >= sizeof(*current) && current->user == owner && current->finish_world_reload)
+                        static_cast<void>(current->finish_world_reload(current->user, token));
+                });
+        } catch (...) {
+            static_cast<void>(provider.finish_world_reload(provider.user, token));
+            throw;
+        }
+        if (!ledger) {
+            static_cast<void>(provider.finish_world_reload(provider.user, token));
+            return StatusV1(ANOMALY_STATUS_V1_UNAVAILABLE);
+        }
+        {
+            std::scoped_lock lock(context.mods_reload_mutex);
+            context.mods_reload = token; context.mods_reload_ledger = ledger;
+        }
+        *transaction = token;
+        return StatusV1(ANOMALY_STATUS_V1_OK);
+    }, true);
+}
+
+AnomalyStatusV1 ANOMALY_CALL ModsCommitWorldReloadV1(void* user, AnomalyGenerationHandleV1 transaction) noexcept {
+    return InvokeScopedPlatform(user, [&](PluginServiceContext& context) {
+        {
+            std::scoped_lock lock(context.mods_reload_mutex);
+            if (context.mods_reload.id != transaction.id || context.mods_reload.generation != transaction.generation || !transaction.id)
+                return StatusV1(ANOMALY_STATUS_V1_NOT_FOUND);
+        }
+        const auto* provider = QueryModsProvider();
+        return provider && provider->struct_size >= sizeof(*provider) && provider->commit_world_reload ? provider->commit_world_reload(provider->user, transaction) :
+            StatusV1(ANOMALY_STATUS_V1_UNAVAILABLE);
+    });
+}
+
+AnomalyStatusV1 ANOMALY_CALL ModsFinishWorldReloadV1(void* user, AnomalyGenerationHandleV1 transaction) noexcept {
+    return InvokeScopedPlatform(user, [&](PluginServiceContext& context) {
+        std::uint64_t ledger{};
+        {
+            std::scoped_lock lock(context.mods_reload_mutex);
+            if (context.mods_reload.id != transaction.id || context.mods_reload.generation != transaction.generation || !transaction.id)
+                return StatusV1(ANOMALY_STATUS_V1_NOT_FOUND);
+            context.mods_reload = {}; ledger = std::exchange(context.mods_reload_ledger, 0);
+        }
+        return context.scope->Release(ledger) ? StatusV1(ANOMALY_STATUS_V1_OK) : StatusV1(ANOMALY_STATUS_V1_NOT_FOUND);
+    });
 }
 
 template <typename Callback>
@@ -4858,7 +4927,13 @@ bool PluginManager::Activate(LoadedPlugin& plugin) {
         &plugin.service_context,
         LogV1, ReadV1, WriteV1, PluginDirectoryV1};
     plugin.service_context.mods = {sizeof(AnomalyModsServiceV1), ANOMALY_MODS_SERVICE_V1_VERSION,
-        &plugin.service_context, ModsModeV1, ModsEnumerateV1, ModsSetEnabledV1, ModsAssetsV1, ModsSynchronizeV1};
+        &plugin.service_context, ModsModeV1, ModsEnumerateV1, ModsSetEnabledV1, ModsAssetsV1, ModsSynchronizeV1,
+        ModsPrepareWorldReloadV1, ModsCommitWorldReloadV1, ModsFinishWorldReloadV1};
+    {
+        std::scoped_lock lock(plugin.service_context.mods_reload_mutex);
+        plugin.service_context.mods_reload = {};
+        plugin.service_context.mods_reload_ledger = 0;
+    }
     plugin.service_context.plugin_state = {
         sizeof(AnomalyPluginStateServiceV1), ANOMALY_PLUGIN_STATE_SERVICE_V1_VERSION,
         &plugin.service_context, PluginStateDirectoryV1};

@@ -40,6 +40,14 @@ replaced while the game runs; see [Runtime loading and hot swap](#runtime-loadin
 
 ## Layout
 
+In hot-loading mode, **Choose mod folder** below the current path selects a custom directory;
+**Use default folder** restores the game's `Paks\~mods`. Both work while the game is running without
+a restart. Runtime unmounts the old folder's mods before mounting the new selection and watching
+the new directory. Launcher management, imports, downloads and the in-game Mod Manager share this
+path. Existing files stay in place. If an old mount cannot be released, switching waits and reports
+the failure. Compatibility mode always uses the default folder and hides these controls; returning
+to hot mode restores the saved custom path.
+
 ```
 Paks\~mods\
   Mint CSU Prodigy Black\        <- one folder per mod (recommended)
@@ -80,13 +88,28 @@ ABI and layout checks.
 
 ```json
 { "schemaVersion": 1, "enabled": true, "mode": "hot",
-  "modStates": { "OldVehicle/": false, "NewVehicle/": true, "Sound.pak": true } }
+  "modsDirectory": "D:\\NTE-Mods",
+  "modStates": { "Sound.pak": true },
+  "modStatesByDirectory": {
+    "d:/nte-mods": { "OldVehicle/": false, "NewVehicle/": true }
+  } }
 ```
 
-Directory keys in `modStates` end in `/`; loose containers use their relative `.pak` filename. Choices
+The default folder uses `modStates`. Each custom library has an independent entry in
+`modStatesByDirectory` keyed by its normalized absolute path. Directory keys end in `/`.
+Loose containers use their relative `.pak` filename. Choices
 filter both directory discovery and explicit manifests. Hot disable leaves mounted filenames intact,
 and reenabling an unchanged file mounts it again.
 Loose containers retain the full stem: `foo` and `foo_P` are distinct mods.
+
+`modsDirectory` is an optional absolute UTF-8 path, read only in hot mode. Omit it or use an empty
+string for the default directory. An unavailable custom directory or invalid configuration preserves
+existing mounts and reports the reason in the runtime status's `lastError`.
+The engine's `Paks` directory and its ancestors cannot be mod libraries. Within `Paks`,
+only `~mods` and its subdirectories are allowed. Launcher saves toggles in the background.
+A toggle reuses the container index when the files have not changed. A failed save restores
+the switches from persisted settings. Conversion overlays rank above their own source and
+below higher-priority mods.
 
 **Compatibility mode** sets `mode` to `compatibility` and uses the previous proxy startup signature
 bypass so the engine loads mods itself. Close the game before changing modes, then start through the
@@ -101,7 +124,7 @@ predicate directly. Other raw patch sequences are rejected. `verifiedFor` is des
 
 ## Runtime loading and hot replacement
 
-The Runtime checks change notifications for `Paks\~mods` every 750 ms by default and scans initially or after changes, skipping `.disabled` files/directories and reparse
+The Runtime checks change notifications for the selected mod directory (default `Paks\~mods`) every 750 ms and scans initially or after changes, skipping `.disabled` files/directories and reparse
 entries. Each `.pak` is one container. Default read orders start at **100000** and increase; the engine's
 read-order rules determine which duplicate resource wins. Default ids are relative paths without the
 extension, such as `Outfit/Shared`, so equal basenames in different folders remain distinct.
@@ -113,7 +136,7 @@ An explicit manifest can select the mounted set:
   "mods": [ "MyMod\\MyMod.pak", { "id": "Sound", "pak": "Sound.pak", "order": 100100 } ] }
 ```
 
-Relative paths resolve against `Paks\~mods`. A `mods` array is authoritative; without one the directory is
+Relative paths resolve against the selected mod directory. A `mods` array is authoritative; without one the directory is
 scanned. `enabled: false` stops automatic mounting and attempts to unmount containers owned by this Runtime.
 Invalid configuration, missing manifest files or duplicate ids/paths preserve the current set. Failed unmounts remain tracked and
 block all new mounts in that pass, preventing two conflicting variants with different ids from becoming active together.
@@ -166,6 +189,10 @@ Before mounting an IoStore mod, the Runtime compares its Blueprint, struct and e
 definitions with the currently mounted game containers, including parents, field order, array dimensions
 and nested types. An incompatible definition and its affected dependencies within the candidate container
 are retained from the game in a separate compatibility container. Other mod resources can still load.
+An ordinary Blueprint may append fields while keeping its existing fields and parent when no other
+package in the game, patches or mod serializes an instance or subclass of that class. Its added fields
+and bytecode remain intact; the GTA5-style teleport HUD mod uses this path instead of being replaced
+by the original HUD. Structs, enums, removed/reordered fields and type changes keep the retention policy.
 Retained package names are reported in mount status and logs; this policy has no mod-name or vehicle exceptions.
 Unreadable formats, inseparable new dependencies and unsupported optional packages are refused before mounting.
 A refused replacement keeps its previous mount, and other containers continue. Synchronization errors identify
@@ -181,6 +208,15 @@ If mounted base and patch layers disagree on a dependency's serialized layout, t
 layout cannot be established and the current game child package is retained. Models and materials can
 still be replaced, while custom logic in retained Blueprints falls back to the game version.
 Unsupported or ambiguous vehicle defaults also use this package-level fallback.
+
+The in-game Mod Manager rebuilds the local player's HUD through `PlayerController.ClientSetHUD`
+and updates resident GameMode objects and CDOs' reflected `HUDClass` references for future worlds.
+Disabling the mod rebuilds the original HUD; existing object memory is never reinterpreted with a new layout.
+Transient HUD state resets. The plugin detects Launcher selection changes and performs one initial
+refresh for enabled mods whose original resources may already be resident. Without this plugin,
+Launcher synchronizes containers only. The actual teleport effect still requires in-game verification.
+While a teleport or cinematic owns the view target, the existing HUD is kept; wait for the camera
+to return to the player and toggle the mod again so its rendering-restoration logic is not interrupted.
 
 Unmount drains async package loading on the Game thread, then removes the source before its compatibility
 container. Partial failures retain ownership for cleanup on a later pass and block new replacement mounts.
@@ -340,26 +376,47 @@ folder form one unit; the manager does not choose between variants packed into t
    mode, the status, **Reload world** and the search box stay at the top. The search matches the mod name,
    the category identifier, the Chinese category name and the skins, so a Chinese and an English input find
    the same row.
-2. After container changes, the plugin automatically attempts to release resources from all variants of the vehicle.
-   Each vehicle group keeps one **Release resources** button for manual retries.
-3. If instances remain, exit the vehicle and use the group's single **Force cleanup** button. The plugin validates object serials,
-   actor types and owning world, protects the current occupied vehicle, and calls the game's
-   `HTWheeledVehicleDrivable.SafeDestroyVehicle` to retire its Mass vehicle entity too.
-   This button only clears vehicles. If a previous mod switch was blocked by those vehicles, completion resumes one resource release.
-4. Resource release invalidates the target vehicle's old physics template lookup keys before dropping shared simulation parameters,
-   preventing later summons from accessing classes collected by GC. It then invokes `HTGameUserSettings.ClearCacheUIAndGC`,
-   waits for GC, and checks matching actors and original package handles again.
-5. Summon again to check the model. **Partial release; still resident** reports remaining old resources, not failure of the
-   entire mod switch. The shared `DT_vehicleModuleData` table is not forcibly released and its contents may remain unchanged.
-   Newly loaded packages at the same path do not count as retained old packages.
+2. Container changes trigger in-place refresh for supported meshes, materials, textures, skeletons,
+   animations and animation Blueprints through validated native component setters while retaining actors.
+3. HUD classes use the native controller lifecycle described above. Other resident Blueprint logic,
+   Widgets, structs, tables and audio can use the full world-reload path below.
+4. Refresh runs on selection changes rather than idle polls. Native-call failures restore consumers
+   and package names. The former vehicle-only release/force-cleanup buttons are no longer used.
 
 Cleanup uses Profile and reflection-validated layouts and engine calls without changing UObject GC flags.
-Invalidated physics template allocations remain owned by the native subsystem until world teardown, preserving raw borrowers in other caches.
 Shared asset/UI caches are cleared and may briefly stall or rebuild UI. Container indices do not describe every cross-package
 reference; a scene reload or game restart may still be necessary. The GT3/P1 visual switch still requires live validation.
 The plugin reports the mode chosen for the actual process. Compatibility mode disables all hot operations; make changes in
 Launcher after closing the game. The new host service requires updating Core and restarting the game; plugin hot reload alone
 cannot add this interface to an older Core.
+
+**Reload world now applies the original mod packages**, including Blueprint code, structs and enums
+that cannot be refreshed in place. Worker preparation freezes the selection, pins the file generation
+and gathers the mod packages plus transitive game/patch referencers. After the old world's actors
+have ended, their package names are retired and original-game retention overlays are removed before
+mounting the selected original containers. No script definition is silently replaced with the game's version.
+An active teleport/cinematic camera must return to the local player before retrying world reload,
+so teardown cannot interrupt a Blueprint's viewport-rendering cleanup.
+Verified vehicle native-default migrations are preserved without replacing mod definitions or bytecode;
+unsupported native defaults require a mod update instead of exposing an unsafe stream.
+Completion requires a new ready world on the same map, restored GameData and expired serial handles
+for all old packages/exports in that closure. After this full load, further selections, directory changes
+and file updates are staged until the next world reload in the same process.
+Legacy paks contribute Game, Engine and plugin package names from their directory index and use the
+game's IoStore referencer graph for world reload. Unknown dependencies never become an empty closure.
+The reload also covers package identities from mods previously unloaded in this session.
+The runtime pins source and conversion files during travel. Preparation saves a nonempty
+selection in `Anomaly/state/pak-mod-startup.json` even if dependency inspection fails.
+An empty selection clears the previous request. The first process-start bootstrap checks
+the saved paths, identifiers and priorities against the selection and revalidates conversions
+with the current game data. It can apply matching mods only before the first Game dispatch.
+Once mounting starts, later changes or partial failures require an explicit world reload.
+Live attachment and same-process Runtime restarts cannot use this startup window.
+If native validation is unavailable during startup, use world reload once the game is ready.
+Startup classes and objects that stay resident may require restarting the game.
+This assumes a package
+that already works with the current game version; broken files, missing dependencies and conflicting
+overrides retain the game's normal limits. The actual in-game result still requires validation.
 
 ## Troubleshooting
 
