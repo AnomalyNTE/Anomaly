@@ -145,80 +145,134 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
         Request(c,std::move(command));
     };
     std::string hovered_tooltip;
-    const auto format_custom_data = [](const std::vector<float>& cd) {
-        std::string out;
-        for (std::size_t i = 0; i < cd.size(); ++i) {
-            if (i) out += ", ";
-            char buf[32]{};
-            const float v = cd[i];
-            if (std::abs(v - std::round(v)) < 1e-4f) std::snprintf(buf, sizeof(buf), "%.0f", std::round(v));
-            else std::snprintf(buf, sizeof(buf), "%.2f", v);
-            out += buf;
-        }
-        return out;
+    bool changed{};
+    const auto color_value = [](float value) {
+        char buf[32]{};
+        std::snprintf(buf, sizeof(buf), "%.7g", value);
+        return std::string(buf);
     };
-    const auto draw_variant_selector = [&](const char* id_prefix,
-        const std::vector<float>& current_custom_data,
-        bool& open_flag,
-        bool editable_flag,
-        bool can_reset,
-        const std::string& reset_label,
-        auto&& on_set_variant,
-        auto&& on_reset_variant) {
-        const bool has_custom = !current_custom_data.empty();
-        const int cur_variant = current_custom_data.empty() ? 0 : static_cast<int>(std::lround(current_custom_data[0]));
-        std::string header;
-        if (has_custom) {
-            const auto vstr = std::to_string(cur_variant);
-            const std::array args{std::string_view(vstr)};
-            header = std::string(open_flag ? "[-] " : "[+] ") +
-                c.localizer.Format("variant.section_active", "Style variant (#{0})", args) +
-                "###var-sec-" + id_prefix;
-        } else {
-            header = std::string(open_flag ? "[-] " : "[+] ") +
-                TextLocalized("variant.section", "Color / style variant") +
-                "###var-sec-" + id_prefix;
+    const auto draw_colors = [&](const std::string& scope, bool& open, std::size_t& page,
+                                 const std::vector<float>& values, const NativeEdit* original,
+                                 std::size_t count, bool multi, bool editable, bool can_reset,
+                                 const std::string& reset_label, auto&& apply) {
+        const float first_value = ColorSlot(values,0);
+        const auto value_text = color_value(first_value);
+        const std::array args{std::string_view(value_text)};
+        const auto title = values.empty() ? TextLocalized("variant.section","Color / style")
+            : c.localizer.Format("variant.section_active","Color / style · {0}",args);
+        const auto header = std::string(open ? "[-] " : "[+] ") + title + "###var-sec-" + scope;
+        if (selected_button(header,open)) open = !open;
+        if (!open) return;
+        if (!count) {
+            wrapped(TextLocalized("variant.no_common","No writable slots shared by the selection"));
+            return;
         }
-        if (selected_button(header, has_custom || can_reset, -1.0f)) open_flag = !open_flag;
-        if (!open_flag) return;
-        // Three columns keep every cell wider than a CJK glyph; the host wraps a
-        // button label to its cell width and a one-glyph cell splits the UTF-8 bytes.
-        if (TablePanel var_table{ui, (std::string("var-grid-") + id_prefix).c_str(), 3}; var_table.visible) {
-            for (int vi = 0; vi < 6; ++vi) {
-                if (vi % 3 == 0) ui.table_next_row(ui.user);
-                ui.table_next_column(ui.user);
-                const std::string lbl = (vi == 0 ? TextLocalized("variant.default", "Default") : std::to_string(vi)) +
-                    "###var-v-" + id_prefix + "-" + std::to_string(vi);
-                const bool is_sel = (vi == 0 && !has_custom) || (has_custom && cur_variant == vi);
-                if (selected_button(lbl, is_sel, -1.0f, editable_flag)) {
-                    on_set_variant(vi);
-                }
-            }
-        }
-        if (TablePanel step_table{ui, (std::string("var-step-") + id_prefix).c_str(), 2}; step_table.visible) {
+        if (TablePanel tabs{ui,("variant-mode-"+scope).c_str(),2}; tabs.visible) {
             ui.table_next_row(ui.user);
             ui.table_next_column(ui.user);
-            if (button(std::string("-###var-dec-") + id_prefix, editable_flag && cur_variant > 0, -1.0f)) {
-                on_set_variant(std::max(0, cur_variant - 1));
+            if (selected_button(TextLocalized("variant.quick","Quick")+"###quick-"+scope,!s.edit_color_slots)) {
+                s.edit_color_slots = false;
+                changed = true;
             }
             ui.table_next_column(ui.user);
-            if (button(std::string("+###var-inc-") + id_prefix, editable_flag && cur_variant < 32, -1.0f)) {
-                on_set_variant(std::min(32, cur_variant + 1));
+            if (selected_button(TextLocalized("variant.advanced","Slots")+"###slots-"+scope,s.edit_color_slots)) {
+                s.edit_color_slots = true;
+                changed = true;
             }
         }
-        if (button(reset_label + "###var-rst-" + id_prefix, editable_flag && can_reset, -1.0f)) {
-            on_reset_variant();
+        if (!s.edit_color_slots) {
+            const int columns = Layout(ui).available_width >= 24 * Layout(ui).font_size ? 6 : 3;
+            if (TablePanel grid{ui,("var-grid-"+scope).c_str(),columns}; grid.visible) {
+                for (int index = 0; index < 6; ++index) {
+                    if (index % columns == 0) ui.table_next_row(ui.user);
+                    ui.table_next_column(ui.user);
+                    const auto label = index == 0 ? TextLocalized("variant.default","Default") : std::to_string(index);
+                    if (selected_button(label+"###var-v-"+scope+"-"+std::to_string(index),
+                                        first_value == static_cast<float>(index),-1,editable))
+                        apply(0,static_cast<float>(index),false,0);
+                }
+            }
+            const int variant = static_cast<int>(std::lround(std::clamp(first_value,0.0f,32.0f)));
+            if (TablePanel steps{ui,("var-step-"+scope).c_str(),2}; steps.visible) {
+                ui.table_next_row(ui.user);
+                ui.table_next_column(ui.user);
+                if (button("-###var-dec-"+scope,editable && variant > 0,-1))
+                    apply(0,static_cast<float>(variant-1),false,0);
+                ui.table_next_column(ui.user);
+                if (button("+###var-inc-"+scope,editable && variant < 32,-1))
+                    apply(0,static_cast<float>(variant+1),false,0);
+            }
+        } else {
+            if (multi) wrapped(TextLocalized("variant.multi","Showing the primary value. Edits apply to all selected objects"));
+            constexpr std::size_t page_size = 4;
+            const auto last_page = (count-1)/page_size;
+            page = std::min(page,last_page);
+            if (last_page) {
+                if (button("<###slot-prev-"+scope,page > 0)) --page;
+                line();
+                if (button(">###slot-next-"+scope,page < last_page)) ++page;
+                line();
+                const auto start = std::to_string(page*page_size);
+                const auto stop = std::to_string(std::min(count,(page+1)*page_size)-1);
+                const std::array range{std::string_view(start),std::string_view(stop)};
+                text(c.localizer.Format("variant.slot_range","Slots {0}–{1}",range));
+            }
+            const auto space = Layout(ui);
+            const bool show_original = original && original->color_slots && space.available_width >= 16*space.font_size;
+            const float label_width = space.font_size * 2.3f;
+            const float reset_width = std::max(48.0f,space.font_size*3.0f);
+            const float original_width = show_original ? space.font_size * 5.5f : 0;
+            const float field_width = space.available_width-label_width-reset_width-original_width-space.item_spacing_x;
+            if (show_original) {
+                text(TextLocalized("variant.slot","Slot"));
+                ui.same_line(ui.user,space.cursor_x+label_width,0);
+                text(TextLocalized("variant.original","Original"));
+                ui.same_line(ui.user,space.cursor_x+label_width+original_width,0);
+                text(TextLocalized("variant.current","Current"));
+            }
+            for (auto index = page*page_size; index < std::min(count,(page+1)*page_size); ++index) {
+                const auto id = scope + "-" + std::to_string(index);
+                const auto current = ColorSlot(values,index);
+                const auto initial = original ? ColorSlot(original->original_custom_data,index) : 0.0f;
+                text("#"+std::to_string(index));
+                if (show_original) {
+                    ui.same_line(ui.user,space.cursor_x+label_width,0);
+                    text(FitLabel(ui,color_value(initial),original_width-space.item_spacing_x));
+                }
+                ui.same_line(ui.user,space.cursor_x+label_width+original_width,0);
+                if (!editable) { text(color_value(current)); continue; }
+                if (set_width) set_width(ui.user,std::max(30.0f,field_width));
+                double value = current;
+                const bool edited = ui.input_double(ui.user,StringView("##slot-value-"+id),&value,0,0) != 0;
+                const bool active = ui.frame_state && (ui.frame_state(ui.user)&ANOMALY_UI_FRAME_V1_ITEM_ACTIVE);
+                if (active) {
+                    if (r.active_slot != id) {
+                        r.active_slot = id;
+                        ++r.next_gesture;
+                    }
+                    r.slot_gesture = r.next_gesture;
+                }
+                line();
+                if (button(TextLocalized("variant.one_reset","Reset")+"###slot-reset-"+id,multi || current != initial,reset_width))
+                    apply(static_cast<int>(index),0.0f,true,0);
+                else if (edited && std::isfinite(value) && std::abs(value) <= std::numeric_limits<float>::max())
+                    apply(static_cast<int>(index),static_cast<float>(value),false,active ? r.slot_gesture : 0);
+            }
         }
-        if (has_custom && current_custom_data.size() > 1) {
-            const auto summary = format_custom_data(current_custom_data);
-            const std::array eargs{std::string_view(summary)};
-            wrapped(c.localizer.Format("variant.params", "Variant params: {0}", eargs));
-        }
+        if (button(reset_label+"###var-rst-"+scope,editable && can_reset,-1)) apply(-1,0.0f,true,0);
+    };
+    const auto request_slot = [&](Action action, int index, float value, bool reset, std::uint64_t gesture) {
+        Command cmd{action,view->world,s};
+        cmd.custom_data_index = index;
+        cmd.custom_data_value = value;
+        cmd.reset_color_slot = reset;
+        cmd.color_gesture = gesture;
+        cmd.color_targets = action == Action::set_native_custom_data ? view->selected_native_ids : view->selected_ids;
+        Request(c,std::move(cmd));
     };
     const auto choose = [&](const Asset& asset) {
         s.asset = asset.path; std::fill(std::begin(r.asset),std::end(r.asset),'\0'); std::copy(asset.path.begin(),asset.path.end(),r.asset);
     };
-    bool changed{};
     const auto select_item = [&](const LiveItem& item) {
         r.selected = item.id; r.pose = item.item.pose;
         if (Finite(item.anchor)) r.pose.position = item.anchor;
@@ -636,29 +690,22 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                         changed |= check(TextLocalized("label.collision","Enable collision"),s.collision);
                         ui.separator(ui.user);
                         {
-                            const auto sync_live_preview = [&]() {
+                            const auto sync_live_preview = [&](std::uint64_t gesture = 0) {
                                 r.next_viewer_capture = 0;
                                 if (view->preview && view->preview->item.asset == s.asset) {
                                     Command cmd{Action::set_preview_custom_data, view->world, s};
                                     cmd.custom_data = r.catalog_custom_data;
+                                    cmd.color_gesture = gesture;
                                     Request(c, std::move(cmd));
                                 }
                             };
-                            draw_variant_selector("browse", r.catalog_custom_data, r.variant_picker_open,
-                                view->ready && AssetPath(s.asset), !r.catalog_custom_data.empty(), TextLocalized("variant.reset", "Reset"),
-                                [&](int variant) {
-                                    if (variant <= 0 && r.catalog_custom_data.size() <= 1) {
-                                        r.catalog_custom_data.clear();
-                                    } else {
-                                        if (r.catalog_custom_data.empty()) r.catalog_custom_data.resize(1, 0.0f);
-                                        r.catalog_custom_data[0] = static_cast<float>(variant);
-                                        NormalizeCustomData(r.catalog_custom_data);
-                                    }
-                                    sync_live_preview();
-                                },
-                                [&]() {
-                                    r.catalog_custom_data.clear();
-                                    sync_live_preview();
+                            draw_colors("catalog-"+s.asset,r.variant_picker_open,r.catalog_slot_page,
+                                r.catalog_custom_data,nullptr,MaxCustomDataFloats,false,view->ready && AssetPath(s.asset),
+                                !r.catalog_custom_data.empty(),TextLocalized("variant.reset","Reset all slots"),
+                                [&](int index,float value,bool reset,std::uint64_t gesture) {
+                                    if (index < 0) r.catalog_custom_data.clear();
+                                    else SetColorSlot(r.catalog_custom_data,index,reset ? 0.0f : value);
+                                    sync_live_preview(gesture);
                                 });
                         }
                         ui.separator(ui.user);
@@ -1118,19 +1165,12 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                                 if (Contains(view->selected_ids, item.id) && !item.item.custom_data.empty()) { any_sel_var = true; break; }
                             }
                         }
-                        draw_variant_selector("scene", selected->item.custom_data, r.scene_variant_picker_open,
-                            editable && !any_locked && !view->selected_ids.empty(), any_sel_var || !selected->item.custom_data.empty(),
-                            TextLocalized("variant.reset", "Reset"),
-                            [&](int variant) {
-                                Command cmd{Action::set_custom_data, view->world, s, r.selected};
-                                cmd.custom_data_index = 0;
-                                cmd.custom_data_value = static_cast<float>(variant);
-                                Request(c, std::move(cmd));
-                            },
-                            [&]() {
-                                Command cmd{Action::set_custom_data, view->world, s, r.selected};
-                                cmd.custom_data_index = -1;
-                                Request(c, std::move(cmd));
+                        draw_colors("placed-"+std::to_string(r.selected),r.scene_variant_picker_open,r.placed_slot_page,
+                            selected->item.custom_data,nullptr,MaxCustomDataFloats,count > 1,
+                            editable && !any_locked && !view->selected_ids.empty(),any_sel_var || !selected->item.custom_data.empty(),
+                            TextLocalized("variant.reset","Reset all slots"),
+                            [&](int index,float value,bool reset,std::uint64_t gesture) {
+                                request_slot(Action::set_custom_data,index,value,reset,gesture);
                             });
                     }
                     ui.separator(ui.user);
@@ -1227,20 +1267,6 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                         const auto slots = edit.color_slots ? std::to_string(*edit.color_slots) : TextLocalized("native.unknown", "Unknown");
                         const std::array slot_args{std::string_view(slots)};
                         wrapped(c.localizer.Format("native.slots", "Color slots: {0}", slot_args));
-                        if (edit.can_color || edit.color_slots.value_or(0) > 0) {
-                            const auto values = [&](const std::vector<float>& data) {
-                                if (!edit.color_slots && data.empty()) return TextLocalized("native.unknown", "Unknown");
-                                auto full = data;
-                                full.resize(std::max(data.size(), edit.color_slots.value_or(0)), 0.0f);
-                                return full.empty() ? TextLocalized("variant.default", "Default") : format_custom_data(full);
-                            };
-                            const auto original = values(edit.original_custom_data);
-                            const auto current = values(edit.custom_data);
-                            const std::array original_args{std::string_view(original)};
-                            const std::array current_args{std::string_view(current)};
-                            wrapped(c.localizer.Format("native.original_color", "Original: {0}", original_args));
-                            wrapped(c.localizer.Format("native.current_color", "Current: {0}", current_args));
-                        }
                         if (AssetPath(selected_native->asset)) {
                             const auto short_name = CatalogNames::ShortName(selected_native->asset);
                             if (!short_name.empty() && short_name != display) wrapped(std::string(short_name));
@@ -1305,19 +1331,14 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                     }
                     {
                         const auto& lead_cd = selected_native ? selected_native->custom_data : selected_natives.front()->custom_data;
-                        draw_variant_selector("native", lead_cd, r.native_variant_picker_open,
-                            view->ready && !view->has_preview && !view->restoring, can_restore_variant,
-                            TextLocalized("native.restore_variant", "Restore original style"),
-                            [&](int variant) {
-                                Command cmd{Action::set_native_custom_data, view->world, s};
-                                cmd.custom_data_index = 0;
-                                cmd.custom_data_value = static_cast<float>(variant);
-                                Request(c, std::move(cmd));
-                            },
-                            [&]() {
-                                Command cmd{Action::set_native_custom_data, view->world, s};
-                                cmd.custom_data_index = -1;
-                                Request(c, std::move(cmd));
+                        std::size_t slots = MaxCustomDataFloats;
+                        for (const auto* edit : selected_natives) slots = std::min(slots,WritableColorSlots(*edit));
+                        draw_colors("native-"+std::to_string(selected_natives.front()->id),r.native_variant_picker_open,
+                            r.native_slot_page,lead_cd,selected_native,slots,selected_natives.size()>1,
+                            view->ready && !view->has_preview && !view->restoring,can_restore_variant,
+                            TextLocalized("native.restore_variant","Restore original colors"),
+                            [&](int index,float value,bool reset,std::uint64_t gesture) {
+                                request_slot(Action::set_native_custom_data,index,value,reset,gesture);
                             });
                     }
                     if (nat_any_visible) {
@@ -1345,11 +1366,6 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                     }
                     if (selected_native) {
                         ui.separator(ui.user);
-                        if (!selected_native->custom_data.empty()) {
-                            const auto cd_summary = format_custom_data(selected_native->custom_data);
-                            const std::array cd_args{std::string_view(cd_summary)};
-                            wrapped(c.localizer.Format("variant.params", "Variant params: {0}", cd_args));
-                        }
                         if (!selected_native->actor_name.empty()) wrapped(selected_native->actor_name);
                         if (AssetPath(selected_native->asset)) wrapped(selected_native->asset);
                     }

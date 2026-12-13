@@ -161,6 +161,12 @@ struct NativeEdit {
     std::array<Vector, 8> corners{};
 };
 
+inline std::size_t WritableColorSlots(const NativeEdit& edit) {
+    if (!edit.can_color) return 0;
+    if (edit.kind == NativeKind::static_mesh) return MaxCustomDataFloats;
+    return std::min(MaxCustomDataFloats,edit.color_slots.value_or(0));
+}
+
 class Engine {
 public:
     Engine(const AnomalyCoreServiceV1& core, const AnomalyUe5ObjectsServiceV1& objects,
@@ -938,9 +944,9 @@ public:
         auto normalized = data;
         NormalizeCustomData(normalized);
         const auto prev_count = item.item.custom_data.size();
-        const bool ok = ApplyCustomDataToBody(body, normalized, prev_count);
+        if (!ApplyCustomDataToBody(body, normalized, prev_count)) return false;
         item.item.custom_data = std::move(normalized);
-        return ok;
+        return true;
     }
     void SetCollision(LiveItem& item, bool enabled) {
         const auto actor = Resolve(item.actor);
@@ -2403,6 +2409,7 @@ public:
                 p.Put("Value", val);
             });
         }
+        if (edit.color_slots) edit.color_slots = std::max(*edit.color_slots,slots);
         edit.custom_data = std::move(next);
         return true;
     }

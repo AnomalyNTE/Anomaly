@@ -43,6 +43,7 @@ class Persistence {
     "nearbyQuery": { "type": "string", "maxLength": 128 },
     "nearbyKind": { "type": "integer", "minimum": -1, "maximum": 3 },
     "nearbyColorable": { "type": "boolean" },
+    "editColorSlots": { "type": "boolean" },
     "asset": {
       "type": "string",
       "maxLength": 512

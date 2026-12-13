@@ -148,6 +148,15 @@ inline bool ValidCustomData(const std::vector<float>& data) {
     if (data.size() > MaxCustomDataFloats) return false;
     return std::all_of(data.begin(), data.end(), [](float v) { return std::isfinite(v); });
 }
+inline float ColorSlot(const std::vector<float>& data, std::size_t index) {
+    return index < data.size() ? data[index] : 0.0f;
+}
+inline void SetColorSlot(std::vector<float>& data, std::size_t index, float value) {
+    if (index >= MaxCustomDataFloats || !std::isfinite(value)) return;
+    if (data.size() <= index) data.resize(index + 1, 0.0f);
+    data[index] = value;
+    NormalizeCustomData(data);
+}
 struct Item {
     std::string asset;
     Pose pose;
@@ -187,6 +196,7 @@ struct Settings {
     std::string nearby_query;
     std::optional<NativeKind> nearby_kind;
     bool nearby_colorable{};
+    bool edit_color_slots{};
 };
 inline bool BlueprintFilePath(std::string_view path) {
     if (path.size() < 7 || path.size() > 4096 || path.find('\0') != std::string_view::npos) return false;
@@ -293,6 +303,7 @@ inline nlohmann::json EncodeSettings(const Settings& s) {
     return {{"filter",s.filter},{"sceneFilter",s.scene_filter},{"asset",s.asset},{"distance",s.distance},
         {"nativeKind",s.native_filters.kind ? static_cast<int>(*s.native_filters.kind) : -1},
         {"nearbyRadius",s.nearby_radius},{"nearbyQuery",s.nearby_query},{"nearbyColorable",s.nearby_colorable},
+        {"editColorSlots",s.edit_color_slots},
         {"nearbyKind",s.nearby_kind ? static_cast<int>(*s.nearby_kind) : -1},
         {"nativeModified",s.native_filters.modified},{"nativeHidden",s.native_filters.hidden},{"nativeColorable",s.native_filters.colorable},
         {"height",s.height},{"moveStep",s.move_step},{"angleStep",s.angle_step},{"grid",s.grid},{"snap",s.snap},
@@ -317,6 +328,7 @@ inline Settings DecodeSettings(const nlohmann::json& s) {
     result.nearby_radius = s.value("nearbyRadius", 30.0);
     result.nearby_query = s.value("nearbyQuery", std::string{});
     result.nearby_colorable = s.value("nearbyColorable", false);
+    result.edit_color_slots = s.value("editColorSlots", false);
     const int nearby_kind = s.value("nearbyKind", -1);
     if (nearby_kind < -1 || nearby_kind > static_cast<int>(NativeKind::fastgeo_ism_instance))
         throw std::runtime_error("Invalid nearby type filter");

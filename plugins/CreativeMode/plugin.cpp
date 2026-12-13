@@ -201,6 +201,9 @@ struct Command {
     std::vector<float> custom_data;
     std::int32_t custom_data_index{-1};
     float custom_data_value{};
+    bool reset_color_slot{};
+    std::uint64_t color_gesture{};
+    std::vector<std::uint64_t> color_targets;
     std::shared_ptr<const NearbyResults> nearby;
     std::vector<std::size_t> nearby_indices;
     std::shared_ptr<const NativePlans> plans;
@@ -354,6 +357,9 @@ struct RenderState {
     bool variant_picker_open{};
     bool scene_variant_picker_open{};
     bool native_variant_picker_open{};
+    std::size_t catalog_slot_page{}, placed_slot_page{}, native_slot_page{};
+    std::string active_slot;
+    std::uint64_t slot_gesture{};
     Pose native_pose;
     std::uint64_t native_pose_revision{}, native_pose_id{};
     bool brush_mode{};
@@ -426,6 +432,7 @@ struct Context {
     RenderState render;
     std::atomic<std::shared_ptr<const View>> view{std::make_shared<const View>()};
     std::atomic<std::uint64_t> highlight{};
+    std::atomic<std::uint64_t> active_color_gesture{};
     std::atomic<std::shared_ptr<const editor::Frame>> editor_frame;
     std::atomic<std::shared_ptr<const Settings>> editor_settings;
     std::atomic<bool> snap_input{},snap_grid_requested{},editor_interactive{};
@@ -1528,7 +1535,13 @@ void BeginHistoryReplay(Context& c,bool redo) {
                     found = std::prev(c.native_edits.end());
                 }
                 if (!c.engine->NativeAlive(*found)) continue;
-                ApplyNativeState(c, *found, target);
+                if (entry->kind == EditKind::variant) {
+                    // A color-only undo must not rebuild transforms or physics.
+                    if (found->custom_data != target.custom_data && !c.engine->SetNativeCustomData(*found,target.custom_data))
+                        throw std::runtime_error(c.localizer.Text("variant.failed", "Could not apply the style change"));
+                } else {
+                    ApplyNativeState(c, *found, target);
+                }
             }
             if (entry->plan_before || entry->plan_after)
                 c.applied_plan = redo ? entry->plan_after : entry->plan_before;
@@ -1603,7 +1616,8 @@ void TickHistory(Context& c) {
                 if (target->hidden) c.hidden_ids.insert(change.id);
                 else c.hidden_ids.erase(change.id);
             } else {
-                if (found->item.custom_data != target->custom_data) c.engine->SetCustomData(*found,target->custom_data);
+                if (found->item.custom_data != target->custom_data && !c.engine->SetCustomData(*found,target->custom_data))
+                    throw std::runtime_error(c.localizer.Text("variant.failed", "Could not apply the style change"));
                 if (!SamePose(found->item.pose,target->pose)) c.engine->Move(*found,target->pose);
                 if (found->item.collision != target->collision) c.engine->SetCollision(*found,target->collision);
                 if (found->item.hidden != target->hidden) c.engine->SetHidden(*found,target->hidden);
@@ -1839,7 +1853,8 @@ void ExecuteAction(Context& c, const Command& command) {
             auto next_cd = command.custom_data;
             NormalizeCustomData(next_cd);
             if (c.preview->item.custom_data != next_cd) {
-                c.engine->SetCustomData(*c.preview, next_cd);
+                if (!c.engine->SetCustomData(*c.preview, next_cd))
+                    throw std::runtime_error(c.localizer.Text("variant.failed", "Could not apply the style change"));
                 ++c.edit_revision; ++c.scene_revision;
             }
         }
@@ -1862,19 +1877,18 @@ void ExecuteAction(Context& c, const Command& command) {
                 next.clear();
             } else {
                 const auto idx = static_cast<std::size_t>(command.custom_data_index);
-                if (next.size() <= idx) next.resize(idx + 1, 0.0f);
-                next[idx] = command.custom_data_value;
-                NormalizeCustomData(next);
+                SetColorSlot(next,idx,command.reset_color_slot ? 0.0f : command.custom_data_value);
             }
             if (next == item.item.custom_data) continue;
-            c.engine->SetCustomData(item, next);
+            if (!c.engine->SetCustomData(item, next))
+                throw std::runtime_error(c.localizer.Text("variant.failed", "Could not apply the style change"));
             ++updated;
         }
         if (updated) {
             ++c.edit_revision; ++c.scene_revision;
             const auto count_str = std::to_string(updated);
             const std::array args{std::string_view(count_str)};
-            EditFeedback(c, command.custom_data_index < 0
+            EditFeedback(c, command.custom_data_index < 0 || command.reset_color_slot
                 ? c.localizer.Format("status.variant_reset", "Reset style variant on {0} object(s)", args)
                 : c.localizer.Format("status.variant_applied", "Updated style variant on {0} object(s)", args));
         }
@@ -2684,9 +2698,8 @@ void ExecuteAction(Context& c, const Command& command) {
                 next = found->original_custom_data;
             } else {
                 const auto idx = static_cast<std::size_t>(command.custom_data_index);
-                if (next.size() <= idx) next.resize(idx + 1, 0.0f);
-                next[idx] = command.custom_data_value;
-                NormalizeCustomData(next);
+                if (idx >= WritableColorSlots(*found)) { ++unsupported; continue; }
+                SetColorSlot(next,idx,command.reset_color_slot ? ColorSlot(found->original_custom_data,idx) : command.custom_data_value);
             }
             if (found->custom_data == next) continue;
             if (c.engine->SetNativeCustomData(*found, next)) ++updated;
@@ -2696,7 +2709,7 @@ void ExecuteAction(Context& c, const Command& command) {
             ++c.edit_revision; ++c.scene_revision;
             const auto count_str = std::to_string(updated);
             const std::array args{std::string_view(count_str)};
-            EditFeedback(c, command.custom_data_index < 0
+            EditFeedback(c, command.custom_data_index < 0 || command.reset_color_slot
                 ? c.localizer.Format("status.variant_reset", "Reset style variant on {0} object(s)", args)
                 : c.localizer.Format("status.variant_applied", "Updated style variant on {0} object(s)", args));
         } else if (unsupported > 0) {
@@ -2740,6 +2753,11 @@ void Execute(Context& c,const Command& command) {
     if (!Same(command.world,c.world)) throw std::runtime_error(c.localizer.Text("error.changed","The world changed; submit the action again"));
     if (c.history_replay) return;
     if (command.action == Action::undo || command.action == Action::redo) { BeginHistoryReplay(c,command.action == Action::redo); return; }
+    const auto pending = c.history.Current();
+    if (pending && pending->kind == EditKind::variant && pending->gesture != command.color_gesture)
+        FinishEdit(c);
+    if (!command.color_targets.empty() && command.color_targets !=
+        (command.action == Action::set_native_custom_data ? c.selected_native_ids : c.selected_ids)) return;
     if (c.history.Current() && c.history.Current()->kind == EditKind::transform) FinishEdit(c);
     if (command.action == Action::clear && HistoryBatch(c)) {
         c.restore_queue.clear(); c.select_spawned = false; c.spawn_selection.clear(); CancelPreview(c); FinishEdit(c);
@@ -2766,11 +2784,11 @@ void Execute(Context& c,const Command& command) {
     default: break;
     }
     if (HistoryBatch(c) && (kind || command.action == Action::preview || command.action == Action::preview_blueprint || command.action == Action::paste)) return;
-    if (kind) BeginEdit(c,*kind);
+    if (kind && (!command.color_gesture || !c.history.Current())) BeginEdit(c,*kind,command.color_gesture);
     try { ExecuteAction(c,command); }
     catch (const GroupLimit&) { FinishEdit(c); throw std::runtime_error(c.localizer.Text("error.groups","The group limit has been reached")); }
     catch (...) { FinishEdit(c); throw; }
-    if (!HistoryBatch(c)) FinishEdit(c);
+    if (!HistoryBatch(c) && !command.color_gesture) FinishEdit(c);
 }
 #include "mcp_tools.hpp"
 bool AdvanceBlueprint(Context& c) {
@@ -2823,7 +2841,10 @@ void ShowEditorToolbar(Context& c) {
 void Request(Context& c, Command command) {
     if (command.action != Action::drop_asset) command.settings.snap = command.settings.snap && c.snap_input.load();
     if (command.action == Action::preview || command.action == Action::preview_blueprint || command.action == Action::paste || command.action == Action::select_item || command.action == Action::select_all) ShowEditorToolbar(c);
-    std::scoped_lock lock(c.requests_mutex); c.requests.push_back(std::move(command));
+    std::scoped_lock lock(c.requests_mutex);
+    if (command.color_gesture && !c.requests.empty() && c.requests.back().color_gesture == command.color_gesture)
+        c.requests.back() = std::move(command);
+    else c.requests.push_back(std::move(command));
 }
 void ANOMALY_CALL DrawAhud(void* raw, const AnomalyUe5AhudFrameV1* frame) noexcept;
 void ANOMALY_CALL ReservedEditorKey(void*,Handle,const AnomalyInputSnapshotV1*) noexcept {}
@@ -3311,6 +3332,8 @@ void ANOMALY_CALL Update(void* raw, double delta) noexcept {
                 FinishEdit(c);
             }
         }
+        if (const auto pending = c.history.Current(); pending && pending->kind == EditKind::variant &&
+            pending->gesture && pending->gesture != c.active_color_gesture.load()) FinishEdit(c);
         TickNearby(c, pawn);
         TickBlueprint(c);
         TickSelection(c);
@@ -3398,8 +3421,13 @@ void ANOMALY_CALL Draw(void* raw, const AnomalyUiServiceV1* ui) noexcept {
         if (c.mcp) c.mcp->RenderCapture();
         struct PublishBrowser {
             Context& c;
-            ~PublishBrowser() { c.browser_requests.store(std::make_shared<const BrowserRequests>(c.render.textures.FinishFrame())); }
+            ~PublishBrowser() {
+                c.active_color_gesture.store(c.render.slot_gesture);
+                if (!c.render.slot_gesture) c.render.active_slot.clear();
+                c.browser_requests.store(std::make_shared<const BrowserRequests>(c.render.textures.FinishFrame()));
+            }
         } publish_browser{c};
+        c.render.slot_gesture = 0;
         if (const auto capture = c.gpu_capture.load(); capture && c.engine &&
             c.gpu_ack.load() != capture->request.ticket && Same(capture->world,c.view.load()->world)) {
             if (c.render.textures.Accept(*capture,*c.engine,c.localizer)) c.gpu_ack = capture->request.ticket;
