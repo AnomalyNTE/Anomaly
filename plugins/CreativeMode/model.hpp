@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdint>
 #include <numbers>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -157,6 +158,12 @@ struct Item {
     bool hidden{};
     std::vector<float> custom_data;
 };
+enum class NativeKind : std::uint8_t { static_mesh, ism_instance, fastgeo_static_mesh, fastgeo_ism_instance };
+struct NativeFilters {
+    std::optional<NativeKind> kind;
+    bool modified{}, hidden{}, colorable{};
+    bool Active() const { return kind || modified || hidden || colorable; }
+};
 struct Settings {
     std::string filter, scene_filter, asset{"/Engine/BasicShapes/Cube.Cube"}, folder;
     std::string blueprint_file{"blueprint.anobp"};
@@ -175,6 +182,11 @@ struct Settings {
     bool brush_random_yaw{},brush_random_scale{};
     double free_cam_speed{1.0}, free_cam_sensitivity{0.25};
     bool free_cam_stream{};
+    NativeFilters native_filters;
+    double nearby_radius{30};
+    std::string nearby_query;
+    std::optional<NativeKind> nearby_kind;
+    bool nearby_colorable{};
 };
 inline bool BlueprintFilePath(std::string_view path) {
     if (path.size() < 7 || path.size() > 4096 || path.find('\0') != std::string_view::npos) return false;
@@ -195,7 +207,10 @@ inline bool Valid(const Settings& s) {
     const auto valid_blueprints = [](const std::vector<std::string>& list, std::size_t limit) {
         return list.size() <= limit && std::all_of(list.begin(), list.end(), [](const std::string& p) { return BlueprintFilePath(p); });
     };
-    return s.filter.size() <= 128 && s.scene_filter.size() <= 128 && s.blueprint_file.size() <= 4096 && AssetPath(s.asset) && range(s.distance, 10, 100000) &&
+    return range(s.nearby_radius, 10, 200) && s.nearby_query.size() <= 128 &&
+        (!s.nearby_kind || *s.nearby_kind <= NativeKind::fastgeo_ism_instance) &&
+        (!s.native_filters.kind || *s.native_filters.kind <= NativeKind::fastgeo_ism_instance) &&
+        s.filter.size() <= 128 && s.scene_filter.size() <= 128 && s.blueprint_file.size() <= 4096 && AssetPath(s.asset) && range(s.distance, 10, 100000) &&
         range(s.height, -100000, 100000) && range(s.move_step, 0.1, 10000) &&
         range(s.angle_step, 0.1, 180) && range(s.grid, 0.1, 10000) &&
         Pose{{}, s.rotation, s.scale}.Valid() && s.category <= 9 && s.object_limit > 0 && s.folder.size() <= 512 &&
@@ -276,6 +291,10 @@ inline void from_json(const nlohmann::json& j, Item& i) {
 }
 inline nlohmann::json EncodeSettings(const Settings& s) {
     return {{"filter",s.filter},{"sceneFilter",s.scene_filter},{"asset",s.asset},{"distance",s.distance},
+        {"nativeKind",s.native_filters.kind ? static_cast<int>(*s.native_filters.kind) : -1},
+        {"nearbyRadius",s.nearby_radius},{"nearbyQuery",s.nearby_query},{"nearbyColorable",s.nearby_colorable},
+        {"nearbyKind",s.nearby_kind ? static_cast<int>(*s.nearby_kind) : -1},
+        {"nativeModified",s.native_filters.modified},{"nativeHidden",s.native_filters.hidden},{"nativeColorable",s.native_filters.colorable},
         {"height",s.height},{"moveStep",s.move_step},{"angleStep",s.angle_step},{"grid",s.grid},{"snap",s.snap},
         {"collision",s.collision},{"rotation",s.rotation},{"scale",s.scale},{"editorEnabled",s.editor_enabled},
         {"fineTune",s.fine_tune},{"category",s.category},{"objectLimit",s.object_limit},{"followPlayer",s.follow_player},
@@ -295,6 +314,20 @@ inline Settings DecodeSettings(const nlohmann::json& s) {
     s.at("grid").get_to(result.grid); s.at("snap").get_to(result.snap);
     s.at("collision").get_to(result.collision); s.at("rotation").get_to(result.rotation); s.at("scale").get_to(result.scale);
     result.scene_filter = s.value("sceneFilter",std::string{});
+    result.nearby_radius = s.value("nearbyRadius", 30.0);
+    result.nearby_query = s.value("nearbyQuery", std::string{});
+    result.nearby_colorable = s.value("nearbyColorable", false);
+    const int nearby_kind = s.value("nearbyKind", -1);
+    if (nearby_kind < -1 || nearby_kind > static_cast<int>(NativeKind::fastgeo_ism_instance))
+        throw std::runtime_error("Invalid nearby type filter");
+    if (nearby_kind >= 0) result.nearby_kind = static_cast<NativeKind>(nearby_kind);
+    const int kind = s.value("nativeKind", -1);
+    if (kind < -1 || kind > static_cast<int>(NativeKind::fastgeo_ism_instance))
+        throw std::runtime_error("Invalid CreativeMode native type filter");
+    if (kind >= 0) result.native_filters.kind = static_cast<NativeKind>(kind);
+    result.native_filters.modified = s.value("nativeModified", false);
+    result.native_filters.hidden = s.value("nativeHidden", false);
+    result.native_filters.colorable = s.value("nativeColorable", false);
     result.editor_enabled = s.value("editorEnabled",true); result.follow_player = s.value("followPlayer",false);
     result.move_handles = s.value("moveHandles",true); result.rotate_handles = s.value("rotateHandles",true); result.scale_handles = s.value("scaleHandles",true); result.local_move = s.value("localMove",false); result.align_surface = s.value("alignSurface",false);
     result.fine_tune = s.value("fineTune",false); result.category = s.value("category",0u);

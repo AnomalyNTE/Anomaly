@@ -1227,7 +1227,7 @@ bool DrawEditorToolbar(Context& c, const AnomalyUiServiceV1& ui) {
                 const std::array gargs{std::string_view(gid)};
                 label += " " + c.localizer.Format("native.group_tag", "[G{0}]", gargs);
             }
-            hint(label);
+            hint(NativeTypeLabel(c.localizer, sel_native->kind) + " · " + label);
         } else if (native_single_group) {
             const auto gid = std::to_string(native_single_group);
             const auto cnt = std::to_string(sel_natives.size());

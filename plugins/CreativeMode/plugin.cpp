@@ -159,7 +159,25 @@ enum class Action { refresh, preview, place, cancel, move, duplicate, remove, cl
                     toggle_hide,unhide_all,naturalize_ground,naturalize_yaw,naturalize_scale,teleport_to_camera,
                     pick_native,select_native,deselect_native,toggle_native_hide,snap_native_ground,restore_native,restore_all_native,
                     move_native,set_native_custom_data,clone_native_to_placed,
-                    set_preview_custom_data,set_custom_data };
+                    set_preview_custom_data,set_custom_data,scan_nearby,cancel_nearby,select_nearby,
+                    save_native_plan,apply_native_plan,delete_native_plan };
+struct NearbyResults {
+    Vector center{};
+    std::vector<NativeEdit> items;
+    bool truncated{};
+};
+struct NearbyJob {
+    Engine::AreaCursor cursor;
+    NearbyResults results;
+    double radius{};
+    std::string query;
+    bool colorable{};
+    std::shared_ptr<const NativePlans> plans;
+    std::size_t plan_index{};
+    std::vector<Vector> centers;
+    std::size_t center_index{};
+    std::uint64_t revision{};
+};
 struct Command {
     Action action{};
     Handle world;
@@ -183,6 +201,10 @@ struct Command {
     std::vector<float> custom_data;
     std::int32_t custom_data_index{-1};
     float custom_data_value{};
+    std::shared_ptr<const NearbyResults> nearby;
+    std::vector<std::size_t> nearby_indices;
+    std::shared_ptr<const NativePlans> plans;
+    std::string plan_name;
 };
 struct View {
     Handle world;
@@ -219,6 +241,11 @@ struct View {
     std::shared_ptr<const std::vector<NativeEdit>> native_edits{std::make_shared<const std::vector<NativeEdit>>()};
     std::vector<std::uint64_t> selected_native_ids;
     SelectionInfo selection_info;
+    std::shared_ptr<const NearbyResults> nearby;
+    std::shared_ptr<const NativePlans> plans{std::make_shared<const NativePlans>()};
+    std::size_t scanned{}, scan_total{};
+    bool nearby_busy{}, applying_plan{};
+    std::string nearby_message;
 };
 struct SceneRow {
     std::size_t index{},count{};
@@ -233,6 +260,10 @@ struct RenderState {
     Settings settings;
     char filter[129]{}, asset[513]{};
     char scene_filter[129]{};
+    char nearby_query[129]{}, plan_name[97]{};
+    std::size_t nearby_page{};
+    std::weak_ptr<const NearbyResults> nearby_page_source;
+    std::string confirm_delete;
     std::shared_ptr<const std::vector<LiveItem>> scene_snapshot;
     std::shared_ptr<const std::unordered_set<std::uint64_t>> scene_locked_snapshot;
     std::shared_ptr<const std::unordered_set<std::uint64_t>> scene_hidden_snapshot;
@@ -420,6 +451,10 @@ struct Context {
     std::unordered_set<std::uint64_t> locked_ids;
     std::unordered_set<std::uint64_t> hidden_ids;
     std::vector<NativeEdit> native_edits;
+    std::optional<NearbyJob> nearby_job;
+    std::shared_ptr<const std::vector<NativeEdit>> applied_plan;
+    std::shared_ptr<const NearbyResults> nearby;
+    std::string nearby_message;
     std::shared_ptr<const std::vector<NativeEdit>> published_native{std::make_shared<const std::vector<NativeEdit>>()};
     std::vector<std::uint64_t> selected_native_ids;
     std::uint64_t next_native_id{1};
@@ -577,7 +612,10 @@ std::size_t RestoreNativeTargets(Context& c, std::span<const std::uint64_t> ids,
     }
     const auto restored = std::erase_if(c.native_edits, [](const NativeEdit& edit) { return !edit.id; });
     c.native_drag = {};
-    if (all && c.native_edits.empty()) c.next_native_group_id = 1;
+    if (all && c.native_edits.empty()) {
+        c.next_native_group_id = 1;
+        c.applied_plan.reset();
+    }
     PruneSingleNativeGroups(c);
     if (!failure) PruneUnmodifiedNative(c);
     c.ground_cache = {};
@@ -759,7 +797,9 @@ void MoveSelection(Context& c,Pose pose) {
 HistoryState HistorySnapshot(const Context& c) {
     HistoryRoot root;
     if (c.selection_assembly && c.selection_assembly->Ready()) root = {c.selection_assembly->root.id,c.selection_assembly->root.item.pose};
-    return CaptureHistory(c.items,c.selected_ids,root,c.group_names,c.native_edits,c.selected_native_ids);
+    auto state = CaptureHistory(c.items,c.selected_ids,root,c.group_names,c.native_edits,c.selected_native_ids);
+    state.applied_plan = c.applied_plan;
+    return state;
 }
 bool HistoryBatch(const Context& c) { return !c.restore_queue.empty() || (c.blueprint_preview && c.blueprint_preview->placing); }
 void BeginEdit(Context& c,EditKind kind,std::uint64_t gesture = 0) { c.history.Begin(kind,HistorySnapshot(c),gesture); }
@@ -909,6 +949,15 @@ void Publish(Context& c) {
     }
     v->scene = c.published_items; v->items = *v->scene;
     v->native_edits = c.published_native;
+    v->nearby = c.nearby;
+    v->plans = c.persistence.Plans();
+    v->nearby_message = c.nearby_message;
+    if (c.nearby_job) {
+        v->nearby_busy = true;
+        v->applying_plan = c.nearby_job->plans != nullptr;
+        v->scanned = c.nearby_job->cursor.next;
+        v->scan_total = c.nearby_job->cursor.owners.size();
+    }
     v->selected_native_ids = c.selected_native_ids;
     v->catalog = c.catalog;
     v->preview = c.preview; v->has_preview = c.preview.has_value() || c.blueprint_preview.has_value();
@@ -1440,6 +1489,19 @@ void ApplyDropPreview(Context& c, const DropPreviewIntent& intent) {
         PositionOnSurface(*c.engine, *c.preview, target, normal);
     }
 }
+void ApplyNativeState(Context& c, NativeEdit& edit, const NativeEdit& target) {
+    if (!target.hidden && SamePose(target.pose, target.original_pose) && target.custom_data == target.original_custom_data) {
+        c.engine->RestoreNative(edit);
+    } else {
+        if (edit.hidden && !target.hidden) c.engine->SetNativeHidden(edit, false);
+        if (!SamePose(edit.pose, target.pose)) c.engine->MoveNative(edit, target.pose);
+        if (edit.custom_data != target.custom_data && !c.engine->SetNativeCustomData(edit, target.custom_data))
+            throw std::runtime_error(c.localizer.Text("error.native_write", "Could not apply native object changes"));
+        if (!edit.hidden && target.hidden) c.engine->SetNativeHidden(edit, true);
+    }
+    edit.group = target.group;
+    if (target.group >= c.next_native_group_id) c.next_native_group_id = target.group + 1;
+}
 void BeginHistoryReplay(Context& c,bool redo) {
     if (c.history_replay) return;
     c.waiting_command.reset(); c.restore_queue.clear(); c.duplicate_chain = {}; c.drag_clone = {}; c.native_drag_clone = {};
@@ -1466,18 +1528,10 @@ void BeginHistoryReplay(Context& c,bool redo) {
                     found = std::prev(c.native_edits.end());
                 }
                 if (!c.engine->NativeAlive(*found)) continue;
-                if (!target.hidden && SamePose(target.pose, target.original_pose) && target.custom_data == target.original_custom_data) {
-                    c.engine->RestoreNative(*found);
-                } else {
-                    if (found->hidden && !target.hidden) c.engine->SetNativeHidden(*found, false);
-                    if (!SamePose(found->pose, target.pose)) c.engine->MoveNative(*found, target.pose);
-                    if (found->custom_data != target.custom_data && !c.engine->SetNativeCustomData(*found, target.custom_data))
-                        throw std::runtime_error(c.localizer.Text("error.native_write", "Could not apply native object changes"));
-                    if (!found->hidden && target.hidden) c.engine->SetNativeHidden(*found, true);
-                }
-                found->group = target.group;
-                if (target.group >= c.next_native_group_id) c.next_native_group_id = target.group + 1;
+                ApplyNativeState(c, *found, target);
             }
+            if (entry->plan_before || entry->plan_after)
+                c.applied_plan = redo ? entry->plan_after : entry->plan_before;
             const auto& wanted_native = redo ? entry->native_selection_after : entry->native_selection_before;
             c.selected_native_ids.clear();
             c.native_drag = {};
@@ -1576,8 +1630,13 @@ void TickHistory(Context& c) {
     }
 }
 void Execute(Context& c,const Command& command);
+#include "nearby.hpp"
 void ExecuteAction(Context& c, const Command& command) {
     switch (command.action) {
+    case Action::scan_nearby: case Action::cancel_nearby: case Action::select_nearby:
+    case Action::save_native_plan: case Action::apply_native_plan: case Action::delete_native_plan:
+        NearbyCommand(c, command);
+        break;
     case Action::refresh:
         c.assets.Refresh(); c.scanning = true;
         break;
@@ -2991,6 +3050,7 @@ AnomalyStatusV1 ANOMALY_CALL Start(void* raw) noexcept {
         c.editor_settings.store(std::make_shared<const Settings>(document.settings));
         std::copy(document.settings.filter.begin(), document.settings.filter.end(), c.render.filter);
         std::copy(document.settings.scene_filter.begin(),document.settings.scene_filter.end(),c.render.scene_filter);
+        std::copy(document.settings.nearby_query.begin(),document.settings.nearby_query.end(),c.render.nearby_query);
         std::copy(document.settings.asset.begin(), document.settings.asset.end(), c.render.asset);
         std::copy(document.settings.blueprint_file.begin(),document.settings.blueprint_file.end(),c.render.blueprint_file);
         ExpandFolderAncestors(c.render.expanded_folders, document.settings.folder);
@@ -3067,6 +3127,10 @@ void ANOMALY_CALL Update(void* raw, double delta) noexcept {
         if (world_changed) RestoreTrackedNative(c);
         c.engine->SetWorld(world);
         if (world_changed) {
+            c.nearby_job.reset();
+            c.applied_plan.reset();
+            c.nearby.reset();
+            c.nearby_message.clear();
             c.items.clear(); c.preview.reset(); c.restore_queue.clear(); c.waiting_command.reset();
             c.blueprint_preview.reset(); c.discarded_previews.clear(); c.blueprint_error.clear();
             c.selection_assembly.reset(); c.selected_ids.clear(); c.spawn_selection.clear(); c.select_spawned = false; c.duplicate_chain = {}; c.drag_clone = {};
@@ -3247,6 +3311,7 @@ void ANOMALY_CALL Update(void* raw, double delta) noexcept {
                 FinishEdit(c);
             }
         }
+        TickNearby(c, pawn);
         TickBlueprint(c);
         TickSelection(c);
         TickHistory(c);
@@ -3284,7 +3349,27 @@ void ANOMALY_CALL Update(void* raw, double delta) noexcept {
     }
 }
 
+std::string NativeTypeLabel(const anomaly::sdk::Localizer& localizer, NativeKind kind) {
+    switch (kind) {
+    case NativeKind::static_mesh: return localizer.Text("native.type_mesh", "StaticMesh");
+    case NativeKind::ism_instance: return localizer.Text("native.type_ism", "ISM");
+    case NativeKind::fastgeo_static_mesh: return localizer.Text("native.type_fg_mesh", "FastGeo Mesh");
+    case NativeKind::fastgeo_ism_instance: return localizer.Text("native.type_fg_ism", "FastGeo ISM");
+    }
+    return localizer.Text("native.unknown", "Unknown");
+}
 #include "world_editor.hpp"
+
+void DrawScanProgress(Context& c, const AnomalyUiServiceV1& ui, const View& view) {
+    if (view.nearby_busy) {
+        const auto done = std::to_string(view.scanned), total = std::to_string(view.scan_total);
+        const std::array args{std::string_view(done),std::string_view(total)};
+        DrawWrappedText(ui,view.applying_plan
+            ? c.localizer.Format("plans.progress","Matching plan objects: {0} / {1}",args)
+            : c.localizer.Format("nearby.progress","Scanning this batch: {0} / {1}",args));
+    } else if (!view.nearby_message.empty()) DrawWrappedText(ui,view.nearby_message);
+    if (!view.edit_feedback.empty()) DrawWrappedText(ui,view.edit_feedback);
+}
 
 struct Tab {
     const AnomalyUiServiceV1* ui; bool open;

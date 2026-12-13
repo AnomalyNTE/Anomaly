@@ -743,14 +743,53 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                 ChildPanel list{ui,"scene-list-pane",pane_width,-feedback_reserve};
                 if (list.visible) {
                     if (view->native_edits && !view->native_edits->empty()) {
-                        const auto nat_count_str = std::to_string(view->native_edits->size());
+                        auto& filters = s.native_filters;
+                        const auto& edits = *view->native_edits;
+                        const auto matches = std::count_if(edits.begin(), edits.end(), [&](const NativeEdit& edit) {
+                            return MatchesNativeFilters(edit, filters);
+                        });
+                        const auto nat_count_str = (filters.Active() ? std::to_string(matches) + "/" : std::string{}) +
+                            std::to_string(edits.size());
                         const std::array nat_args{std::string_view(nat_count_str)};
                         text(c.localizer.Format("native.list_header","Native scene edits ({0})",nat_args));
-                        if (native_modified_count > 0) {
+                        if (filters.Active()) {
+                            line();
+                            if (button(TextLocalized("native.filter_clear", "Clear filters") + "###native-filter-clear")) {
+                                filters = {};
+                                changed = true;
+                            }
+                        } else if (native_modified_count > 0) {
                             line();
                             if (button(TextLocalized("native.restore_all","Restore all") + "###scene-nat-restore-all", view->ready)) {
                                 Request(c, {Action::restore_all_native, view->world, s});
                             }
+                        }
+                        if (TablePanel types{ui,"native-types",2}; types.visible) {
+                            for (const auto kind : {NativeKind::static_mesh, NativeKind::ism_instance,
+                                                   NativeKind::fastgeo_static_mesh, NativeKind::fastgeo_ism_instance}) {
+                                if (!IsIsmNative(kind)) ui.table_next_row(ui.user);
+                                ui.table_next_column(ui.user);
+                                const bool active = filters.kind == kind;
+                                if (selected_button(NativeTypeLabel(c.localizer, kind) + "###native-kind-" +
+                                        std::to_string(static_cast<int>(kind)), active)) {
+                                    if (active) filters.kind.reset();
+                                    else filters.kind = kind;
+                                    changed = true;
+                                }
+                            }
+                        }
+                        if (TablePanel flags{ui,"native-filters",3}; flags.visible) {
+                            ui.table_next_row(ui.user);
+                            const auto toggle = [&](const std::string& label, bool& flag) {
+                                ui.table_next_column(ui.user);
+                                if (selected_button(label, flag)) {
+                                    flag = !flag;
+                                    changed = true;
+                                }
+                            };
+                            toggle(TextLocalized("native.modified", "Modified") + "###nat-modified", filters.modified);
+                            toggle(TextLocalized("scene.filter_hidden", "Hidden") + "###nat-hidden", filters.hidden);
+                            toggle(TextLocalized("native.colorable", "Colorable") + "###nat-color", filters.colorable);
                         }
                         struct NativeDisplayRow {
                             std::uint32_t group{};
@@ -761,11 +800,13 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                         };
                         std::vector<NativeDisplayRow> nat_display;
                         {
-                            const auto& edits = *view->native_edits;
                             std::unordered_set<std::uint32_t> seen_groups;
                             for (std::size_t idx = 0; idx < edits.size(); ++idx) {
                                 const auto& edit = edits[idx];
-                                if (edit.group) {
+                                if (filters.Active()) {
+                                    // Filtered rows select individual members, never hidden matches' siblings.
+                                    if (MatchesNativeFilters(edit, filters)) nat_display.push_back({0, false, 1, idx, false});
+                                } else if (edit.group) {
                                     if (!seen_groups.insert(edit.group).second) continue;
                                     std::vector<std::size_t> members;
                                     bool all_sel = true;
@@ -786,10 +827,10 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                                 }
                             }
                         }
-                        const float nat_box_h = std::min(200.0f, static_cast<float>(nat_display.size()) * (remaining.frame_height + remaining.item_spacing_y) + remaining.item_spacing_y);
-                        ChildPanel nat_rows{ui,"scene-native-rows",0,nat_box_h};
-                        if (nat_rows.visible) {
-                            const auto& edits = *view->native_edits;
+                        const float nat_box_h = std::min(200.0f, static_cast<float>(std::max<std::size_t>(1, nat_display.size())) *
+                            (remaining.frame_height + remaining.item_spacing_y) + remaining.item_spacing_y);
+                        if (ChildPanel nat_rows{ui,"scene-native-rows",0,nat_box_h}; nat_rows.visible) {
+                            if (nat_display.empty()) text(TextLocalized("native.no_match", "No matching native objects"));
                             for (const auto& nrow : nat_display) {
                                 const auto& edit = edits[nrow.edit_index];
                                 const auto row_space = Layout(ui);
@@ -823,7 +864,8 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                                 const bool modified = IsNativeModified(edit);
                                 const float restore_w = modified ? std::max(56.0f, row_space.frame_height * 2.2f) : 0.0f;
                                 const float main_w = std::max(24.0f, row_space.available_width - indent - (modified ? (restore_w + row_space.item_spacing_x) : 0.0f));
-                                std::string nat_label = "#" + std::to_string(edit.id) + " " + (AssetPath(edit.asset) ? c.names->Name(edit.asset).label : edit.actor_name);
+                                std::string nat_label = "#" + std::to_string(edit.id) + " " + NativeTypeLabel(c.localizer, edit.kind) +
+                                    " · " + (AssetPath(edit.asset) ? c.names->Name(edit.asset).label : edit.actor_name);
                                 if (IsIsmNative(edit.kind)) nat_label += " [#" + std::to_string(edit.instance_index) + "]";
                                 if (edit.hidden) nat_label = TextLocalized("scene.hidden_tag","[Hidden]") + " " + nat_label;
                                 const auto suffix = nrow.member ? ("###scene-nat-member-" + std::to_string(edit.id)) : ("###scene-nat-" + std::to_string(edit.id));
@@ -1170,6 +1212,35 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                             header += " " + c.localizer.Format("native.group_tag", "[G{0}]", gargs);
                         }
                         wrapped(header);
+                        const auto& edit = *selected_native;
+                        const auto type = NativeTypeLabel(c.localizer, edit.kind);
+                        const auto state = IsNativeModified(edit) ? TextLocalized("native.modified", "Modified")
+                            : TextLocalized("native.unchanged", "Unmodified");
+                        const auto visibility = edit.hidden ? TextLocalized("scene.filter_hidden", "Hidden")
+                            : TextLocalized("native.visible", "Visible");
+                        wrapped(type + " · " + state + " · " + visibility);
+                        const auto yes = TextLocalized("native.yes", "Yes");
+                        const auto no = TextLocalized("native.no", "No");
+                        const std::array capabilities{std::string_view(edit.can_transform && !edit.hidden ? yes : no),
+                            std::string_view(edit.can_transform ? yes : no), std::string_view(edit.can_color ? yes : no)};
+                        wrapped(c.localizer.Format("native.capabilities", "Move: {0} · Hide/show: {1} · Color: {2}", capabilities));
+                        const auto slots = edit.color_slots ? std::to_string(*edit.color_slots) : TextLocalized("native.unknown", "Unknown");
+                        const std::array slot_args{std::string_view(slots)};
+                        wrapped(c.localizer.Format("native.slots", "Color slots: {0}", slot_args));
+                        if (edit.can_color || edit.color_slots.value_or(0) > 0) {
+                            const auto values = [&](const std::vector<float>& data) {
+                                if (!edit.color_slots && data.empty()) return TextLocalized("native.unknown", "Unknown");
+                                auto full = data;
+                                full.resize(std::max(data.size(), edit.color_slots.value_or(0)), 0.0f);
+                                return full.empty() ? TextLocalized("variant.default", "Default") : format_custom_data(full);
+                            };
+                            const auto original = values(edit.original_custom_data);
+                            const auto current = values(edit.custom_data);
+                            const std::array original_args{std::string_view(original)};
+                            const std::array current_args{std::string_view(current)};
+                            wrapped(c.localizer.Format("native.original_color", "Original: {0}", original_args));
+                            wrapped(c.localizer.Format("native.current_color", "Current: {0}", current_args));
+                        }
                         if (AssetPath(selected_native->asset)) {
                             const auto short_name = CatalogNames::ShortName(selected_native->asset);
                             if (!short_name.empty() && short_name != display) wrapped(std::string(short_name));
@@ -1285,6 +1356,187 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                 } else if (properties.visible) text(TextLocalized("selection.none","No object selected"));
             }
             if (!view->edit_feedback.empty()) text(FitLabel(ui, view->edit_feedback, area.available_width));
+        }
+    }
+    {
+        const auto label = TextLocalized("nearby.tab","Nearby");
+        Tab tab{&ui,ui.begin_tab_item(ui.user,StringView(label),nullptr,0,1) != 0};
+        if (tab.open) {
+            PagePanel content{ui,"nearby-content",960};
+            if (content.visible) {
+                const bool enabled = view->ready && !view->has_preview && !view->restoring && !view->nearby_busy;
+                if (TablePanel search{ui,"nearby-search",2}; search.visible) {
+                    ui.table_next_row(ui.user);
+                    ui.table_next_column(ui.user);
+                    double radius = s.nearby_radius;
+                    if (number(TextLocalized("nearby.radius","Radius in meters (10–200)"),radius,10) && std::isfinite(radius)) {
+                        s.nearby_radius = std::clamp(radius,10.0,200.0);
+                        changed = true;
+                    }
+                    ui.table_next_column(ui.user);
+                    text(TextLocalized("label.search","Search models"));
+                    if (set_width) set_width(ui.user,-1);
+                    if (ui.input_text(ui.user,StringView("##nearby-query"),r.nearby_query,sizeof(r.nearby_query),0)) {
+                        s.nearby_query = r.nearby_query;
+                        changed = true;
+                    }
+                }
+                if (TablePanel types{ui,"nearby-types",5}; types.visible) {
+                    ui.table_next_row(ui.user);
+                    ui.table_next_column(ui.user);
+                    if (selected_button(TextLocalized("scene.filter_all","All"),!s.nearby_kind)) {
+                        s.nearby_kind.reset();
+                        changed = true;
+                    }
+                    for (auto kind : {NativeKind::static_mesh,NativeKind::ism_instance,NativeKind::fastgeo_static_mesh,NativeKind::fastgeo_ism_instance}) {
+                        ui.table_next_column(ui.user);
+                        if (selected_button(NativeTypeLabel(c.localizer,kind),s.nearby_kind == kind)) {
+                            s.nearby_kind = kind;
+                            changed = true;
+                        }
+                    }
+                }
+                changed |= check(TextLocalized("nearby.color","Only colorable objects"),s.nearby_colorable);
+                line();
+                if (view->nearby_busy) {
+                    if (button(TextLocalized("nearby.cancel","Cancel scan"))) send(Action::cancel_nearby);
+                } else if (button(TextLocalized("nearby.scan","Scan nearby"),enabled && (view->player_valid || view->camera_valid))) {
+                    send(Action::scan_nearby);
+                }
+                line();
+                if (selected_button(TextLocalized("editor.free_cam","Free cam"), r.free_cam_active, 0,
+                                    view->ready && (r.free_cam_active || view->camera_valid))) {
+                    if (r.free_cam_active) ExitFreeCam(c);
+                    else EnterFreeCam(c);
+                }
+                DrawScanProgress(c,ui,*view);
+                if (view->nearby) {
+                    const auto& rows = view->nearby->items;
+                    if (r.nearby_page_source.lock() != view->nearby) {
+                        r.nearby_page = 0;
+                        r.nearby_page_source = view->nearby;
+                    }
+                    const auto select = [&](std::size_t first,std::size_t last,bool toggle) {
+                        Command cmd{Action::select_nearby,view->world,s};
+                        cmd.nearby = view->nearby;
+                        cmd.selection_mode = toggle ? SelectionMode::toggle : SelectionMode::replace;
+                        for (auto index = first; index < last; ++index) cmd.nearby_indices.push_back(index);
+                        ExitBrushMode(c);
+                        r.world_edit_mode = true;
+                        if (!s.editor_enabled) { s.editor_enabled = true; changed = true; }
+                        ShowEditorToolbar(c);
+                        Request(c,std::move(cmd));
+                    };
+                    const auto pages = std::max<std::size_t>(1,(rows.size()+Limits::ScenePage-1)/Limits::ScenePage);
+                    if (button(TextLocalized("scene.previous","Previous"),r.nearby_page > 0)) --r.nearby_page;
+                    line();
+                    if (button(TextLocalized("scene.next","Next"),r.nearby_page+1 < pages)) ++r.nearby_page;
+                    const auto current = std::to_string(r.nearby_page+1), total = std::to_string(pages), count = std::to_string(rows.size());
+                    const std::array args{std::string_view(current),std::string_view(total),std::string_view(count)};
+                    line(); text(c.localizer.Format("scene.page_compact","{0} / {1} · {2} entries",args));
+                    if (view->nearby->truncated) wrapped(TextLocalized("nearby.partial","Partial results. Narrow the radius or search by model"));
+                    const auto first = r.nearby_page * Limits::ScenePage;
+                    const auto last = std::min(first + Limits::ScenePage,rows.size());
+                    const auto& ids = view->selected_native_ids;
+                    const bool any = enabled && !ids.empty();
+                    const bool visible = std::any_of(view->native_edits->begin(),view->native_edits->end(),
+                        [&](const NativeEdit& e) { return !e.hidden && Contains(ids,e.id); });
+                    if (TablePanel actions{ui,"nearby-actions",3}; actions.visible) {
+                        ui.table_next_row(ui.user); ui.table_next_column(ui.user);
+                        if (button(TextLocalized("nearby.page","Select page"),enabled && first < last,-1)) select(first,last,false);
+                        ui.table_next_column(ui.user);
+                        if (button(TextLocalized("nearby.clear","Deselect"),any,-1)) send(Action::deselect_native);
+                        ui.table_next_column(ui.user);
+                        if (button(TextLocalized("native.clone_to_placed","Clone as placed"),any,-1)) send(Action::clone_native_to_placed);
+                        ui.table_next_row(ui.user); ui.table_next_column(ui.user);
+                        if (button(visible ? TextLocalized("native.hide","Hide") : TextLocalized("native.show","Show"),any,-1)) send(Action::toggle_native_hide);
+                        ui.table_next_column(ui.user);
+                        if (button(TextLocalized("selection.group","Group"),any && ids.size()>1,-1)) send(Action::group);
+                        ui.table_next_column(ui.user);
+                        if (button(TextLocalized("selection.ungroup","Ungroup"),any && NativeSelectionHasAnyGroup(*view->native_edits,ids),-1)) send(Action::ungroup);
+                    }
+                    const auto selected_count = std::to_string(ids.size());
+                    const std::array selected_args{std::string_view(selected_count)};
+                    wrapped(c.localizer.Format("nearby.selection","{0} selected · Ctrl+click to toggle · Actions affect the whole selection",selected_args));
+                    if (rows.empty()) wrapped(TextLocalized("native.no_match","No matching native objects"));
+                    for (auto i = first; i < last; ++i) {
+                        const auto& candidate = rows[i];
+                        const auto tracked = std::find_if(view->native_edits->begin(),view->native_edits->end(),
+                            [&](const auto& edit) { return SameNativeKey(edit,candidate); });
+                        const auto& edit = tracked == view->native_edits->end() ? candidate : *tracked;
+                        const auto distance = std::to_string(std::lround(NearbyDistance(candidate.pose.position,view->nearby->center)/100));
+                        const auto model = AssetPath(edit.asset) ? c.names->Name(edit.asset).label : edit.actor_name;
+                        const auto type = NativeTypeLabel(c.localizer,edit.kind);
+                        const std::array row_args{std::string_view(distance),std::string_view(type),std::string_view(model)};
+                        auto title = c.localizer.Format("nearby.row","{0} m · {1} · {2}",row_args);
+                        if (IsIsmNative(edit.kind)) title += " #" + std::to_string(edit.instance_index);
+                        if (edit.hidden) title = TextLocalized("scene.hidden_tag","[Hidden]") + " " + title;
+                        if (edit.can_color) title += " · " + TextLocalized("native.colorable","Colorable");
+                        const auto metrics = Layout(ui);
+                        const float width = std::max(50.0f,metrics.available_width - 104.0f - metrics.item_spacing_x);
+                        if (selected_button(FitLabel(ui,title,width-2*metrics.frame_padding_x)+"###nearby-item-"+std::to_string(i),
+                                Contains(ids,edit.id),width,enabled))
+                            select(i,i+1,(r.input.modifiers & ANOMALY_INPUT_MODIFIER_V1_CONTROL) != 0);
+                        if (ui.frame_state && (ui.frame_state(ui.user)&ANOMALY_UI_FRAME_V1_ITEM_HOVERED)) hovered_tooltip = edit.asset;
+                        line();
+                        if (button(TextLocalized("nearby.focus","Focus")+"###nearby-focus-"+std::to_string(i),enabled && view->camera_valid,104)) {
+                            select(i,i+1,false);
+                            if (!r.free_cam_active) EnterFreeCam(c);
+                            FreeCamFocus(r.free_cam_pose,edit.center,editor::geometry::Length(edit.extent));
+                            PublishFreeCam(c);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    {
+        const auto label = TextLocalized("plans.tab","Native plans");
+        Tab tab{&ui,ui.begin_tab_item(ui.user,StringView(label),nullptr,0,1) != 0};
+        if (tab.open) {
+            PagePanel content{ui,"native-plans",760};
+            if (content.visible) {
+                const bool enabled = view->ready && !view->has_preview && !view->restoring && !view->nearby_busy;
+                wrapped(TextLocalized("plans.help","Save native edits in this world. Apply manually near the original locations. Unloaded or ambiguous objects are skipped"));
+                text(TextLocalized("plans.name","Plan name"));
+                if (set_width) set_width(ui.user,-1);
+                if (ui.input_text(ui.user,StringView("##native-plan-name"),r.plan_name,sizeof(r.plan_name),0)) r.confirm_delete.clear();
+                const auto request_plan = [&](Action action,std::size_t index = 0) {
+                    Command cmd{action,view->world,s,index};
+                    cmd.plans = view->plans;
+                    cmd.plan_name = r.plan_name;
+                    Request(c,std::move(cmd));
+                };
+                const bool exists = std::any_of(view->plans->begin(),view->plans->end(),[&](const auto& plan) {
+                    return plan.world == view->world_path && plan.name == r.plan_name;
+                });
+                if (button(exists ? TextLocalized("plans.overwrite","Update named plan") : TextLocalized("plans.save","Save plan"),
+                           enabled && r.plan_name[0])) request_plan(Action::save_native_plan);
+                line();
+                if (button(TextLocalized("plans.restore","Restore original scene"),enabled && !view->native_edits->empty())) send(Action::restore_all_native);
+                line();
+                if (button(TextLocalized("history.undo","Undo"),enabled && view->can_undo)) send(Action::undo);
+                if (view->nearby_busy && button(TextLocalized("nearby.cancel","Cancel scan"))) send(Action::cancel_nearby);
+                DrawScanProgress(c,ui,*view);
+                if (c.persistence.PlanError()) wrapped(TextLocalized("plans.error","Could not read or save native scene plans"));
+                else if (c.persistence.PlansPending()) text(TextLocalized("plans.saving","Saving plans…"));
+                ui.separator(ui.user);
+                for (std::size_t i = 0; i < view->plans->size(); ++i) {
+                    const auto& plan = view->plans->at(i);
+                    if (plan.world != view->world_path) continue;
+                    const auto count = std::to_string(plan.items.size());
+                    const std::array args{std::string_view(plan.name),std::string_view(count)};
+                    wrapped(c.localizer.Format("plans.row","{0} · {1} objects",args));
+                    const auto suffix = std::to_string(i);
+                    if (button(TextLocalized("plans.apply","Apply")+"###plan-apply-"+suffix,enabled)) request_plan(Action::apply_native_plan,i);
+                    line();
+                    const bool confirm = r.confirm_delete == plan.name;
+                    if (button((confirm ? TextLocalized("plans.confirm","Confirm delete") : TextLocalized("plans.delete","Delete"))+"###plan-delete-"+suffix,enabled)) {
+                        if (confirm) request_plan(Action::delete_native_plan,i);
+                        r.confirm_delete = confirm ? std::string{} : plan.name;
+                    }
+                }
+            }
         }
     }
     {

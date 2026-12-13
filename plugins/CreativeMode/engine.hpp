@@ -124,7 +124,6 @@ struct LiveItem {
     bool has_collision_data{};
     std::array<Vector,8> corners{};
 };
-enum class NativeKind : std::uint8_t { static_mesh, ism_instance, fastgeo_static_mesh, fastgeo_ism_instance };
 inline bool IsFastGeo(NativeKind kind) noexcept {
     return kind == NativeKind::fastgeo_static_mesh || kind == NativeKind::fastgeo_ism_instance;
 }
@@ -146,6 +145,9 @@ struct NativeEdit {
     std::string actor_name;
     std::vector<float> custom_data;
     std::vector<float> original_custom_data;
+    std::optional<std::size_t> color_slots;
+    bool can_color{};
+    bool can_transform{true};
     std::uint32_t group{};
     Pose original_pose;
     Pose pose;
@@ -1851,15 +1853,35 @@ public:
         std::size_t total_matched{};
         bool truncated{};
     };
+    // Only generation-checked handles survive a Game tick. Component addresses
+    // and engine-owned arrays remain local to the current slice.
+    struct AreaCursor {
+        enum class Phase { actors, containers, done } phase{Phase::actors};
+        std::vector<Handle> owners;
+        std::optional<NativeKind> kind;
+        std::unordered_set<std::string> assets;
+        std::size_t next{};
+        bool initialized{};
+        void Advance(Phase target) {
+            phase = target;
+            owners.clear();
+            next = 0;
+            initialized = false;
+        }
+    };
     NativeAreaScanResult ScanNativeInArea(const Vector& center, double radius, std::string_view query,
-                                          std::size_t limit, std::span<const Address> ignored) {
+                                          std::size_t limit, std::span<const Address> ignored, AreaCursor* cursor = nullptr) {
         NativeAreaScanResult result;
-        if (!EnsureNativeEdit() || !Finite(center) || !std::isfinite(radius) || radius <= 0.0) return result;
+        if (!EnsureNativeEdit() || !Finite(center) || !std::isfinite(radius) || radius <= 0.0) {
+            if (cursor) cursor->Advance(AreaCursor::Phase::done);
+            return result;
+        }
         const double clamped_r = std::clamp(radius, 10.0, 20000.0);
         const double r_sq = clamped_r * clamped_r;
-        const std::size_t max_items = std::clamp<std::size_t>(limit, 1, 128);
+        const std::size_t max_items = std::clamp<std::size_t>(limit, 1, cursor ? Limits::SpawnBatch : 128);
         const std::string query_lower = SearchText(std::string(query));
         const auto matches_query = [&](std::string_view asset_path, std::string_view actor_name) -> bool {
+            if (cursor && !cursor->assets.empty() && !cursor->assets.contains(std::string(asset_path))) return false;
             if (query_lower.empty()) return true;
             if (SearchText(std::string(asset_path)).find(query_lower) != std::string::npos) return true;
             if (!actor_name.empty() && SearchText(std::string(actor_name)).find(query_lower) != std::string::npos) return true;
@@ -1894,7 +1916,10 @@ public:
         const auto free_fn = profile_.Address("ue5.FMemory.Free");
         std::unordered_set<Address> ignored_set(ignored.begin(), ignored.end());
         // Pass 1: Regular UE StaticMesh / ISM actors within sphere.
-        if (statics && smc_class && free_fn && get_all_actors_state_ > 0 && get_comps_by_class_state_ > 0) {
+        if (cursor && cursor->kind && IsFastGeo(*cursor->kind) && cursor->phase == AreaCursor::Phase::actors)
+            cursor->Advance(AreaCursor::Phase::containers);
+        const bool actor_pass = !cursor || cursor->phase == AreaCursor::Phase::actors;
+        if (actor_pass && statics && smc_class && free_fn && get_all_actors_state_ > 0 && get_comps_by_class_state_ > 0) {
             if (const auto actor_class_obj = Find("/Script/Engine.Actor")) {
                 struct ArrayGuard {
                     Address free_fn{};
@@ -1922,18 +1947,34 @@ public:
                     return v;
                 };
                 ArrayGuard actors_guard{free_fn};
-                try {
-                    actors_guard.arr = Call("/Script/Engine.GameplayStatics:GetAllActorsOfClass", statics, [&](Parameters& p) {
-                        p.Put("WorldContextObject", World());
-                        p.Put("ActorClass", actor_class_obj);
-                    }).Get<NativeArray>("OutActors");
-                } catch (...) {}
-                const auto count = std::max<std::int32_t>(0, actors_guard.arr.count);
-                const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(60);
-                for (std::int32_t i = 0; i < count; ++i) {
-                    if ((i & 255) == 0 && i > 0 && std::chrono::steady_clock::now() >= deadline) { result.truncated = true; break; }
-                    const auto actor = Read<Address>(actors_guard.arr.data + static_cast<std::size_t>(i) * sizeof(Address));
+                if (!cursor || !cursor->initialized) {
+                    try {
+                        actors_guard.arr = Call("/Script/Engine.GameplayStatics:GetAllActorsOfClass", statics, [&](Parameters& p) {
+                            p.Put("WorldContextObject", World());
+                            p.Put("ActorClass", actor_class_obj);
+                        }).Get<NativeArray>("OutActors");
+                    } catch (...) { if (cursor) throw; }
+                    if (cursor) {
+                        for (int i = 0; i < actors_guard.arr.count; ++i) {
+                            const auto actor = Read<Address>(actors_guard.arr.data + i * sizeof(Address));
+                            if (actor && !ignored_set.contains(actor)) cursor->owners.push_back(Pin(actor));
+                        }
+                        cursor->initialized = true;
+                        return result;
+                    }
+                }
+                const auto count = cursor ? cursor->owners.size() : static_cast<std::size_t>(std::max(0, actors_guard.arr.count));
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(cursor ? 2 : 60);
+                const auto first = cursor ? cursor->next : 0;
+                for (std::size_t i = first; i < count; ++i) {
+                    if (i > first && (cursor || (i & 255) == 0) && std::chrono::steady_clock::now() >= deadline) {
+                        if (!cursor) result.truncated = true;
+                        break;
+                    }
+                    if (cursor) cursor->next = i + 1;
+                    const auto actor = cursor ? Resolve(cursor->owners[i]) : Read<Address>(actors_guard.arr.data + i * sizeof(Address));
                     if (!actor || ignored_set.contains(actor)) continue;
+                    if (cursor && !ValidObject(actor)) continue;
                     const auto verdict = classify(actor);
                     if (verdict == 0) continue;
                     if (ReadCachedBool(actor, actor_hidden_field_, has_actor_hidden_)) continue;
@@ -1961,6 +2002,7 @@ public:
                         const auto comp = Read<Address>(comps_guard.arr.data + static_cast<std::size_t>(j) * sizeof(Address));
                         if (!comp || IsA(comp, "HLODInstancedStaticMeshComponent") || IsA(comp, "SplineMeshComponent")) continue;
                         const bool is_ism = IsA(comp, "InstancedStaticMeshComponent");
+                        if (cursor && cursor->kind && IsIsmNative(*cursor->kind) != is_ism) continue;
                         if (verdict == 2 && !is_ism) continue;
                         if (ReadCachedBool(comp, comp_hidden_field_, has_comp_hidden_)) continue;
                         if (is_visible_state_ > 0) {
@@ -2021,7 +2063,9 @@ public:
             }
         }
         // Pass 2: FastGeo containers within sphere.
-        if (fastgeo_ready_ && level_world_.size) {
+        if (cursor && actor_pass && (!cursor->initialized || cursor->next == cursor->owners.size()))
+            cursor->Advance(cursor->kind ? AreaCursor::Phase::done : AreaCursor::Phase::containers);
+        if ((!cursor || !actor_pass) && fastgeo_ready_ && level_world_.size) {
             const auto current_world = World();
             const auto fg_class = Find("/Script/FastGeoStreaming.FastGeoContainer");
             if (current_world && fg_class) {
@@ -2029,18 +2073,32 @@ public:
                 const auto chunks_count = Member<std::int32_t>(registry_, "objects.numChunksOffset");
                 const auto chunks_ptr = Member<Address>(registry_, "objects.itemsOffset");
                 if (total > 0 && chunks_count > 0 && chunks_ptr) {
-                    std::vector<Address> containers(4096);
+                    std::vector<Address> containers;
                     std::size_t found_count{};
-                    if (CollectObjectsByClassRaw(chunks_ptr, static_cast<std::uint32_t>(total),
+                    if (!cursor || !cursor->initialized) containers.resize(4096);
+                    if ((cursor && cursor->initialized) || CollectObjectsByClassRaw(chunks_ptr, static_cast<std::uint32_t>(total),
                             static_cast<std::uint32_t>(chunks_count), Offset("objects.chunkSize"),
                             Offset("objects.itemStride"), Offset("objects.objectOffset"), Offset("object.class"),
                             fg_class, containers.data(), containers.size(), &found_count)) {
-                        containers.resize(found_count);
+                        if (cursor && !cursor->initialized) {
+                            cursor->owners.reserve(found_count);
+                            for (std::size_t i = 0; i < found_count; ++i) cursor->owners.push_back(Pin(containers[i]));
+                            cursor->initialized = true;
+                            result.truncated = found_count == containers.size();
+                            return result;
+                        }
                         std::unordered_map<Address, std::pair<Vector, Vector>> mesh_bounds_cache;
-                        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(60);
-                        for (std::size_t ci = 0; ci < containers.size(); ++ci) {
-                            if ((ci & 31) == 0 && ci > 0 && std::chrono::steady_clock::now() >= deadline) { result.truncated = true; break; }
-                            const auto container = containers[ci];
+                        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(cursor ? 2 : 60);
+                        const auto first = cursor ? cursor->next : 0;
+                        const auto count = cursor ? cursor->owners.size() : found_count;
+                        for (std::size_t ci = first; ci < count; ++ci) {
+                            if (ci > first && (cursor || (ci & 31) == 0) && std::chrono::steady_clock::now() >= deadline) {
+                                if (!cursor) result.truncated = true;
+                                break;
+                            }
+                            if (cursor) cursor->next = ci + 1;
+                            const auto container = cursor ? Resolve(cursor->owners[ci]) : containers[ci];
+                            if (!container) continue;
                             Address outer{};
                             try { outer = Member<Address>(container, "object.outer"); } catch (...) { continue; }
                             if (!outer || (outer != level_ && !IsA(outer, "Level"))) continue;
@@ -2075,6 +2133,7 @@ public:
                                     if (!sphere_hits_aabb(editor::geometry::Sub(wb.origin, wb.extent), editor::geometry::Add(wb.origin, wb.extent))) continue;
                                     const auto* vt = ValidateFastGeoVtable(comp);
                                     if (!vt || !vt->render_valid) continue;
+                                    if (cursor && cursor->kind && IsIsmNative(*cursor->kind) != (vt->kind == FastGeoVtable::Kind::ism)) continue;
                                     Address dyn_props{};
                                     if (!InvokeAccessor(vt->get_dyn_props, comp, &dyn_props) || !dyn_props) continue;
                                     if ((Read<std::uint32_t>(dyn_props + fg_.dyn_render_flags_offset) & 1u) == 0u) continue;
@@ -2152,7 +2211,9 @@ public:
                 }
             }
         }
+        if (cursor && !actor_pass && cursor->next == cursor->owners.size()) cursor->Advance(AreaCursor::Phase::done);
         result.total_matched = found.size();
+        if (cursor && found.size() > max_items) result.truncated = true;
         std::sort(found.begin(), found.end(), [](const AreaEntry& a, const AreaEntry& b) {
             if (a.dist_sq != b.dist_sq) return a.dist_sq < b.dist_sq;
             if (a.comp != b.comp) return a.comp < b.comp;
@@ -2178,38 +2239,7 @@ public:
                 edit.fastgeo_has_physics = entry.has_collider;
                 const auto mesh_path = Path(entry.mesh);
                 if (AssetPath(mesh_path)) edit.asset = mesh_path;
-                try {
-                    if (entry.is_ism && entry.hit_item >= 0) {
-                        const auto inst_arr = Read<NativeArray>(entry.comp + fg_.ism_instances_offset);
-                        const auto cd_arr = Read<NativeArray>(entry.comp + fg_.ism_custom_data_offset);
-                        if (inst_arr.count > 0 && entry.hit_item < inst_arr.count && cd_arr.data && cd_arr.count > 0 &&
-                            (cd_arr.count % inst_arr.count) == 0) {
-                            const auto stride = static_cast<std::size_t>(cd_arr.count / inst_arr.count);
-                            if (stride > 0 && stride <= MaxCustomDataFloats) {
-                                edit.custom_data.resize(stride);
-                                if (core_.read_memory(core_.user, cd_arr.data + static_cast<Address>(entry.hit_item) * stride * sizeof(float),
-                                        {reinterpret_cast<std::uint8_t*>(edit.custom_data.data()), stride * sizeof(float)}).code == 0) {
-                                    NormalizeCustomData(edit.custom_data);
-                                } else {
-                                    edit.custom_data.clear();
-                                }
-                            }
-                        }
-                    }
-                    if (edit.kind != NativeKind::fastgeo_ism_instance && edit.custom_data.empty()) {
-                        const auto comp_cd = Read<NativeArray>(entry.comp + fg_.custom_primitive_data_offset);
-                        if (comp_cd.data && comp_cd.count > 0 && comp_cd.count <= static_cast<std::int32_t>(MaxCustomDataFloats)) {
-                            edit.custom_data.resize(static_cast<std::size_t>(comp_cd.count));
-                            if (core_.read_memory(core_.user, comp_cd.data,
-                                    {reinterpret_cast<std::uint8_t*>(edit.custom_data.data()), edit.custom_data.size() * sizeof(float)}).code == 0) {
-                                NormalizeCustomData(edit.custom_data);
-                            } else {
-                                edit.custom_data.clear();
-                            }
-                        }
-                    }
-                } catch (...) {}
-                edit.original_custom_data = edit.custom_data;
+                CaptureFastGeoStyle(edit);
                 Pose pose;
                 pose.position = entry.world_tf.translation;
                 pose.rotation = editor::Euler(entry.world_tf.rotation);
@@ -2348,10 +2378,7 @@ public:
                 stride = Read<std::int32_t>(comp + num_f.offset);
             } catch (...) { return false; }
             if (stride <= 0 || stride > static_cast<std::int32_t>(MaxCustomDataFloats)) return false;
-            if (!TryBindOptional(ism_set_cd_state_, "/Script/Engine.InstancedStaticMeshComponent:SetCustomDataValue",
-                    {{"InstanceIndex", "IntProperty", 4}, {"CustomDataIndex", "IntProperty", 4},
-                     {"CustomDataValue", "FloatProperty", 4}, {"bMarkRenderStateDirty", "BoolProperty", 1},
-                     {"ReturnValue", "BoolProperty", 1}})) return false;
+            if (!EnsureInstanceColorApi()) return false;
             const auto count = static_cast<std::size_t>(stride);
             std::vector<float> applied(count, 0.0f);
             for (std::size_t i = 0; i < std::min(count, next.size()); ++i) applied[i] = next[i];
@@ -2367,8 +2394,7 @@ public:
             edit.custom_data = std::move(applied);
             return true;
         }
-        if (!TryBindOptional(cpd_set_state_, "/Script/Engine.PrimitiveComponent:SetCustomPrimitiveDataFloat",
-                {{"DataIndex", "IntProperty", 4}, {"Value", "FloatProperty", 4}})) return false;
+        if (!EnsureCustomDataApi()) return false;
         const std::size_t slots = std::max(edit.custom_data.size(), next.size());
         for (std::size_t i = 0; i < slots; ++i) {
             const float val = i < next.size() ? next[i] : 0.0f;
@@ -2417,6 +2443,47 @@ public:
     }
     bool Faulted() const { return faulted_; }
 private:
+    bool EnsureInstanceColorApi() {
+        return TryBindOptional(ism_set_cd_state_, "/Script/Engine.InstancedStaticMeshComponent:SetCustomDataValue",
+            {{"InstanceIndex", "IntProperty", 4}, {"CustomDataIndex", "IntProperty", 4},
+             {"CustomDataValue", "FloatProperty", 4}, {"bMarkRenderStateDirty", "BoolProperty", 1},
+             {"ReturnValue", "BoolProperty", 1}});
+    }
+    bool CaptureColorSlots(NativeEdit& edit, NativeArray data, std::size_t slots, std::size_t index) const {
+        // Normalization trims trailing zeroes, including every slot on some instances.
+        if (!slots) {
+            edit.color_slots = 0;
+            return true;
+        }
+        if (!data.data || data.count <= 0 || slots > MaxCustomDataFloats ||
+            index >= static_cast<std::size_t>(data.count) / slots) return false;
+        std::vector<float> values(slots);
+        if (core_.read_memory(core_.user, data.data + index * slots * sizeof(float),
+                {reinterpret_cast<std::uint8_t*>(values.data()), slots * sizeof(float)}).code != 0) return false;
+        edit.color_slots = slots;
+        NormalizeCustomData(values);
+        edit.custom_data = std::move(values);
+        return true;
+    }
+    void CaptureFastGeoStyle(NativeEdit& edit) const {
+        const auto comp = edit.fastgeo_comp;
+        if (IsIsmNative(edit.kind))
+            edit.can_transform = editor::InvertAffineMatrix(editor::TransformToMatrix(edit.fastgeo_comp_tf)).has_value();
+        try {
+            if (IsIsmNative(edit.kind)) {
+                const auto instances = Read<NativeArray>(comp + fg_.ism_instances_offset);
+                const auto values = Read<NativeArray>(comp + fg_.ism_custom_data_offset);
+                if (edit.instance_index < 0 || edit.instance_index >= instances.count ||
+                    values.count < 0 || values.count % instances.count != 0) return;
+                CaptureColorSlots(edit, values, values.count / instances.count, edit.instance_index);
+            } else {
+                const auto values = Read<NativeArray>(comp + fg_.custom_primitive_data_offset);
+                if (values.count >= 0) CaptureColorSlots(edit, values, values.count, 0);
+            }
+        } catch (...) { return; }
+        edit.can_color = edit.color_slots.value_or(0) > 0;
+        edit.original_custom_data = edit.custom_data;
+    }
     std::optional<NativeEdit> BuildRegularNativeEdit(Address actor, Address comp, std::int32_t hit_item) {
         NativeEdit edit;
         edit.actor = Pin(actor);
@@ -2449,16 +2516,8 @@ private:
                     const auto arr_f = Property(Class(comp), {"PerInstanceSMCustomData", "ArrayProperty", 16});
                     const auto stride = Read<std::int32_t>(comp + num_f.offset);
                     const auto arr = Read<NativeArray>(comp + arr_f.offset);
-                    if (stride > 0 && stride <= static_cast<std::int32_t>(MaxCustomDataFloats) && arr.data &&
-                        static_cast<std::int64_t>(hit_item + 1) * stride <= arr.count) {
-                        edit.custom_data.resize(static_cast<std::size_t>(stride));
-                        if (core_.read_memory(core_.user, arr.data + static_cast<Address>(hit_item) * stride * sizeof(float),
-                                {reinterpret_cast<std::uint8_t*>(edit.custom_data.data()), edit.custom_data.size() * sizeof(float)}).code == 0) {
-                            NormalizeCustomData(edit.custom_data);
-                        } else {
-                            edit.custom_data.clear();
-                        }
-                    }
+                    if (stride >= 0 && CaptureColorSlots(edit, arr, stride, hit_item))
+                        edit.can_color = stride > 0 && EnsureInstanceColorApi();
                 } catch (...) {}
             }
         } else {
@@ -2471,19 +2530,13 @@ private:
                 edit.original_collision = Call("/Script/Engine.PrimitiveComponent:GetCollisionEnabled", comp).Get<std::uint8_t>("ReturnValue");
             } catch (...) { edit.original_collision = 3; }
         }
-        if (edit.kind != NativeKind::ism_instance && edit.custom_data.empty()) {
+        if (edit.kind == NativeKind::static_mesh) {
+            // Ordinary mesh components can grow their data array via the engine API.
+            edit.can_color = EnsureCustomDataApi();
             try {
                 const auto cpd_f = Property(Class(comp), {"CustomPrimitiveDataInternal", "StructProperty", 16, "CustomPrimitiveData"});
                 const auto arr = Read<NativeArray>(comp + cpd_f.offset);
-                if (arr.data && arr.count > 0 && arr.count <= static_cast<std::int32_t>(MaxCustomDataFloats)) {
-                    edit.custom_data.resize(static_cast<std::size_t>(arr.count));
-                    if (core_.read_memory(core_.user, arr.data,
-                            {reinterpret_cast<std::uint8_t*>(edit.custom_data.data()), edit.custom_data.size() * sizeof(float)}).code == 0) {
-                        NormalizeCustomData(edit.custom_data);
-                    } else {
-                        edit.custom_data.clear();
-                    }
-                }
+                if (arr.count >= 0) CaptureColorSlots(edit, arr, arr.count, 0);
             } catch (...) {}
         }
         edit.original_custom_data = edit.custom_data;
@@ -3137,38 +3190,7 @@ private:
             edit.fastgeo_has_physics = chosen.has_collider;
             const auto mesh_path = Path(chosen.mesh);
             if (AssetPath(mesh_path)) edit.asset = mesh_path;
-            try {
-                if (chosen.is_ism && chosen.instance_index >= 0) {
-                    const auto inst_arr = Read<NativeArray>(chosen.comp + fg_.ism_instances_offset);
-                    const auto cd_arr = Read<NativeArray>(chosen.comp + fg_.ism_custom_data_offset);
-                    if (inst_arr.count > 0 && chosen.instance_index < inst_arr.count && cd_arr.data && cd_arr.count > 0 &&
-                        (cd_arr.count % inst_arr.count) == 0) {
-                        const auto stride = static_cast<std::size_t>(cd_arr.count / inst_arr.count);
-                        if (stride > 0 && stride <= MaxCustomDataFloats) {
-                            edit.custom_data.resize(stride);
-                            if (core_.read_memory(core_.user, cd_arr.data + static_cast<Address>(chosen.instance_index) * stride * sizeof(float),
-                                    {reinterpret_cast<std::uint8_t*>(edit.custom_data.data()), stride * sizeof(float)}).code == 0) {
-                                NormalizeCustomData(edit.custom_data);
-                            } else {
-                                edit.custom_data.clear();
-                            }
-                        }
-                    }
-                }
-                if (edit.kind != NativeKind::fastgeo_ism_instance && edit.custom_data.empty()) {
-                    const auto comp_cd = Read<NativeArray>(chosen.comp + fg_.custom_primitive_data_offset);
-                    if (comp_cd.data && comp_cd.count > 0 && comp_cd.count <= static_cast<std::int32_t>(MaxCustomDataFloats)) {
-                        edit.custom_data.resize(static_cast<std::size_t>(comp_cd.count));
-                        if (core_.read_memory(core_.user, comp_cd.data,
-                                {reinterpret_cast<std::uint8_t*>(edit.custom_data.data()), edit.custom_data.size() * sizeof(float)}).code == 0) {
-                            NormalizeCustomData(edit.custom_data);
-                        } else {
-                            edit.custom_data.clear();
-                        }
-                    }
-                }
-            } catch (...) {}
-            edit.original_custom_data = edit.custom_data;
+            CaptureFastGeoStyle(edit);
             Pose pose;
             pose.position = chosen.world_tf.translation;
             pose.rotation = editor::Euler(chosen.world_tf.rotation);

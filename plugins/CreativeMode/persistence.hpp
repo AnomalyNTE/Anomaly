@@ -1,6 +1,7 @@
 #pragma once
 #include "model.hpp"
 #include "layout_storage.hpp"
+#include "native_plans.hpp"
 #include <anomaly/sdk/cpp.hpp>
 #include <atomic>
 #include <mutex>
@@ -34,6 +35,14 @@ class Persistence {
       "type": "string",
       "maxLength": 128
     },
+    "nativeKind": { "type": "integer", "minimum": -1, "maximum": 3 },
+    "nativeModified": { "type": "boolean" },
+    "nativeHidden": { "type": "boolean" },
+    "nativeColorable": { "type": "boolean" },
+    "nearbyRadius": { "type": "number", "minimum": 10, "maximum": 200 },
+    "nearbyQuery": { "type": "string", "maxLength": 128 },
+    "nearbyKind": { "type": "integer", "minimum": -1, "maximum": 3 },
+    "nearbyColorable": { "type": "boolean" },
     "asset": {
       "type": "string",
       "maxLength": 512
@@ -208,6 +217,20 @@ class Persistence {
             {"properties",{{"settings",settings},{"layoutStorage",layout}}}}.dump();
     }
 public:
+    using PlanList = std::shared_ptr<const NativePlans>;
+    PlanList Plans() const { std::scoped_lock lock(mutex_); return plans_; }
+    bool PlanError() const { return plan_error_.load(); }
+    bool PlansPending() const { std::scoped_lock lock(mutex_); return plans_dirty_; }
+    bool ChangePlans(PlanList plans) {
+        {
+            std::scoped_lock lock(mutex_);
+            if (!plans_writable_ || !writable_) return false;
+            plans_ = std::move(plans);
+            plans_dirty_ = true;
+        }
+        Schedule();
+        return true;
+    }
     void Initialize(const AnomalyHostApiV1* host) {
         const anomaly::sdk::Host api(host);
         config_ = api.Query<AnomalyConfigServiceV1>(ANOMALY_CONFIG_SERVICE_V1_ID).get();
@@ -220,6 +243,7 @@ public:
             config_->register_schema(config_->user, anomaly::sdk::StringView(Id), 1, Bytes(schema), &schema_).code != 0) {
             failed_ = true; return;
         }
+        try { LoadPlans(); } catch (...) { plan_error_ = true; }
         std::uint32_t version{}; std::size_t size{};
         const auto status = config_->read(config_->user, anomaly::sdk::StringView(Id), &version, {}, &size);
         if (status.code == ANOMALY_STATUS_V1_NOT_FOUND) { writable_ = true; return; }
@@ -252,11 +276,26 @@ public:
         // Only Worker and the drained stop callback enter here. Render never
         // takes this I/O lock and the document lock is released before writing.
         std::scoped_lock writer(write_mutex_);
+        PlanList pending;
+        {
+            std::scoped_lock lock(mutex_);
+            scheduled_ = false;
+            if (plans_dirty_) pending = plans_;
+        }
+        if (pending) {
+            try {
+                const auto bytes = nlohmann::json{{"version",1},{"plans",*pending}}.dump();
+                plan_error_ = bytes.size() > Limits::StorageEntryBytes ||
+                    storage_->write_atomic(storage_->user,anomaly::sdk::StringView(PlanPath),Bytes(bytes)).code != 0;
+                std::scoped_lock lock(mutex_);
+                if (!plan_error_ && plans_ == pending) plans_dirty_ = false;
+            } catch (...) { plan_error_ = true; }
+        }
         try {
             Settings settings; std::shared_ptr<const SavedLayout> saved;
             nlohmann::json previous; std::uint64_t revision{}; bool layout_dirty{};
             {
-                std::scoped_lock lock(mutex_); scheduled_ = false;
+                std::scoped_lock lock(mutex_);
                 if (!dirty_ || !writable_) return;
                 settings = settings_; saved = saved_; previous = layout_record_; revision = revision_; layout_dirty = layout_dirty_;
             }
@@ -278,6 +317,28 @@ public:
         } catch (...) { failed_ = true; }
     }
 private:
+    static constexpr std::string_view PlanPath = "native-scenes-v1.json";
+    void LoadPlans() {
+        if (!storage_ || !storage_->read || !storage_->write_atomic) { plan_error_ = true; return; }
+        const auto path = anomaly::sdk::StringView(PlanPath);
+        std::size_t size{};
+        const auto status = storage_->read(storage_->user,path,{},&size);
+        if (status.code == ANOMALY_STATUS_V1_NOT_FOUND) { plans_writable_ = true; return; }
+        if ((status.code && status.code != ANOMALY_STATUS_V1_BUFFER_TOO_SMALL) ||
+            !size || size > Limits::StorageEntryBytes) { plan_error_ = true; return; }
+        std::vector<std::uint8_t> data(size);
+        if (storage_->read(storage_->user,path,{data.data(),data.size()},&size).code || size != data.size()) {
+            plan_error_ = true;
+            return;
+        }
+        const auto doc = nlohmann::json::parse(data);
+        if (doc.at("version") != 1) { plan_error_ = true; return; }
+        plans_ = std::make_shared<const NativePlans>(doc.at("plans").get<NativePlans>());
+        plans_writable_ = true;
+    }
+    PlanList plans_{std::make_shared<const NativePlans>()};
+    bool plans_dirty_{}, plans_writable_{};
+    std::atomic<bool> plan_error_{};
     static AnomalyByteSpanV1 Bytes(std::string_view text) {
         return {reinterpret_cast<const std::uint8_t*>(text.data()), text.size()};
     }

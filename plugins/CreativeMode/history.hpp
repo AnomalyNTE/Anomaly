@@ -20,6 +20,10 @@ inline bool SameNativeKey(const NativeEdit& a,const NativeEdit& b) {
 inline bool IsNativeModified(const NativeEdit& edit) {
     return edit.hidden || edit.group != 0 || !SamePose(edit.pose,edit.original_pose) || edit.custom_data != edit.original_custom_data;
 }
+inline bool MatchesNativeFilters(const NativeEdit& edit, const NativeFilters& filters) {
+    return (!filters.kind || edit.kind == *filters.kind) && (!filters.modified || IsNativeModified(edit)) &&
+        (!filters.hidden || edit.hidden) && (!filters.colorable || edit.can_color);
+}
 inline bool SameNativeState(const NativeEdit& a,const NativeEdit& b) {
     return SamePose(a.pose,b.pose) && a.hidden == b.hidden && a.group == b.group && a.custom_data == b.custom_data;
 }
@@ -33,6 +37,7 @@ struct HistoryState {
     GroupNames names;
     std::vector<NativeEdit> native_edits;
     std::vector<std::uint64_t> native_selection;
+    std::shared_ptr<const std::vector<NativeEdit>> applied_plan;
 };
 inline HistoryState CaptureHistory(std::span<const LiveItem> items,std::span<const std::uint64_t> selection,HistoryRoot root = {},const GroupNames& names = {},std::span<const NativeEdit> native_edits = {},std::span<const std::uint64_t> native_selection = {}) {
     HistoryState result; result.objects.reserve(items.size()); result.selection.assign(selection.begin(),selection.end()); result.root = root;
@@ -51,6 +56,7 @@ struct HistoryEntry {
     std::optional<GroupNames> names_before,names_after;
     std::vector<HistoryNativeChange> native_changes;
     std::vector<std::uint64_t> native_selection_before,native_selection_after;
+    std::shared_ptr<const std::vector<NativeEdit>> plan_before,plan_after;
     bool MetadataOnly() const {
         return native_changes.empty() && std::all_of(changes.begin(),changes.end(),[](const auto& change) {
             return change.before && change.after && change.before->asset == change.after->asset &&
@@ -68,6 +74,10 @@ struct HistoryEntry {
                 (edit.custom_data.capacity() + edit.original_custom_data.capacity()) * sizeof(float);
         };
         for (const auto& change : native_changes) size += native_bytes(change.before) + native_bytes(change.after);
+        for (const auto* plan : {plan_before.get(),plan_after.get()}) if (plan) {
+            size += plan->capacity() * sizeof(NativeEdit);
+            for (const auto& edit : *plan) size += native_bytes(edit);
+        }
         const auto item_bytes = [](const Item& item) {
             return item.asset.capacity()+1+item.subgroups.capacity()*sizeof(std::uint32_t)+item.custom_data.capacity()*sizeof(float);
         };
@@ -80,6 +90,10 @@ inline HistoryEntry HistoryDifference(EditKind kind,const HistoryState& before,c
     HistoryEntry result; result.kind = kind; result.selection_before = before.selection; result.selection_after = after.selection;
     result.root_before = before.root; result.root_after = after.root;
     result.native_selection_before = before.native_selection; result.native_selection_after = after.native_selection;
+    if (before.applied_plan != after.applied_plan) {
+        result.plan_before = before.applied_plan;
+        result.plan_after = after.applied_plan;
+    }
     if (before.names != after.names) { result.names_before = before.names; result.names_after = after.names; }
     std::unordered_map<std::uint64_t,const Item*> old,newer;
     for (const auto& object : before.objects) old.emplace(object.id,&object.item);
@@ -111,6 +125,7 @@ inline HistoryEntry HistoryDifference(EditKind kind,const HistoryState& before,c
 inline HistoryState HistoryEndpoint(const HistoryEntry& entry,bool after) {
     HistoryState result; result.selection = after ? entry.selection_after : entry.selection_before; result.root = after ? entry.root_after : entry.root_before;
     result.native_selection = after ? entry.native_selection_after : entry.native_selection_before;
+    result.applied_plan = after ? entry.plan_after : entry.plan_before;
     for (const auto& change : entry.native_changes) result.native_edits.push_back(after ? change.after : change.before);
     if (const auto& names = after ? entry.names_after : entry.names_before) result.names = *names;
     for (const auto& change : entry.changes) if (const auto& item = after ? change.after : change.before) result.objects.push_back({change.id,*item});
@@ -146,6 +161,7 @@ public:
                 [&](const HistoryNativeChange& change) { return SameNativeKey(edit, change.before); });
         });
         auto before = HistoryEndpoint(entry,false),after = HistoryEndpoint(entry,true);
+        if (!entry.plan_before && !entry.plan_after) before.applied_plan = after.applied_plan = actual.applied_plan;
         if (!entry.names_before) before.names = after.names = actual.names;
         auto remaining = redo ? HistoryDifference(entry.kind,actual,after) : HistoryDifference(entry.kind,before,actual);
         auto completed = redo ? HistoryDifference(entry.kind,before,actual) : HistoryDifference(entry.kind,actual,after);
