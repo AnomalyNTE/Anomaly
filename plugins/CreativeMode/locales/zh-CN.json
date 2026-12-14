@@ -36,6 +36,8 @@
     "history.undo": "撤销",
     "history.redo": "重做",
     "history.undone": "已撤销{0}",
+    "history.undo_skipped": "已撤销 {0} 个物体，跳过 {1} 个不可用物体",
+    "history.redo_skipped": "已重做 {0} 个物体，跳过 {1} 个不可用物体",
     "history.redone": "已重做{0}",
     "history.undoing": "正在撤销{0}",
     "history.redoing": "正在重做{0}",

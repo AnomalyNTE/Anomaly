@@ -647,6 +647,24 @@ std::uint32_t NativeSelectionSingleGroup(const std::vector<NativeEdit>& edits, s
     }
     return group;
 }
+std::vector<Item> NativeCloneItems(const Context& c, std::span<const NativeEdit* const> targets, Vector offset = {}) {
+    std::unordered_map<std::uint32_t, std::size_t> total, selected;
+    for (const auto& edit : c.native_edits) if (edit.group) ++total[edit.group];
+    for (const auto* edit : targets) if (edit->group) ++selected[edit->group];
+    std::vector<Item> items;
+    items.reserve(targets.size());
+    for (const auto* edit : targets) {
+        const auto group = edit->group;
+        const bool complete = group && selected[group] > 1 && selected[group] == total[group];
+        Item spec{edit->asset, edit->pose, true, complete ? group : 0u, {}, false, false, edit->custom_data};
+        spec.pose.position = editor::geometry::Add(spec.pose.position, offset);
+        NormalizeCustomData(spec.custom_data);
+        items.push_back(std::move(spec));
+    }
+    const auto groups = PlacementGroups(c.items, items, false);
+    for (std::size_t i = 0; i < items.size(); ++i) items[i].group = groups.ids[i];
+    return items;
+}
 bool NativeSelectionHasAnyGroup(const std::vector<NativeEdit>& edits, std::span<const std::uint64_t> ids) {
     for (const auto id : ids) {
         const auto found = std::find_if(edits.begin(), edits.end(), [&](const NativeEdit& e) { return e.id == id; });
@@ -1119,13 +1137,9 @@ void ApplyTransformIntent(Context& c,const editor::TransformIntent& edit) {
                 c.native_drag_clone = {};
                 c.native_drag_clone.gesture = edit.gesture;
                 c.native_drag_clone.root_start = NativeSelectionPose(c);
-                const std::uint32_t placed_group = (src.size() > 1 && NativeSelectionSingleGroup(c.native_edits, c.selected_native_ids))
-                    ? FreeGroup(c.items) : 0u;
                 c.items.reserve(c.items.size() + src.size());
                 try {
-                    for (const auto* e : src) {
-                        Item spec{e->asset, e->pose, true, placed_group, {}, false, false, e->custom_data};
-                        NormalizeCustomData(spec.custom_data);
+                    for (const auto& spec : NativeCloneItems(c, src)) {
                         auto live = c.engine->Spawn(spec, c.next_id++, false);
                         c.native_drag_clone.members.emplace_back(live.id, live.item.pose);
                         c.items.push_back(std::move(live));
@@ -1517,13 +1531,44 @@ void BeginHistoryReplay(Context& c,bool redo) {
     auto entry = c.history.Take(redo); if (!entry) return;
     try {
         if (!entry->native_changes.empty() && entry->changes.empty() && !entry->names_before) {
+            // Unloaded components cannot be replayed. Exclude them before any writes
+            // so an interrupted batch also records only the reachable objects.
+            const auto total = entry->native_changes.size();
+            const bool changes_plan = entry->plan_before || entry->plan_after;
+            std::unordered_set<std::uint64_t> skipped;
+            std::erase_if(entry->native_changes, [&](const HistoryNativeChange& change) {
+                const auto& target = redo ? change.after : change.before;
+                if (c.engine->NativeAlive(target)) return false;
+                skipped.insert(change.before.id);
+                skipped.insert(change.after.id);
+                return true;
+            });
+            const auto skipped_count = total - entry->native_changes.size();
+            const auto feedback = [&] {
+                if (!skipped_count) return HistoryFeedback(c, entry->kind, redo);
+                const auto done = std::to_string(entry->native_changes.size()), missed = std::to_string(skipped_count);
+                const std::array args{std::string_view(done), std::string_view(missed)};
+                EditFeedback(c, redo
+                    ? c.localizer.Format("history.redo_skipped", "Redid {0} objects · Skipped {1} unavailable", args)
+                    : c.localizer.Format("history.undo_skipped", "Undid {0} objects · Skipped {1} unavailable", args));
+            };
+            if (entry->native_changes.empty()) return feedback();
+            if (skipped_count) {
+                for (auto* selection : {&entry->native_selection_before, &entry->native_selection_after})
+                    std::erase_if(*selection, [&](auto id) { return skipped.contains(id); });
+                for (auto* plan : {&entry->plan_before, &entry->plan_after}) {
+                    if (!*plan) continue;
+                    auto filtered = std::make_shared<std::vector<NativeEdit>>(**plan);
+                    std::erase_if(*filtered, [&](const NativeEdit& edit) { return skipped.contains(edit.id); });
+                    *plan = filtered->empty() ? nullptr : std::move(filtered);
+                }
+            }
             for (const auto& change : entry->native_changes) {
                 const auto& target = redo ? change.after : change.before;
                 auto found = std::find_if(c.native_edits.begin(), c.native_edits.end(), [&](const NativeEdit& e) {
                     return SameNativeKey(e, target);
                 });
                 if (found == c.native_edits.end()) {
-                    if (!c.engine->NativeAlive(target)) continue;
                     NativeEdit inserted = target;
                     // Initialize state to current world state (original_pose, visible) if not currently tracked
                     inserted.pose = target.original_pose;
@@ -1534,7 +1579,6 @@ void BeginHistoryReplay(Context& c,bool redo) {
                     c.native_edits.push_back(std::move(inserted));
                     found = std::prev(c.native_edits.end());
                 }
-                if (!c.engine->NativeAlive(*found)) continue;
                 if (entry->kind == EditKind::variant) {
                     // A color-only undo must not rebuild transforms or physics.
                     if (found->custom_data != target.custom_data && !c.engine->SetNativeCustomData(*found,target.custom_data))
@@ -1543,7 +1587,7 @@ void BeginHistoryReplay(Context& c,bool redo) {
                     ApplyNativeState(c, *found, target);
                 }
             }
-            if (entry->plan_before || entry->plan_after)
+            if (changes_plan)
                 c.applied_plan = redo ? entry->plan_after : entry->plan_before;
             const auto& wanted_native = redo ? entry->native_selection_after : entry->native_selection_before;
             c.selected_native_ids.clear();
@@ -1559,7 +1603,7 @@ void BeginHistoryReplay(Context& c,bool redo) {
             c.ground_cache = {};
             c.editor_frame.store({});
             ++c.edit_revision; ++c.scene_revision;
-            HistoryFeedback(c, entry->kind, redo);
+            feedback();
             c.history.Complete(std::move(*entry), redo);
             return;
         }
@@ -2729,11 +2773,7 @@ void ExecuteAction(Context& c, const Command& command) {
         if (targets.empty()) break;
         if (targets.size() > Limits::SpawnBatch || c.items.size() + targets.size() > SceneLimit(c))
             throw std::runtime_error(c.localizer.Text("error.limit", "The scene object limit has been reached"));
-        const std::uint32_t placed_group = (targets.size() > 1 && NativeSelectionSingleGroup(c.native_edits, target_ids))
-            ? FreeGroup(c.items) : 0u;
-        for (const auto* edit : targets) {
-            Item spec{edit->asset, edit->pose, true, placed_group, {}, false, false, edit->custom_data};
-            NormalizeCustomData(spec.custom_data);
+        for (auto& spec : NativeCloneItems(c, targets)) {
             c.restore_queue.emplace_back(std::move(spec), SpawnMode::raw);
         }
         c.spawn_selection.clear();

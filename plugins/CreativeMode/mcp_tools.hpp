@@ -893,17 +893,10 @@ private:
             Check(!targets.empty(), "mcp.error_ids", "Invalid or missing object IDs");
             Check(targets.size() <= Limits::SpawnBatch && c_.items.size() + targets.size() <= SceneLimit(c_),
                 "error.limit", "The scene object limit has been reached");
-            const std::uint32_t placed_group = (targets.size() > 1 && NativeSelectionSingleGroup(c_.native_edits, target_ids))
-                ? FreeGroup(c_.items) : 0u;
             std::vector<QueuedSpawn> queued;
             queued.reserve(targets.size());
-            for (const auto* edit : targets) {
-                Pose pose = edit->pose;
-                for (std::size_t a = 0; a < 3; ++a) pose.position[a] += offset[a];
-                Item spec{edit->asset, pose, true, placed_group, {}, false, false, edit->custom_data};
-                NormalizeCustomData(spec.custom_data);
+            for (auto& spec : NativeCloneItems(c_, targets, offset))
                 queued.emplace_back(std::move(spec), SpawnMode::raw);
-            }
             Begin("clone_native", Phase::queue, queued.size());
             BeginEdit(c_, EditKind::place);
             c_.restore_queue.assign(queued.begin(), queued.end());

@@ -81,31 +81,30 @@ public:
                 }
                 engine.ConfigureCapture(engine.Resolve(component_));
                 break;
-            case 1:
+            case 1: {
                 if (!capture_.actor.id || !component_.id || !engine.Alive(capture_) || !engine.Resolve(component_)) {
                     phase_ = 0; loading_asset_.clear(); break;
                 }
                 if (!EnsureMesh(engine,pending_->asset)) { --phase_; break; }
                 if (asset_ != pending_->asset || !model_.actor.id || !engine.Alive(model_)) {
-                    const auto component = engine.Resolve(component_);
-                    engine.Call("/Script/Engine.SceneCaptureComponent:ClearShowOnlyComponents",component);
                     if (model_.actor.id) engine.Destroy(model_);
                     const auto pose = engine.PreviewMeshPose(pending_->asset,stage);
                     model_ = engine.Spawn({pending_->asset,pose,false},0,true,false); asset_ = pending_->asset;
                     applied_custom_data_.clear();
-                    if (!pending_->custom_data.empty()) {
-                        engine.SetCustomData(model_,pending_->custom_data);
-                        applied_custom_data_ = pending_->custom_data;
-                    }
-                    engine.PreviewOnly(model_);
-                    engine.Call("/Script/Engine.SceneCaptureComponent:ShowOnlyActorComponents",component,[&](Parameters& p) {
-                        p.Put("InActor",engine.Resolve(model_.actor)); p.Put("bIncludeFromChildActors",false);
-                    });
-                } else if (applied_custom_data_ != pending_->custom_data) {
+                }
+                // The capture component can be recreated independently of the mesh.
+                const auto component = engine.Resolve(component_);
+                engine.PreviewOnly(model_);
+                engine.Call("/Script/Engine.SceneCaptureComponent:ClearShowOnlyComponents",component);
+                engine.Call("/Script/Engine.SceneCaptureComponent:ShowOnlyActorComponents",component,[&](Parameters& p) {
+                    p.Put("InActor",engine.Resolve(model_.actor)); p.Put("bIncludeFromChildActors",false);
+                });
+                if (applied_custom_data_ != pending_->custom_data) {
                     engine.SetCustomData(model_,pending_->custom_data);
                     applied_custom_data_ = pending_->custom_data;
                 }
                 break;
+            }
             case 2:
                 if (target_.id && last_key_ != pending_->key) ReleaseTarget(engine);
                 if (!target_.id) target_ = engine.CreateSharedTarget(engine.Resolve(component_),PreviewSize);
