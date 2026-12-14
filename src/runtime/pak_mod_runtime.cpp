@@ -1311,10 +1311,10 @@ struct PakModRuntime::Impl final {
                     });
                 };
                 if (!StartupOpen() || !std::all_of(startup_choices.begin(), startup_choices.end(), unchanged)) {
+                    // No unmasked startup container has been mounted; fall back to normal hot loading.
                     startup_pending = false;
-                    full_fidelity = world_reload_pending = true;
-                    PublishStatus();
-                    return desired;
+                    restart_prepared = false;
+                    startup_choices.clear();
                 }
             }
             const bool switching_directory = EnginePathKey(previous_directory) != EnginePathKey(options.mod_directory);
@@ -1357,7 +1357,6 @@ struct PakModRuntime::Impl final {
         if (startup) {
             // One admission only. Even a partial failure must not reopen this window.
             startup_pending = false;
-            full_fidelity = world_reload_pending = true;
             desired = std::move(startup_choices);
         }
         std::vector<PakModEntrySnapshot> releases;
@@ -1420,6 +1419,9 @@ struct PakModRuntime::Impl final {
             } catch (const std::exception& error) { refuse(candidate, error); }
         }
         if (startup && !StartupOpen()) {
+            // Nothing was mounted yet; let the next pass reconcile via normal hot loading.
+            restart_prepared = false;
+            reconcile_pending = true;
             PublishStatus();
             return desired;
         }
@@ -1460,13 +1462,17 @@ struct PakModRuntime::Impl final {
             // cannot be removed, mounting B would leave both conflicting variants active.
             if (!release_failed && !refused.contains(candidate.id)) {
                 if (startup && !StartupOpen()) break;
+                if (startup) full_fidelity = true;
                 MountEntry(candidate, compatibility_plans[candidate.id]);
                 if (compatibility_containers.contains(candidate.id) && !containers.contains(candidate.id)) break;
             }
         }
+        // Admission can also close between preflight and the first mount.
+        const bool retry_hot = startup && !full_fidelity;
+        if (retry_hot) restart_prepared = false;
         PruneRemoved(desired);
         // Ordinary failures retry; native faults require a changed file or an explicit operation.
-        reconcile_pending = release_failed || !refused.empty() ||
+        reconcile_pending = retry_hot || release_failed || !refused.empty() ||
             std::any_of(compatibility_containers.begin(), compatibility_containers.end(),
             [&](const auto& entry) { return !containers.contains(entry.first); });
         {
@@ -1474,7 +1480,7 @@ struct PakModRuntime::Impl final {
             reconcile_pending = reconcile_pending || std::any_of(entries.begin(), entries.end(),
                 [](const auto& entry) { return entry.state == PakModState::Failed && !entry.native_fault; });
         }
-        world_reload_pending = staged_extras || (startup && Mounted().size() != desired.size()) ||
+        world_reload_pending = (startup && full_fidelity && (staged_extras || Mounted().size() != desired.size())) ||
             std::any_of(compatibility_containers.begin(), compatibility_containers.end(),
                 [](const auto& item) { return !item.second.retained_packages.empty(); });
         PublishStatus();

@@ -327,9 +327,9 @@ void ANOMALY_CALL Worker(void*, AnomalyGenerationHandleV1) noexcept {
             for (const auto& row : rows) {
                 current_keys.insert(row.key);
                 const auto old = previous_enabled.find(row.key);
-                // Mounts can precede this plugin while the original HUD is already resident.
-                // Reconcile enabled resources once on first discovery as well as on later changes.
-                const bool changed = !g.catalog_seen ? row.enabled :
+                // First discovery establishes the selection/index baseline. Startup-enabled mods
+                // are already handled by mounting; only subsequent changes need a live refresh.
+                const bool changed = g.catalog_seen &&
                     (old == previous_enabled.end() ? row.enabled : old->second != row.enabled);
                 const bool refresh = changed || (replaced && row.enabled);
                 if (!replaced && !changed && g.visual_index.contains(row.key)) continue;

@@ -212,8 +212,10 @@ Unsupported or ambiguous vehicle defaults also use this package-level fallback.
 The in-game Mod Manager rebuilds the local player's HUD through `PlayerController.ClientSetHUD`
 and updates resident GameMode objects and CDOs' reflected `HUDClass` references for future worlds.
 Disabling the mod rebuilds the original HUD; existing object memory is never reinterpreted with a new layout.
-Transient HUD state resets. The plugin detects Launcher selection changes and performs one initial
-refresh for enabled mods whose original resources may already be resident. Without this plugin,
+Transient HUD state resets. The first enumeration establishes a selection and resource-index baseline;
+it does not hot-refresh mods that were already enabled at startup. Later selection changes, including
+Launcher operations, and container-file changes trigger refreshes. After attaching Runtime to a running
+game, toggle the mod to refresh supported resources that are already resident. Without this plugin,
 Launcher synchronizes containers only. The actual teleport effect still requires in-game verification.
 While a teleport or cinematic owns the view target, the existing HUD is kept; wait for the camera
 to return to the player and toggle the mod again so its rendering-restoration logic is not interrupted.
