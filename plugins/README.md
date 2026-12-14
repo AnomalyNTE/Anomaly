@@ -9,6 +9,7 @@
 - `FakeUID`
 - `CameraTools`
 - `TeleportCamera`
+- `TimeOfDay`
 - `CameraBlurFix`
 - `FpsUnlocker`
 - `BetterPose`
