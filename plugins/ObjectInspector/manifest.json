@@ -1,0 +1,25 @@
+{
+  "schemaVersion": 2,
+  "id": "anomaly.object-inspector",
+  "name": "Object Inspector",
+  "description": "Edit CreativeMode transforms and color slots and inspect the component hierarchy and reflected properties",
+  "author": "Anomaly",
+  "license": "AGPL-3.0-only",
+  "audience": "developer",
+  "version": "1.0.0",
+  "entry": "plugin.dll",
+  "api": { "major": 1, "minMinor": 0, "maxMinor": 0 },
+  "games": ["nte"],
+  "builds": ["nte-*"],
+  "loadPhase": "game-ready",
+  "dependencies": [{"id": "anomaly.creative-mode", "version": ">=1.6.3", "optional": true}],
+  "services": [
+    {"id": "anomaly.ipc", "minVersion": 1},
+    {"id": "anomaly.ui", "minVersion": 1},
+    {"id": "anomaly.window", "minVersion": 1},
+    {"id": "anomaly.localization", "minVersion": 1},
+    {"id": "anomaly.config", "minVersion": 1},
+    {"id": "anomaly.scheduler", "minVersion": 1}
+  ],
+  "capabilities": ["ipc", "ui", "ui-window", "configuration", "scheduler"]
+}

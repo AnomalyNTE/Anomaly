@@ -1,0 +1,317 @@
+#pragma once
+// Included inside ObjectInspector's anonymous namespace in plugin.cpp.
+
+void DrawSearchView(Inspector& c, const AnomalyUiServiceV1& ui) {
+    const auto& localizer = c.localizer;
+    const auto text = [&](std::string_view s) {
+        if (ui.struct_size >= offsetof(AnomalyUiServiceV1,text_wrapped)+sizeof(ui.text_wrapped) && ui.text_wrapped)
+            ui.text_wrapped(ui.user,StringView(s));
+        else ui.text(ui.user,StringView(s));
+    };
+    const auto button = [&](const std::string& s) { return ui.button(ui.user,StringView(s),0,0) != 0; };
+    const auto select_button = [&](const std::string& s, bool active) {
+        if (ui.struct_size >= offsetof(AnomalyUiServiceV1,button_selected)+sizeof(ui.button_selected) && ui.button_selected)
+            return ui.button_selected(ui.user,StringView(s),0,0,active ? 1 : 0,1) != 0;
+        return ui.button(ui.user,StringView((active ? "> " : "") + s),0,0) != 0;
+    };
+    const auto next = [&] { ui.same_line(ui.user,0,-1); };
+    const auto run_search = [&](std::size_t page) {
+        c.search_page = page;
+        if (c.search_world_mode) {
+            SendQuery(c, Json{{"action","list_world_actors"},{"query",c.search_query},{"classFilter",c.search_class},{"page",page}});
+        } else {
+            Json q{{"action","search_objects"},{"query",c.search_query},{"classFilter",c.search_class},
+                   {"cdoOnly",c.search_cdo_only != 0},{"page",page}};
+            if (c.search_outer_index >= 0) q["outerIndex"] = c.search_outer_index;
+            SendQuery(c, std::move(q));
+        }
+    };
+    if (select_button(localizer.Text("search.gobjects","All GObjects") + "###sm_go", !c.search_world_mode) && c.search_world_mode) {
+        c.search_world_mode = false;
+        run_search(0);
+    }
+    next();
+    if (select_button(localizer.Text("search.world_actors","World Actors") + "###sm_wa", c.search_world_mode) && !c.search_world_mode) {
+        c.search_world_mode = true;
+        run_search(0);
+    }
+    if (!c.search_world_mode) {
+        next();
+        ui.checkbox(ui.user,StringView(localizer.Text("search.cdo_only","CDO only")),&c.search_cdo_only);
+    }
+    ui.input_text(ui.user,StringView(localizer.Text("search.name_filter","Name or class")),c.search_query,sizeof(c.search_query),0);
+    next();
+    if (button(localizer.Text("search.run","Search") + "##srun")) run_search(0);
+    ui.input_text(ui.user,StringView(localizer.Text("search.class_filter","Class filter")),c.search_class,sizeof(c.search_class),0);
+    next();
+    if (button(localizer.Text("view.clear","Clear") + "##sclr")) {
+        c.search_query[0] = 0; c.search_class[0] = 0; c.search_cdo_only = 0;
+        c.search_outer_index = -1; c.search_outer_label.clear();
+        run_search(0);
+    }
+    if (!c.search_world_mode && c.search_outer_index >= 0) {
+        const std::array oargs{std::string_view(c.search_outer_label)};
+        text(localizer.Format("search.outer_badge","Showing children of Outer: {0}",oargs));
+        next();
+        if (button(localizer.Text("view.clear","Clear") + "##souter_clr")) {
+            c.search_outer_index = -1; c.search_outer_label.clear();
+            run_search(0);
+        }
+    }
+    const auto res = c.search_world_mode ? c.world_result.load() : c.search_result.load();
+    if (!res) {
+        if (!c.pending.load()) run_search(0);
+        return text(localizer.Text("search.hint","Click Search to browse UE5 objects or World Actors"));
+    }
+    const auto page_s = std::to_string(res->page + 1);
+    const auto cnt_s = std::to_string(res->items.size());
+    const std::array info_args{std::string_view(page_s), std::string_view(cnt_s)};
+    text(localizer.Format("search.status","Page {0} · {1} results",info_args));
+    if (res->page > 0) {
+        next();
+        if (button(localizer.Text("view.prev","Previous") + "##sprev") && !c.pending.load()) run_search(res->page - 1);
+    }
+    if (res->has_more) {
+        next();
+        if (button(localizer.Text("view.next","Next") + "##snext") && !c.pending.load()) run_search(res->page + 1);
+    }
+    if (ui.begin_child(ui.user,StringView("##search_list"),0,0,0)) {
+        if (res->items.empty()) {
+            text(localizer.Text("search.empty","No matching objects"));
+        } else if (ui.begin_table(ui.user,StringView("##search_tbl"),3,0,0,0)) {
+            const auto cell = [&](std::string_view s) { ui.table_next_column(ui.user); text(s); };
+            ui.table_next_row(ui.user);
+            cell(localizer.Text("search.col_name","Object"));
+            cell(localizer.Text("search.col_type","Class"));
+            cell(localizer.Text("search.col_outer","Outer / Level"));
+            std::int32_t open_idx{-1};
+            for (std::size_t i = 0; i < res->items.size(); ++i) {
+                const auto& item = res->items[i];
+                ui.table_next_row(ui.user);
+                ui.table_next_column(ui.user);
+                if (button(localizer.Text("search.open","Inspect") + "###sopen_" + std::to_string(i)))
+                    open_idx = item.index;
+                next();
+                text(item.name);
+                cell(item.type);
+                cell(item.outer);
+            }
+            ui.end_table(ui.user);
+            if (open_idx >= 0) SendQuery(c, Json{{"action","open_object"},{"index",open_idx}});
+        }
+    }
+    ui.end_child(ui.user);
+}
+
+void DrawHooksView(Inspector& c, const AnomalyUiServiceV1& ui) {
+    const auto& localizer = c.localizer;
+    const auto text = [&](std::string_view s) {
+        if (ui.struct_size >= offsetof(AnomalyUiServiceV1,text_wrapped)+sizeof(ui.text_wrapped) && ui.text_wrapped)
+            ui.text_wrapped(ui.user,StringView(s));
+        else ui.text(ui.user,StringView(s));
+    };
+    const auto button = [&](const std::string& s) { return ui.button(ui.user,StringView(s),0,0) != 0; };
+    const auto next = [&] { ui.same_line(ui.user,0,-1); };
+    const auto hooks = c.hook_result.load();
+    if (!hooks) {
+        if (!c.pending.load()) SendQuery(c, Json{{"action","hook_poll"}});
+        return text(localizer.Text("hook.loading","Loading ProcessEvent monitor"));
+    }
+    if (!hooks->available)
+        return text(localizer.Text("hook.unavailable","ProcessEvent service is unavailable in this session"));
+    if (button(hooks->paused ? localizer.Text("hook.resume","Resume") : localizer.Text("hook.pause","Pause")))
+        SendQuery(c, Json{{"action","hook_pause"},{"paused",!hooks->paused}});
+    next();
+    int ignore_tick = hooks->ignore_tick ? 1 : 0;
+    if (ui.checkbox(ui.user,StringView(localizer.Text("hook.ignore_tick","Ignore Tick")),&ignore_tick))
+        SendQuery(c, Json{{"action","hook_pause"},{"ignoreTick",ignore_tick != 0}});
+    next();
+    if (button(localizer.Text("hook.clear_log","Clear log")))
+        SendQuery(c, Json{{"action","hook_clear"},{"logOnly",true}});
+    next();
+    if (button(localizer.Text("hook.clear_all","Remove all")))
+        SendQuery(c, Json{{"action","hook_clear"},{"logOnly",false}});
+    next();
+    if (button(localizer.Text("view.refresh","Refresh") + "##hpoll"))
+        SendQuery(c, Json{{"action","hook_poll"}});
+    ui.input_text(ui.user,StringView(localizer.Text("hook.filter","Filter log")),c.hook_filter,sizeof(c.hook_filter),0);
+    next();
+    if (button(localizer.Text("view.clear","Clear") + "##hclr")) c.hook_filter[0] = 0;
+    ui.separator(ui.user);
+    text(localizer.Text("hook.rules_title","Watched methods (add from any object's Methods tab)"));
+    const float rheight = std::min(130.0f, 34.0f + 28.0f * static_cast<float>(std::max<std::size_t>(1, hooks->rules.size())));
+    if (ui.begin_child(ui.user,StringView("##hook_rules"),0,rheight,0)) {
+        if (hooks->rules.empty()) {
+            text(localizer.Text("hook.no_rules","No active method watches"));
+        } else if (ui.begin_table(ui.user,StringView("##hook_rules_tbl"),3,0,0,0)) {
+            const auto cell = [&](std::string_view s) { ui.table_next_column(ui.user); text(s); };
+            ui.table_next_row(ui.user);
+            cell(localizer.Text("view.method_name","Method"));
+            cell(localizer.Text("hook.scope","Scope"));
+            cell(localizer.Text("hook.hits","Hits"));
+            std::uint64_t remove_id{};
+            std::int32_t inspect_rule_idx{-1};
+            for (const auto& r : hooks->rules) {
+                ui.table_next_row(ui.user);
+                ui.table_next_column(ui.user);
+                if (button(localizer.Text("hook.remove","Stop") + "###hrm_" + std::to_string(r.id)))
+                    remove_id = r.id;
+                if (r.object_index >= 0) {
+                    next();
+                    if (button(localizer.Text("search.open","Inspect") + "###hro_" + std::to_string(r.id)))
+                        inspect_rule_idx = r.object_index;
+                }
+                next();
+                if (r.method == "*") text(localizer.Text("hook.all_methods","All methods (object)"));
+                else text(r.owner.empty() ? r.method : (r.owner + "::" + r.method));
+                cell(r.object_label.empty() ? localizer.Text("hook.all_instances","All instances") : r.object_label);
+                cell(std::to_string(r.hits));
+            }
+            ui.end_table(ui.user);
+            if (remove_id) SendQuery(c, Json{{"action","hook_remove"},{"id",remove_id}});
+            else if (inspect_rule_idx >= 0) SendQuery(c, Json{{"action","open_object"},{"index",inspect_rule_idx}});
+        }
+    }
+    ui.end_child(ui.user);
+    ui.separator(ui.user);
+    text(localizer.Text("hook.log_title","Recent calls (newest first)"));
+    if (ui.begin_child(ui.user,StringView("##hook_events"),0,0,0)) {
+        if (hooks->events.empty()) {
+            text(localizer.Text("hook.no_events","No calls captured yet"));
+        } else if (ui.begin_table(ui.user,StringView("##hook_events_tbl"),3,0,0,0)) {
+            const auto cell = [&](std::string_view s) { ui.table_next_column(ui.user); text(s); };
+            ui.table_next_row(ui.user);
+            cell(localizer.Text("search.col_name","Object"));
+            cell(localizer.Text("view.method_name","Method"));
+            cell(localizer.Text("hook.args","Arguments"));
+            Json pending_ev_action;
+            for (auto it = hooks->events.rbegin(); it != hooks->events.rend(); ++it) {
+                if (c.hook_filter[0] && !ui.filter_match(ui.user,StringView(c.hook_filter),
+                        StringView(it->object + " " + it->type + " " + it->method + " " + it->args))) continue;
+                ui.table_next_row(ui.user);
+                ui.table_next_column(ui.user);
+                if (it->object_index >= 0) {
+                    const auto sid = std::to_string(it->seq);
+                    if (button(localizer.Text("search.open","Inspect") + "###heo_" + sid))
+                        pending_ev_action = Json{{"action","open_object"},{"index",it->object_index}};
+                    next();
+                    if (button(localizer.Text("clip.copy","Copy") + "###hec_" + sid))
+                        pending_ev_action = Json{{"action","open_object"},{"index",it->object_index},{"clipboard",true}};
+                    next();
+                }
+                text("#" + std::to_string(it->seq) + " " + it->object + " (" + it->type + ")");
+                ui.table_next_column(ui.user);
+                if (it->object_index >= 0 && !it->method.empty()) {
+                    if (button(localizer.Text("hook.locate_method","Method") + "###hem_" + std::to_string(it->seq))) {
+                        c.pending_prefill_method = it->method;
+                        c.pending_prefill_args = it->arg_values;
+                        pending_ev_action = Json{{"action","open_object"},{"index",it->object_index},{"openMethod",it->method}};
+                    }
+                    next();
+                }
+                text(it->method);
+                ui.table_next_column(ui.user);
+                if (!it->args.empty()) {
+                    if (button(localizer.Text("hook.copy_args","Copy args") + "###hea_" + std::to_string(it->seq))) {
+                        c.feedback = CopyTextToSystemClipboard(it->args) ? 1 : -1;
+                        c.until = Clock::now() + std::chrono::seconds(2);
+                    }
+                    next();
+                }
+                text(it->args);
+            }
+            ui.end_table(ui.user);
+            if (!pending_ev_action.is_null()) SendQuery(c, std::move(pending_ev_action));
+        }
+    }
+    ui.end_child(ui.user);
+}
+
+void DrawUiPickView(Inspector& c, const AnomalyUiServiceV1& ui) {
+    const auto& localizer = c.localizer;
+    const auto text = [&](std::string_view s) {
+        if (ui.struct_size >= offsetof(AnomalyUiServiceV1,text_wrapped)+sizeof(ui.text_wrapped) && ui.text_wrapped)
+            ui.text_wrapped(ui.user,StringView(s));
+        else ui.text(ui.user,StringView(s));
+    };
+    const auto button = [&](const std::string& s) { return ui.button(ui.user,StringView(s),0,0) != 0; };
+    const auto select_button = [&](const std::string& s, bool active) {
+        if (ui.struct_size >= offsetof(AnomalyUiServiceV1,button_selected)+sizeof(ui.button_selected) && ui.button_selected)
+            return ui.button_selected(ui.user,StringView(s),0,0,active ? 1 : 0,1) != 0;
+        return ui.button(ui.user,StringView((active ? "> " : "") + s),0,0) != 0;
+    };
+    const auto next = [&] { ui.same_line(ui.user,0,-1); };
+
+    if (select_button((c.ui_picking ? localizer.Text("uipick.stop","Freeze list (F8 / Middle click)")
+                                    : localizer.Text("uipick.start","Start live hover pick")) + "###uip_tog", c.ui_picking)) {
+        c.ui_picking = !c.ui_picking;
+        if (c.ui_picking) {
+            c.ui_pick_next = Clock::now();
+            SendQuery(c, Json{{"action","pick_ui"}});
+        }
+    }
+    next();
+    if (button(localizer.Text("uipick.once","Capture once") + "##uip_once"))
+        SendQuery(c, Json{{"action","pick_ui"}});
+    next();
+    if (button(localizer.Text("uipick.clear_list","Clear list") + "##uip_clrl")) {
+        c.ui_picking = false;
+        auto empty = std::make_shared<UiPickSnapshot>();
+        empty->available = true;
+        c.ui_pick_result.store(std::move(empty));
+    }
+    text(localizer.Text("uipick.hint","Start live pick, hover over any game UI widget, then press F8 or Middle-click to freeze results"));
+    ui.input_text(ui.user,StringView(localizer.Text("uipick.filter","Filter widgets")),c.ui_pick_filter,sizeof(c.ui_pick_filter),0);
+    next();
+    if (button(localizer.Text("view.clear","Clear") + "##uip_clr")) c.ui_pick_filter[0] = 0;
+    ui.separator(ui.user);
+
+    const auto snap = c.ui_pick_result.load();
+    if (!snap) return text(localizer.Text("uipick.loading","Reading UMG widgets under cursor"));
+    if (!snap->available) return text(localizer.Text("uipick.unavailable","UMG widget picking is unavailable in this world"));
+
+    const auto mx = std::to_string(static_cast<int>(std::llround(snap->mouse_x)));
+    const auto my = std::to_string(static_cast<int>(std::llround(snap->mouse_y)));
+    const auto sc = std::to_string(snap->scanned);
+    const auto vs = std::to_string(snap->visible);
+    const auto cnt = std::to_string(snap->items.size());
+    const std::array sargs{std::string_view(mx), std::string_view(my), std::string_view(sc), std::string_view(vs), std::string_view(cnt)};
+    text(localizer.Format("uipick.status","Cursor ({0}, {1}) · Scanned {2} ({3} visible) · {4} hits",sargs));
+
+    if (ui.begin_child(ui.user,StringView("##uipick_list"),0,0,0)) {
+        if (snap->items.empty()) {
+            text(localizer.Text("uipick.empty","No visible UMG widgets under cursor"));
+        } else if (ui.begin_table(ui.user,StringView("##uipick_tbl"),3,0,0,0)) {
+            const auto cell = [&](std::string_view s) { ui.table_next_column(ui.user); text(s); };
+            ui.table_next_row(ui.user);
+            cell(localizer.Text("uipick.col_widget","Widget"));
+            cell(localizer.Text("search.col_type","Class"));
+            cell(localizer.Text("uipick.col_info","Size / Outer"));
+            Json pending_action;
+            for (std::size_t i = 0; i < snap->items.size(); ++i) {
+                const auto& it = snap->items[i];
+                if (c.ui_pick_filter[0] && !ui.filter_match(ui.user,StringView(c.ui_pick_filter),
+                        StringView(it.name + " " + it.type + " " + it.outer))) continue;
+                ui.table_next_row(ui.user);
+                ui.table_next_column(ui.user);
+                if (button(localizer.Text("search.open","Inspect") + "###uipo_" + std::to_string(i)))
+                    pending_action = Json{{"action","open_object"},{"index",it.index}};
+                next();
+                if (button(localizer.Text("clip.copy","Copy") + "###uipc_" + std::to_string(i)))
+                    pending_action = Json{{"action","open_object"},{"index",it.index},{"clipboard",true}};
+                next();
+                text(it.hovered ? ("[*] " + it.name) : it.name);
+                cell(it.type);
+                const std::string info = std::to_string(it.width) + "x" + std::to_string(it.height) +
+                                         (it.outer.empty() ? std::string{} : (" · " + it.outer));
+                cell(info);
+            }
+            ui.end_table(ui.user);
+            if (!pending_action.is_null()) {
+                c.ui_picking = false;
+                SendQuery(c, std::move(pending_action));
+            }
+        }
+    }
+    ui.end_child(ui.user);
+}

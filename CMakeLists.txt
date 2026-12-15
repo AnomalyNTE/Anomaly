@@ -1602,6 +1602,11 @@ if(ANOMALY_BUILD_BUILTIN_PLUGINS)
         MANIFEST plugins/CreativeMode/manifest.json
         PACKAGE_NAME CreativeMode
         OUTPUT_DIRECTORY "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/builtin-plugins/CreativeMode")
+    anomaly_add_plugin(anomaly_builtin_object_inspector TEST_PLUGIN
+        SOURCES plugins/ObjectInspector/plugin.cpp
+        MANIFEST plugins/ObjectInspector/manifest.json
+        PACKAGE_NAME ObjectInspector
+        OUTPUT_DIRECTORY "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/builtin-plugins/ObjectInspector")
     anomaly_add_plugin(anomaly_builtin_health_display
         SOURCES plugins/HealthDisplay/plugin.cpp
         MANIFEST plugins/HealthDisplay/manifest.json
@@ -2346,6 +2351,7 @@ if(ANOMALY_BUILD_BUILTIN_PLUGINS)
     if(ANOMALY_BUILD_TEST_PLUGINS)
         list(APPEND ANOMALY_BUILTIN_PLUGIN_TARGETS
             anomaly_builtin_creative_mode
+            anomaly_builtin_object_inspector
             anomaly_builtin_nte_movement_hold
             anomaly_builtin_nte_navigation anomaly_builtin_nte_pickup_demo
             anomaly_builtin_teleport_landmarks_probe
@@ -2359,6 +2365,8 @@ if(ANOMALY_BUILD_BUILTIN_PLUGINS)
             "${CMAKE_CURRENT_BINARY_DIR}/creative_mcp_guide.hpp" @ONLY)
         target_include_directories(anomaly_builtin_creative_mode PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
         target_compile_options(anomaly_builtin_creative_mode PRIVATE /utf-8)
+        target_link_libraries(anomaly_builtin_object_inspector PRIVATE nlohmann_json::nlohmann_json)
+        target_compile_options(anomaly_builtin_object_inspector PRIVATE /utf-8)
         target_link_libraries(anomaly_builtin_mod_name_export PRIVATE nlohmann_json::nlohmann_json)
         target_compile_options(anomaly_builtin_mod_name_export PRIVATE /utf-8)
     endif()
