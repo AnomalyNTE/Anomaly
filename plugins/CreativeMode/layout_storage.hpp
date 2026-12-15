@@ -40,7 +40,7 @@ public:
         return {{"generation",generation},{"parts",parts},{"bytes",bytes.size()}};
     }
     void Remove(const nlohmann::json& record) const {
-        if (!record.is_object() || !storage_ || !storage_->remove) return;
+        if (!record.is_object() || !storage_ || storage_->struct_size < offsetof(AnomalyStorageServiceV1, remove) + sizeof(storage_->remove) || !storage_->remove) return;
         const auto generation = record.at("generation").get<std::uint64_t>();
         for (std::size_t i = 0; i < record.at("parts").get<std::size_t>(); ++i)
             static_cast<void>(storage_->remove(storage_->user,anomaly::sdk::StringView(Path(generation,i))));

@@ -1306,6 +1306,7 @@ bool DrawEditorToolbar(Context& c, const AnomalyUiServiceV1& ui) {
     ui.set_next_window_size(ui.user, init_w, init_h, 8u);
     int help_open = 1;
     if (ui.begin_popup_modal(ui.user,StringView(help),&help_open,0)) {
+        struct EndPopup { const AnomalyUiServiceV1& ui; ~EndPopup() { ui.end_popup(ui.user); } } end_popup{ui};
         const auto modal = Layout(ui);
         {
             ChildPanel body{ui,"editor-help-body",0.0f,-(modal.frame_height + modal.item_spacing_y * 2.0f)};
@@ -1334,7 +1335,6 @@ bool DrawEditorToolbar(Context& c, const AnomalyUiServiceV1& ui) {
             }
         }
         if (ui.button(ui.user,StringView(c.localizer.Text("editor.close_help","Close")),0,0) || !help_open) ui.close_current_popup(ui.user);
-        ui.end_popup(ui.user);
     }
     return changed;
 }

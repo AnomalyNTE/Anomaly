@@ -1329,6 +1329,12 @@ public:
             } catch (...) {}
         }
         const auto result = TraceNativeSurface(edit, ignored);
+        if (exclude.disabled_fg_phys) {
+            exclude.disabled_fg_phys = false;
+            const auto* vt = ValidateFastGeoVtable(comp);
+            if (!vt || !vt->physics_valid) LocalizedStatus("error.native_write", "Could not apply native object changes");
+            FastGeoCreatePhysics(comp, *vt);
+        }
         if (exclude.parked_ism) {
             UpdateInstance(comp, edit.instance_index, NativeWorldTransform(edit, edit.pose), false);
             exclude.parked_ism = false;
@@ -2095,11 +2101,11 @@ public:
                             static_cast<std::uint32_t>(chunks_count), Offset("objects.chunkSize"),
                             Offset("objects.itemStride"), Offset("objects.objectOffset"), Offset("object.class"),
                             fg_class, containers.data(), containers.size(), &found_count)) {
+                        if (found_count && found_count == containers.size()) result.truncated = true;
                         if (cursor && !cursor->initialized) {
                             cursor->owners.reserve(found_count);
                             for (std::size_t i = 0; i < found_count; ++i) cursor->owners.push_back(Pin(containers[i]));
                             cursor->initialized = true;
-                            result.truncated = found_count == containers.size();
                             return result;
                         }
                         std::unordered_map<Address, std::pair<Vector, Vector>> mesh_bounds_cache;
@@ -2222,6 +2228,9 @@ public:
                                 } catch (...) { continue; }
                             }
                         }
+                    } else {
+                        // A failed registry walk cannot establish a unique plan match.
+                        result.truncated = true;
                     }
                 }
             }
@@ -2889,28 +2898,31 @@ private:
             return edit.fastgeo_comp;
         } catch (...) { return 0; }
     }
+    [[noreturn]] void FastGeoCallFailed() {
+        faulted_ = true;
+        LocalizedStatus("error.native_write", "Could not apply native object changes");
+    }
     void FastGeoRebuildRender(Address comp, const FastGeoVtable& vt, bool create) {
         if (!vt.render_valid) return;
-        if (Read<Address>(comp + fg_.scene_proxy_offset) != 0) {
-            InvokeVoid2(vt.destroy_render, comp, 0);
-        }
-        if (create) {
-            InvokeVoid1(vt.create_render, comp + fg_.subobj_offset);
-        }
+        if (faulted_) FastGeoCallFailed();
+        if (Read<Address>(comp + fg_.scene_proxy_offset) && !InvokeVoid2(vt.destroy_render, comp, 0))
+            FastGeoCallFailed();
+        if (create && !InvokeVoid1(vt.create_render, comp + fg_.subobj_offset))
+            FastGeoCallFailed();
     }
     void FastGeoDestroyPhysics(Address comp, const FastGeoVtable& vt) {
         if (!vt.physics_valid) return;
-        if (Read<std::uint32_t>(comp + fg_.physics_state_offset) == fg_.physics_state_created) {
-            InvokeVoid1(vt.destroy_phys, comp);
-            InvokeVoid1(vt.fin_destroy_phys, comp);
-        }
+        if (faulted_) FastGeoCallFailed();
+        if (Read<std::uint32_t>(comp + fg_.physics_state_offset) == fg_.physics_state_created &&
+            (!InvokeVoid1(vt.destroy_phys, comp) || !InvokeVoid1(vt.fin_destroy_phys, comp)))
+            FastGeoCallFailed();
     }
     void FastGeoCreatePhysics(Address comp, const FastGeoVtable& vt) {
         if (!vt.physics_valid) return;
-        if (Read<std::uint32_t>(comp + fg_.physics_state_offset) == 0) {
-            InvokeVoid1(vt.create_phys, comp);
-            InvokeVoid1(vt.fin_create_phys, comp);
-        }
+        if (faulted_) FastGeoCallFailed();
+        if (Read<std::uint32_t>(comp + fg_.physics_state_offset) == 0 &&
+            (!InvokeVoid1(vt.create_phys, comp) || !InvokeVoid1(vt.fin_create_phys, comp)))
+            FastGeoCallFailed();
     }
     struct FastGeoField {
         Address address;
@@ -2918,6 +2930,7 @@ private:
         std::size_t size;
     };
     void WriteFastGeoFields(std::initializer_list<FastGeoField> fields) {
+        if (faulted_) FastGeoCallFailed();
         // A transform and its bounds must be published together. Snapshot all
         // fields before touching the first one, including the packed box flag.
         std::array<std::uint8_t, sizeof(editor::Matrix44) + 2 * sizeof(MeshBounds) + sizeof(NativeBox)> previous;
@@ -3244,19 +3257,19 @@ private:
                 {comp + fg_.transform2_offset, &tf, sizeof(tf)},
                 {comp + fg_.world_bounds_offset, &wb, sizeof(wb)}
             });
-            edit.pose = pose;
-            edit.center = updated.center;
-            edit.extent = updated.extent;
-            edit.anchor = updated.anchor;
-            edit.corners = updated.corners;
             FastGeoRebuildRender(comp, *vt, !edit.hidden);
             if (rebuild_physics && edit.fastgeo_has_physics) {
                 FastGeoDestroyPhysics(comp, *vt);
                 if (!edit.hidden) FastGeoCreatePhysics(comp, *vt);
             }
+            edit.pose = pose;
+            edit.center = updated.center;
+            edit.extent = updated.extent;
+            edit.anchor = updated.anchor;
+            edit.corners = updated.corners;
         } else {
             const auto inv_parent = editor::InvertAffineMatrix(editor::TransformToMatrix(edit.fastgeo_comp_tf));
-            if (!inv_parent) return;
+            if (!inv_parent) LocalizedStatus("error.native_write", "Could not apply native object changes");
             const auto m_local = editor::MultiplyMatrix(editor::TransformToMatrix(tf), *inv_parent);
             WriteFastGeoInstance(comp, edit, m_local);
             FastGeoRebuildRender(comp, *vt, true);
@@ -3284,7 +3297,7 @@ private:
             edit.hidden = hidden;
         } else {
             const auto inv_parent = editor::InvertAffineMatrix(editor::TransformToMatrix(edit.fastgeo_comp_tf));
-            if (!inv_parent) return;
+            if (!inv_parent) LocalizedStatus("error.native_write", "Could not apply native object changes");
             editor::Matrix44 m_local{};
             if (hidden) {
                 Pose parked = edit.pose;

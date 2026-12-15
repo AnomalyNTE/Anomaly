@@ -1,6 +1,6 @@
 #pragma once
 #include "blueprint_preview.hpp"
-#include <anomaly/sdk/cpp.hpp>
+#include "services.hpp"
 #include <anomaly/sdk/localization.hpp>
 #include <atomic>
 #include <filesystem>
@@ -56,9 +56,10 @@ public:
         out.group_count = groups.size();
     }
     void Initialize(const AnomalyHostApiV1* host,const anomaly::sdk::Localizer& localizer) {
-        const anomaly::sdk::Host api(host); localizer_ = &localizer;
-        scheduler_ = api.Query<AnomalySchedulerServiceV1>(ANOMALY_SCHEDULER_SERVICE_V1_ID).get();
-        storage_ = api.Query<AnomalyStorageServiceV1>(ANOMALY_STORAGE_SERVICE_V1_ID).get();
+        localizer_ = &localizer;
+        scheduler_ = Query<AnomalySchedulerServiceV1>(host, ANOMALY_SCHEDULER_SERVICE_V1_ID,
+            offsetof(AnomalySchedulerServiceV1, schedule) + sizeof(AnomalySchedulerServiceV1::schedule));
+        storage_ = QueryStorage(host);
     }
     std::shared_ptr<const Snapshot> State() const { return state_.load(); }
     std::shared_ptr<const LibrarySnapshot> Library() const { return library_.load(); }
