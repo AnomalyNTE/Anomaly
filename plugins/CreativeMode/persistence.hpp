@@ -2,7 +2,7 @@
 #include "model.hpp"
 #include "layout_storage.hpp"
 #include "native_plans.hpp"
-#include <anomaly/sdk/cpp.hpp>
+#include "services.hpp"
 #include <atomic>
 #include <mutex>
 
@@ -236,7 +236,7 @@ public:
         const anomaly::sdk::Host api(host);
         config_ = api.Query<AnomalyConfigServiceV1>(ANOMALY_CONFIG_SERVICE_V1_ID).get();
         scheduler_ = api.Query<AnomalySchedulerServiceV1>(ANOMALY_SCHEDULER_SERVICE_V1_ID).get();
-        storage_ = api.Query<AnomalyStorageServiceV1>(ANOMALY_STORAGE_SERVICE_V1_ID).get();
+        storage_ = QueryStorage(host);
         const auto schema = Schema();
         if (!config_ || config_->struct_size < offsetof(AnomalyConfigServiceV1, write_atomic) + sizeof(config_->write_atomic) ||
             !config_->register_schema || !config_->read || !config_->write_atomic ||

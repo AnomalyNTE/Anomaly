@@ -1,6 +1,6 @@
 #pragma once
 #include "engine.hpp"
-#include <anomaly/sdk/cpp.hpp>
+#include "services.hpp"
 
 namespace creative_mode {
 // A catalog contains registry metadata, never live UObject addresses. Cache I/O,
@@ -15,10 +15,12 @@ public:
         bool cached{};
     };
     void Initialize(const AnomalyHostApiV1* host,const CatalogNames& names,const anomaly::sdk::Localizer& l10n) {
-        const anomaly::sdk::Host api(host); names_ = &names; l10n_ = &l10n;
-        scheduler_ = api.Query<AnomalySchedulerServiceV1>(ANOMALY_SCHEDULER_SERVICE_V1_ID).get();
-        storage_ = api.Query<AnomalyStorageServiceV1>(ANOMALY_STORAGE_SERVICE_V1_ID).get();
-        build_ = api.Query<AnomalyUe5BuildServiceV1>(ANOMALY_UE5_BUILD_SERVICE_V1_ID).get();
+        names_ = &names; l10n_ = &l10n;
+        scheduler_ = Query<AnomalySchedulerServiceV1>(host, ANOMALY_SCHEDULER_SERVICE_V1_ID,
+            offsetof(AnomalySchedulerServiceV1, schedule) + sizeof(AnomalySchedulerServiceV1::schedule));
+        storage_ = QueryStorage(host);
+        build_ = Query<AnomalyUe5BuildServiceV1>(host, ANOMALY_UE5_BUILD_SERVICE_V1_ID,
+            offsetof(AnomalyUe5BuildServiceV1, build_id) + sizeof(AnomalyUe5BuildServiceV1::build_id));
         if (!scheduler_ || !scheduler_->schedule || !storage_ || !storage_->read || !storage_->write_atomic || !build_ || !build_->build_id) {
             Fail(l10n.Text("error.catalog_services","The asset catalog services are unavailable")); return;
         }

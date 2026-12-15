@@ -230,7 +230,7 @@ private:
             if (const auto actor = c_.engine->Resolve(item.actor)) report->ignored.push_back(actor);
         }
         Handle pawn{},controller{};
-        if (c_.player && c_.player->get_object_handles && c_.player->get_object_handles(c_.player->user,&pawn,&controller).code == 0)
+        if (HasObjectHandles(c_.player) && c_.player->get_object_handles(c_.player->user,&pawn,&controller).code == 0)
             if (const auto actor = c_.engine->Resolve(pawn)) report->ignored.push_back(actor);
         collision_report_ = std::move(report);
     }
@@ -338,7 +338,7 @@ private:
     static void CheckImage(CreativeMcp& self,bool value) { self.Check(value,"mcp.error_capture","Scene capture failed"); }
     void Check(bool condition,const char* key,const char* fallback) const { if (!condition) throw std::runtime_error(c_.localizer.Text(key,fallback)); }
     Settings SettingsNow() const { const auto settings = c_.editor_settings.load(); return settings ? *settings : Settings{}; }
-    bool Busy() const { return job_.phase != Phase::idle || HistoryBatch(c_) || c_.history_replay.has_value() || c_.waiting_command.has_value() || c_.history.Current() != nullptr; }
+    bool Busy() const { return job_.phase != Phase::idle || c_.nearby_job.has_value() || HistoryBatch(c_) || c_.history_replay.has_value() || c_.waiting_command.has_value() || c_.history.Current() != nullptr; }
     Json JobInfo() const {
         return {{"id",job_.id},{"operation",job_.operation},{"state",job_.state},{"total",job_.total},
             {"placed",job_.phase == Phase::idle ? job_.completed : c_.items.size() >= job_.initial ? c_.items.size()-job_.initial : 0},{"created_ids",job_.created_ids},{"error",job_.error}};
@@ -529,7 +529,7 @@ private:
             Check(Finite(start) && Finite(end),"mcp.error_arguments","Invalid tool arguments");
             std::vector<Address> ignored;
             Handle pawn{},controller{};
-            if (c_.player && c_.player->get_object_handles && c_.player->get_object_handles(c_.player->user,&pawn,&controller).code == 0)
+            if (HasObjectHandles(c_.player) && c_.player->get_object_handles(c_.player->user,&pawn,&controller).code == 0)
                 if (const auto actor = c_.engine->Resolve(pawn)) ignored.push_back(actor);
             if (args.value("ignore_placed",true)) for (const auto& item : c_.items)
                 if (const auto actor = c_.engine->Resolve(item.actor)) ignored.push_back(actor);
@@ -589,7 +589,7 @@ private:
             std::vector<Address> ignored;
             const auto add_ign = [&](Handle h) { if (const auto a = c_.engine->Resolve(h)) ignored.push_back(a); };
             Handle pawn{}, controller{};
-            if (c_.player && c_.player->get_object_handles && c_.player->get_object_handles(c_.player->user, &pawn, &controller).code == 0) add_ign(pawn);
+            if (HasObjectHandles(c_.player) && c_.player->get_object_handles(c_.player->user, &pawn, &controller).code == 0) add_ign(pawn);
             for (const auto& item : c_.items) add_ign(item.actor);
             if (c_.free_cam_actor.actor.id) add_ign(c_.free_cam_actor.actor);
             if (c_.load_anchor.actor.id) add_ign(c_.load_anchor.actor);
@@ -653,7 +653,7 @@ private:
             std::vector<Address> ignored;
             const auto add_ign = [&](Handle h) { if (const auto a = c_.engine->Resolve(h)) ignored.push_back(a); };
             Handle pawn{}, controller{};
-            if (c_.player && c_.player->get_object_handles && c_.player->get_object_handles(c_.player->user, &pawn, &controller).code == 0) add_ign(pawn);
+            if (HasObjectHandles(c_.player) && c_.player->get_object_handles(c_.player->user, &pawn, &controller).code == 0) add_ign(pawn);
             for (const auto& item : c_.items) add_ign(item.actor);
             if (c_.free_cam_actor.actor.id) add_ign(c_.free_cam_actor.actor);
             if (c_.load_anchor.actor.id) add_ign(c_.load_anchor.actor);
@@ -741,7 +741,7 @@ private:
                 if (snap_ground) {
                     std::vector<Address> ignored;
                     Handle pawn{}, controller{};
-                    if (c_.player && c_.player->get_object_handles && c_.player->get_object_handles(c_.player->user, &pawn, &controller).code == 0) {
+                    if (HasObjectHandles(c_.player) && c_.player->get_object_handles(c_.player->user, &pawn, &controller).code == 0) {
                         if (const auto a = c_.engine->Resolve(pawn)) ignored.push_back(a);
                     }
                     for (auto* edit : targets) {

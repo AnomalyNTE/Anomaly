@@ -149,10 +149,6 @@ void CloseSharedNative(Address shared_handle) noexcept {
 namespace {
 using namespace creative_mode;
 using anomaly::sdk::StringView;
-template<class T> const T* Query(const AnomalyHostApiV1* host, const char* id, std::size_t minimum = sizeof(T)) {
-    const auto* table = anomaly::sdk::Host(host).Query<T>(id).get();
-    return table && table->struct_size >= minimum ? table : nullptr;
-}
 enum class Action { refresh, preview, place, cancel, move, duplicate, remove, clear, save, restore,
                     select_aim, select_screen, freeze_preview, drop_asset, stop_restore, select_item, deselect, follow_preview, preview_blueprint, blueprint_mode,
                     select_rect,select_all,select_same_asset,copy,paste,group,ungroup,undo,redo,rename_group,toggle_lock,snap_selection,replace_asset,set_collision,snap_preview,
@@ -1372,9 +1368,12 @@ void ApplyTransformIntent(Context& c,const editor::TransformIntent& edit) {
         }
     }
 }
+bool HasObjectHandles(const AnomalyNtePlayerServiceV1* player) {
+    return player && player->struct_size >= offsetof(AnomalyNtePlayerServiceV1, get_object_handles) +
+        sizeof(player->get_object_handles) && player->get_object_handles;
+}
 std::pair<Vector,Vector> DropSurfaceAt(Context& c, const Settings& settings, editor::Point cursor) {
-    if (!Valid(settings) || !c.player ||
-        c.player->struct_size < offsetof(AnomalyNtePlayerServiceV1,get_object_handles)+sizeof(c.player->get_object_handles) || !c.player->get_object_handles)
+    if (!Valid(settings) || !HasObjectHandles(c.player))
         throw std::runtime_error(c.localizer.Text("error.drop","The cursor could not be projected into the current world"));
     Handle pawn{},controller{};
     if (c.player->get_object_handles(c.player->user,&pawn,&controller).code != 0)
@@ -1968,7 +1967,7 @@ void ExecuteAction(Context& c, const Command& command) {
     case Action::snap_preview: {
         if (!c.preview && (!c.blueprint_preview || c.blueprint_preview->placing)) break;
         Handle pawn{}, controller{};
-        if (c.player && c.player->struct_size >= offsetof(AnomalyNtePlayerServiceV1, get_object_handles) + sizeof(c.player->get_object_handles) && c.player->get_object_handles)
+        if (HasObjectHandles(c.player))
             static_cast<void>(c.player->get_object_handles(c.player->user, &pawn, &controller));
         c.ground_cache = {};
         UpdateGroundSnap(c, pawn);
@@ -2022,7 +2021,7 @@ void ExecuteAction(Context& c, const Command& command) {
         MoveSelection(c, pose);
         if (command.settings.align_surface) {
             Handle pawn{}, controller{};
-            if (c.player && c.player->struct_size >= offsetof(AnomalyNtePlayerServiceV1, get_object_handles) + sizeof(c.player->get_object_handles) && c.player->get_object_handles)
+            if (HasObjectHandles(c.player))
                 static_cast<void>(c.player->get_object_handles(c.player->user, &pawn, &controller));
             c.ground_cache = {};
             UpdateGroundSnap(c, pawn);
@@ -2051,7 +2050,7 @@ void ExecuteAction(Context& c, const Command& command) {
         MoveSelection(c, pose);
         if (command.align_to_ground && !c.selected_ids.empty()) {
             Handle pawn{}, controller{};
-            if (c.player && c.player->struct_size >= offsetof(AnomalyNtePlayerServiceV1, get_object_handles) + sizeof(c.player->get_object_handles) && c.player->get_object_handles)
+            if (HasObjectHandles(c.player))
                 static_cast<void>(c.player->get_object_handles(c.player->user, &pawn, &controller));
             c.ground_cache = {};
             UpdateGroundSnap(c, pawn);
@@ -2241,7 +2240,7 @@ void ExecuteAction(Context& c, const Command& command) {
         const std::unordered_set<std::uint64_t> sel(c.selected_ids.begin(), c.selected_ids.end());
         std::vector<Address> ignored;
         if (command.action == Action::naturalize_ground) {
-            if (c.player && c.player->get_object_handles) {
+            if (HasObjectHandles(c.player)) {
                 Handle pawn{}, controller{};
                 if (c.player->get_object_handles(c.player->user, &pawn, &controller).code == 0) {
                     if (const auto actor = c.engine->Resolve(pawn)) ignored.push_back(actor);
@@ -2476,7 +2475,7 @@ void ExecuteAction(Context& c, const Command& command) {
         break;
     }
     case Action::pick_native: {
-        if (c.preview || c.blueprint_preview || !c.player || !c.player->get_object_handles) break;
+        if (c.preview || c.blueprint_preview || !HasObjectHandles(c.player)) break;
         Handle pawn{}, controller{};
         if (c.player->get_object_handles(c.player->user, &pawn, &controller).code != 0) break;
         std::vector<Address> ignored;
@@ -2591,7 +2590,7 @@ void ExecuteAction(Context& c, const Command& command) {
         }
         if (targets.empty()) break;
         std::vector<Address> ignored;
-        if (c.player && c.player->get_object_handles) {
+        if (HasObjectHandles(c.player)) {
             Handle pawn{}, controller{};
             if (c.player->get_object_handles(c.player->user, &pawn, &controller).code == 0) {
                 if (const auto a = c.engine->Resolve(pawn)) ignored.push_back(a);
@@ -3135,6 +3134,15 @@ AnomalyStatusV1 ANOMALY_CALL Start(void* raw) noexcept {
         return anomaly::sdk::Ok();
     } catch (...) { return {ANOMALY_STATUS_V1_FAILED,0,StringView("CreativeMode startup failed")}; }
 }
+void ResetWorldRequests(Context& c) {
+    c.nearby_job.reset();
+    c.applied_plan.reset();
+    c.nearby.reset();
+    c.nearby_message.clear();
+    c.waiting_command.reset();
+    std::scoped_lock lock(c.requests_mutex);
+    c.requests.clear();
+}
 AnomalyStatusV1 ANOMALY_CALL Stop(void* raw, std::uint32_t) noexcept {
     if (!raw) return {ANOMALY_STATUS_V1_INVALID_ARGUMENT, 0, {}};
     auto& c = *static_cast<Context*>(raw); c.active = false;
@@ -3154,6 +3162,7 @@ AnomalyStatusV1 ANOMALY_CALL Stop(void* raw, std::uint32_t) noexcept {
         c.game_stop_cleanup = {};
     }
     c.native_edits.clear(); c.selected_native_ids.clear(); c.native_drag = {}; c.native_drag_clone = {};
+    ResetWorldRequests(c);
     // Game/Render and scope-owned Worker callbacks have already drained.
     // Engine lifespans remove generated objects after their current lease.
     // The streaming override expires independently within 1500 ms.
@@ -3177,9 +3186,9 @@ void ANOMALY_CALL Update(void* raw, double delta) noexcept {
         const bool session_ready = c.session->snapshot(c.session->user, &session).code == 0 &&
             session.state == ANOMALY_NTE_SESSION_V1_WORLD_READY && session.world.id;
         c.player = Query<AnomalyNtePlayerServiceV1>(c.host, ANOMALY_NTE_PLAYER_SERVICE_V1_ID,
-            offsetof(AnomalyNtePlayerServiceV1,get_object_handles)+sizeof(AnomalyNtePlayerServiceV1::get_object_handles));
+            offsetof(AnomalyNtePlayerServiceV1, camera_snapshot) + sizeof(AnomalyNtePlayerServiceV1::camera_snapshot));
         Handle pawn{},controller{},world{};
-        if (session_ready && c.player && c.player->get_object_handles &&
+        if (session_ready && HasObjectHandles(c.player) &&
             c.player->get_object_handles(c.player->user,&pawn,&controller).code == 0) {
             world = c.engine->WorldForActor(pawn.id ? pawn : controller);
         }
@@ -3188,11 +3197,7 @@ void ANOMALY_CALL Update(void* raw, double delta) noexcept {
         if (world_changed) RestoreTrackedNative(c);
         c.engine->SetWorld(world);
         if (world_changed) {
-            c.nearby_job.reset();
-            c.applied_plan.reset();
-            c.nearby.reset();
-            c.nearby_message.clear();
-            c.items.clear(); c.preview.reset(); c.restore_queue.clear(); c.waiting_command.reset();
+            c.items.clear(); c.preview.reset(); c.restore_queue.clear();
             c.blueprint_preview.reset(); c.discarded_previews.clear(); c.blueprint_error.clear();
             c.selection_assembly.reset(); c.selected_ids.clear(); c.spawn_selection.clear(); c.select_spawned = false; c.duplicate_chain = {}; c.drag_clone = {};
             c.history.Clear(); c.history_replay.reset(); c.edit_feedback.clear(); c.feedback_until = 0;
@@ -3207,7 +3212,7 @@ void ANOMALY_CALL Update(void* raw, double delta) noexcept {
             c.focus = 0; c.highlight = 0; c.ground_cache = {}; c.ground_anchor_z.reset(); c.ground_point.reset(); c.ground_normal.reset(); c.scanning = false; c.prepared = false; c.bindings_valid = false;
             c.pending_pick.reset(); c.pending_rect_end.reset(); c.editor_frame.store({}); c.drag_intent.store({}); c.drop_preview_intent.store({}); ++c.edit_revision; ++c.scene_revision;
             c.model_preview.ResetWorld(); c.gpu_capture.store({}); c.gpu_ack = 0;
-            std::scoped_lock lock(c.requests_mutex); c.requests.clear();
+            ResetWorldRequests(c);
         }
         c.ready = ready && c.bindings_valid; c.camera_valid = false; c.player_valid = false;
         c.session_world = session_ready ? session.world : Handle{};
@@ -3219,9 +3224,6 @@ void ANOMALY_CALL Update(void* raw, double delta) noexcept {
             Status(c, c.localizer.Text("status.ready", "Ready to place objects in the current world"));
         }
         if (!c.bindings_valid) { if (c.mcp) c.mcp->Tick(); Publish(c); return; }
-        // The player service may be retired across a world transition.
-        c.player = Query<AnomalyNtePlayerServiceV1>(c.host, ANOMALY_NTE_PLAYER_SERVICE_V1_ID,
-            offsetof(AnomalyNtePlayerServiceV1, camera_snapshot) + sizeof(AnomalyNtePlayerServiceV1::camera_snapshot));
         c.camera = {sizeof(c.camera)};
         c.camera_valid = c.player && c.player->camera_snapshot &&
             c.player->camera_snapshot(c.player->user, &c.camera).code == 0 &&
