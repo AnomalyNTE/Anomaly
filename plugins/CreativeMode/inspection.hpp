@@ -125,11 +125,17 @@ Json SelectionBridgeSnapshot(Context& c) {
 
 AnomalyStatusV1 ANOMALY_CALL Inspect(void* raw, const AnomalyIpcRequestContextV1* request,
     AnomalyByteSpanV1 input, AnomalyMutableByteSpanV1 output, std::size_t* size) noexcept {
+    if (!size) return {ANOMALY_STATUS_V1_INVALID_ARGUMENT};
     *size = 0;
+    if (!raw || !request || request->struct_size < sizeof(*request) ||
+        (input.size && !input.data) || (output.size && !output.data))
+        return {ANOMALY_STATUS_V1_INVALID_ARGUMENT};
     auto& c = *static_cast<Context*>(raw);
-    if (!request || std::string_view(request->caller_plugin_id.data, request->caller_plugin_id.size) != "anomaly.object-inspector")
+    if ((request->caller_plugin_id.size && !request->caller_plugin_id.data) ||
+        std::string_view(request->caller_plugin_id.data ? request->caller_plugin_id.data : "", request->caller_plugin_id.size) != "anomaly.object-inspector")
         return {ANOMALY_STATUS_V1_PERMISSION_DENIED};
-    if (!c.framework || !c.framework->is_game_thread(c.framework->user)) return {ANOMALY_STATUS_V1_UNAVAILABLE};
+    if (!c.framework || !c.framework->is_game_thread || !c.framework->is_game_thread(c.framework->user))
+        return {ANOMALY_STATUS_V1_UNAVAILABLE};
     try {
         const auto query = input.size ? Json::parse(input.data, input.data + input.size) : Json::object();
         const bool editing = query.contains("field");
@@ -141,7 +147,7 @@ AnomalyStatusV1 ANOMALY_CALL Inspect(void* raw, const AnomalyIpcRequestContextV1
         if (editing) result["applied"] = applied;
         const auto bytes = result.dump();
         if (bytes.size() > output.size) return {ANOMALY_STATUS_V1_BUFFER_TOO_SMALL};
-        std::memcpy(output.data, bytes.data(), bytes.size());
+        if (!bytes.empty()) std::memcpy(output.data, bytes.data(), bytes.size());
         *size = bytes.size();
         return anomaly::sdk::Ok();
     } catch (...) { return {ANOMALY_STATUS_V1_FAILED}; }

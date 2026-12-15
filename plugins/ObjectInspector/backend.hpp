@@ -2218,6 +2218,7 @@ void RefreshHookCache(BackendContext& c) {
 }
 
 void ANOMALY_CALL OnProcessEvent(void* raw, std::uintptr_t object, std::uintptr_t function, void* parameters) noexcept {
+    if (!raw) return;
     auto& c = *static_cast<BackendContext*>(raw);
     if (c.inspector_hook_paused || c.inspector_hooks.empty() || !c.engine || !object || !function) return;
     std::uint32_t fn_id{};
@@ -2331,7 +2332,7 @@ void ANOMALY_CALL OnProcessEvent(void* raw, std::uintptr_t object, std::uintptr_
 }
 
 void EnsureHookSubscription(BackendContext& c) {
-    if (!c.inspector_pe) return;
+    if (!c.inspector_pe || c.inspector_pe->struct_size < sizeof(*c.inspector_pe)) return;
     if (!c.inspector_hooks.empty() && !c.inspector_pe_sub.id) {
         if (c.inspector_pe->subscribe)
             static_cast<void>(c.inspector_pe->subscribe(c.inspector_pe->user, OnProcessEvent, &c, &c.inspector_pe_sub));
@@ -3479,7 +3480,8 @@ Json HandleRequest(BackendContext& c, const Json& query, const Json* bridge = nu
 }
 
 void Stop(BackendContext& c) {
-    if (c.inspector_pe && c.inspector_pe_sub.id && c.inspector_pe->unsubscribe)
+    if (c.inspector_pe && c.inspector_pe->struct_size >= sizeof(*c.inspector_pe) &&
+        c.inspector_pe_sub.id && c.inspector_pe->unsubscribe)
         static_cast<void>(c.inspector_pe->unsubscribe(c.inspector_pe->user, c.inspector_pe_sub));
     c.inspector_pe_sub = {};
     c.inspector_hooks.clear();

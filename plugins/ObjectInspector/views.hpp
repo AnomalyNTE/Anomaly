@@ -75,32 +75,32 @@ void DrawSearchView(Inspector& c, const AnomalyUiServiceV1& ui) {
         next();
         if (button(localizer.Text("view.next","Next") + "##snext") && !c.pending.load()) run_search(res->page + 1);
     }
-    if (ui.begin_child(ui.user,StringView("##search_list"),0,0,0)) {
+    if (ChildScope child(ui, "##search_list"); child) {
         if (res->items.empty()) {
             text(localizer.Text("search.empty","No matching objects"));
-        } else if (ui.begin_table(ui.user,StringView("##search_tbl"),3,0,0,0)) {
-            const auto cell = [&](std::string_view s) { ui.table_next_column(ui.user); text(s); };
-            ui.table_next_row(ui.user);
-            cell(localizer.Text("search.col_name","Object"));
-            cell(localizer.Text("search.col_type","Class"));
-            cell(localizer.Text("search.col_outer","Outer / Level"));
+        } else {
             std::int32_t open_idx{-1};
-            for (std::size_t i = 0; i < res->items.size(); ++i) {
-                const auto& item = res->items[i];
+            if (TableScope tbl(ui, "##search_tbl", 3); tbl) {
+                const auto cell = [&](std::string_view s) { ui.table_next_column(ui.user); text(s); };
                 ui.table_next_row(ui.user);
-                ui.table_next_column(ui.user);
-                if (button(localizer.Text("search.open","Inspect") + "###sopen_" + std::to_string(i)))
-                    open_idx = item.index;
-                next();
-                text(item.name);
-                cell(item.type);
-                cell(item.outer);
+                cell(localizer.Text("search.col_name","Object"));
+                cell(localizer.Text("search.col_type","Class"));
+                cell(localizer.Text("search.col_outer","Outer / Level"));
+                for (std::size_t i = 0; i < res->items.size(); ++i) {
+                    const auto& item = res->items[i];
+                    ui.table_next_row(ui.user);
+                    ui.table_next_column(ui.user);
+                    if (button(localizer.Text("search.open","Inspect") + "###sopen_" + std::to_string(i)))
+                        open_idx = item.index;
+                    next();
+                    text(item.name);
+                    cell(item.type);
+                    cell(item.outer);
+                }
             }
-            ui.end_table(ui.user);
             if (open_idx >= 0) SendQuery(c, Json{{"action","open_object"},{"index",open_idx}});
         }
     }
-    ui.end_child(ui.user);
 }
 
 void DrawHooksView(Inspector& c, const AnomalyUiServiceV1& ui) {
@@ -140,91 +140,91 @@ void DrawHooksView(Inspector& c, const AnomalyUiServiceV1& ui) {
     ui.separator(ui.user);
     text(localizer.Text("hook.rules_title","Watched methods (add from any object's Methods tab)"));
     const float rheight = std::min(130.0f, 34.0f + 28.0f * static_cast<float>(std::max<std::size_t>(1, hooks->rules.size())));
-    if (ui.begin_child(ui.user,StringView("##hook_rules"),0,rheight,0)) {
+    if (ChildScope child(ui, "##hook_rules", 0, rheight); child) {
         if (hooks->rules.empty()) {
             text(localizer.Text("hook.no_rules","No active method watches"));
-        } else if (ui.begin_table(ui.user,StringView("##hook_rules_tbl"),3,0,0,0)) {
-            const auto cell = [&](std::string_view s) { ui.table_next_column(ui.user); text(s); };
-            ui.table_next_row(ui.user);
-            cell(localizer.Text("view.method_name","Method"));
-            cell(localizer.Text("hook.scope","Scope"));
-            cell(localizer.Text("hook.hits","Hits"));
+        } else {
             std::uint64_t remove_id{};
             std::int32_t inspect_rule_idx{-1};
-            for (const auto& r : hooks->rules) {
+            if (TableScope tbl(ui, "##hook_rules_tbl", 3); tbl) {
+                const auto cell = [&](std::string_view s) { ui.table_next_column(ui.user); text(s); };
                 ui.table_next_row(ui.user);
-                ui.table_next_column(ui.user);
-                if (button(localizer.Text("hook.remove","Stop") + "###hrm_" + std::to_string(r.id)))
-                    remove_id = r.id;
-                if (r.object_index >= 0) {
+                cell(localizer.Text("view.method_name","Method"));
+                cell(localizer.Text("hook.scope","Scope"));
+                cell(localizer.Text("hook.hits","Hits"));
+                for (const auto& r : hooks->rules) {
+                    ui.table_next_row(ui.user);
+                    ui.table_next_column(ui.user);
+                    if (button(localizer.Text("hook.remove","Stop") + "###hrm_" + std::to_string(r.id)))
+                        remove_id = r.id;
+                    if (r.object_index >= 0) {
+                        next();
+                        if (button(localizer.Text("search.open","Inspect") + "###hro_" + std::to_string(r.id)))
+                            inspect_rule_idx = r.object_index;
+                    }
                     next();
-                    if (button(localizer.Text("search.open","Inspect") + "###hro_" + std::to_string(r.id)))
-                        inspect_rule_idx = r.object_index;
+                    if (r.method == "*") text(localizer.Text("hook.all_methods","All methods (object)"));
+                    else text(r.owner.empty() ? r.method : (r.owner + "::" + r.method));
+                    cell(r.object_label.empty() ? localizer.Text("hook.all_instances","All instances") : r.object_label);
+                    cell(std::to_string(r.hits));
                 }
-                next();
-                if (r.method == "*") text(localizer.Text("hook.all_methods","All methods (object)"));
-                else text(r.owner.empty() ? r.method : (r.owner + "::" + r.method));
-                cell(r.object_label.empty() ? localizer.Text("hook.all_instances","All instances") : r.object_label);
-                cell(std::to_string(r.hits));
             }
-            ui.end_table(ui.user);
             if (remove_id) SendQuery(c, Json{{"action","hook_remove"},{"id",remove_id}});
             else if (inspect_rule_idx >= 0) SendQuery(c, Json{{"action","open_object"},{"index",inspect_rule_idx}});
         }
     }
-    ui.end_child(ui.user);
     ui.separator(ui.user);
     text(localizer.Text("hook.log_title","Recent calls (newest first)"));
-    if (ui.begin_child(ui.user,StringView("##hook_events"),0,0,0)) {
+    if (ChildScope child(ui, "##hook_events"); child) {
         if (hooks->events.empty()) {
             text(localizer.Text("hook.no_events","No calls captured yet"));
-        } else if (ui.begin_table(ui.user,StringView("##hook_events_tbl"),3,0,0,0)) {
-            const auto cell = [&](std::string_view s) { ui.table_next_column(ui.user); text(s); };
-            ui.table_next_row(ui.user);
-            cell(localizer.Text("search.col_name","Object"));
-            cell(localizer.Text("view.method_name","Method"));
-            cell(localizer.Text("hook.args","Arguments"));
+        } else {
             Json pending_ev_action;
-            for (auto it = hooks->events.rbegin(); it != hooks->events.rend(); ++it) {
-                if (c.hook_filter[0] && !ui.filter_match(ui.user,StringView(c.hook_filter),
-                        StringView(it->object + " " + it->type + " " + it->method + " " + it->args))) continue;
+            if (TableScope tbl(ui, "##hook_events_tbl", 3); tbl) {
+                const auto cell = [&](std::string_view s) { ui.table_next_column(ui.user); text(s); };
                 ui.table_next_row(ui.user);
-                ui.table_next_column(ui.user);
-                if (it->object_index >= 0) {
-                    const auto sid = std::to_string(it->seq);
-                    if (button(localizer.Text("search.open","Inspect") + "###heo_" + sid))
-                        pending_ev_action = Json{{"action","open_object"},{"index",it->object_index}};
-                    next();
-                    if (button(localizer.Text("clip.copy","Copy") + "###hec_" + sid))
-                        pending_ev_action = Json{{"action","open_object"},{"index",it->object_index},{"clipboard",true}};
-                    next();
-                }
-                text("#" + std::to_string(it->seq) + " " + it->object + " (" + it->type + ")");
-                ui.table_next_column(ui.user);
-                if (it->object_index >= 0 && !it->method.empty()) {
-                    if (button(localizer.Text("hook.locate_method","Method") + "###hem_" + std::to_string(it->seq))) {
-                        c.pending_prefill_method = it->method;
-                        c.pending_prefill_args = it->arg_values;
-                        pending_ev_action = Json{{"action","open_object"},{"index",it->object_index},{"openMethod",it->method}};
+                cell(localizer.Text("search.col_name","Object"));
+                cell(localizer.Text("view.method_name","Method"));
+                cell(localizer.Text("hook.args","Arguments"));
+                for (auto it = hooks->events.rbegin(); it != hooks->events.rend(); ++it) {
+                    if (c.hook_filter[0] && !ui.filter_match(ui.user,StringView(c.hook_filter),
+                            StringView(it->object + " " + it->type + " " + it->method + " " + it->args))) continue;
+                    ui.table_next_row(ui.user);
+                    ui.table_next_column(ui.user);
+                    if (it->object_index >= 0) {
+                        const auto sid = std::to_string(it->seq);
+                        if (button(localizer.Text("search.open","Inspect") + "###heo_" + sid))
+                            pending_ev_action = Json{{"action","open_object"},{"index",it->object_index}};
+                        next();
+                        if (button(localizer.Text("clip.copy","Copy") + "###hec_" + sid))
+                            pending_ev_action = Json{{"action","open_object"},{"index",it->object_index},{"clipboard",true}};
+                        next();
                     }
-                    next();
-                }
-                text(it->method);
-                ui.table_next_column(ui.user);
-                if (!it->args.empty()) {
-                    if (button(localizer.Text("hook.copy_args","Copy args") + "###hea_" + std::to_string(it->seq))) {
-                        c.feedback = CopyTextToSystemClipboard(it->args) ? 1 : -1;
-                        c.until = Clock::now() + std::chrono::seconds(2);
+                    text("#" + std::to_string(it->seq) + " " + it->object + " (" + it->type + ")");
+                    ui.table_next_column(ui.user);
+                    if (it->object_index >= 0 && !it->method.empty()) {
+                        if (button(localizer.Text("hook.locate_method","Method") + "###hem_" + std::to_string(it->seq))) {
+                            c.pending_prefill_method = it->method;
+                            c.pending_prefill_args = it->arg_values;
+                            pending_ev_action = Json{{"action","open_object"},{"index",it->object_index},{"openMethod",it->method}};
+                        }
+                        next();
                     }
-                    next();
+                    text(it->method);
+                    ui.table_next_column(ui.user);
+                    if (!it->args.empty()) {
+                        if (button(localizer.Text("hook.copy_args","Copy args") + "###hea_" + std::to_string(it->seq))) {
+                            c.feedback = CopyTextToSystemClipboard(it->args) ? 1 : -1;
+                            c.until = Clock::now() + std::chrono::seconds(2);
+                        }
+                        next();
+                    }
+                    text(it->args);
                 }
-                text(it->args);
             }
-            ui.end_table(ui.user);
             if (!pending_ev_action.is_null()) SendQuery(c, std::move(pending_ev_action));
         }
     }
-    ui.end_child(ui.user);
 }
 
 void DrawUiPickView(Inspector& c, const AnomalyUiServiceV1& ui) {
@@ -313,60 +313,60 @@ void DrawUiPickView(Inspector& c, const AnomalyUiServiceV1& ui) {
             text(localizer.Format("worldpick.fastgeo_note","Note: Ray also hit a FastGeo static mesh surface at {0} m (no UObject Actor)",fargs));
         }
 
-        if (ui.begin_child(ui.user,StringView("##worldpick_list"),0,0,0)) {
+        if (ChildScope child(ui, "##worldpick_list"); child) {
             if (ws->items.empty()) {
                 text(localizer.Text("worldpick.empty","No 3D world actors hit under cursor"));
-            } else if (ui.begin_table(ui.user,StringView("##worldpick_tbl"),3,0,0,0)) {
-                const auto cell = [&](std::string_view s) { ui.table_next_column(ui.user); text(s); };
-                ui.table_next_row(ui.user);
-                cell(localizer.Text("worldpick.col_actor","Actor"));
-                cell(localizer.Text("worldpick.col_component","Component"));
-                cell(localizer.Text("worldpick.col_info","Class / Distance"));
+            } else {
                 Json pending_action;
-                for (std::size_t i = 0; i < ws->items.size(); ++i) {
-                    const auto& it = ws->items[i];
-                    if (c.ui_pick_filter[0] && !ui.filter_match(ui.user,StringView(c.ui_pick_filter),
-                            StringView(it.actor_name + " " + it.actor_type + " " + it.comp_name + " " + it.comp_type + " " + it.bone_name))) continue;
+                if (TableScope tbl(ui, "##worldpick_tbl", 3); tbl) {
+                    const auto cell = [&](std::string_view s) { ui.table_next_column(ui.user); text(s); };
                     ui.table_next_row(ui.user);
-                    ui.table_next_column(ui.user);
-                    if (it.actor_index >= 0) {
-                        if (button(localizer.Text("search.open","Inspect") + "###wpa_" + std::to_string(i)))
-                            pending_action = Json{{"action","open_object"},{"index",it.actor_index}};
-                        next();
-                        if (button(localizer.Text("clip.copy","Copy") + "###wpac_" + std::to_string(i)))
-                            pending_action = Json{{"action","open_object"},{"index",it.actor_index},{"clipboard",true}};
-                        next();
-                        text(it.actor_name);
-                    } else {
-                        text("-");
+                    cell(localizer.Text("worldpick.col_actor","Actor"));
+                    cell(localizer.Text("worldpick.col_component","Component"));
+                    cell(localizer.Text("worldpick.col_info","Class / Distance"));
+                    for (std::size_t i = 0; i < ws->items.size(); ++i) {
+                        const auto& it = ws->items[i];
+                        if (c.ui_pick_filter[0] && !ui.filter_match(ui.user,StringView(c.ui_pick_filter),
+                                StringView(it.actor_name + " " + it.actor_type + " " + it.comp_name + " " + it.comp_type + " " + it.bone_name))) continue;
+                        ui.table_next_row(ui.user);
+                        ui.table_next_column(ui.user);
+                        if (it.actor_index >= 0) {
+                            if (button(localizer.Text("search.open","Inspect") + "###wpa_" + std::to_string(i)))
+                                pending_action = Json{{"action","open_object"},{"index",it.actor_index}};
+                            next();
+                            if (button(localizer.Text("clip.copy","Copy") + "###wpac_" + std::to_string(i)))
+                                pending_action = Json{{"action","open_object"},{"index",it.actor_index},{"clipboard",true}};
+                            next();
+                            text(it.actor_name);
+                        } else {
+                            text("-");
+                        }
+                        ui.table_next_column(ui.user);
+                        if (it.comp_index >= 0) {
+                            if (button(localizer.Text("search.open","Inspect") + "###wpc_" + std::to_string(i)))
+                                pending_action = Json{{"action","open_object"},{"index",it.comp_index}};
+                            next();
+                            if (button(localizer.Text("clip.copy","Copy") + "###wpcc_" + std::to_string(i)))
+                                pending_action = Json{{"action","open_object"},{"index",it.comp_index},{"clipboard",true}};
+                            next();
+                            text(it.comp_name + (it.comp_type.empty() ? std::string{} : (" (" + it.comp_type + ")")));
+                        } else {
+                            text("-");
+                        }
+                        char dbuf[32]{};
+                        std::snprintf(dbuf, sizeof(dbuf), "%.1fm", it.distance / 100.0);
+                        std::string info = it.actor_type + " · " + dbuf;
+                        if (it.hit_item >= 0) info += " · #" + std::to_string(it.hit_item);
+                        if (!it.bone_name.empty()) info += " · " + it.bone_name;
+                        cell(info);
                     }
-                    ui.table_next_column(ui.user);
-                    if (it.comp_index >= 0) {
-                        if (button(localizer.Text("search.open","Inspect") + "###wpc_" + std::to_string(i)))
-                            pending_action = Json{{"action","open_object"},{"index",it.comp_index}};
-                        next();
-                        if (button(localizer.Text("clip.copy","Copy") + "###wpcc_" + std::to_string(i)))
-                            pending_action = Json{{"action","open_object"},{"index",it.comp_index},{"clipboard",true}};
-                        next();
-                        text(it.comp_name + (it.comp_type.empty() ? std::string{} : (" (" + it.comp_type + ")")));
-                    } else {
-                        text("-");
-                    }
-                    char dbuf[32]{};
-                    std::snprintf(dbuf, sizeof(dbuf), "%.1fm", it.distance / 100.0);
-                    std::string info = it.actor_type + " · " + dbuf;
-                    if (it.hit_item >= 0) info += " · #" + std::to_string(it.hit_item);
-                    if (!it.bone_name.empty()) info += " · " + it.bone_name;
-                    cell(info);
                 }
-                ui.end_table(ui.user);
                 if (!pending_action.is_null()) {
                     c.ui_picking = false;
                     SendQuery(c, std::move(pending_action));
                 }
             }
         }
-        ui.end_child(ui.user);
         return;
     }
 
@@ -382,40 +382,40 @@ void DrawUiPickView(Inspector& c, const AnomalyUiServiceV1& ui) {
     const std::array sargs{std::string_view(mx), std::string_view(my), std::string_view(sc), std::string_view(vs), std::string_view(cnt)};
     text(localizer.Format("uipick.status","Cursor ({0}, {1}) · Scanned {2} ({3} visible) · {4} hits",sargs));
 
-    if (ui.begin_child(ui.user,StringView("##uipick_list"),0,0,0)) {
+    if (ChildScope child(ui, "##uipick_list"); child) {
         if (snap->items.empty()) {
             text(localizer.Text("uipick.empty","No visible UMG widgets under cursor"));
-        } else if (ui.begin_table(ui.user,StringView("##uipick_tbl"),3,0,0,0)) {
-            const auto cell = [&](std::string_view s) { ui.table_next_column(ui.user); text(s); };
-            ui.table_next_row(ui.user);
-            cell(localizer.Text("uipick.col_widget","Widget"));
-            cell(localizer.Text("search.col_type","Class"));
-            cell(localizer.Text("uipick.col_info","Size / Outer"));
+        } else {
             Json pending_action;
-            for (std::size_t i = 0; i < snap->items.size(); ++i) {
-                const auto& it = snap->items[i];
-                if (c.ui_pick_filter[0] && !ui.filter_match(ui.user,StringView(c.ui_pick_filter),
-                        StringView(it.name + " " + it.type + " " + it.outer))) continue;
+            if (TableScope tbl(ui, "##uipick_tbl", 3); tbl) {
+                const auto cell = [&](std::string_view s) { ui.table_next_column(ui.user); text(s); };
                 ui.table_next_row(ui.user);
-                ui.table_next_column(ui.user);
-                if (button(localizer.Text("search.open","Inspect") + "###uipo_" + std::to_string(i)))
-                    pending_action = Json{{"action","open_object"},{"index",it.index}};
-                next();
-                if (button(localizer.Text("clip.copy","Copy") + "###uipc_" + std::to_string(i)))
-                    pending_action = Json{{"action","open_object"},{"index",it.index},{"clipboard",true}};
-                next();
-                text(it.hovered ? ("[*] " + it.name) : it.name);
-                cell(it.type);
-                const std::string info = std::to_string(it.width) + "x" + std::to_string(it.height) +
-                                         (it.outer.empty() ? std::string{} : (" · " + it.outer));
-                cell(info);
+                cell(localizer.Text("uipick.col_widget","Widget"));
+                cell(localizer.Text("search.col_type","Class"));
+                cell(localizer.Text("uipick.col_info","Size / Outer"));
+                for (std::size_t i = 0; i < snap->items.size(); ++i) {
+                    const auto& it = snap->items[i];
+                    if (c.ui_pick_filter[0] && !ui.filter_match(ui.user,StringView(c.ui_pick_filter),
+                            StringView(it.name + " " + it.type + " " + it.outer))) continue;
+                    ui.table_next_row(ui.user);
+                    ui.table_next_column(ui.user);
+                    if (button(localizer.Text("search.open","Inspect") + "###uipo_" + std::to_string(i)))
+                        pending_action = Json{{"action","open_object"},{"index",it.index}};
+                    next();
+                    if (button(localizer.Text("clip.copy","Copy") + "###uipc_" + std::to_string(i)))
+                        pending_action = Json{{"action","open_object"},{"index",it.index},{"clipboard",true}};
+                    next();
+                    text(it.hovered ? ("[*] " + it.name) : it.name);
+                    cell(it.type);
+                    const std::string info = std::to_string(it.width) + "x" + std::to_string(it.height) +
+                                             (it.outer.empty() ? std::string{} : (" · " + it.outer));
+                    cell(info);
+                }
             }
-            ui.end_table(ui.user);
             if (!pending_action.is_null()) {
                 c.ui_picking = false;
                 SendQuery(c, std::move(pending_action));
             }
         }
     }
-    ui.end_child(ui.user);
 }

@@ -76,7 +76,7 @@ void Controls(Inspector& c, const AnomalyUiServiceV1& ui, const Snapshot& snapsh
         next();
         if (button("+##slot") && c.slot+1<slots) { ++c.slot; load(); }
     }
-    if (ui.begin_table(ui.user,StringView("##draft"+c.field),color ? 1 : 3,0,0,0)) {
+    if (TableScope tbl(ui, "##draft"+c.field, color ? 1 : 3); tbl) {
         ui.table_next_row(ui.user);
         const std::array axes{"X","Y","Z"};
         const std::array angles{localizer.Text("edit.pitch","Pitch"),localizer.Text("edit.yaw","Yaw"),localizer.Text("edit.roll","Roll")};
@@ -85,7 +85,6 @@ void Controls(Inspector& c, const AnomalyUiServiceV1& ui, const Snapshot& snapsh
             const std::string label = color ? localizer.Text("edit.value","Value") : c.field=="rotation" ? angles[i] : axes[i];
             ui.input_double(ui.user,StringView(label+"##draft"+std::to_string(c.slot)),&c.draft[i],0,0);
         }
-        ui.end_table(ui.user);
     }
     const bool stale = c.draft_revision!=snapshot.revision;
     if (stale) text(localizer.Text("edit.stale","Selection changed. Reload the current value before applying"));

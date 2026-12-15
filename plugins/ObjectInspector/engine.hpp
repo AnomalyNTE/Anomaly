@@ -660,7 +660,7 @@ public:
         };
 
         const auto world = World();
-        if (ok_all && widget_lib && user_widget_cls && world) {
+        if (ok_all && widget_lib && user_widget_cls && world && FreeFn()) {
             try {
                 const auto found = Call("/Script/UMG.WidgetBlueprintLibrary:GetAllWidgetsOfClass", widget_lib, [&](Parameters& p) {
                     p.Put("WorldContextObject", world);
@@ -668,12 +668,16 @@ public:
                     p.Put("WidgetClass", user_widget_cls);
                     p.Put("TopLevelOnly", false);
                 }).Get<NativeArray>("FoundWidgets");
+                struct FoundRelease {
+                    Address free_fn{};
+                    Address data{};
+                    ~FoundRelease() { if (data && free_fn) FreeNativeMemory(free_fn, data); }
+                } release{FreeFn(), found.data};
                 if (found.data && found.count > 0 && found.count <= found.capacity && found.count <= 4096) {
                     for (int k = 0; k < found.count; ++k) {
                         try { enqueue(Read<Address>(found.data + static_cast<std::size_t>(k) * sizeof(Address))); } catch (...) {}
                     }
                 }
-                if (found.data && FreeFn()) FreeNativeMemory(FreeFn(), found.data);
             } catch (...) {}
         }
 

@@ -111,6 +111,10 @@ namespace {
 using namespace anomaly::sdk;
 using Json = nlohmann::json;
 using Clock = std::chrono::steady_clock;
+template<class T> const T* Query(const AnomalyHostApiV1* host, const char* id, std::size_t minimum = sizeof(T)) {
+    const auto* table = Host(host).Query<T>(id).get();
+    return table && table->struct_size >= minimum ? table : nullptr;
+}
 constexpr std::string_view SettingsId = "object-inspector";
 constexpr std::size_t MaxPinnedProperties = 64;
 constexpr std::size_t MaxOpenTabs = 12;
@@ -973,7 +977,7 @@ void ANOMALY_CALL ReceiveBridge(void* raw, AnomalyGenerationHandleV1, AnomalySta
     auto& c = *static_cast<Inspector*>(raw);
     if (!c.active.load()) { c.pending.store(false); return; }
     try {
-        if (Succeeded(status) && bytes.size) {
+        if (Succeeded(status) && bytes.size && bytes.data) {
             const auto bridge = Json::parse(bytes.data, bytes.data + bytes.size);
             c.bridge_available.store(true);
             Json local_q;
@@ -1115,27 +1119,27 @@ AnomalyStatusV1 ANOMALY_CALL Load(const AnomalyHostApiV1* host, void** out) noex
         auto c = std::make_unique<Inspector>();
         c->host = host;
         c->localizer = Localizer(host);
-        const Host api(host);
-        c->core = api.Query<AnomalyCoreServiceV1>(ANOMALY_CORE_SERVICE_V1_ID).get();
-        c->ue_objects = api.Query<AnomalyUe5ObjectsServiceV1>(ANOMALY_UE5_OBJECTS_SERVICE_V1_ID).get();
-        c->ue_names = api.Query<AnomalyUe5NamesServiceV1>(ANOMALY_UE5_NAMES_SERVICE_V1_ID).get();
-        c->framework = api.Query<AnomalyUe5FrameworkServiceV1>(ANOMALY_UE5_FRAMEWORK_SERVICE_V1_ID).get();
-        c->nte_session = api.Query<AnomalyNteSessionServiceV1>(ANOMALY_NTE_SESSION_SERVICE_V1_ID).get();
-        c->nte_player = api.Query<AnomalyNtePlayerServiceV1>(ANOMALY_NTE_PLAYER_SERVICE_V1_ID).get();
-        c->input = api.Query<AnomalyInputServiceV1>(ANOMALY_INPUT_SERVICE_V1_ID).get();
-        c->ipc = api.Query<AnomalyIpcServiceV1>(ANOMALY_IPC_SERVICE_V1_ID).get();
-        c->windows = api.Query<AnomalyWindowServiceV1>(ANOMALY_WINDOW_SERVICE_V1_ID).get();
-        const auto* config = api.Query<AnomalyConfigServiceV1>(ANOMALY_CONFIG_SERVICE_V1_ID).get();
-        if (!c->windows || c->windows->struct_size < sizeof(*c->windows) || !c->windows->register_window ||
-            !c->windows->begin || !c->windows->end || !c->windows->release_window ||
-            !config || config->struct_size < sizeof(*config) || !config->register_schema ||
-            !config->read || !config->write_atomic) return {ANOMALY_STATUS_V1_UNAVAILABLE};
+        c->core = Query<AnomalyCoreServiceV1>(host, ANOMALY_CORE_SERVICE_V1_ID);
+        c->ue_objects = Query<AnomalyUe5ObjectsServiceV1>(host, ANOMALY_UE5_OBJECTS_SERVICE_V1_ID);
+        c->ue_names = Query<AnomalyUe5NamesServiceV1>(host, ANOMALY_UE5_NAMES_SERVICE_V1_ID,
+            offsetof(AnomalyUe5NamesServiceV1, resolve_utf8) + sizeof(c->ue_names->resolve_utf8));
+        c->framework = Query<AnomalyUe5FrameworkServiceV1>(host, ANOMALY_UE5_FRAMEWORK_SERVICE_V1_ID);
+        if (c->framework && !c->framework->is_game_thread) c->framework = nullptr;
+        c->nte_session = Query<AnomalyNteSessionServiceV1>(host, ANOMALY_NTE_SESSION_SERVICE_V1_ID);
+        c->nte_player = Query<AnomalyNtePlayerServiceV1>(host, ANOMALY_NTE_PLAYER_SERVICE_V1_ID,
+            offsetof(AnomalyNtePlayerServiceV1, get_object_handles) + sizeof(c->nte_player->get_object_handles));
+        c->input = Query<AnomalyInputServiceV1>(host, ANOMALY_INPUT_SERVICE_V1_ID);
+        c->ipc = Query<AnomalyIpcServiceV1>(host, ANOMALY_IPC_SERVICE_V1_ID);
+        c->windows = Query<AnomalyWindowServiceV1>(host, ANOMALY_WINDOW_SERVICE_V1_ID);
+        const auto* config = Query<AnomalyConfigServiceV1>(host, ANOMALY_CONFIG_SERVICE_V1_ID);
+        if (!c->windows || !c->windows->register_window || !c->windows->begin || !c->windows->end || !c->windows->release_window ||
+            !config || !config->register_schema || !config->read || !config->write_atomic) return {ANOMALY_STATUS_V1_UNAVAILABLE};
         c->backend.framework = c->framework;
-        c->backend.inspector_pe = api.Query<AnomalyUe5ProcessEventServiceV1>(ANOMALY_UE5_PROCESS_EVENT_SERVICE_V1_ID).get();
-        if (c->core && c->core->struct_size >= sizeof(*c->core) && c->core->read_memory &&
-            c->ue_objects && c->ue_objects->struct_size >= sizeof(*c->ue_objects) && c->ue_objects->generation &&
-            c->ue_names && c->ue_names->struct_size >= offsetof(AnomalyUe5NamesServiceV1, resolve_utf8) + sizeof(c->ue_names->resolve_utf8) && c->ue_names->resolve_utf8 &&
-            c->framework && c->framework->struct_size >= sizeof(*c->framework) && c->framework->is_game_thread) {
+        c->backend.inspector_pe = Query<AnomalyUe5ProcessEventServiceV1>(host, ANOMALY_UE5_PROCESS_EVENT_SERVICE_V1_ID);
+        if (c->core && c->core->read_memory &&
+            c->ue_objects && c->ue_objects->generation && c->ue_objects->find_exact &&
+            c->ue_names && c->ue_names->resolve_utf8 &&
+            c->framework && c->framework->is_game_thread) {
             try {
                 c->backend.engine = std::make_unique<object_inspector::Engine>(*c->core, *c->ue_objects, *c->ue_names, *c->framework, c->localizer);
                 c->backend.engine->Initialize(host);
@@ -1154,23 +1158,43 @@ AnomalyStatusV1 ANOMALY_CALL Load(const AnomalyHostApiV1* host, void** out) noex
         std::size_t size = buffer.size();
         st = config->read(config->user, StringView(SettingsId), &version, {buffer.data(), buffer.size()}, &size);
         if (Succeeded(st) && version == 1 && size <= buffer.size()) {
-            const auto settings = Json::parse(buffer.data(), buffer.data() + size);
-            const auto filter = settings.at("filter").get<std::string>();
-            if (filter.size() < sizeof(c->filter)) std::copy(filter.begin(), filter.end(), c->filter);
-            const auto type = settings.value("typeFilter", std::string{});
-            if (type.size() < sizeof(c->type_filter)) std::copy(type.begin(), type.end(), c->type_filter);
-            c->live = settings.at("live").get<bool>();
-            c->pick_filter_junk = settings.value("pickFilterJunk", true) ? 1 : 0;
-            if (settings.contains("pinned") && settings.at("pinned").is_array()) {
-                for (const auto& item : settings.at("pinned")) {
-                    if (c->pinned.size() >= MaxPinnedProperties) break;
-                    if (item.is_string()) {
-                        const auto s = item.get<std::string>();
-                        if (!s.empty() && s.size() <= 128 && !IsPinned(*c, s)) c->pinned.push_back(s);
+            try {
+                const auto settings = Json::parse(buffer.data(), buffer.data() + size);
+                std::string filter;
+                if (settings.contains("filter") && settings.at("filter").is_string())
+                    filter = settings.at("filter").get<std::string>();
+                std::string type;
+                if (settings.contains("typeFilter") && settings.at("typeFilter").is_string())
+                    type = settings.at("typeFilter").get<std::string>();
+                const int live = (settings.contains("live") && settings.at("live").is_boolean())
+                    ? (settings.at("live").get<bool>() ? 1 : 0) : 1;
+                const int pick_filter_junk = (settings.contains("pickFilterJunk") && settings.at("pickFilterJunk").is_boolean())
+                    ? (settings.at("pickFilterJunk").get<bool>() ? 1 : 0) : 1;
+                std::vector<std::string> pinned;
+                if (settings.contains("pinned") && settings.at("pinned").is_array()) {
+                    for (const auto& item : settings.at("pinned")) {
+                        if (pinned.size() >= MaxPinnedProperties) break;
+                        if (item.is_string()) {
+                            const auto s = item.get<std::string>();
+                            if (!s.empty() && s.size() <= 128 &&
+                                std::find(pinned.begin(), pinned.end(), s) == pinned.end())
+                                pinned.push_back(s);
+                        }
                     }
                 }
-            }
-        } else if (st.code != ANOMALY_STATUS_V1_NOT_FOUND) return {ANOMALY_STATUS_V1_FAILED};
+                if (filter.size() < sizeof(c->filter)) {
+                    std::copy(filter.begin(), filter.end(), c->filter);
+                    c->filter[filter.size()] = '\0';
+                }
+                if (type.size() < sizeof(c->type_filter)) {
+                    std::copy(type.begin(), type.end(), c->type_filter);
+                    c->type_filter[type.size()] = '\0';
+                }
+                c->live = live;
+                c->pick_filter_junk = pick_filter_junk;
+                c->pinned = std::move(pinned);
+            } catch (...) {}
+        }
         c->saves.Bind(host, config, SettingsId, 1);
         *out = c.release();
         return Ok();
@@ -1225,9 +1249,8 @@ AnomalyStatusV1 ANOMALY_CALL Start(void* raw) noexcept {
         const auto st = c.windows->register_window(c.windows->user, &spec, &c.window);
         if (!Succeeded(st)) return st;
         c.active.store(true);
-        const Host api(c.host);
-        c.ahud = api.Query<AnomalyUe5AhudServiceV1>(ANOMALY_UE5_AHUD_SERVICE_V1_ID).get();
-        if (c.ahud && c.ahud->struct_size >= sizeof(*c.ahud) && c.ahud->subscribe && c.ahud->unsubscribe && !c.ahud_sub.id) {
+        c.ahud = Query<AnomalyUe5AhudServiceV1>(c.host, ANOMALY_UE5_AHUD_SERVICE_V1_ID);
+        if (c.ahud && c.ahud->subscribe && c.ahud->unsubscribe && !c.ahud_sub.id) {
             static_cast<void>(c.ahud->subscribe(c.ahud->user, DrawAhud, &c, &c.ahud_sub));
         }
         return Ok();
@@ -1235,25 +1258,73 @@ AnomalyStatusV1 ANOMALY_CALL Start(void* raw) noexcept {
 }
 AnomalyStatusV1 ANOMALY_CALL Stop(void* raw, std::uint32_t) noexcept {
     if (!raw) return {ANOMALY_STATUS_V1_INVALID_ARGUMENT};
-    auto& c = *static_cast<Inspector*>(raw);
-    c.active.store(false);
-    c.pending.store(false);
-    if (c.ahud && c.ahud_sub.id && c.ahud->unsubscribe) {
-        static_cast<void>(c.ahud->unsubscribe(c.ahud->user, c.ahud_sub));
-        c.ahud_sub = {};
-    }
-    c.wireframe_target.store({});
-    c.projected_wireframe.store({});
-    object_inspector::backend::Stop(c.backend);
-    {
-        std::scoped_lock lock(c.req_mutex);
-        c.local_requests.clear();
-    }
-    if (c.window.id) {
-        c.windows->release_window(c.windows->user, c.window);
-        c.window = {};
-    }
-    return c.saves.Flush() ? Ok() : AnomalyStatusV1{ANOMALY_STATUS_V1_FAILED};
+    try {
+        auto& c = *static_cast<Inspector*>(raw);
+        c.active.store(false);
+        c.pending.store(false);
+        if (c.ahud && c.ahud_sub.id && c.ahud->unsubscribe) {
+            static_cast<void>(c.ahud->unsubscribe(c.ahud->user, c.ahud_sub));
+            c.ahud_sub = {};
+        }
+        c.wireframe_target.store({});
+        c.projected_wireframe.store({});
+        object_inspector::backend::Stop(c.backend);
+        if (c.backend.engine) {
+            c.backend.engine->ClearBindings();
+            c.backend.engine->SetWorld({});
+            c.backend.engine->SetController({});
+        }
+        c.active_world = {};
+        c.active_controller = {};
+        {
+            std::scoped_lock lock(c.req_mutex);
+            c.local_requests.clear();
+        }
+        {
+            std::scoped_lock lock(c.bridge_mutex);
+            c.last_bridge = Json();
+            c.pending_bridge_query = Json();
+        }
+        c.bridge_available.store(false);
+        c.bridge_retry_after_ms.store(0);
+        c.queued_action.reset();
+        c.snapshot.store({});
+        c.search_result.store({});
+        c.world_result.store({});
+        c.opened_result.store({});
+        c.hook_result.store({});
+        c.ui_pick_result.store({});
+        c.world_pick_result.store({});
+        c.snapshot_seq.store(0);
+        c.result.store(0);
+        c.ui_picking = false;
+        c.ui_freeze_down = false;
+        c.pick_prev_lmb = false;
+        c.pick_prev_rmb = false;
+        c.pick_prev_esc = false;
+        c.open_tabs.clear();
+        c.clipboard = {};
+        c.active_mode = 0;
+        c.invoke_token = 0;
+        c.ref_path.clear();
+        c.selected.clear();
+        c.field.clear();
+        c.target = Json();
+        c.baseline = Json();
+        c.last_invoke = {};
+        c.last_invoke_seq = 0;
+        c.pending_prefill_method.clear();
+        c.pending_prefill_args.clear();
+        c.watch_scope.clear();
+        c.watch_values.clear();
+        c.changed_rows.clear();
+        ClearReflectedEditors(c);
+        if (c.window.id) {
+            c.windows->release_window(c.windows->user, c.window);
+            c.window = {};
+        }
+        return c.saves.Flush() ? Ok() : AnomalyStatusV1{ANOMALY_STATUS_V1_FAILED};
+    } catch (...) { return {ANOMALY_STATUS_V1_FAILED}; }
 }
 void ANOMALY_CALL Unload(void* raw) noexcept { delete static_cast<Inspector*>(raw); }
 
@@ -1335,6 +1406,27 @@ void ANOMALY_CALL Update(void* raw, double) noexcept {
         }
     } catch (...) {}
 }
+
+struct ChildScope {
+    const AnomalyUiServiceV1& ui;
+    bool open{};
+    ChildScope(const AnomalyUiServiceV1& u, std::string_view id, float w = 0.0f, float h = 0.0f, std::uint32_t flags = 0)
+        : ui(u), open(u.begin_child(u.user, StringView(id), w, h, flags) != 0) {}
+    ChildScope(const ChildScope&) = delete;
+    ChildScope& operator=(const ChildScope&) = delete;
+    ~ChildScope() { ui.end_child(ui.user); }
+    explicit operator bool() const noexcept { return open; }
+};
+struct TableScope {
+    const AnomalyUiServiceV1& ui;
+    bool open{};
+    TableScope(const AnomalyUiServiceV1& u, std::string_view id, std::int32_t cols, std::uint32_t flags = 0, float w = 0.0f, float h = 0.0f)
+        : ui(u), open(u.begin_table(u.user, StringView(id), cols, flags, w, h) != 0) {}
+    TableScope(const TableScope&) = delete;
+    TableScope& operator=(const TableScope&) = delete;
+    ~TableScope() { if (open) ui.end_table(ui.user); }
+    explicit operator bool() const noexcept { return open; }
+};
 
 #include "controls.hpp"
 #include "views.hpp"
@@ -1623,7 +1715,7 @@ void Contents(Inspector& c, const AnomalyUiServiceV1& ui) {
         c.ref_path.clear();
     }
     const auto height = std::min(126.0f, 18.0f + 30.0f * static_cast<float>(visible.size()));
-    if (ui.begin_child(ui.user,StringView("##components"),0,height,0)) {
+    if (ChildScope child(ui, "##components", 0, height); child) {
         for (const auto& [index,depth] : visible) {
             const auto& n = nodes[index];
             const auto title = n.type == "selection" ? localizer.Text("view.snapshot","Selection snapshot") : n.type;
@@ -1650,7 +1742,6 @@ void Contents(Inspector& c, const AnomalyUiServiceV1& ui) {
             }
         }
     }
-    ui.end_child(ui.user);
 
     const auto& selected = *std::find_if(nodes.begin(),nodes.end(),[&](const Node& n) { return Key(n)==c.selected; });
     const bool viewing_ref = c.invoke_token != 0 || !c.ref_path.empty();
@@ -1837,7 +1928,7 @@ void Contents(Inspector& c, const AnomalyUiServiceV1& ui) {
                 next();
                 ui.checkbox(ui.user,StringView(localizer.Text("enum.flags","BitFlags") + "##" + pfx),&c.edit_enum_flags);
                 const float eh = std::min(120.0f, 30.0f + 26.0f * static_cast<float>((c.edit_enum_options.size() + 2) / 3));
-                if (ui.begin_child(ui.user,StringView("##" + pfx + "_eopts"),0,eh,0)) {
+                if (ChildScope child(ui, "##" + pfx + "_eopts", 0, eh); child) {
                     const auto cur_iv = static_cast<std::int64_t>(std::llround(c.edit_prop_scalar));
                     const auto cur_uv = static_cast<std::uint64_t>(std::max<std::int64_t>(0, cur_iv));
                     for (std::size_t ei = 0; ei < c.edit_enum_options.size(); ++ei) {
@@ -1859,7 +1950,6 @@ void Contents(Inspector& c, const AnomalyUiServiceV1& ui) {
                         }
                     }
                 }
-                ui.end_child(ui.user);
             }
         } else if (IsTextInputPropType(c.edit_prop_type)) {
             ui.input_text(ui.user,StringView(localizer.Text("edit.value","Value") + "##" + pfx + "_txt"),c.edit_prop_text,sizeof(c.edit_prop_text),0);
@@ -1883,17 +1973,16 @@ void Contents(Inspector& c, const AnomalyUiServiceV1& ui) {
                 c.edit_prop_obj_token = choices[cur_i].first;
             }
         } else if (c.edit_prop_type == "Vector2D" || c.edit_prop_type == "IntPoint") {
-            if (ui.begin_table(ui.user,StringView("##" + pfx + "_v2"),2,0,0,0)) {
+            if (TableScope tbl(ui, "##" + pfx + "_v2", 2); tbl) {
                 ui.table_next_row(ui.user);
                 const std::array axes{"X","Y"};
                 for (int k = 0; k < 2; ++k) {
                     ui.table_next_column(ui.user);
                     ui.input_double(ui.user,StringView(std::string(axes[k]) + "##" + pfx + "v2_" + std::to_string(k)),&c.edit_prop_vec[k],0,0);
                 }
-                ui.end_table(ui.user);
             }
         } else if (c.edit_prop_type == "Vector" || c.edit_prop_type == "Rotator" || c.edit_prop_type == "IntVector") {
-            if (ui.begin_table(ui.user,StringView("##" + pfx + "_v3"),3,0,0,0)) {
+            if (TableScope tbl(ui, "##" + pfx + "_v3", 3); tbl) {
                 ui.table_next_row(ui.user);
                 const std::array axes{"X","Y","Z"};
                 const std::array angles{localizer.Text("edit.pitch","Pitch"),localizer.Text("edit.yaw","Yaw"),localizer.Text("edit.roll","Roll")};
@@ -1902,17 +1991,15 @@ void Contents(Inspector& c, const AnomalyUiServiceV1& ui) {
                     const std::string lbl = (c.edit_prop_type == "Rotator" ? angles[k] : std::string(axes[k])) + "##" + pfx + "v3_" + std::to_string(k);
                     ui.input_double(ui.user,StringView(lbl),&c.edit_prop_vec[k],0,0);
                 }
-                ui.end_table(ui.user);
             }
         } else if (c.edit_prop_type == "Quat" || c.edit_prop_type == "Vector4") {
-            if (ui.begin_table(ui.user,StringView("##" + pfx + "_v4"),4,0,0,0)) {
+            if (TableScope tbl(ui, "##" + pfx + "_v4", 4); tbl) {
                 ui.table_next_row(ui.user);
                 const std::array axes{"X","Y","Z","W"};
                 for (int k = 0; k < 4; ++k) {
                     ui.table_next_column(ui.user);
                     ui.input_double(ui.user,StringView(std::string(axes[k]) + "##" + pfx + "v4_" + std::to_string(k)),&c.edit_prop_vec[k],0,0);
                 }
-                ui.end_table(ui.user);
             }
         } else if (c.edit_prop_type == "LinearColor" || c.edit_prop_type == "Color") {
             if (ui.color_edit4) ui.color_edit4(ui.user,StringView(localizer.Text("edit.value","Value") + "##" + pfx + "_col"),c.edit_prop_color.data());
@@ -2010,57 +2097,58 @@ void Contents(Inspector& c, const AnomalyUiServiceV1& ui) {
         }
         const bool container_editable = (ckind == "array" || ckind == "map" || ckind == "fixed");
         if (container_editable) draw_reflected_editor(snapshot->ref.rows, false, "arr");
-        if (ui.begin_child(ui.user,StringView("##array_elems"),0,0,0)) {
+        if (ChildScope child(ui, "##array_elems"); child) {
             if (snapshot->ref.rows.empty()) {
                 text(localizer.Text("view.array_empty","Empty container or unsupported element type"));
-            } else if (ui.begin_table(ui.user,StringView("##array_tbl"),3,0,0,0)) {
-                const auto cell = [&](std::string_view s) { ui.table_next_column(ui.user); text(s); };
-                ui.table_next_row(ui.user);
-                cell(ckind == "map" ? localizer.Text("view.map_key","Key")
-                                    : localizer.Text("view.array_index","Index"));
-                cell(localizer.Text("view.type","Type"));
-                cell(localizer.Text("view.value","Current value"));
+            } else {
                 std::string next_hop;
                 Json pending_action;
-                for (std::size_t i = 0; i < snapshot->ref.rows.size(); ++i) {
-                    const auto& row = snapshot->ref.rows[i];
-                    if (c.filter[0] && !ui.filter_match(ui.user,StringView(c.filter),
-                            StringView(row.name + " " + row.type + " " + row.value))) continue;
+                if (TableScope tbl(ui, "##array_tbl", 3); tbl) {
+                    const auto cell = [&](std::string_view s) { ui.table_next_column(ui.user); text(s); };
                     ui.table_next_row(ui.user);
-                    cell(row.name); cell(row.type);
-                    ui.table_next_column(ui.user);
-                    const bool is_drill_meta = row.meta.ends_with(":jump") || row.meta.ends_with(":struct");
-                    const bool is_obj_ref = IsObjRefPropType(row.type);
-                    if (is_drill_meta && c.ref_path.size() < anomaly::plugins::selection::MaxRefDepth) {
-                        if (container_editable && !snapshot->busy && is_obj_ref && !row.meta.starts_with("mapkey:")) {
-                            if (select_button(localizer.Text("prop.edit","Edit") + "###aoe_" + std::to_string(i),
-                                              c.edit_prop == row.name && c.edit_prop_type == row.type))
+                    cell(ckind == "map" ? localizer.Text("view.map_key","Key")
+                                        : localizer.Text("view.array_index","Index"));
+                    cell(localizer.Text("view.type","Type"));
+                    cell(localizer.Text("view.value","Current value"));
+                    for (std::size_t i = 0; i < snapshot->ref.rows.size(); ++i) {
+                        const auto& row = snapshot->ref.rows[i];
+                        if (c.filter[0] && !ui.filter_match(ui.user,StringView(c.filter),
+                                StringView(row.name + " " + row.type + " " + row.value))) continue;
+                        ui.table_next_row(ui.user);
+                        cell(row.name); cell(row.type);
+                        ui.table_next_column(ui.user);
+                        const bool is_drill_meta = row.meta.ends_with(":jump") || row.meta.ends_with(":struct");
+                        const bool is_obj_ref = IsObjRefPropType(row.type);
+                        if (is_drill_meta && c.ref_path.size() < anomaly::plugins::selection::MaxRefDepth) {
+                            if (container_editable && !snapshot->busy && is_obj_ref && !row.meta.starts_with("mapkey:")) {
+                                if (select_button(localizer.Text("prop.edit","Edit") + "###aoe_" + std::to_string(i),
+                                                  c.edit_prop == row.name && c.edit_prop_type == row.type))
+                                    LoadPropDraft(c, row, snapshot->revision);
+                                next();
+                            }
+                            const auto colon2 = row.meta.rfind(':');
+                            const auto hop = colon2 != std::string::npos ? row.meta.substr(0, colon2) : row.meta;
+                            if (button(row.value + " ->###aelem_" + std::to_string(i))) next_hop = hop;
+                        } else if (container_editable && !snapshot->busy && row.meta.ends_with(":edit") && row.type == "BoolProperty" && row.raw.is_boolean()) {
+                            const bool cur = row.raw.get<bool>();
+                            if (select_button((cur ? localizer.Text("prop.bool_true","true") : localizer.Text("prop.bool_false","false")) + "###ab_" + std::to_string(i), cur)) {
+                                pending_action = Json{{"action","write_prop"},{"target",snapshot->target},{"revision",snapshot->revision},
+                                                      {"prop",row.name},{"type",row.type},{"value",!cur}};
+                            }
+                        } else if (container_editable && !snapshot->busy && row.meta.ends_with(":edit") && IsEditableReflectedType(row.type)) {
+                            if (select_button(localizer.Text("prop.edit","Edit") + "###ae_" + std::to_string(i),
+                                              c.edit_prop == row.name && c.edit_prop_type == row.type)) {
                                 LoadPropDraft(c, row, snapshot->revision);
+                                if (row.type == "EnumProperty" || row.type == "ByteProperty")
+                                    pending_action = Json{{"enumProp", row.name}};
+                            }
                             next();
+                            text(row.value);
+                        } else {
+                            text(row.value);
                         }
-                        const auto colon2 = row.meta.rfind(':');
-                        const auto hop = colon2 != std::string::npos ? row.meta.substr(0, colon2) : row.meta;
-                        if (button(row.value + " ->###aelem_" + std::to_string(i))) next_hop = hop;
-                    } else if (container_editable && !snapshot->busy && row.meta.ends_with(":edit") && row.type == "BoolProperty" && row.raw.is_boolean()) {
-                        const bool cur = row.raw.get<bool>();
-                        if (select_button((cur ? localizer.Text("prop.bool_true","true") : localizer.Text("prop.bool_false","false")) + "###ab_" + std::to_string(i), cur)) {
-                            pending_action = Json{{"action","write_prop"},{"target",snapshot->target},{"revision",snapshot->revision},
-                                                  {"prop",row.name},{"type",row.type},{"value",!cur}};
-                        }
-                    } else if (container_editable && !snapshot->busy && row.meta.ends_with(":edit") && IsEditableReflectedType(row.type)) {
-                        if (select_button(localizer.Text("prop.edit","Edit") + "###ae_" + std::to_string(i),
-                                          c.edit_prop == row.name && c.edit_prop_type == row.type)) {
-                            LoadPropDraft(c, row, snapshot->revision);
-                            if (row.type == "EnumProperty" || row.type == "ByteProperty")
-                                pending_action = Json{{"enumProp", row.name}};
-                        }
-                        next();
-                        text(row.value);
-                    } else {
-                        text(row.value);
                     }
                 }
-                ui.end_table(ui.user);
                 if (!next_hop.empty()) {
                     c.ref_path.push_back(std::move(next_hop));
                     c.array_page = 0;
@@ -2073,7 +2161,6 @@ void Contents(Inspector& c, const AnomalyUiServiceV1& ui) {
                 }
             }
         }
-        ui.end_child(ui.user);
         return;
     }
 
@@ -2217,8 +2304,8 @@ void Contents(Inspector& c, const AnomalyUiServiceV1& ui) {
                 }
                 if (!c.last_invoke.ret_preview.empty()) {
                     const float pheight = std::min(140.0f, 34.0f + 24.0f * static_cast<float>(c.last_invoke.ret_preview.size()));
-                    if (ui.begin_child(ui.user,StringView("##ret_preview"),0,pheight,0)) {
-                        if (ui.begin_table(ui.user,StringView("##ret_preview_tbl"),3,0,0,0)) {
+                    if (ChildScope child(ui, "##ret_preview", 0, pheight); child) {
+                        if (TableScope tbl(ui, "##ret_preview_tbl", 3); tbl) {
                             const auto cell = [&](std::string_view s) { ui.table_next_column(ui.user); text(s); };
                             ui.table_next_row(ui.user);
                             cell(localizer.Text("view.name","Property"));
@@ -2228,10 +2315,8 @@ void Contents(Inspector& c, const AnomalyUiServiceV1& ui) {
                                 ui.table_next_row(ui.user);
                                 cell(pr.name); cell(pr.type); cell(pr.value);
                             }
-                            ui.end_table(ui.user);
                         }
                     }
-                    ui.end_child(ui.user);
                 }
             }
             if (c.last_invoke.present && c.last_invoke.ok && c.last_invoke.has_ret_array) {
@@ -2240,14 +2325,14 @@ void Contents(Inspector& c, const AnomalyUiServiceV1& ui) {
                 text(localizer.Format("method.ret_array_header","Returned TArray<{0}> · {1} items",ra_args));
                 if (!c.last_invoke.ret_array_items.empty()) {
                     const float rheight = std::min(160.0f, 34.0f + 24.0f * static_cast<float>(c.last_invoke.ret_array_items.size()));
-                    if (ui.begin_child(ui.user,StringView("##ret_array"),0,rheight,0)) {
-                        if (ui.begin_table(ui.user,StringView("##ret_array_tbl"),3,0,0,0)) {
+                    const RetArrayItem* open_item{};
+                    if (ChildScope child(ui, "##ret_array", 0, rheight); child) {
+                        if (TableScope tbl(ui, "##ret_array_tbl", 3); tbl) {
                             const auto cell = [&](std::string_view s) { ui.table_next_column(ui.user); text(s); };
                             ui.table_next_row(ui.user);
                             cell(localizer.Text("view.array_index","Index"));
                             cell(localizer.Text("view.type","Type"));
                             cell(localizer.Text("view.value","Current value"));
-                            const RetArrayItem* open_item{};
                             for (const auto& item : c.last_invoke.ret_array_items) {
                                 ui.table_next_row(ui.user);
                                 cell("[" + std::to_string(item.index) + "]");
@@ -2266,15 +2351,12 @@ void Contents(Inspector& c, const AnomalyUiServiceV1& ui) {
                                     text(item.value);
                                 }
                             }
-                            ui.end_table(ui.user);
-                            if (open_item) {
-                                OpenOrFocusTab(c, open_item->token, open_item->value, open_item->type);
-                                ui.end_child(ui.user);
-                                return;
-                            }
                         }
                     }
-                    ui.end_child(ui.user);
+                    if (open_item) {
+                        OpenOrFocusTab(c, open_item->token, open_item->value, open_item->type);
+                        return;
+                    }
                 }
             }
         }
@@ -2336,7 +2418,7 @@ void Contents(Inspector& c, const AnomalyUiServiceV1& ui) {
                     }
                 } else if (a.type == "Vector" || a.type == "Rotator" || a.type == "IntVector") {
                     text(caption);
-                    if (ui.begin_table(ui.user,StringView("##m_vec_" + id_sfx),3,0,0,0)) {
+                    if (TableScope tbl(ui, "##m_vec_" + id_sfx, 3); tbl) {
                         ui.table_next_row(ui.user);
                         const std::array axes{"X","Y","Z"};
                         const std::array angles{localizer.Text("edit.pitch","Pitch"),localizer.Text("edit.yaw","Yaw"),localizer.Text("edit.roll","Roll")};
@@ -2345,29 +2427,26 @@ void Contents(Inspector& c, const AnomalyUiServiceV1& ui) {
                             const std::string lbl = (a.type == "Rotator" ? angles[k] : std::string(axes[k])) + id_sfx + "_" + std::to_string(k);
                             ui.input_double(ui.user,StringView(lbl),&a.v[k],0,0);
                         }
-                        ui.end_table(ui.user);
                     }
                 } else if (a.type == "Vector2D" || a.type == "IntPoint") {
                     text(caption);
-                    if (ui.begin_table(ui.user,StringView("##m_vec2_" + id_sfx),2,0,0,0)) {
+                    if (TableScope tbl(ui, "##m_vec2_" + id_sfx, 2); tbl) {
                         ui.table_next_row(ui.user);
                         const std::array axes{"X","Y"};
                         for (int k = 0; k < 2; ++k) {
                             ui.table_next_column(ui.user);
                             ui.input_double(ui.user,StringView(std::string(axes[k]) + id_sfx + "_" + std::to_string(k)),&a.v[k],0,0);
                         }
-                        ui.end_table(ui.user);
                     }
                 } else if (a.type == "Quat" || a.type == "Vector4") {
                     text(caption);
-                    if (ui.begin_table(ui.user,StringView("##m_vec4_" + id_sfx),4,0,0,0)) {
+                    if (TableScope tbl(ui, "##m_vec4_" + id_sfx, 4); tbl) {
                         ui.table_next_row(ui.user);
                         const std::array axes{"X","Y","Z","W"};
                         for (int k = 0; k < 4; ++k) {
                             ui.table_next_column(ui.user);
                             ui.input_double(ui.user,StringView(std::string(axes[k]) + id_sfx + "_" + std::to_string(k)),&a.v[k],0,0);
                         }
-                        ui.end_table(ui.user);
                     }
                 } else if (a.type == "LinearColor" || a.type == "Color") {
                     if (ui.color_edit4) ui.color_edit4(ui.user,StringView(caption + id_sfx),a.col.data());
@@ -2430,16 +2509,16 @@ void Contents(Inspector& c, const AnomalyUiServiceV1& ui) {
             }
             ui.separator(ui.user);
         }
-        if (ui.begin_child(ui.user,StringView("##methods"),0,0,0)) {
+        if (ChildScope child(ui, "##methods"); child) {
             bool any{};
-            if (ui.begin_table(ui.user,StringView("##method_list"),3,0,0,0)) {
+            const Method* run_now{};
+            const Method* hook_now{};
+            if (TableScope tbl(ui, "##method_list", 3); tbl) {
                 const auto cell = [&](std::string_view s) { ui.table_next_column(ui.user); text(s); };
                 ui.table_next_row(ui.user);
                 cell(localizer.Text("view.method_name","Method"));
                 cell(localizer.Text("view.method_owner","Owner class"));
                 cell(localizer.Text("view.method_signature","Signature"));
-                const Method* run_now{};
-                const Method* hook_now{};
                 for (std::size_t mi = 0; mi < methods.size(); ++mi) {
                     const auto& m = methods[mi];
                     if (c.own_methods_only && m.owner != active_type) continue;
@@ -2486,18 +2565,16 @@ void Contents(Inspector& c, const AnomalyUiServiceV1& ui) {
                     cell(m.owner);
                     cell("(" + m.params + ") -> " + m.ret);
                 }
-                ui.end_table(ui.user);
-                if (run_now) {
-                    Refresh(c, Json{{"action","invoke_method"},{"target",snapshot->target},{"revision",snapshot->revision},
-                                    {"owner",run_now->owner},{"method",run_now->name},{"args",Json::array()}});
-                } else if (hook_now) {
-                    Refresh(c, Json{{"action","hook_add"},{"target",snapshot->target},{"owner",hook_now->owner},
-                                    {"method",hook_now->name},{"objectOnly",c.hook_object_only != 0}});
-                }
+            }
+            if (run_now) {
+                Refresh(c, Json{{"action","invoke_method"},{"target",snapshot->target},{"revision",snapshot->revision},
+                                {"owner",run_now->owner},{"method",run_now->name},{"args",Json::array()}});
+            } else if (hook_now) {
+                Refresh(c, Json{{"action","hook_add"},{"target",snapshot->target},{"owner",hook_now->owner},
+                                {"method",hook_now->name},{"objectOnly",c.hook_object_only != 0}});
             }
             if (!any) text(localizer.Text("view.no_methods","No matching methods"));
         }
-        ui.end_child(ui.user);
         return;
     }
 
@@ -2571,14 +2648,14 @@ void Contents(Inspector& c, const AnomalyUiServiceV1& ui) {
     for (std::size_t i = 0; i < rows.size(); ++i) if (IsPinned(c, rows[i].name)) order.push_back(i);
     for (std::size_t i = 0; i < rows.size(); ++i) if (!IsPinned(c, rows[i].name)) order.push_back(i);
     const auto now = Clock::now();
-    if (ui.begin_child(ui.user,StringView("##fields"),0,0,0)) {
+    if (ChildScope child(ui, "##fields"); child) {
         bool any{};
-        if (ui.begin_table(ui.user,StringView("##values"),3,0,0,0)) {
+        std::string jump_hop;
+        Json pending_action;
+        if (TableScope tbl(ui, "##values", 3); tbl) {
             const auto cell = [&](std::string_view s) { ui.table_next_column(ui.user); text(s); };
             ui.table_next_row(ui.user);
             cell(localizer.Text("view.name","Property")); cell(localizer.Text("view.type","Type")); cell(localizer.Text("view.value","Current value"));
-            std::string jump_hop;
-            Json pending_action;
             for (const auto idx : order) {
                 const auto& row = rows[idx];
                 const bool pinned = IsPinned(c, row.name);
@@ -2692,21 +2769,19 @@ void Contents(Inspector& c, const AnomalyUiServiceV1& ui) {
                     text(localizer.Format("view.changed_from","Was: {0}",prev_args));
                 }
             }
-            ui.end_table(ui.user);
-            if (!jump_hop.empty()) {
-                c.ref_path.push_back(std::move(jump_hop));
-                c.array_page = 0;
-                c.prop_page = 0;
-                c.method_page = 0;
-                ClearReflectedEditors(c);
-                Refresh(c);
-            } else if (!pending_action.is_null()) {
-                Refresh(c, std::move(pending_action));
-            }
+        }
+        if (!jump_hop.empty()) {
+            c.ref_path.push_back(std::move(jump_hop));
+            c.array_page = 0;
+            c.prop_page = 0;
+            c.method_page = 0;
+            ClearReflectedEditors(c);
+            Refresh(c);
+        } else if (!pending_action.is_null()) {
+            Refresh(c, std::move(pending_action));
         }
         if (!any) text(localizer.Text("view.none","No matching properties"));
     }
-    ui.end_child(ui.user);
 }
 void DrawPickOverlay(Inspector& c, const AnomalyUiServiceV1& ui, bool mouse_captured, bool lmb, bool rmb, bool esc, bool shift_down) {
     const bool lmb_pressed = lmb && !c.pick_prev_lmb;
@@ -2899,7 +2974,7 @@ void DrawPickOverlay(Inspector& c, const AnomalyUiServiceV1& ui, bool mouse_capt
 }
 
 void ANOMALY_CALL Draw(void* raw,const AnomalyUiServiceV1* ui) noexcept {
-    if (!ui || ui->struct_size < offsetof(AnomalyUiServiceV1,same_line)+sizeof(ui->same_line) ||
+    if (!raw || !ui || ui->struct_size < offsetof(AnomalyUiServiceV1,same_line)+sizeof(ui->same_line) ||
         !ui->text || !ui->button || !ui->checkbox || !ui->input_text || !ui->separator || !ui->filter_match ||
         !ui->same_line || !ui->input_double || !ui->begin_child || !ui->end_child ||
         !ui->begin_table || !ui->end_table || !ui->table_next_row || !ui->table_next_column) return;

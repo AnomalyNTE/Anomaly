@@ -131,7 +131,6 @@
     "nav.super_chain": "继承链",
     "view.tab_properties": "属性",
     "view.tab_methods": "方法",
-    "view.array_header": "TArray<{0}> · 共 {1} 项 · 第 {2} / {3} 页",
     "view.container_header": "{0}<{1}> · 共 {2} 项 · 第 {3} / {4} 页",
     "view.array_empty": "容器为空或暂不支持该元素类型",
     "view.array_index": "索引",
