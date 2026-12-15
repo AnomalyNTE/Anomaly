@@ -79,6 +79,103 @@ struct RepeatStep {
     Quaternion local_rot{0, 0, 0, 1};
 };
 inline Quaternion Inverse(const Quaternion& q) { return {-q[0], -q[1], -q[2], q[3]}; }
+using Matrix44 = std::array<double, 16>;
+inline Matrix44 TransformToMatrix(const Transform& t) {
+    const auto r0 = geometry::Scale(Rotated(t.rotation, {1.0, 0.0, 0.0}), t.scale[0]);
+    const auto r1 = geometry::Scale(Rotated(t.rotation, {0.0, 1.0, 0.0}), t.scale[1]);
+    const auto r2 = geometry::Scale(Rotated(t.rotation, {0.0, 0.0, 1.0}), t.scale[2]);
+    return {
+        r0[0], r0[1], r0[2], 0.0,
+        r1[0], r1[1], r1[2], 0.0,
+        r2[0], r2[1], r2[2], 0.0,
+        t.translation[0], t.translation[1], t.translation[2], 1.0
+    };
+}
+inline Transform MatrixToTransform(const Matrix44& m) {
+    Transform out{};
+    out.translation = {m[12], m[13], m[14]};
+    Vector r0{m[0], m[1], m[2]};
+    Vector r1{m[4], m[5], m[6]};
+    Vector r2{m[8], m[9], m[10]};
+    double sx = geometry::Length(r0);
+    double sy = geometry::Length(r1);
+    double sz = geometry::Length(r2);
+    const double det = geometry::Dot(geometry::Cross(r0, r1), r2);
+    if (det < 0.0) {
+        sz = -sz;
+        r2 = {-r2[0], -r2[1], -r2[2]};
+    }
+    out.scale = {sx, sy, sz};
+    const double asx = std::abs(sx), asy = std::abs(sy), asz = std::abs(sz);
+    if (asx < 1e-9 || asy < 1e-9 || asz < 1e-9) {
+        out.rotation = {0.0, 0.0, 0.0, 1.0};
+        return out;
+    }
+    const Vector u0 = geometry::Scale(r0, 1.0 / asx);
+    const Vector u1 = geometry::Scale(r1, 1.0 / asy);
+    const Vector u2 = geometry::Scale(r2, 1.0 / asz);
+    const double trace = u0[0] + u1[1] + u2[2];
+    Quaternion q{0.0, 0.0, 0.0, 1.0};
+    if (trace > 0.0) {
+        const double s = std::sqrt(std::max(0.0, trace + 1.0)) * 2.0;
+        q = {(u1[2] - u2[1]) / s, (u2[0] - u0[2]) / s, (u0[1] - u1[0]) / s, 0.25 * s};
+    } else if (u0[0] >= u1[1] && u0[0] >= u2[2]) {
+        const double s = std::sqrt(std::max(0.0, 1.0 + u0[0] - u1[1] - u2[2])) * 2.0;
+        q = {0.25 * s, (u0[1] + u1[0]) / s, (u2[0] + u0[2]) / s, (u1[2] - u2[1]) / s};
+    } else if (u1[1] >= u2[2]) {
+        const double s = std::sqrt(std::max(0.0, 1.0 + u1[1] - u0[0] - u2[2])) * 2.0;
+        q = {(u0[1] + u1[0]) / s, 0.25 * s, (u1[2] + u2[1]) / s, (u2[0] - u0[2]) / s};
+    } else {
+        const double s = std::sqrt(std::max(0.0, 1.0 + u2[2] - u0[0] - u1[1])) * 2.0;
+        q = {(u2[0] + u0[2]) / s, (u1[2] + u2[1]) / s, 0.25 * s, (u0[1] - u1[0]) / s};
+    }
+    const double len = std::sqrt(q[0]*q[0] + q[1]*q[1] + q[2]*q[2] + q[3]*q[3]);
+    if (len > 1e-12) for (auto& v : q) v /= len;
+    else q = {0.0, 0.0, 0.0, 1.0};
+    out.rotation = q;
+    return out;
+}
+inline Matrix44 MultiplyMatrix(const Matrix44& a, const Matrix44& b) {
+    Matrix44 r{};
+    for (std::size_t row = 0; row < 4; ++row) {
+        for (std::size_t col = 0; col < 4; ++col) {
+            double sum = 0.0;
+            for (std::size_t k = 0; k < 4; ++k) sum += a[row * 4 + k] * b[k * 4 + col];
+            r[row * 4 + col] = sum;
+        }
+    }
+    return r;
+}
+inline std::optional<Matrix44> InvertAffineMatrix(const Matrix44& m) {
+    const double a00 = m[0], a01 = m[1], a02 = m[2];
+    const double a10 = m[4], a11 = m[5], a12 = m[6];
+    const double a20 = m[8], a21 = m[9], a22 = m[10];
+    const double c00 = a11 * a22 - a12 * a21;
+    const double c01 = -(a10 * a22 - a12 * a20);
+    const double c02 = a10 * a21 - a11 * a20;
+    const double det = a00 * c00 + a01 * c01 + a02 * c02;
+    if (!std::isfinite(det) || std::abs(det) < 1e-12) return std::nullopt;
+    const double inv = 1.0 / det;
+    const double i00 = c00 * inv;
+    const double i01 = -(a01 * a22 - a02 * a21) * inv;
+    const double i02 = (a01 * a12 - a02 * a11) * inv;
+    const double i10 = c01 * inv;
+    const double i11 = (a00 * a22 - a02 * a20) * inv;
+    const double i12 = -(a00 * a12 - a02 * a10) * inv;
+    const double i20 = c02 * inv;
+    const double i21 = -(a00 * a21 - a01 * a20) * inv;
+    const double i22 = (a00 * a11 - a01 * a10) * inv;
+    const double tx = m[12], ty = m[13], tz = m[14];
+    return Matrix44{
+        i00, i01, i02, 0.0,
+        i10, i11, i12, 0.0,
+        i20, i21, i22, 0.0,
+        -(tx * i00 + ty * i10 + tz * i20),
+        -(tx * i01 + ty * i11 + tz * i21),
+        -(tx * i02 + ty * i12 + tz * i22),
+        1.0
+    };
+}
 inline bool SameRotation(const Quaternion& a, const Quaternion& b, double eps = 1e-4) {
     return std::abs(a[0]*b[0] + a[1]*b[1] + a[2]*b[2] + a[3]*b[3]) >= 1.0 - eps;
 }
@@ -309,7 +406,7 @@ struct Frame {
     std::array<Vector, 8> active_corners{};
     bool has_active_corners{};
     std::vector<std::array<Vector, 8>> snap_targets;
-    bool preview{}, selected{}, uniform_scale_only{}, local_move{};
+    bool preview{}, selected{}, uniform_scale_only{}, local_move{}, native_world{};
     std::uint32_t width{}, height{};
     Box selected_box, preview_box;
     std::array<Gizmo,3> gizmos;
@@ -357,6 +454,7 @@ struct TransformIntent {
     bool complete{};
     bool clone{};
     bool cancel{};
+    bool native_world{};
 };
 enum class SnapKind { none, grid, ground, slope, edge, angle, scale };
 struct Drag {
@@ -394,7 +492,7 @@ struct Drag {
         cursor = mouse; start = std::move(frame); last_pose = start->pose; last_delta = mode == Mode::Scale ? 1.0 : 0.0; last_snap = SnapKind::none; last_fine = false; return true;
     }
     TransformIntent Intent(const Pose& pose,bool complete = false,bool cancel = false) const {
-        return {start->world,start->id,start->preview,pose,gesture,complete,clone,cancel};
+        return {start->world,start->id,start->preview,pose,gesture,complete,clone,cancel,start->native_world};
     }
     TransformIntent Move(Point mouse, bool fine, bool snap, const Settings& settings) {
         auto pose = start->pose;

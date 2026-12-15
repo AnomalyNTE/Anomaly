@@ -14,6 +14,7 @@
 #include <d3d12.h>
 #include <atomic>
 #include <deque>
+#include <exception>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -34,6 +35,50 @@ bool InvokeAccessor(Address entry,Address receiver,Address* result) noexcept {
 bool InvokeDeferredCapture(Address entry,Address receiver) noexcept {
     __try { reinterpret_cast<void(__fastcall*)(Address)>(entry)(receiver); return true; }
     __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+bool InvokeVoid1(Address entry, Address receiver) noexcept {
+    if (!entry || !receiver) return false;
+    __try { reinterpret_cast<void(__fastcall*)(Address)>(entry)(receiver); return true; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+bool InvokeVoid2(Address entry, Address receiver, Address arg1) noexcept {
+    if (!entry || !receiver) return false;
+    __try { reinterpret_cast<void(__fastcall*)(Address, Address)>(entry)(receiver, arg1); return true; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+bool WriteNativeBytes(Address destination, const void* source, std::size_t size) noexcept {
+    if (!destination || !source || !size) return false;
+    __try { std::memcpy(reinterpret_cast<void*>(destination), source, size); return true; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+bool CollectObjectsByClassRaw(Address chunks, std::uint32_t count, std::uint32_t chunk_count,
+                              std::uint32_t chunk_size, std::uint32_t item_stride,
+                              std::uint32_t object_offset, std::uint32_t class_offset,
+                              Address target_class, Address* out, std::size_t capacity,
+                              std::size_t* out_count) noexcept {
+    if (!chunks || !chunk_size || !item_stride || !target_class || !out || !capacity) return false;
+    std::size_t written{};
+    __try {
+        for (std::uint32_t ci = 0; ci < chunk_count && written < capacity; ++ci) {
+            const auto chunk = *reinterpret_cast<const Address*>(chunks + static_cast<std::size_t>(ci) * sizeof(Address));
+            if (!chunk) continue;
+            const std::uint32_t base = ci * chunk_size;
+            const std::uint32_t limit = count > base ? (count - base < chunk_size ? count - base : chunk_size) : 0u;
+            for (std::uint32_t j = 0; j < limit; ++j) {
+                const auto obj = *reinterpret_cast<const Address*>(chunk + static_cast<std::size_t>(j) * item_stride + object_offset);
+                if (!obj) continue;
+                if (*reinterpret_cast<const Address*>(obj + class_offset) == target_class) {
+                    if (written < capacity) out[written++] = obj;
+                    else break;
+                }
+            }
+        }
+        if (out_count) *out_count = written;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        if (out_count) *out_count = written;
+        return false;
+    }
 }
 std::wstring NativeWide(std::string_view text) {
     const auto size = MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,text.data(),static_cast<int>(text.size()),nullptr,0);
@@ -111,7 +156,28 @@ template<class T> const T* Query(const AnomalyHostApiV1* host, const char* id, s
 enum class Action { refresh, preview, place, cancel, move, duplicate, remove, clear, save, restore,
                     select_aim, select_screen, freeze_preview, drop_asset, stop_restore, select_item, deselect, follow_preview, preview_blueprint, blueprint_mode,
                     select_rect,select_all,select_same_asset,copy,paste,group,ungroup,undo,redo,rename_group,toggle_lock,snap_selection,replace_asset,set_collision,snap_preview,
-                    toggle_hide,unhide_all,naturalize_ground,naturalize_yaw,naturalize_scale,teleport_to_camera };
+                    toggle_hide,unhide_all,naturalize_ground,naturalize_yaw,naturalize_scale,teleport_to_camera,
+                    pick_native,select_native,deselect_native,toggle_native_hide,snap_native_ground,restore_native,restore_all_native,
+                    move_native,set_native_custom_data,clone_native_to_placed,
+                    set_preview_custom_data,set_custom_data,scan_nearby,cancel_nearby,select_nearby,
+                    save_native_plan,apply_native_plan,delete_native_plan };
+struct NearbyResults {
+    Vector center{};
+    std::vector<NativeEdit> items;
+    bool truncated{};
+};
+struct NearbyJob {
+    Engine::AreaCursor cursor;
+    NearbyResults results;
+    double radius{};
+    std::string query;
+    bool colorable{};
+    std::shared_ptr<const NativePlans> plans;
+    std::size_t plan_index{};
+    std::vector<Vector> centers;
+    std::size_t center_index{};
+    std::uint64_t revision{};
+};
 struct Command {
     Action action{};
     Handle world;
@@ -132,6 +198,16 @@ struct Command {
     bool expand_group{true};
     bool keep_preview{};
     std::string group_name;
+    std::vector<float> custom_data;
+    std::int32_t custom_data_index{-1};
+    float custom_data_value{};
+    bool reset_color_slot{};
+    std::uint64_t color_gesture{};
+    std::vector<std::uint64_t> color_targets;
+    std::shared_ptr<const NearbyResults> nearby;
+    std::vector<std::size_t> nearby_indices;
+    std::shared_ptr<const NativePlans> plans;
+    std::string plan_name;
 };
 struct View {
     Handle world;
@@ -165,7 +241,14 @@ struct View {
     std::shared_ptr<const GroupNames> group_names{std::make_shared<const GroupNames>()};
     std::shared_ptr<const std::unordered_set<std::uint64_t>> locked_ids{std::make_shared<const std::unordered_set<std::uint64_t>>()};
     std::shared_ptr<const std::unordered_set<std::uint64_t>> hidden_ids{std::make_shared<const std::unordered_set<std::uint64_t>>()};
+    std::shared_ptr<const std::vector<NativeEdit>> native_edits{std::make_shared<const std::vector<NativeEdit>>()};
+    std::vector<std::uint64_t> selected_native_ids;
     SelectionInfo selection_info;
+    std::shared_ptr<const NearbyResults> nearby;
+    std::shared_ptr<const NativePlans> plans{std::make_shared<const NativePlans>()};
+    std::size_t scanned{}, scan_total{};
+    bool nearby_busy{}, applying_plan{};
+    std::string nearby_message;
 };
 struct SceneRow {
     std::size_t index{},count{};
@@ -180,10 +263,15 @@ struct RenderState {
     Settings settings;
     char filter[129]{}, asset[513]{};
     char scene_filter[129]{};
+    char nearby_query[129]{}, plan_name[97]{};
+    std::size_t nearby_page{};
+    std::weak_ptr<const NearbyResults> nearby_page_source;
+    std::string confirm_delete;
     std::shared_ptr<const std::vector<LiveItem>> scene_snapshot;
     std::shared_ptr<const std::unordered_set<std::uint64_t>> scene_locked_snapshot;
     std::shared_ptr<const std::unordered_set<std::uint64_t>> scene_hidden_snapshot;
     std::unordered_set<std::uint32_t> expanded_groups;
+    std::unordered_set<std::uint32_t> expanded_native_groups;
     std::uint64_t scene_expanded_revision{};
     std::uint64_t scene_built_expanded_revision{};
     enum class SceneFilter : std::uint8_t { all, hidden, locked, no_collision };
@@ -264,6 +352,16 @@ struct RenderState {
     std::uint64_t filtered_revision{},filtered_built_revision{};
     bool focus_browse_tab{};
     std::string pending_locate_asset;
+    std::string variant_asset;
+    std::vector<float> catalog_custom_data;
+    bool variant_picker_open{};
+    bool scene_variant_picker_open{};
+    bool native_variant_picker_open{};
+    std::size_t catalog_slot_page{}, placed_slot_page{}, native_slot_page{};
+    std::string active_slot;
+    std::uint64_t slot_gesture{};
+    Pose native_pose;
+    std::uint64_t native_pose_revision{}, native_pose_id{};
     bool brush_mode{};
     double brush_yaw_delta{};
     double brush_scale_ratio{1.0};
@@ -271,6 +369,7 @@ struct RenderState {
     std::uint64_t brush_rng{0x9e3779b97f4a7c15ull};
     enum class FreeCamDrag : std::uint8_t { none, look, pan, orbit };
     bool free_cam_active{};
+    bool world_edit_mode{};
     Handle free_cam_world{};
     Pose free_cam_pose{};
     Pose free_cam_entry_pose{};
@@ -295,6 +394,7 @@ struct DropPreviewIntent {
     editor::Point cursor{};
     Settings settings;
     bool snap{};
+    std::vector<float> custom_data;
 };
 class CreativeMcp;
 enum class SpawnMode : std::uint8_t { raw, anchor, surface };
@@ -319,6 +419,8 @@ struct Context {
     const AnomalyUe5AhudServiceV1* ahud{};
     const AnomalyUe5StreamingSourceServiceV1* streaming_source{};
     const AnomalyNtePlayerTeleportServiceV1* player_teleport{};
+    const AnomalyGameLifecycleServiceV1* game_lifecycle{};
+    AnomalyGenerationHandleV1 game_stop_cleanup{};
     Handle window_handle{}, toolbar_handle{}, ahud_subscription{};
     std::unique_ptr<CatalogNames> names;
     std::unique_ptr<Engine> engine;
@@ -330,6 +432,7 @@ struct Context {
     RenderState render;
     std::atomic<std::shared_ptr<const View>> view{std::make_shared<const View>()};
     std::atomic<std::uint64_t> highlight{};
+    std::atomic<std::uint64_t> active_color_gesture{};
     std::atomic<std::shared_ptr<const editor::Frame>> editor_frame;
     std::atomic<std::shared_ptr<const Settings>> editor_settings;
     std::atomic<bool> snap_input{},snap_grid_requested{},editor_interactive{};
@@ -354,6 +457,22 @@ struct Context {
     std::shared_ptr<const std::unordered_set<std::uint64_t>> published_hidden{std::make_shared<const std::unordered_set<std::uint64_t>>()};
     std::unordered_set<std::uint64_t> locked_ids;
     std::unordered_set<std::uint64_t> hidden_ids;
+    std::vector<NativeEdit> native_edits;
+    std::optional<NearbyJob> nearby_job;
+    std::shared_ptr<const std::vector<NativeEdit>> applied_plan;
+    std::shared_ptr<const NearbyResults> nearby;
+    std::string nearby_message;
+    std::shared_ptr<const std::vector<NativeEdit>> published_native{std::make_shared<const std::vector<NativeEdit>>()};
+    std::vector<std::uint64_t> selected_native_ids;
+    std::uint64_t next_native_id{1};
+    std::uint32_t next_native_group_id{1};
+    struct NativeDragSession {
+        std::uint64_t gesture{};
+        Pose root_start;
+        std::vector<std::pair<std::uint64_t, Pose>> members;
+    } native_drag, native_drag_clone;
+    editor::Point last_native_pick_cursor{};
+    bool has_last_native_pick{};
     std::uint64_t published_revision{UINT64_MAX};
     ULONGLONG published_at{};
     std::size_t renewal_cursor{};
@@ -421,6 +540,22 @@ struct Context {
     double renew_in{};
     bool active{}, prepared{}, bindings_valid{}, scanning{}, ready{}, camera_valid{}, preview_follow{};
 };
+bool RestoreTrackedNative(Context& c) noexcept {
+    bool success = true;
+    if (!c.engine) return true;
+    for (auto& edit : c.native_edits) {
+        try { c.engine->RestoreNative(edit); }
+        catch (...) { success = false; }
+    }
+    return success;
+}
+AnomalyStatusV1 ANOMALY_CALL RestoreTrackedNativeOnStop(void* raw) noexcept {
+    if (!raw) return {ANOMALY_STATUS_V1_INVALID_ARGUMENT, 0, {}};
+    auto& c = *static_cast<Context*>(raw);
+    return RestoreTrackedNative(c)
+        ? anomaly::sdk::Ok()
+        : AnomalyStatusV1{ANOMALY_STATUS_V1_FAILED, 0, StringView("CreativeMode native restoration failed")};
+}
 std::size_t SceneLimit(const Context& c) {
     const auto settings = c.editor_settings.load();
     return settings ? settings->object_limit : Limits::DefaultSceneItems;
@@ -459,13 +594,174 @@ Pose SelectionPose(const Context& c) {
     for (std::size_t a = 0; a < 3; ++a) pose.position[a] = std::midpoint(bounds[0][a],bounds[7][a]);
     return pose;
 }
+void PruneSingleNativeGroups(Context& c) {
+    std::unordered_map<std::uint32_t, std::size_t> counts;
+    for (const auto& edit : c.native_edits) if (edit.group) ++counts[edit.group];
+    for (auto& edit : c.native_edits) if (edit.group && counts[edit.group] < 2) edit.group = 0;
+}
+void PruneUnmodifiedNative(Context& c) {
+    std::erase_if(c.native_edits, [&](const NativeEdit& edit) {
+        return !Contains(c.selected_native_ids, edit.id) && !IsNativeModified(edit);
+    });
+}
+struct NativeRestoreResult { std::size_t restored{}, skipped{}; };
+NativeRestoreResult RestoreNativeTargets(Context& c, std::span<const std::uint64_t> ids, bool all) {
+    std::exception_ptr failure;
+    std::unordered_set<std::uint64_t> skipped;
+    for (auto& edit : c.native_edits) {
+        if (!all && !Contains(ids, edit.id)) continue;
+        try {
+            if (!c.engine->RestoreNative(edit)) skipped.insert(edit.id);
+        } catch (...) {
+            if (!failure) failure = std::current_exception();
+            continue;
+        }
+        std::erase(c.selected_native_ids, edit.id);
+        edit.id = 0;
+    }
+    c.history.ForgetUnavailable(skipped);
+    const auto removed = std::erase_if(c.native_edits, [](const NativeEdit& edit) { return !edit.id; });
+    c.native_drag = {};
+    if (all && c.native_edits.empty()) {
+        c.next_native_group_id = 1;
+        c.applied_plan.reset();
+    }
+    PruneSingleNativeGroups(c);
+    if (!failure) PruneUnmodifiedNative(c);
+    c.ground_cache = {};
+    c.editor_frame.store({});
+    ++c.edit_revision;
+    ++c.scene_revision;
+    if (failure) std::rethrow_exception(failure);
+    return {removed - skipped.size(), skipped.size()};
+}
+std::uint32_t NativeSelectionSingleGroup(const std::vector<NativeEdit>& edits, std::span<const std::uint64_t> ids) {
+    if (ids.size() < 2) return 0;
+    std::uint32_t group{};
+    for (const auto id : ids) {
+        const auto found = std::find_if(edits.begin(), edits.end(), [&](const NativeEdit& e) { return e.id == id; });
+        if (found == edits.end() || !found->group) return 0;
+        if (!group) group = found->group;
+        else if (found->group != group) return 0;
+    }
+    if (!group) return 0;
+    for (const auto& edit : edits) {
+        if (edit.group == group && !Contains(ids, edit.id)) return 0;
+    }
+    return group;
+}
+std::vector<Item> NativeCloneItems(const Context& c, std::span<const NativeEdit* const> targets, Vector offset = {}) {
+    std::unordered_map<std::uint32_t, std::size_t> total, selected;
+    for (const auto& edit : c.native_edits) if (edit.group) ++total[edit.group];
+    for (const auto* edit : targets) if (edit->group) ++selected[edit->group];
+    std::vector<Item> items;
+    items.reserve(targets.size());
+    for (const auto* edit : targets) {
+        const auto group = edit->group;
+        const bool complete = group && selected[group] > 1 && selected[group] == total[group];
+        Item spec{edit->asset, edit->pose, true, complete ? group : 0u, {}, false, false, edit->custom_data};
+        spec.mirror_axes = edit->MirrorAxes();
+        spec.pose.position = editor::geometry::Add(spec.pose.position, offset);
+        NormalizeCustomData(spec.custom_data);
+        items.push_back(std::move(spec));
+    }
+    const auto groups = PlacementGroups(c.items, items, false);
+    for (std::size_t i = 0; i < items.size(); ++i) items[i].group = groups.ids[i];
+    return items;
+}
+bool NativeSelectionHasAnyGroup(const std::vector<NativeEdit>& edits, std::span<const std::uint64_t> ids) {
+    for (const auto id : ids) {
+        const auto found = std::find_if(edits.begin(), edits.end(), [&](const NativeEdit& e) { return e.id == id; });
+        if (found != edits.end() && found->group) return true;
+    }
+    return false;
+}
+std::array<Vector, 8> NativeSelectionCorners(const Context& c) {
+    if (c.selected_native_ids.size() == 1) {
+        const auto found = std::find_if(c.native_edits.begin(), c.native_edits.end(), [&](const NativeEdit& e) { return e.id == c.selected_native_ids.front(); });
+        if (found != c.native_edits.end()) return found->corners;
+    }
+    Vector low{1e30, 1e30, 1e30}, high{-1e30, -1e30, -1e30};
+    bool any{};
+    const auto include_edit = [&](const NativeEdit& edit) {
+        for (const auto& pt : edit.corners) {
+            for (std::size_t a = 0; a < 3; ++a) { low[a] = std::min(low[a], pt[a]); high[a] = std::max(high[a], pt[a]); }
+        }
+        any = true;
+    };
+    for (const auto id : c.selected_native_ids) {
+        const auto found = std::find_if(c.native_edits.begin(), c.native_edits.end(), [&](const NativeEdit& e) { return e.id == id; });
+        if (found != c.native_edits.end() && !found->hidden) include_edit(*found);
+    }
+    if (!any) {
+        for (const auto id : c.selected_native_ids) {
+            const auto found = std::find_if(c.native_edits.begin(), c.native_edits.end(), [&](const NativeEdit& e) { return e.id == id; });
+            if (found != c.native_edits.end()) include_edit(*found);
+        }
+    }
+    std::array<Vector, 8> corners{};
+    if (!any) return corners;
+    for (std::size_t i = 0; i < 8; ++i) {
+        for (std::size_t a = 0; a < 3; ++a) corners[i][a] = (i & (std::size_t{1} << a)) ? high[a] : low[a];
+    }
+    return corners;
+}
+Pose NativeSelectionPose(const Context& c) {
+    if (c.selected_native_ids.empty()) return {};
+    if (c.selected_native_ids.size() == 1) {
+        const auto found = std::find_if(c.native_edits.begin(), c.native_edits.end(), [&](const NativeEdit& e) { return e.id == c.selected_native_ids.front(); });
+        if (found != c.native_edits.end()) return found->pose;
+        return {};
+    }
+    const auto bounds = NativeSelectionCorners(c);
+    Pose pose;
+    for (std::size_t a = 0; a < 3; ++a) pose.position[a] = std::midpoint(bounds[0][a], bounds[7][a]);
+    return pose;
+}
 void SetSelection(Context& c,std::vector<std::uint64_t> ids,std::uint64_t primary = 0) {
+    if (!ids.empty() && !c.selected_native_ids.empty()) { c.selected_native_ids.clear(); c.native_drag = {}; PruneUnmodifiedNative(c); }
     if (ids != c.selected_ids) { c.edit_feedback.clear(); c.feedback_until = 0; }
     if (ids != c.selected_ids && c.selection_assembly) c.selection_assembly->retiring = true;
     if (!c.duplicate_chain.awaiting_spawn && ids != c.duplicate_chain.active_ids) c.duplicate_chain = {};
     c.selected_ids = std::move(ids);
     c.focus = Contains(c.selected_ids,primary) ? primary : c.selected_ids.empty() ? 0 : c.selected_ids.back();
     c.highlight = c.focus; c.drag_intent.store({}); c.editor_frame.store({}); ++c.edit_revision;
+}
+void SetNativeSelection(Context& c, std::vector<std::uint64_t> ids) {
+    std::vector<std::uint64_t> unique;
+    unique.reserve(ids.size());
+    for (const auto id : ids) if (id && !Contains(unique, id)) unique.push_back(id);
+    if (!unique.empty() && !c.selected_ids.empty()) SetSelection(c, {});
+    c.selected_native_ids = std::move(unique);
+    c.native_drag = {};
+    PruneUnmodifiedNative(c);
+    c.ground_cache = {};
+    c.drag_intent.store({});
+    c.editor_frame.store({});
+    ++c.edit_revision; ++c.scene_revision;
+}
+void SelectNative(Context& c, std::uint64_t target_id, SelectionMode mode, bool expand_group) {
+    const auto found = std::find_if(c.native_edits.begin(), c.native_edits.end(), [&](const NativeEdit& e) { return e.id == target_id; });
+    if (found == c.native_edits.end()) return;
+    std::vector<std::uint64_t> target_ids;
+    if (expand_group && found->group) {
+        for (const auto& edit : c.native_edits) {
+            if (edit.group == found->group) target_ids.push_back(edit.id);
+        }
+    }
+    if (target_ids.empty()) target_ids.push_back(target_id);
+    if (mode == SelectionMode::toggle) {
+        auto next = c.selected_native_ids;
+        const bool all_present = std::all_of(target_ids.begin(), target_ids.end(), [&](std::uint64_t id) { return Contains(next, id); });
+        if (all_present) {
+            std::erase_if(next, [&](std::uint64_t id) { return Contains(target_ids, id); });
+        } else {
+            for (const auto id : target_ids) if (!Contains(next, id)) next.push_back(id);
+        }
+        SetNativeSelection(c, std::move(next));
+    } else {
+        SetNativeSelection(c, std::move(target_ids));
+    }
 }
 void Select(Context& c,std::span<const std::uint64_t> hits,SelectionMode mode,std::uint64_t primary = 0) {
     SetSelection(c,SelectItems(c.items,c.selected_ids,hits,mode),primary);
@@ -530,7 +826,9 @@ void MoveSelection(Context& c,Pose pose) {
 HistoryState HistorySnapshot(const Context& c) {
     HistoryRoot root;
     if (c.selection_assembly && c.selection_assembly->Ready()) root = {c.selection_assembly->root.id,c.selection_assembly->root.item.pose};
-    return CaptureHistory(c.items,c.selected_ids,root,c.group_names);
+    auto state = CaptureHistory(c.items,c.selected_ids,root,c.group_names,c.native_edits,c.selected_native_ids);
+    state.applied_plan = c.applied_plan;
+    return state;
 }
 bool HistoryBatch(const Context& c) { return !c.restore_queue.empty() || (c.blueprint_preview && c.blueprint_preview->placing); }
 void BeginEdit(Context& c,EditKind kind,std::uint64_t gesture = 0) { c.history.Begin(kind,HistorySnapshot(c),gesture); }
@@ -551,6 +849,7 @@ std::string EditName(const anomaly::sdk::Localizer& localizer,EditKind kind) {
     case EditKind::replace: return localizer.Text("history.replace","mesh replacement");
     case EditKind::collision: return localizer.Text("history.collision","collision change");
     case EditKind::hide: return localizer.Text("history.hide","visibility change");
+    case EditKind::variant: return localizer.Text("history.variant","style variant change");
     }
     return {};
 }
@@ -565,6 +864,7 @@ std::string GroupLabel(const anomaly::sdk::Localizer& localizer,std::uint32_t gr
 }
 std::string SelectionLabel(const anomaly::sdk::Localizer& localizer,const SelectionInfo& info,const GroupNames& names = {}) {
     if (info.single_group) return GroupLabel(localizer,info.single_group,info.objects,names);
+    if (info.partial_group) return GroupLabel(localizer,info.partial_group,info.objects,names);
     if (!info.groups) {
         const auto count = std::to_string(info.objects); const std::array args{std::string_view(count)};
         return localizer.Format("selection.independent","{0} selected · Ungrouped",args);
@@ -606,6 +906,37 @@ void UpdateGroundSnap(Context& c, Handle pawn) {
         anchor = Finite(found->anchor) ? found->anchor : found->item.pose.position;
         corners = found->corners;
         add_ignored(found->actor);
+    } else if (!c.selected_native_ids.empty()) {
+        NativeEdit* lowest{};
+        double lowest_z = 1e30;
+        for (const auto nid : c.selected_native_ids) {
+            const auto found = std::find_if(c.native_edits.begin(), c.native_edits.end(), [&](const NativeEdit& e) { return e.id == nid; });
+            if (found == c.native_edits.end() || found->hidden) continue;
+            if (found->kind == NativeKind::static_mesh && found->actor.id) add_ignored(found->actor);
+            double z = found->corners[0][2];
+            for (const auto& pt : found->corners) z = std::min(z, pt[2]);
+            if (!lowest || z < lowest_z) { lowest = &*found; lowest_z = z; }
+        }
+        if (!lowest) { clear_ground(); return; }
+        id = (c.selected_native_ids.front() ^ (static_cast<std::uint64_t>(c.selected_native_ids.size()) << 32)) | (std::uint64_t{1} << 63);
+        preview = false;
+        anchor = c.selected_native_ids.size() == 1 ? lowest->anchor : NativeSelectionPose(c).position;
+        const double bottom_offset = anchor[2] - lowest_z;
+        if (c.ground_cache.valid && Same(c.ground_cache.world, c.world) && c.ground_cache.id == id &&
+            c.ground_cache.preview == preview && std::abs(c.ground_cache.x - anchor[0]) < 1e-3 &&
+            std::abs(c.ground_cache.y - anchor[1]) < 1e-3 && std::abs(c.ground_cache.bottom_offset - bottom_offset) < 1e-3) return;
+        try {
+            const auto hit = c.engine->TraceGroundForNative(*lowest, ignored);
+            if (hit && Finite(hit->first) && Finite(hit->second)) {
+                c.ground_anchor_z = hit->first[2] + bottom_offset;
+                c.ground_point = hit->first;
+                c.ground_normal = hit->second;
+            } else {
+                c.ground_anchor_z.reset(); c.ground_point.reset(); c.ground_normal.reset();
+            }
+        } catch (...) { c.ground_anchor_z.reset(); c.ground_point.reset(); c.ground_normal.reset(); }
+        c.ground_cache = {c.world, id, preview, anchor[0], anchor[1], bottom_offset, true};
+        return;
     } else {
         clear_ground(); return;
     }
@@ -642,10 +973,23 @@ void Publish(Context& c) {
         c.published_names = std::make_shared<const GroupNames>(c.group_names);
         c.published_locked = std::make_shared<const std::unordered_set<std::uint64_t>>(c.locked_ids);
         c.published_hidden = std::make_shared<const std::unordered_set<std::uint64_t>>(c.hidden_ids);
+        c.published_native = std::make_shared<const std::vector<NativeEdit>>(c.native_edits);
         c.published_revision = c.scene_revision; c.published_at = GetTickCount64();
     }
     v->scene = c.published_items; v->items = *v->scene;
-    v->catalog = c.catalog; v->preview = c.preview; v->has_preview = c.preview.has_value() || c.blueprint_preview.has_value();
+    v->native_edits = c.published_native;
+    v->nearby = c.nearby;
+    v->plans = c.persistence.Plans();
+    v->nearby_message = c.nearby_message;
+    if (c.nearby_job) {
+        v->nearby_busy = true;
+        v->applying_plan = c.nearby_job->plans != nullptr;
+        v->scanned = c.nearby_job->cursor.next;
+        v->scan_total = c.nearby_job->cursor.owners.size();
+    }
+    v->selected_native_ids = c.selected_native_ids;
+    v->catalog = c.catalog;
+    v->preview = c.preview; v->has_preview = c.preview.has_value() || c.blueprint_preview.has_value();
     v->scanning = c.scanning; v->restoring = !c.restore_queue.empty() || c.history_replay.has_value(); v->focus = c.focus;
     v->saved = {c.saved.world,c.saved.items.size()};
     v->camera_valid = c.camera_valid;
@@ -776,6 +1120,165 @@ std::size_t SetItemsHidden(Context& c, std::span<const std::uint64_t> ids, bool 
 LiveItem& Selected(Context& c, std::uint64_t id);
 void ApplyTransformIntent(Context& c,const editor::TransformIntent& edit) {
     if (c.history_replay || !Same(edit.world,c.world)) return;
+    if (edit.native_world) {
+        if (HistoryBatch(c) || c.selected_native_ids.empty()) return;
+        if (edit.clone || c.native_drag_clone.gesture == edit.gesture) {
+            if (c.native_drag_clone.gesture != edit.gesture) {
+                if (edit.cancel) return;
+                std::vector<const NativeEdit*> src;
+                for (const auto id : c.selected_native_ids) {
+                    const auto found = std::find_if(c.native_edits.begin(), c.native_edits.end(), [&](const NativeEdit& item) { return item.id == id; });
+                    if (found != c.native_edits.end() && !found->hidden && AssetPath(found->asset) && c.engine->NativeAlive(*found)) {
+                        src.push_back(&*found);
+                    }
+                }
+                if (src.empty() || src.size() > Limits::SpawnBatch) return;
+                if (c.items.size() + src.size() > SceneLimit(c))
+                    throw std::runtime_error(c.localizer.Text("error.limit", "The scene object limit has been reached"));
+                for (const auto* e : src) if (!c.engine->MeshLoaded(e->asset)) return;
+                if (c.history.Current()) FinishEdit(c);
+                BeginEdit(c, EditKind::place, edit.gesture);
+                c.native_drag_clone = {};
+                c.native_drag_clone.gesture = edit.gesture;
+                c.native_drag_clone.root_start = NativeSelectionPose(c);
+                c.items.reserve(c.items.size() + src.size());
+                try {
+                    for (const auto& spec : NativeCloneItems(c, src)) {
+                        auto live = c.engine->Spawn(spec, c.next_id++, false);
+                        c.native_drag_clone.members.emplace_back(live.id, live.item.pose);
+                        c.items.push_back(std::move(live));
+                    }
+                } catch (...) {
+                    for (const auto& [pid, _] : c.native_drag_clone.members) {
+                        const auto it = std::find_if(c.items.begin(), c.items.end(), [&](const LiveItem& li) { return li.id == pid; });
+                        if (it != c.items.end()) { try { c.engine->Destroy(*it); } catch (...) {} c.items.erase(it); }
+                    }
+                    c.native_drag_clone = {};
+                    FinishEdit(c);
+                    throw;
+                }
+            }
+            if (edit.cancel) {
+                for (const auto& [pid, _] : c.native_drag_clone.members) {
+                    const auto it = std::find_if(c.items.begin(), c.items.end(), [&](const LiveItem& li) { return li.id == pid; });
+                    if (it != c.items.end()) { try { c.engine->Destroy(*it); } catch (...) {} c.items.erase(it); }
+                }
+                c.native_drag_clone = {};
+                FinishEdit(c);
+                ++c.edit_revision; ++c.scene_revision;
+                return;
+            }
+            Pose root_target = edit.pose;
+            if (c.native_drag_clone.members.size() > 1) {
+                double min_ratio = 0.0, max_ratio = 1e9;
+                for (const auto& [pid, start_pose] : c.native_drag_clone.members) {
+                    for (std::size_t a = 0; a < 3; ++a) {
+                        min_ratio = std::max(min_ratio, 0.01 / start_pose.scale[a]);
+                        max_ratio = std::min(max_ratio, 1000.0 / start_pose.scale[a]);
+                    }
+                }
+                if (min_ratio <= max_ratio) {
+                    const double base = c.native_drag_clone.root_start.scale[0] > 1e-9 ? c.native_drag_clone.root_start.scale[0] : 1.0;
+                    const double ratio = std::clamp(root_target.scale[0] / base, min_ratio, max_ratio);
+                    root_target.scale.fill(base * ratio);
+                }
+            }
+            try {
+                for (const auto& [pid, start_pose] : c.native_drag_clone.members) {
+                    const auto it = std::find_if(c.items.begin(), c.items.end(), [&](const LiveItem& li) { return li.id == pid; });
+                    if (it == c.items.end() || !c.engine->Alive(*it)) continue;
+                    const Pose target = c.native_drag_clone.members.size() == 1
+                        ? edit.pose : Engine::NativePoseUnderDelta(start_pose, c.native_drag_clone.root_start, root_target);
+                    if (target.Valid()) c.engine->Move(*it, target);
+                }
+                ++c.edit_revision; ++c.scene_revision;
+            } catch (...) {
+                if (edit.complete) c.native_drag_clone = {};
+                FinishEdit(c);
+                throw;
+            }
+            if (edit.complete) {
+                std::vector<std::uint64_t> spawned_ids;
+                spawned_ids.reserve(c.native_drag_clone.members.size());
+                for (const auto& [pid, _] : c.native_drag_clone.members) spawned_ids.push_back(pid);
+                c.native_drag_clone = {};
+                SetSelection(c, std::move(spawned_ids));
+                FinishEdit(c);
+                if (c.selected_ids.size() == 1) {
+                    EditFeedback(c, c.localizer.Text("native.cloned_feedback", "Cloned native object as a placed object"));
+                } else if (!c.selected_ids.empty()) {
+                    const auto cnt = std::to_string(c.selected_ids.size());
+                    const std::array args{std::string_view(cnt)};
+                    EditFeedback(c, c.localizer.Format("native.cloned_multi_feedback", "Cloned {0} native objects as placed objects", args));
+                }
+            }
+            return;
+        }
+        if (c.selected_native_ids.size() == 1) {
+            const auto found = std::find_if(c.native_edits.begin(), c.native_edits.end(), [&](const NativeEdit& item) { return item.id == edit.id; });
+            if (found == c.native_edits.end() || found->hidden || !c.engine->NativeAlive(*found)) return;
+            if (const auto pending = c.history.Current(); pending && (pending->kind != EditKind::transform || pending->gesture != edit.gesture)) FinishEdit(c);
+            if (!c.history.Current()) BeginEdit(c, EditKind::transform, edit.gesture);
+            try {
+                c.engine->MoveNative(*found, edit.pose, edit.complete || edit.cancel);
+                c.ground_cache = {};
+                ++c.edit_revision; ++c.scene_revision;
+            } catch (...) { FinishEdit(c); throw; }
+            if (edit.complete || edit.cancel) FinishEdit(c);
+            return;
+        }
+        if (edit.id != c.selected_native_ids.front()) return;
+        if (c.native_drag.gesture != edit.gesture) {
+            if (edit.cancel) return;
+            c.native_drag = {};
+            c.native_drag.gesture = edit.gesture;
+            c.native_drag.root_start = NativeSelectionPose(c);
+            for (const auto id : c.selected_native_ids) {
+                const auto found = std::find_if(c.native_edits.begin(), c.native_edits.end(), [&](const NativeEdit& item) { return item.id == id; });
+                if (found != c.native_edits.end() && !found->hidden && c.engine->NativeAlive(*found)) {
+                    c.native_drag.members.emplace_back(id, found->pose);
+                }
+            }
+        }
+        if (c.native_drag.members.empty()) return;
+        if (const auto pending = c.history.Current(); pending && (pending->kind != EditKind::transform || pending->gesture != edit.gesture)) FinishEdit(c);
+        if (!c.history.Current()) BeginEdit(c, EditKind::transform, edit.gesture);
+        Pose root_target = edit.pose;
+        if (!edit.cancel) {
+            double min_ratio = 0.0, max_ratio = 1e9;
+            for (const auto& [id, start_pose] : c.native_drag.members) {
+                for (std::size_t a = 0; a < 3; ++a) {
+                    min_ratio = std::max(min_ratio, 0.01 / start_pose.scale[a]);
+                    max_ratio = std::min(max_ratio, 1000.0 / start_pose.scale[a]);
+                }
+            }
+            if (min_ratio <= max_ratio) {
+                const double base = c.native_drag.root_start.scale[0] > 1e-9 ? c.native_drag.root_start.scale[0] : 1.0;
+                const double ratio = std::clamp(root_target.scale[0] / base, min_ratio, max_ratio);
+                root_target.scale.fill(base * ratio);
+            }
+        }
+        const bool rebuild = edit.complete || edit.cancel;
+        try {
+            for (const auto& [id, start_pose] : c.native_drag.members) {
+                const auto found = std::find_if(c.native_edits.begin(), c.native_edits.end(), [&](const NativeEdit& item) { return item.id == id; });
+                if (found == c.native_edits.end() || found->hidden || !c.engine->NativeAlive(*found)) continue;
+                const Pose target = edit.cancel ? start_pose : Engine::NativePoseUnderDelta(start_pose, c.native_drag.root_start, root_target);
+                if (target.Valid()) c.engine->MoveNative(*found, target, rebuild);
+            }
+            c.ground_cache = {};
+            ++c.edit_revision; ++c.scene_revision;
+        } catch (...) {
+            if (rebuild) c.native_drag = {};
+            FinishEdit(c);
+            throw;
+        }
+        if (rebuild) {
+            c.native_drag = {};
+            FinishEdit(c);
+        }
+        return;
+    }
     if (edit.preview && (c.preview || (c.blueprint_preview && edit.id == c.blueprint_preview->root.id))) {
         SetPreviewFollow(c,false); MovePreview(c,edit.pose);
     } else if (!edit.preview && !HistoryBatch(c) && SelectionReady(c) && !c.selected_ids.empty()) {
@@ -947,7 +1450,8 @@ std::uint64_t AddQueued(Context& c, const QueuedSpawn& entry, Handle pawn) {
         throw std::runtime_error(c.localizer.Text("error.limit", "The scene object limit has been reached"));
     if (c.items.size() == c.items.capacity()) c.items.reserve(std::min(limit, std::max(std::size_t{16}, c.items.size() * 2)));
     if (entry.mode == SpawnMode::anchor) {
-        auto live = c.engine->Spawn({entry.item.asset, entry.item.pose, false, entry.item.group, entry.item.subgroups, entry.item.locked, false}, c.next_id++, true);
+        Item spec{entry.item.asset, entry.item.pose, false, entry.item.group, entry.item.subgroups, entry.item.locked, false, entry.item.custom_data, entry.item.mirror_axes};
+        auto live = c.engine->Spawn(spec, c.next_id++, true);
         try {
             CenterAt(*c.engine, live, entry.item.pose.position);
             c.engine->SetCollision(live, entry.item.collision);
@@ -971,7 +1475,8 @@ std::uint64_t AddQueued(Context& c, const QueuedSpawn& entry, Handle pawn) {
     Pose target = entry.item.pose;
     target.position = point;
     if (entry.align_surface) target.rotation = editor::AlignRotationToNormal(target.rotation, normal);
-    auto live = c.engine->Spawn({entry.item.asset, target, false, entry.item.group, entry.item.subgroups, entry.item.locked, false}, c.next_id++, true);
+    Item spec{entry.item.asset, target, false, entry.item.group, entry.item.subgroups, entry.item.locked, false, entry.item.custom_data, entry.item.mirror_axes};
+    auto live = c.engine->Spawn(spec, c.next_id++, true);
     try {
         PositionOnSurface(*c.engine, live, target, normal);
         c.engine->SetCollision(live, entry.item.collision);
@@ -994,7 +1499,10 @@ void ApplyDropPreview(Context& c, const DropPreviewIntent& intent) {
     if (!c.preview || c.preview->item.asset != intent.asset) {
         CancelPreview(c); ClearSelection(c);
         c.preview_settings = intent.settings;
-        auto preview = c.engine->Spawn({intent.asset, target, false}, 0, true);
+        Item spec{intent.asset, target, false};
+        spec.custom_data = intent.custom_data;
+        NormalizeCustomData(spec.custom_data);
+        auto preview = c.engine->Spawn(spec, 0, true);
         try { PositionOnSurface(*c.engine, preview, target, normal); }
         catch (...) { try { c.engine->Destroy(preview); } catch (...) {} throw; }
         c.preview = std::move(preview);
@@ -1002,16 +1510,107 @@ void ApplyDropPreview(Context& c, const DropPreviewIntent& intent) {
     } else {
         c.preview_settings = intent.settings;
         SetPreviewFollow(c, false);
+        if (c.preview->item.custom_data != intent.custom_data) c.engine->SetCustomData(*c.preview, intent.custom_data);
         PositionOnSurface(*c.engine, *c.preview, target, normal);
     }
 }
+void ApplyNativeState(Context& c, NativeEdit& edit, const NativeEdit& target) {
+    if (!target.hidden && SamePose(target.pose, target.original_pose) && target.custom_data == target.original_custom_data) {
+        c.engine->RestoreNative(edit);
+    } else {
+        if (edit.hidden && !target.hidden) c.engine->SetNativeHidden(edit, false);
+        if (!SamePose(edit.pose, target.pose)) c.engine->MoveNative(edit, target.pose);
+        if (edit.custom_data != target.custom_data && !c.engine->SetNativeCustomData(edit, target.custom_data))
+            throw std::runtime_error(c.localizer.Text("error.native_write", "Could not apply native object changes"));
+        if (!edit.hidden && target.hidden) c.engine->SetNativeHidden(edit, true);
+    }
+    edit.group = target.group;
+    if (target.group >= c.next_native_group_id) c.next_native_group_id = target.group + 1;
+}
 void BeginHistoryReplay(Context& c,bool redo) {
     if (c.history_replay) return;
-    c.waiting_command.reset(); c.restore_queue.clear(); c.duplicate_chain = {}; c.drag_clone = {};
+    c.waiting_command.reset(); c.restore_queue.clear(); c.duplicate_chain = {}; c.drag_clone = {}; c.native_drag_clone = {};
     if (c.select_spawned) SetSelection(c,std::move(c.spawn_selection));
     c.select_spawned = false; CancelPreview(c); FinishEdit(c);
     auto entry = c.history.Take(redo); if (!entry) return;
     try {
+        if (!entry->native_changes.empty() && entry->changes.empty() && !entry->names_before) {
+            // Unloaded components cannot be replayed. Exclude them before any writes
+            // so an interrupted batch also records only the reachable objects.
+            const auto total = entry->native_changes.size();
+            const bool changes_plan = entry->plan_before || entry->plan_after;
+            std::unordered_set<std::uint64_t> skipped;
+            std::erase_if(entry->native_changes, [&](const HistoryNativeChange& change) {
+                const auto& target = redo ? change.after : change.before;
+                if (c.engine->NativeAlive(target)) return false;
+                skipped.insert(change.before.id);
+                skipped.insert(change.after.id);
+                return true;
+            });
+            const auto skipped_count = total - entry->native_changes.size();
+            const auto feedback = [&] {
+                if (!skipped_count) return HistoryFeedback(c, entry->kind, redo);
+                const auto done = std::to_string(entry->native_changes.size()), missed = std::to_string(skipped_count);
+                const std::array args{std::string_view(done), std::string_view(missed)};
+                EditFeedback(c, redo
+                    ? c.localizer.Format("history.redo_skipped", "Redid {0} objects · Skipped {1} unavailable", args)
+                    : c.localizer.Format("history.undo_skipped", "Undid {0} objects · Skipped {1} unavailable", args));
+            };
+            if (entry->native_changes.empty()) return feedback();
+            if (skipped_count) {
+                for (auto* selection : {&entry->native_selection_before, &entry->native_selection_after})
+                    std::erase_if(*selection, [&](auto id) { return skipped.contains(id); });
+                for (auto* plan : {&entry->plan_before, &entry->plan_after}) {
+                    if (!*plan) continue;
+                    auto filtered = std::make_shared<std::vector<NativeEdit>>(**plan);
+                    std::erase_if(*filtered, [&](const NativeEdit& edit) { return skipped.contains(edit.id); });
+                    *plan = filtered->empty() ? nullptr : std::move(filtered);
+                }
+            }
+            for (const auto& change : entry->native_changes) {
+                const auto& target = redo ? change.after : change.before;
+                auto found = std::find_if(c.native_edits.begin(), c.native_edits.end(), [&](const NativeEdit& e) {
+                    return SameNativeKey(e, target);
+                });
+                if (found == c.native_edits.end()) {
+                    NativeEdit inserted = target;
+                    // Initialize state to current world state (original_pose, visible) if not currently tracked
+                    inserted.pose = target.original_pose;
+                    inserted.hidden = false;
+                    inserted.group = 0;
+                    inserted.custom_data = target.original_custom_data;
+                    if (inserted.id >= c.next_native_id) c.next_native_id = inserted.id + 1;
+                    c.native_edits.push_back(std::move(inserted));
+                    found = std::prev(c.native_edits.end());
+                }
+                if (entry->kind == EditKind::variant) {
+                    // A color-only undo must not rebuild transforms or physics.
+                    if (found->custom_data != target.custom_data && !c.engine->SetNativeCustomData(*found,target.custom_data))
+                        throw std::runtime_error(c.localizer.Text("variant.failed", "Could not apply the style change"));
+                } else {
+                    ApplyNativeState(c, *found, target);
+                }
+            }
+            if (changes_plan)
+                c.applied_plan = redo ? entry->plan_after : entry->plan_before;
+            const auto& wanted_native = redo ? entry->native_selection_after : entry->native_selection_before;
+            c.selected_native_ids.clear();
+            c.native_drag = {};
+            for (const auto id : wanted_native) {
+                const auto sel = std::find_if(c.native_edits.begin(), c.native_edits.end(), [&](const NativeEdit& e) { return e.id == id; });
+                if (sel != c.native_edits.end() && !sel->hidden && c.engine->NativeAlive(*sel) && !Contains(c.selected_native_ids, sel->id)) {
+                    c.selected_native_ids.push_back(sel->id);
+                }
+            }
+            if (!c.selected_native_ids.empty()) ClearSelection(c);
+            PruneUnmodifiedNative(c);
+            c.ground_cache = {};
+            c.editor_frame.store({});
+            ++c.edit_revision; ++c.scene_revision;
+            feedback();
+            c.history.Complete(std::move(*entry), redo);
+            return;
+        }
         const bool root_transform = entry->kind == EditKind::transform && entry->root_before.id &&
             entry->root_before.id == entry->root_after.id && c.selection_assembly && c.selection_assembly->Ready() &&
             c.selection_assembly->root.id == entry->root_before.id && c.selected_ids == entry->selection_before && c.selected_ids == entry->selection_after &&
@@ -1026,7 +1625,16 @@ void BeginHistoryReplay(Context& c,bool redo) {
         const bool metadata = entry->MetadataOnly();
         if (!metadata) ClearSelection(c);
         c.history_replay = HistoryReplay{std::move(*entry),redo,metadata};
-    } catch (...) { c.history.Interrupted(*entry,HistorySnapshot(c),redo); throw; }
+    } catch (...) {
+        c.history.Interrupted(*entry,HistorySnapshot(c),redo);
+        if (!entry->native_changes.empty()) {
+            c.ground_cache = {};
+            c.editor_frame.store({});
+            ++c.edit_revision;
+            ++c.scene_revision;
+        }
+        throw;
+    }
 }
 void TickHistory(Context& c) {
     if (!c.history_replay) return;
@@ -1046,7 +1654,7 @@ void TickHistory(Context& c) {
                 else c.locked_ids.erase(change.id);
                 if (target->hidden) c.hidden_ids.insert(change.id);
                 else c.hidden_ids.erase(change.id);
-            } else if (found->item.asset != target->asset) {
+            } else if (found->item.asset != target->asset || found->item.mirror_axes != target->mirror_axes) {
                 if (!EnsureWorldAsset(c,target->asset)) return;
                 auto live = c.engine->Spawn(*target,change.id,false);
                 c.discarded_previews.push_back(std::move(*found));
@@ -1056,6 +1664,8 @@ void TickHistory(Context& c) {
                 if (target->hidden) c.hidden_ids.insert(change.id);
                 else c.hidden_ids.erase(change.id);
             } else {
+                if (found->item.custom_data != target->custom_data && !c.engine->SetCustomData(*found,target->custom_data))
+                    throw std::runtime_error(c.localizer.Text("variant.failed", "Could not apply the style change"));
                 if (!SamePose(found->item.pose,target->pose)) c.engine->Move(*found,target->pose);
                 if (found->item.collision != target->collision) c.engine->SetCollision(*found,target->collision);
                 if (found->item.hidden != target->hidden) c.engine->SetHidden(*found,target->hidden);
@@ -1082,8 +1692,13 @@ void TickHistory(Context& c) {
     }
 }
 void Execute(Context& c,const Command& command);
+#include "nearby.hpp"
 void ExecuteAction(Context& c, const Command& command) {
     switch (command.action) {
+    case Action::scan_nearby: case Action::cancel_nearby: case Action::select_nearby:
+    case Action::save_native_plan: case Action::apply_native_plan: case Action::delete_native_plan:
+        NearbyCommand(c, command);
+        break;
     case Action::refresh:
         c.assets.Refresh(); c.scanning = true;
         break;
@@ -1092,7 +1707,10 @@ void ExecuteAction(Context& c, const Command& command) {
         CancelPreview(c); ClearSelection(c);
         c.preview_settings = command.settings;
         const auto target = Placement(c, command.settings);
-        auto preview = c.engine->Spawn({command.settings.asset, target, command.settings.collision}, 0, true);
+        Item spec{command.settings.asset, target, command.settings.collision};
+        spec.custom_data = command.custom_data;
+        NormalizeCustomData(spec.custom_data);
+        auto preview = c.engine->Spawn(spec, 0, true);
         try { CenterAt(*c.engine, preview, target.position); }
         catch (...) { try { c.engine->Destroy(preview); } catch (...) {} throw; }
         c.preview = std::move(preview);
@@ -1154,7 +1772,10 @@ void ExecuteAction(Context& c, const Command& command) {
                 throw std::runtime_error(c.localizer.Text("error.limit", "The scene object limit has been reached"));
             const auto target = Placement(c, command.settings);
             c.items.reserve(c.items.size() + 1);
-            auto item = c.engine->Spawn({command.settings.asset, target, false}, c.next_id++, true);
+            Item spec{command.settings.asset, target, false};
+            spec.custom_data = command.custom_data;
+            NormalizeCustomData(spec.custom_data);
+            auto item = c.engine->Spawn(spec, c.next_id++, true);
             try {
                 CenterAt(*c.engine, item, target.position);
                 c.engine->SetCollision(item, command.settings.collision);
@@ -1165,7 +1786,10 @@ void ExecuteAction(Context& c, const Command& command) {
         Status(c, c.localizer.Text("status.placed", "Object placed in the current world"));
         break;
     case Action::cancel: CancelPreview(c); break;
-    case Action::deselect: ClearSelection(c); break;
+    case Action::deselect:
+        ClearSelection(c);
+        if (!c.selected_native_ids.empty()) SetNativeSelection(c, {});
+        break;
     case Action::select_item:
         if (std::any_of(c.items.begin(),c.items.end(),[&](const LiveItem& item) { return item.id == command.id; })) {
             if (command.expand_group) {
@@ -1245,6 +1869,8 @@ void ExecuteAction(Context& c, const Command& command) {
             Item next = item.item;
             next.asset = new_asset;
             next.collision = false;
+            next.custom_data = command.custom_data;
+            NormalizeCustomData(next.custom_data);
             auto live = c.engine->Spawn(next, item.id, true);
             try {
                 const Vector new_anchor = Finite(live.anchor) ? live.anchor : live.item.pose.position;
@@ -1267,6 +1893,52 @@ void ExecuteAction(Context& c, const Command& command) {
             const auto count_str = std::to_string(replaced);
             const std::array args{std::string_view(count_str)};
             Status(c, c.localizer.Format("status.replaced", "Replaced mesh on {0} object(s)", args));
+        }
+        break;
+    }
+    case Action::set_preview_custom_data: {
+        if (c.preview && c.preview->item.asset == command.settings.asset) {
+            auto next_cd = command.custom_data;
+            NormalizeCustomData(next_cd);
+            if (c.preview->item.custom_data != next_cd) {
+                if (!c.engine->SetCustomData(*c.preview, next_cd))
+                    throw std::runtime_error(c.localizer.Text("variant.failed", "Could not apply the style change"));
+                ++c.edit_revision; ++c.scene_revision;
+            }
+        }
+        break;
+    }
+    case Action::set_custom_data: {
+        if (c.selected_ids.empty() || c.preview || c.blueprint_preview) break;
+        if (AnyLocked(c, c.selected_ids)) {
+            Status(c, c.localizer.Text("status.locked", "Selected objects are locked; unlock them first"));
+            break;
+        }
+        if (command.custom_data_index >= static_cast<int>(MaxCustomDataFloats)) break;
+        if (!std::isfinite(command.custom_data_value)) break;
+        const std::unordered_set<std::uint64_t> targets(c.selected_ids.begin(), c.selected_ids.end());
+        std::size_t updated{};
+        for (auto& item : c.items) {
+            if (!targets.contains(item.id)) continue;
+            auto next = item.item.custom_data;
+            if (command.custom_data_index < 0) {
+                next.clear();
+            } else {
+                const auto idx = static_cast<std::size_t>(command.custom_data_index);
+                SetColorSlot(next,idx,command.reset_color_slot ? 0.0f : command.custom_data_value);
+            }
+            if (next == item.item.custom_data) continue;
+            if (!c.engine->SetCustomData(item, next))
+                throw std::runtime_error(c.localizer.Text("variant.failed", "Could not apply the style change"));
+            ++updated;
+        }
+        if (updated) {
+            ++c.edit_revision; ++c.scene_revision;
+            const auto count_str = std::to_string(updated);
+            const std::array args{std::string_view(count_str)};
+            EditFeedback(c, command.custom_data_index < 0 || command.reset_color_slot
+                ? c.localizer.Format("status.variant_reset", "Reset style variant on {0} object(s)", args)
+                : c.localizer.Format("status.variant_applied", "Updated style variant on {0} object(s)", args));
         }
         break;
     }
@@ -1672,6 +2344,23 @@ void ExecuteAction(Context& c, const Command& command) {
             const auto count = std::to_string(c.selected_ids.size()); const std::array args{std::string_view(count)};
             EditFeedback(c,c.localizer.Format("selection.grouped_feedback","Grouped {0} objects",args));
             ++c.edit_revision;
+        } else if (c.selected_ids.empty() && c.selected_native_ids.size() > 1 &&
+                   !NativeSelectionSingleGroup(c.native_edits, c.selected_native_ids)) {
+            const auto group_id = c.next_native_group_id++;
+            std::size_t count{};
+            for (auto& edit : c.native_edits) {
+                if (Contains(c.selected_native_ids, edit.id)) {
+                    edit.group = group_id;
+                    ++count;
+                }
+            }
+            PruneSingleNativeGroups(c);
+            if (count > 1) {
+                const auto count_str = std::to_string(count);
+                const std::array args{std::string_view(count_str)};
+                EditFeedback(c, c.localizer.Format("native.grouped_feedback", "Grouped {0} native scene objects", args));
+                ++c.edit_revision; ++c.scene_revision;
+            }
         }
         break;
     case Action::ungroup:
@@ -1679,6 +2368,17 @@ void ExecuteAction(Context& c, const Command& command) {
             UngroupItems(c.items,c.selected_ids); PruneGroupNames(c.group_names,c.items);
             EditFeedback(c,c.localizer.Text("selection.ungrouped_feedback","Ungrouped the selection"));
             ++c.edit_revision;
+        } else if (c.selected_ids.empty() && NativeSelectionHasAnyGroup(c.native_edits, c.selected_native_ids)) {
+            std::size_t count{};
+            for (auto& edit : c.native_edits) {
+                if (Contains(c.selected_native_ids, edit.id) && edit.group) { edit.group = 0; ++count; }
+            }
+            PruneSingleNativeGroups(c);
+            PruneUnmodifiedNative(c);
+            const auto count_str = std::to_string(count);
+            const std::array args{std::string_view(count_str)};
+            EditFeedback(c, c.localizer.Format("native.ungrouped_feedback", "Ungrouped {0} native scene objects", args));
+            ++c.edit_revision; ++c.scene_revision;
         }
         break;
     case Action::rename_group:
@@ -1704,9 +2404,13 @@ void ExecuteAction(Context& c, const Command& command) {
         if (c.items.size() >= SceneLimit(c)) throw std::runtime_error(c.localizer.Text("error.limit","The scene object limit has been reached"));
         const auto [point,normal] = DropSurface(c,command);
         const auto target = DropTargetPose(point, normal, command.settings, command.settings.snap);
+        auto cdata = command.custom_data;
+        NormalizeCustomData(cdata);
         c.items.reserve(c.items.size()+1);
         if (command.keep_preview) {
-            auto item = c.engine->Spawn({command.settings.asset,target,false},c.next_id++,true);
+            Item spec{command.settings.asset, target, false};
+            spec.custom_data = cdata;
+            auto item = c.engine->Spawn(spec,c.next_id++,true);
             try {
                 PositionOnSurface(*c.engine, item, target, normal);
                 c.engine->SetCollision(item,command.settings.collision);
@@ -1715,6 +2419,7 @@ void ExecuteAction(Context& c, const Command& command) {
         } else if (c.preview && c.preview->item.asset == command.settings.asset) {
             auto item = std::move(*c.preview); c.preview.reset();
             try {
+                if (item.item.custom_data != cdata) c.engine->SetCustomData(item, cdata);
                 PositionOnSurface(*c.engine, item, target, normal);
                 c.engine->SetCollision(item, command.settings.collision);
                 item.id = c.next_id++;
@@ -1723,7 +2428,9 @@ void ExecuteAction(Context& c, const Command& command) {
             } catch (...) { try { c.engine->Destroy(item); } catch (...) {} throw; }
         } else {
             CancelPreview(c);
-            auto item = c.engine->Spawn({command.settings.asset,target,false},c.next_id++,true);
+            Item spec{command.settings.asset, target, false};
+            spec.custom_data = cdata;
+            auto item = c.engine->Spawn(spec,c.next_id++,true);
             try {
                 PositionOnSurface(*c.engine, item, target, normal);
                 c.engine->SetCollision(item,command.settings.collision);
@@ -1768,41 +2475,360 @@ void ExecuteAction(Context& c, const Command& command) {
         }
         break;
     }
+    case Action::pick_native: {
+        if (c.preview || c.blueprint_preview || !c.player || !c.player->get_object_handles) break;
+        Handle pawn{}, controller{};
+        if (c.player->get_object_handles(c.player->user, &pawn, &controller).code != 0) break;
+        std::vector<Address> ignored;
+        const auto add_ign = [&](Handle h) { if (const auto a = c.engine->Resolve(h)) ignored.push_back(a); };
+        add_ign(pawn);
+        for (const auto& item : c.items) add_ign(item.actor);
+        if (c.free_cam_actor.actor.id) add_ign(c.free_cam_actor.actor);
+        if (c.load_anchor.actor.id) add_ign(c.load_anchor.actor);
+        if (c.selection_assembly) add_ign(c.selection_assembly->root.actor);
+        auto pick_res = c.engine->PickNativeAtScreen(controller, command.cursor, ignored);
+        if (pick_res.candidates.empty()) {
+            c.has_last_native_pick = false;
+            if (command.selection_mode == SelectionMode::replace && !c.selected_native_ids.empty()) {
+                SetNativeSelection(c, {});
+            }
+            if (pick_res.hit_fastgeo) {
+                EditFeedback(c, c.localizer.Text("native.fastgeo_unsupported", "This object is cooked FastGeo static geometry and cannot be edited"));
+            }
+            break;
+        }
+        std::size_t chosen_idx = 0;
+        if (command.selection_mode == SelectionMode::replace && command.expand_group &&
+            c.selected_native_ids.size() == 1 && pick_res.candidates.size() > 1) {
+            const auto current = std::find_if(c.native_edits.begin(), c.native_edits.end(), [&](const NativeEdit& e) {
+                return e.id == c.selected_native_ids.front();
+            });
+            if (current != c.native_edits.end()) {
+                const bool same_spot = c.has_last_native_pick &&
+                    std::hypot(command.cursor[0] - c.last_native_pick_cursor[0], command.cursor[1] - c.last_native_pick_cursor[1]) <= 12.0;
+                for (std::size_t i = 0; i < pick_res.candidates.size(); ++i) {
+                    if (SameNativeKey(*current, pick_res.candidates[i])) {
+                        if (same_spot || i == 0) chosen_idx = (i + 1) % pick_res.candidates.size();
+                        break;
+                    }
+                }
+            }
+        }
+        c.last_native_pick_cursor = command.cursor;
+        c.has_last_native_pick = true;
+        auto& picked = pick_res.candidates[chosen_idx];
+        std::uint64_t picked_id{};
+        const auto existing = std::find_if(c.native_edits.begin(), c.native_edits.end(), [&](const NativeEdit& e) {
+            return SameNativeKey(e, picked);
+        });
+        if (existing != c.native_edits.end()) {
+            picked_id = existing->id;
+        } else {
+            picked.id = c.next_native_id++;
+            picked_id = picked.id;
+            c.native_edits.push_back(std::move(picked));
+        }
+        SelectNative(c, picked_id, command.selection_mode, command.expand_group);
+        break;
+    }
+    case Action::select_native: {
+        const auto found = std::find_if(c.native_edits.begin(), c.native_edits.end(), [&](const NativeEdit& e) { return e.id == command.id; });
+        if (found != c.native_edits.end() && c.engine->NativeAlive(*found)) {
+            SelectNative(c, found->id, command.selection_mode, command.expand_group);
+        }
+        break;
+    }
+    case Action::deselect_native:
+        if (!c.selected_native_ids.empty()) SetNativeSelection(c, {});
+        break;
+    case Action::toggle_native_hide: {
+        std::vector<std::uint64_t> target_ids;
+        if (command.id) target_ids.push_back(command.id);
+        else target_ids = c.selected_native_ids;
+        std::vector<NativeEdit*> targets;
+        for (const auto id : target_ids) {
+            const auto found = std::find_if(c.native_edits.begin(), c.native_edits.end(), [&](const NativeEdit& e) { return e.id == id; });
+            if (found != c.native_edits.end() && c.engine->NativeAlive(*found)) targets.push_back(&*found);
+        }
+        if (targets.empty()) break;
+        const bool any_visible = std::any_of(targets.begin(), targets.end(), [](const NativeEdit* e) { return !e->hidden; });
+        const bool next_hidden = any_visible;
+        std::size_t changed{};
+        for (auto* edit : targets) {
+            if (edit->hidden != next_hidden) {
+                c.engine->SetNativeHidden(*edit, next_hidden);
+                ++changed;
+            }
+            if (next_hidden) std::erase(c.selected_native_ids, edit->id);
+        }
+        if (!changed) break;
+        c.native_drag = {};
+        PruneUnmodifiedNative(c);
+        c.ground_cache = {};
+        c.editor_frame.store({});
+        ++c.edit_revision; ++c.scene_revision;
+        if (changed == 1) {
+            EditFeedback(c, next_hidden
+                ? c.localizer.Text("native.hidden_feedback", "Native scene object hidden")
+                : c.localizer.Text("native.shown_feedback", "Native scene object shown"));
+        } else {
+            const auto count_str = std::to_string(changed);
+            const std::array args{std::string_view(count_str)};
+            EditFeedback(c, next_hidden
+                ? c.localizer.Format("native.hidden_multi_feedback", "Hidden {0} native scene objects", args)
+                : c.localizer.Format("native.shown_multi_feedback", "Shown {0} native scene objects", args));
+        }
+        break;
+    }
+    case Action::snap_native_ground: {
+        std::vector<std::uint64_t> target_ids;
+        if (command.id) target_ids.push_back(command.id);
+        else target_ids = c.selected_native_ids;
+        std::vector<NativeEdit*> targets;
+        for (const auto id : target_ids) {
+            const auto found = std::find_if(c.native_edits.begin(), c.native_edits.end(), [&](const NativeEdit& e) { return e.id == id; });
+            if (found != c.native_edits.end() && !found->hidden && c.engine->NativeAlive(*found)) targets.push_back(&*found);
+        }
+        if (targets.empty()) break;
+        std::vector<Address> ignored;
+        if (c.player && c.player->get_object_handles) {
+            Handle pawn{}, controller{};
+            if (c.player->get_object_handles(c.player->user, &pawn, &controller).code == 0) {
+                if (const auto a = c.engine->Resolve(pawn)) ignored.push_back(a);
+            }
+        }
+        for (auto* edit : targets) {
+            if (edit->kind == NativeKind::static_mesh && edit->actor.id) {
+                if (const auto a = c.engine->Resolve(edit->actor)) ignored.push_back(a);
+            }
+        }
+        bool moved{};
+        if (targets.size() == 1) {
+            auto* found = targets.front();
+            double bottom_z = found->corners[0][2];
+            for (const auto& pt : found->corners) bottom_z = std::min(bottom_z, pt[2]);
+            const auto hit = c.engine->TraceGroundForNative(*found, ignored);
+            if (hit && Finite(hit->first) && Finite(hit->second)) {
+                Pose target = found->pose;
+                if (command.settings.align_surface) {
+                    target = editor::AlignPoseToSurface(found->pose, found->anchor, found->corners, hit->first, hit->second, found->pose.rotation[1]);
+                } else {
+                    const double dz = hit->first[2] - bottom_z;
+                    if (std::abs(dz) > 0.05) target.position[2] += dz;
+                }
+                if (target.Valid() && !SamePose(target, found->pose)) {
+                    c.engine->MoveNative(*found, target);
+                    moved = true;
+                }
+            }
+        } else if (NativeSelectionSingleGroup(c.native_edits, target_ids)) {
+            NativeEdit* lowest{};
+            double lowest_z = 1e30;
+            for (auto* edit : targets) {
+                double z = edit->corners[0][2];
+                for (const auto& pt : edit->corners) z = std::min(z, pt[2]);
+                if (!lowest || z < lowest_z) { lowest = edit; lowest_z = z; }
+            }
+            if (lowest) {
+                const auto hit = c.engine->TraceGroundForNative(*lowest, ignored);
+                if (hit && Finite(hit->first) && Finite(hit->second)) {
+                    const double dz = hit->first[2] - lowest_z;
+                    if (std::abs(dz) > 0.05) {
+                        for (auto* edit : targets) {
+                            Pose target = edit->pose;
+                            target.position[2] += dz;
+                            if (target.Valid()) {
+                                c.engine->MoveNative(*edit, target);
+                                moved = true;
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            for (auto* edit : targets) {
+                double bottom_z = edit->corners[0][2];
+                for (const auto& pt : edit->corners) bottom_z = std::min(bottom_z, pt[2]);
+                const auto hit = c.engine->TraceGroundForNative(*edit, ignored);
+                if (!hit || !Finite(hit->first) || !Finite(hit->second)) continue;
+                Pose target = edit->pose;
+                if (command.settings.align_surface) {
+                    target = editor::AlignPoseToSurface(edit->pose, edit->anchor, edit->corners, hit->first, hit->second, edit->pose.rotation[1]);
+                } else {
+                    const double dz = hit->first[2] - bottom_z;
+                    if (std::abs(dz) > 0.05) target.position[2] += dz;
+                }
+                if (target.Valid() && !SamePose(target, edit->pose)) {
+                    c.engine->MoveNative(*edit, target);
+                    moved = true;
+                }
+            }
+        }
+        if (moved) {
+            c.ground_cache = {};
+            c.editor_frame.store({});
+            ++c.edit_revision; ++c.scene_revision;
+        }
+        break;
+    }
+    case Action::restore_native:
+    case Action::restore_all_native: {
+        const bool all = command.action == Action::restore_all_native;
+        const auto ids = command.id ? std::span(&command.id, 1) : std::span<const std::uint64_t>(c.selected_native_ids);
+        const auto [restored, skipped] = RestoreNativeTargets(c, ids, all);
+        const auto count = std::to_string(restored);
+        if (skipped) {
+            const auto missed = std::to_string(skipped);
+            const std::array args{std::string_view(count), std::string_view(missed)};
+            EditFeedback(c, c.localizer.Format("native.restore_skipped", "Restored {0} objects · Skipped {1} unavailable", args));
+        } else if (restored == 1) {
+            EditFeedback(c, c.localizer.Text("native.restored_feedback", "Native scene object restored"));
+        } else if (restored || all) {
+            const std::array args{std::string_view(count)};
+            EditFeedback(c, c.localizer.Format("native.restored_multi_feedback", "Restored {0} native scene objects", args));
+        }
+        break;
+    }
+    case Action::move_native: {
+        if (c.selected_native_ids.empty() || !command.pose.Valid()) break;
+        if (c.selected_native_ids.size() == 1) {
+            const auto found = std::find_if(c.native_edits.begin(), c.native_edits.end(), [&](const NativeEdit& e) { return e.id == c.selected_native_ids.front(); });
+            if (found == c.native_edits.end() || found->hidden || !c.engine->NativeAlive(*found)) break;
+            if (!SamePose(found->pose, command.pose)) {
+                c.engine->MoveNative(*found, command.pose, true);
+                c.ground_cache = {};
+                c.editor_frame.store({});
+                ++c.edit_revision; ++c.scene_revision;
+            }
+        } else {
+            const Pose root_start = NativeSelectionPose(c);
+            Pose root_target = command.pose;
+            double min_ratio = 0.0, max_ratio = 1e9;
+            std::vector<NativeEdit*> targets;
+            for (const auto id : c.selected_native_ids) {
+                const auto found = std::find_if(c.native_edits.begin(), c.native_edits.end(), [&](const NativeEdit& e) { return e.id == id; });
+                if (found != c.native_edits.end() && !found->hidden && c.engine->NativeAlive(*found)) {
+                    targets.push_back(&*found);
+                    for (std::size_t a = 0; a < 3; ++a) {
+                        min_ratio = std::max(min_ratio, 0.01 / found->pose.scale[a]);
+                        max_ratio = std::min(max_ratio, 1000.0 / found->pose.scale[a]);
+                    }
+                }
+            }
+            if (targets.empty()) break;
+            if (min_ratio <= max_ratio) {
+                const double avg = (root_target.scale[0] + root_target.scale[1] + root_target.scale[2]) / 3.0;
+                root_target.scale.fill(std::clamp(avg, min_ratio, max_ratio));
+            }
+            for (auto* edit : targets) {
+                const Pose next = Engine::NativePoseUnderDelta(edit->pose, root_start, root_target);
+                if (next.Valid()) c.engine->MoveNative(*edit, next, true);
+            }
+            c.ground_cache = {};
+            c.editor_frame.store({});
+            ++c.edit_revision; ++c.scene_revision;
+        }
+        break;
+    }
+    case Action::set_native_custom_data: {
+        if (c.selected_native_ids.empty() || c.preview || c.blueprint_preview) break;
+        if (command.custom_data_index >= static_cast<int>(MaxCustomDataFloats) || !std::isfinite(command.custom_data_value)) break;
+        std::size_t updated{}, unsupported{};
+        for (const auto id : c.selected_native_ids) {
+            const auto found = std::find_if(c.native_edits.begin(), c.native_edits.end(), [&](const NativeEdit& e) { return e.id == id; });
+            if (found == c.native_edits.end() || !c.engine->NativeAlive(*found)) continue;
+            auto next = found->custom_data;
+            if (command.custom_data_index < 0) {
+                next = found->original_custom_data;
+            } else {
+                const auto idx = static_cast<std::size_t>(command.custom_data_index);
+                if (idx >= WritableColorSlots(*found)) { ++unsupported; continue; }
+                SetColorSlot(next,idx,command.reset_color_slot ? ColorSlot(found->original_custom_data,idx) : command.custom_data_value);
+            }
+            if (found->custom_data == next) continue;
+            if (c.engine->SetNativeCustomData(*found, next)) ++updated;
+            else ++unsupported;
+        }
+        if (updated > 0) {
+            ++c.edit_revision; ++c.scene_revision;
+            const auto count_str = std::to_string(updated);
+            const std::array args{std::string_view(count_str)};
+            EditFeedback(c, command.custom_data_index < 0 || command.reset_color_slot
+                ? c.localizer.Format("status.variant_reset", "Reset style variant on {0} object(s)", args)
+                : c.localizer.Format("status.variant_applied", "Updated style variant on {0} object(s)", args));
+        } else if (unsupported > 0) {
+            EditFeedback(c, c.localizer.Text("native.variant_unsupported", "This native object has no writable style variant slots; clone as placed object to customize"));
+        }
+        break;
+    }
+    case Action::clone_native_to_placed: {
+        std::vector<std::uint64_t> target_ids;
+        if (command.id) target_ids.push_back(command.id);
+        else target_ids = c.selected_native_ids;
+        std::vector<const NativeEdit*> targets;
+        for (const auto id : target_ids) {
+            const auto found = std::find_if(c.native_edits.begin(), c.native_edits.end(), [&](const NativeEdit& e) { return e.id == id; });
+            if (found != c.native_edits.end() && AssetPath(found->asset) && c.engine->NativeAlive(*found)) targets.push_back(&*found);
+        }
+        if (targets.empty()) break;
+        if (targets.size() > Limits::SpawnBatch || c.items.size() + targets.size() > SceneLimit(c))
+            throw std::runtime_error(c.localizer.Text("error.limit", "The scene object limit has been reached"));
+        for (auto& spec : NativeCloneItems(c, targets)) {
+            c.restore_queue.emplace_back(std::move(spec), SpawnMode::raw);
+        }
+        c.spawn_selection.clear();
+        c.select_spawned = true;
+        if (targets.size() == 1) {
+            EditFeedback(c, c.localizer.Text("native.cloned_feedback", "Cloned native object as a placed object"));
+        } else {
+            const auto cnt = std::to_string(targets.size());
+            const std::array args{std::string_view(cnt)};
+            EditFeedback(c, c.localizer.Format("native.cloned_multi_feedback", "Cloned {0} native objects as placed objects", args));
+        }
+        break;
+    }
     }
 }
 void Execute(Context& c,const Command& command) {
     if (!Same(command.world,c.world)) throw std::runtime_error(c.localizer.Text("error.changed","The world changed; submit the action again"));
     if (c.history_replay) return;
     if (command.action == Action::undo || command.action == Action::redo) { BeginHistoryReplay(c,command.action == Action::redo); return; }
+    const auto pending = c.history.Current();
+    if (pending && pending->kind == EditKind::variant && pending->gesture != command.color_gesture)
+        FinishEdit(c);
+    if (!command.color_targets.empty() && command.color_targets !=
+        (command.action == Action::set_native_custom_data ? c.selected_native_ids : c.selected_ids)) return;
     if (c.history.Current() && c.history.Current()->kind == EditKind::transform) FinishEdit(c);
     if (command.action == Action::clear && HistoryBatch(c)) {
         c.restore_queue.clear(); c.select_spawned = false; c.spawn_selection.clear(); CancelPreview(c); FinishEdit(c);
     }
     std::optional<EditKind> kind;
     switch (command.action) {
-    case Action::place: case Action::drop_asset: kind = EditKind::place; break;
+    case Action::place: case Action::drop_asset: case Action::clone_native_to_placed: kind = EditKind::place; break;
     case Action::move: case Action::snap_selection:
     case Action::naturalize_ground: case Action::naturalize_yaw: case Action::naturalize_scale:
+    case Action::snap_native_ground: case Action::move_native:
         kind = EditKind::transform; break;
     case Action::duplicate: kind = EditKind::duplicate; break;
     case Action::remove: kind = EditKind::remove; break;
     case Action::clear: kind = EditKind::clear; break;
-    case Action::restore: kind = EditKind::restore; break;
+    case Action::restore: case Action::restore_native: case Action::restore_all_native: kind = EditKind::restore; break;
     case Action::group: kind = EditKind::group; break;
     case Action::ungroup: kind = EditKind::ungroup; break;
     case Action::rename_group: kind = EditKind::rename; break;
     case Action::toggle_lock: kind = EditKind::lock; break;
     case Action::replace_asset: kind = EditKind::replace; break;
     case Action::set_collision: kind = EditKind::collision; break;
-    case Action::toggle_hide: case Action::unhide_all: kind = EditKind::hide; break;
+    case Action::set_custom_data: case Action::set_native_custom_data: kind = EditKind::variant; break;
+    case Action::toggle_hide: case Action::unhide_all: case Action::toggle_native_hide: kind = EditKind::hide; break;
     default: break;
     }
     if (HistoryBatch(c) && (kind || command.action == Action::preview || command.action == Action::preview_blueprint || command.action == Action::paste)) return;
-    if (kind) BeginEdit(c,*kind);
+    if (kind && (!command.color_gesture || !c.history.Current())) BeginEdit(c,*kind,command.color_gesture);
     try { ExecuteAction(c,command); }
     catch (const GroupLimit&) { FinishEdit(c); throw std::runtime_error(c.localizer.Text("error.groups","The group limit has been reached")); }
     catch (...) { FinishEdit(c); throw; }
-    if (!HistoryBatch(c)) FinishEdit(c);
+    if (!HistoryBatch(c) && !command.color_gesture) FinishEdit(c);
 }
 #include "mcp_tools.hpp"
 bool AdvanceBlueprint(Context& c) {
@@ -1855,7 +2881,10 @@ void ShowEditorToolbar(Context& c) {
 void Request(Context& c, Command command) {
     if (command.action != Action::drop_asset) command.settings.snap = command.settings.snap && c.snap_input.load();
     if (command.action == Action::preview || command.action == Action::preview_blueprint || command.action == Action::paste || command.action == Action::select_item || command.action == Action::select_all) ShowEditorToolbar(c);
-    std::scoped_lock lock(c.requests_mutex); c.requests.push_back(std::move(command));
+    std::scoped_lock lock(c.requests_mutex);
+    if (command.color_gesture && !c.requests.empty() && c.requests.back().color_gesture == command.color_gesture)
+        c.requests.back() = std::move(command);
+    else c.requests.push_back(std::move(command));
 }
 void ANOMALY_CALL DrawAhud(void* raw, const AnomalyUe5AhudFrameV1* frame) noexcept;
 void ANOMALY_CALL ReservedEditorKey(void*,Handle,const AnomalyInputSnapshotV1*) noexcept {}
@@ -2037,6 +3066,7 @@ AnomalyStatusV1 ANOMALY_CALL Load(const AnomalyHostApiV1* host, void** output) n
         c->player = Query<AnomalyNtePlayerServiceV1>(host, ANOMALY_NTE_PLAYER_SERVICE_V1_ID,
             offsetof(AnomalyNtePlayerServiceV1, camera_snapshot) + sizeof(AnomalyNtePlayerServiceV1::camera_snapshot));
         c->streaming_source = Query<AnomalyUe5StreamingSourceServiceV1>(host, ANOMALY_UE5_STREAMING_SOURCE_SERVICE_V1_ID);
+        c->game_lifecycle = Query<AnomalyGameLifecycleServiceV1>(host, ANOMALY_GAME_LIFECYCLE_SERVICE_V1_ID);
         c->player_teleport = Query<AnomalyNtePlayerTeleportServiceV1>(host, ANOMALY_NTE_PLAYER_TELEPORT_SERVICE_V1_ID,
             offsetof(AnomalyNtePlayerTeleportServiceV1, teleport) + sizeof(AnomalyNtePlayerTeleportServiceV1::teleport));
         const auto* objects = Query<AnomalyUe5ObjectsServiceV1>(host, ANOMALY_UE5_OBJECTS_SERVICE_V1_ID);
@@ -2059,6 +3089,13 @@ AnomalyStatusV1 ANOMALY_CALL Start(void* raw) noexcept {
     if (!raw) return {ANOMALY_STATUS_V1_INVALID_ARGUMENT, 0, {}};
     auto& c = *static_cast<Context*>(raw);
     try {
+        if (!c.game_lifecycle || !c.game_lifecycle->register_stop_cleanup || !c.game_lifecycle->unregister_stop_cleanup)
+            return {ANOMALY_STATUS_V1_UNAVAILABLE, 0, StringView("CreativeMode requires the game lifecycle service")};
+        if (!c.game_stop_cleanup.id) {
+            const auto status = c.game_lifecycle->register_stop_cleanup(c.game_lifecycle->user,
+                RestoreTrackedNativeOnStop, &c, &c.game_stop_cleanup);
+            if (status.code != ANOMALY_STATUS_V1_OK) return status;
+        }
         if (c.engine && !c.ahud_subscription.id) {
             c.ahud = Query<AnomalyUe5AhudServiceV1>(c.host,ANOMALY_UE5_AHUD_SERVICE_V1_ID);
             if (!c.ahud || !c.ahud->subscribe || !c.ahud->unsubscribe)
@@ -2074,6 +3111,7 @@ AnomalyStatusV1 ANOMALY_CALL Start(void* raw) noexcept {
         c.editor_settings.store(std::make_shared<const Settings>(document.settings));
         std::copy(document.settings.filter.begin(), document.settings.filter.end(), c.render.filter);
         std::copy(document.settings.scene_filter.begin(),document.settings.scene_filter.end(),c.render.scene_filter);
+        std::copy(document.settings.nearby_query.begin(),document.settings.nearby_query.end(),c.render.nearby_query);
         std::copy(document.settings.asset.begin(), document.settings.asset.end(), c.render.asset);
         std::copy(document.settings.blueprint_file.begin(),document.settings.blueprint_file.end(),c.render.blueprint_file);
         ExpandFolderAncestors(c.render.expanded_folders, document.settings.folder);
@@ -2111,12 +3149,25 @@ AnomalyStatusV1 ANOMALY_CALL Stop(void* raw, std::uint32_t) noexcept {
     c.editor_frame.store({}); c.drag_intent.store({}); c.drop_preview_intent.store({}); c.free_cam_intent.store({});
     c.gpu_capture.store({});
     c.assets.Stop();
+    if (c.game_lifecycle && c.game_stop_cleanup.id) {
+        static_cast<void>(c.game_lifecycle->unregister_stop_cleanup(c.game_lifecycle->user, c.game_stop_cleanup));
+        c.game_stop_cleanup = {};
+    }
+    c.native_edits.clear(); c.selected_native_ids.clear(); c.native_drag = {}; c.native_drag_clone = {};
     // Game/Render and scope-owned Worker callbacks have already drained.
     // Engine lifespans remove generated objects after their current lease.
     // The streaming override expires independently within 1500 ms.
     c.persistence.Flush(); return anomaly::sdk::Ok();
 }
-void ANOMALY_CALL Unload(void* raw) noexcept { try { delete static_cast<Context*>(raw); } catch (...) {} }
+void ANOMALY_CALL Unload(void* raw) noexcept {
+    if (!raw) return;
+    try {
+        auto* c = static_cast<Context*>(raw);
+        if (c->game_lifecycle && c->game_stop_cleanup.id)
+            static_cast<void>(c->game_lifecycle->unregister_stop_cleanup(c->game_lifecycle->user, c->game_stop_cleanup));
+        delete c;
+    } catch (...) {}
+}
 void ANOMALY_CALL Update(void* raw, double delta) noexcept {
     if (!raw) return;
     auto& c = *static_cast<Context*>(raw);
@@ -2133,13 +3184,20 @@ void ANOMALY_CALL Update(void* raw, double delta) noexcept {
             world = c.engine->WorldForActor(pawn.id ? pawn : controller);
         }
         const bool ready = world.id != 0;
+        const bool world_changed = !Same(world, c.world);
+        if (world_changed) RestoreTrackedNative(c);
         c.engine->SetWorld(world);
-        if (!Same(world, c.world)) {
+        if (world_changed) {
+            c.nearby_job.reset();
+            c.applied_plan.reset();
+            c.nearby.reset();
+            c.nearby_message.clear();
             c.items.clear(); c.preview.reset(); c.restore_queue.clear(); c.waiting_command.reset();
             c.blueprint_preview.reset(); c.discarded_previews.clear(); c.blueprint_error.clear();
             c.selection_assembly.reset(); c.selected_ids.clear(); c.spawn_selection.clear(); c.select_spawned = false; c.duplicate_chain = {}; c.drag_clone = {};
             c.history.Clear(); c.history_replay.reset(); c.edit_feedback.clear(); c.feedback_until = 0;
             c.group_names.clear(); c.locked_ids.clear(); c.hidden_ids.clear();
+            c.native_edits.clear(); c.selected_native_ids.clear(); c.native_drag = {}; c.native_drag_clone = {}; c.next_native_group_id = 1;
             c.load_anchor = {}; c.loading_path.clear(); c.world = world; c.world_path.clear();
             c.free_cam_actor = {}; c.saved_view_target = {}; c.free_cam_active = false; c.free_cam_failed = false; c.free_cam_intent.store({});
             if (c.streaming_override_armed && c.streaming_source && c.streaming_source->clear_override) {
@@ -2284,7 +3342,7 @@ void ANOMALY_CALL Update(void* raw, double delta) noexcept {
             } else Execute(c,*command);
         }
         if (c.waiting_command) {
-            if (EnsureWorldAsset(c,c.waiting_command->settings.asset)) {
+            if (EnsureWorldAsset(c, c.waiting_command->settings.asset)) {
                 auto completed = std::move(*c.waiting_command); c.waiting_command.reset(); Execute(c,completed);
             }
         } else if (!command && !c.restore_queue.empty()) {
@@ -2314,6 +3372,9 @@ void ANOMALY_CALL Update(void* raw, double delta) noexcept {
                 FinishEdit(c);
             }
         }
+        if (const auto pending = c.history.Current(); pending && pending->kind == EditKind::variant &&
+            pending->gesture && pending->gesture != c.active_color_gesture.load()) FinishEdit(c);
+        TickNearby(c, pawn);
         TickBlueprint(c);
         TickSelection(c);
         TickHistory(c);
@@ -2351,7 +3412,27 @@ void ANOMALY_CALL Update(void* raw, double delta) noexcept {
     }
 }
 
+std::string NativeTypeLabel(const anomaly::sdk::Localizer& localizer, NativeKind kind) {
+    switch (kind) {
+    case NativeKind::static_mesh: return localizer.Text("native.type_mesh", "StaticMesh");
+    case NativeKind::ism_instance: return localizer.Text("native.type_ism", "ISM");
+    case NativeKind::fastgeo_static_mesh: return localizer.Text("native.type_fg_mesh", "FastGeo Mesh");
+    case NativeKind::fastgeo_ism_instance: return localizer.Text("native.type_fg_ism", "FastGeo ISM");
+    }
+    return localizer.Text("native.unknown", "Unknown");
+}
 #include "world_editor.hpp"
+
+void DrawScanProgress(Context& c, const AnomalyUiServiceV1& ui, const View& view) {
+    if (view.nearby_busy) {
+        const auto done = std::to_string(view.scanned), total = std::to_string(view.scan_total);
+        const std::array args{std::string_view(done),std::string_view(total)};
+        DrawWrappedText(ui,view.applying_plan
+            ? c.localizer.Format("plans.progress","Matching plan objects: {0} / {1}",args)
+            : c.localizer.Format("nearby.progress","Scanning this batch: {0} / {1}",args));
+    } else if (!view.nearby_message.empty()) DrawWrappedText(ui,view.nearby_message);
+    if (!view.edit_feedback.empty()) DrawWrappedText(ui,view.edit_feedback);
+}
 
 struct Tab {
     const AnomalyUiServiceV1* ui; bool open;
@@ -2380,8 +3461,13 @@ void ANOMALY_CALL Draw(void* raw, const AnomalyUiServiceV1* ui) noexcept {
         if (c.mcp) c.mcp->RenderCapture();
         struct PublishBrowser {
             Context& c;
-            ~PublishBrowser() { c.browser_requests.store(std::make_shared<const BrowserRequests>(c.render.textures.FinishFrame())); }
+            ~PublishBrowser() {
+                c.active_color_gesture.store(c.render.slot_gesture);
+                if (!c.render.slot_gesture) c.render.active_slot.clear();
+                c.browser_requests.store(std::make_shared<const BrowserRequests>(c.render.textures.FinishFrame()));
+            }
         } publish_browser{c};
+        c.render.slot_gesture = 0;
         if (const auto capture = c.gpu_capture.load(); capture && c.engine &&
             c.gpu_ack.load() != capture->request.ticket && Same(capture->world,c.view.load()->world)) {
             if (c.render.textures.Accept(*capture,*c.engine,c.localizer)) c.gpu_ack = capture->request.ticket;

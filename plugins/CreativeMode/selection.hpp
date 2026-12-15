@@ -8,6 +8,7 @@ enum class SelectionMode { replace,toggle,add };
 struct SelectionInfo {
     std::size_t objects{},groups{},independent{};
     std::uint32_t single_group{};
+    std::uint32_t partial_group{};
 };
 inline SelectionInfo InspectSelection(std::span<const LiveItem> items,std::span<const std::uint64_t> ids) {
     const std::unordered_set<std::uint64_t> selected(ids.begin(),ids.end());
@@ -17,7 +18,13 @@ inline SelectionInfo InspectSelection(std::span<const LiveItem> items,std::span<
         if (item.item.group) groups.insert(item.item.group); else ++result.independent;
     }
     result.groups = groups.size();
-    if (groups.size() == 1 && !result.independent) result.single_group = *groups.begin();
+    if (groups.size() == 1 && !result.independent) {
+        const auto gid = *groups.begin();
+        result.partial_group = gid;
+        std::size_t group_total{};
+        for (const auto& item : items) if (item.item.group == gid) ++group_total;
+        if (result.objects == group_total) result.single_group = gid;
+    }
     return result;
 }
 inline bool Contains(std::span<const std::uint64_t> ids,std::uint64_t id) { return std::find(ids.begin(),ids.end(),id) != ids.end(); }
@@ -149,7 +156,7 @@ struct SelectionAssembly {
                 for (const auto& point : item.corners) { low = std::min(low,point[a]); high = std::max(high,point[a]); }
                 item.center[a] = std::midpoint(low,high); item.extent[a] = (high-low)/2;
             }
-            item.anchor = item.has_local_anchor ? editor::TransformPoint(NativeTransform(item.item.pose),item.local_anchor) : item.center;
+            item.anchor = item.has_local_anchor ? editor::TransformPoint(PlacedTransform(item.item, item.item.pose),item.local_anchor) : item.center;
         }
     }
 };
