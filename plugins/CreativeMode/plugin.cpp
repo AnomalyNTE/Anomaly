@@ -1,4 +1,5 @@
 #include "engine.hpp"
+#include "plugins/common/creative_selection.hpp"
 #include "persistence.hpp"
 #include "model_preview.hpp"
 #include "asset_catalog.hpp"
@@ -425,6 +426,8 @@ struct Context {
     BlueprintFiles blueprint_files;
     BlueprintPicker blueprint_picker;
     std::unique_ptr<CreativeMcp> mcp;
+    const AnomalyIpcServiceV1* inspector_ipc{};
+    Handle inspector_endpoint{};
     RenderState render;
     std::atomic<std::shared_ptr<const View>> view{std::make_shared<const View>()};
     std::atomic<std::uint64_t> highlight{};
@@ -2830,6 +2833,7 @@ void Execute(Context& c,const Command& command) {
     if (!HistoryBatch(c) && !command.color_gesture) FinishEdit(c);
 }
 #include "mcp_tools.hpp"
+#include "inspection.hpp"
 bool AdvanceBlueprint(Context& c) {
     if (!c.blueprint_preview) return false;
     auto& group = *c.blueprint_preview;
@@ -3129,6 +3133,7 @@ AnomalyStatusV1 ANOMALY_CALL Start(void* raw) noexcept {
             static_cast<void>(c.window->register_window(c.window->user,&spec,&c.toolbar_handle));
         }
         Publish(c); c.active = true;
+        inspection::Register(c);
         c.assets.Initialize(c.host,*c.names,c.localizer);
         try { c.mcp = std::make_unique<CreativeMcp>(c); static_cast<void>(c.mcp->Start(c.host)); } catch (...) {}
         return anomaly::sdk::Ok();
@@ -3147,6 +3152,11 @@ AnomalyStatusV1 ANOMALY_CALL Stop(void* raw, std::uint32_t) noexcept {
     if (!raw) return {ANOMALY_STATUS_V1_INVALID_ARGUMENT, 0, {}};
     auto& c = *static_cast<Context*>(raw); c.active = false;
     if (c.mcp) c.mcp->Stop();
+    if (c.inspector_endpoint.id && c.inspector_ipc && c.inspector_ipc->unregister_endpoint) {
+        c.inspector_ipc->unregister_endpoint(c.inspector_ipc->user, c.inspector_endpoint);
+        c.inspector_endpoint = {};
+    }
+    inspection::Stop(c);
     if (c.input && c.input->release_hotkey) for (auto& handle : c.render.reserved_keys) if (handle.id) { c.input->release_hotkey(c.input->user,handle); handle = {}; }
     c.render.reserved_keys.clear();
     c.render.reserve_keys_mode = 0;

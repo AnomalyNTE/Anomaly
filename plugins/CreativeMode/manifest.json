@@ -21,6 +21,7 @@
   ],
   "loadPhase": "game-ready",
   "services": [
+    { "id": "anomaly.ipc", "minVersion": 1, "optional": true },
     { "id": "anomaly.mcp", "minVersion": 1 },
     {
       "id": "anomaly.ui",
@@ -118,6 +119,7 @@
     }
   ],
   "capabilities": [
+    "ipc",
     "mcp",
     "ui",
     "ui-window",
