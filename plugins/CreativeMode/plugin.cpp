@@ -2482,6 +2482,7 @@ void ExecuteAction(Context& c, const Command& command) {
         const auto add_ign = [&](Handle h) { if (const auto a = c.engine->Resolve(h)) ignored.push_back(a); };
         add_ign(pawn);
         for (const auto& item : c.items) add_ign(item.actor);
+        for (const auto& item : c.discarded_previews) add_ign(item.actor);
         if (c.free_cam_actor.actor.id) add_ign(c.free_cam_actor.actor);
         if (c.load_anchor.actor.id) add_ign(c.load_anchor.actor);
         if (c.selection_assembly) add_ign(c.selection_assembly->root.actor);
@@ -2870,8 +2871,11 @@ bool AdvanceBlueprint(Context& c) {
     } catch (const std::exception& error) { c.blueprint_error = error.what(); CancelPreview(c); return false; }
 }
 void TickBlueprint(Context& c) {
-    const auto deadline = std::chrono::steady_clock::now()+std::chrono::milliseconds(2);
-    for (unsigned count = 0; count < 4 && AdvanceBlueprint(c); ++count)
+    const auto settings = c.editor_settings.load();
+    const auto speed = settings ? settings->blueprint_load_speed : c.preview_settings.blueprint_load_speed;
+    const auto deadline = std::chrono::steady_clock::now()+std::chrono::duration<double,std::milli>(5*speed);
+    const auto maximum = static_cast<unsigned>(std::ceil(10*speed));
+    for (unsigned count = 0; count < maximum && AdvanceBlueprint(c); ++count)
         if (std::chrono::steady_clock::now() >= deadline) break;
 }
 void ShowEditorToolbar(Context& c) {

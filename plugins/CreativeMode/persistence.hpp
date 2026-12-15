@@ -116,6 +116,12 @@ class Persistence {
     "blueprintCombine": {
       "type": "boolean"
     },
+    "blueprintLoadSpeed": {
+      "type": "number",
+      "minimum": 0.1,
+      "maximum": 100,
+      "default": 1
+    },
     "previewYaw": {
       "type": "number"
     },

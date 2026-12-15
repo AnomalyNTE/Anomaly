@@ -752,22 +752,20 @@ bool SceneInput(Context& c, const AnomalyUiServiceV1& ui) {
                 changed |= r.settings.follow_player; r.settings.follow_player = false;
                 send(Action::freeze_preview);
             }
+        } else if (!frame->preview && r.world_edit_mode) {
+            const auto now = GetTickCount64();
+            const bool double_click = !control && r.last_pick_time != 0 && (now-r.last_pick_time) <= 350 &&
+                std::hypot(mouse[0]-r.last_pick_pos[0],mouse[1]-r.last_pick_pos[1]) <= 6.0;
+            r.last_pick_time = control || double_click ? 0 : now;
+            r.last_pick_pos = mouse;
+            Command command{Action::pick_native,frame->world,r.settings};
+            command.cursor = mouse;
+            command.expand_group = !double_click;
+            command.selection_mode = control ? SelectionMode::toggle : SelectionMode::replace;
+            Request(c,std::move(command));
         } else if (!frame->preview) {
-            if (r.world_edit_mode) {
-                const ULONGLONG now = GetTickCount64();
-                const bool double_click = (now - r.last_pick_time) <= 350 &&
-                    std::hypot(mouse[0] - r.last_pick_pos[0], mouse[1] - r.last_pick_pos[1]) <= 6.0;
-                r.last_pick_time = double_click ? 0 : now;
-                r.last_pick_pos = mouse;
-                Command command{Action::pick_native, frame->world, r.settings};
-                command.cursor = mouse;
-                command.selection_mode = control ? SelectionMode::toggle : SelectionMode::replace;
-                command.expand_group = !double_click;
-                Request(c, std::move(command));
-            } else {
-                r.selecting = true; r.selection_start = r.selection_end = mouse;
-                r.selection_additive = (input.modifiers&ANOMALY_INPUT_MODIFIER_V1_CONTROL) != 0;
-            }
+            r.selecting = true; r.selection_start = r.selection_end = mouse;
+            r.selection_additive = (input.modifiers&ANOMALY_INPUT_MODIFIER_V1_CONTROL) != 0;
         }
     }
     return changed;
@@ -1240,7 +1238,7 @@ bool DrawEditorToolbar(Context& c, const AnomalyUiServiceV1& ui) {
         } else if (!v->edit_feedback.empty()) {
             hint(v->edit_feedback);
         } else {
-            hint(c.localizer.Text("native.prompt", "Native edit mode: click any world prop or foliage to select; Ctrl+click to multi-select"));
+            hint(c.localizer.Text("native.prompt", "Native edit mode: click to select; Ctrl+click adds or removes objects"));
         }
         bool native_first = true;
         const auto native_btn = [&](const std::string& label, bool enabled) {

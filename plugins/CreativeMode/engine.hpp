@@ -1976,10 +1976,11 @@ public:
                         }).Get<NativeArray>("OutActors");
                     } catch (...) { if (cursor) throw; }
                     if (cursor) {
-                        for (int i = 0; i < actors_guard.arr.count; ++i) {
-                            const auto actor = Read<Address>(actors_guard.arr.data + i * sizeof(Address));
-                            if (actor && !ignored_set.contains(actor)) cursor->owners.push_back(Pin(actor));
-                        }
+                        std::vector<Address> actors(static_cast<std::size_t>(std::max(0,actors_guard.arr.count)));
+                        if (!actors.empty() && (!actors_guard.arr.data || core_.read_memory(core_.user,actors_guard.arr.data,
+                                {reinterpret_cast<std::uint8_t*>(actors.data()),actors.size()*sizeof(Address)}).code != 0))
+                            LocalizedStatus("error.memory","Engine object memory is unavailable");
+                        PinAreaOwners(actors,ignored_set,cursor->owners);
                         cursor->initialized = true;
                         return result;
                     }
@@ -2103,8 +2104,7 @@ public:
                             fg_class, containers.data(), containers.size(), &found_count)) {
                         if (found_count && found_count == containers.size()) result.truncated = true;
                         if (cursor && !cursor->initialized) {
-                            cursor->owners.reserve(found_count);
-                            for (std::size_t i = 0; i < found_count; ++i) cursor->owners.push_back(Pin(containers[i]));
+                            PinAreaOwners(std::span<const Address>(containers.data(),found_count),{},cursor->owners);
                             cursor->initialized = true;
                             return result;
                         }
@@ -2509,6 +2509,38 @@ private:
         } catch (...) { return; }
         edit.can_color = edit.color_slots.value_or(0) > 0;
         edit.original_custom_data = edit.custom_data;
+    }
+    void PinAreaOwners(std::span<const Address> objects,const std::unordered_set<Address>& ignored,std::vector<Handle>& owners) {
+        if (objects.empty()) return;
+        const auto count = Member<std::int32_t>(registry_,"objects.countOffset"),chunk_count = Member<std::int32_t>(registry_,"objects.numChunksOffset");
+        if (count <= 0 || chunk_count <= 0) return;
+        const auto chunks = Member<Address>(registry_,"objects.itemsOffset");
+        if (!chunks) return;
+        const auto chunk_size = Offset("objects.chunkSize"),stride = Offset("objects.itemStride"),object_offset = Offset("objects.objectOffset"),serial_offset = Offset("objects.serialOffset"),index_offset = Offset("object.internalIndex");
+        const auto generation = objects_.generation(objects_.user);
+        std::unordered_map<std::uint32_t,Address> chunk_pointers;
+        std::vector<std::uint8_t> item(std::max(object_offset+sizeof(Address),serial_offset+sizeof(std::uint32_t)));
+        owners.reserve(owners.size()+objects.size());
+        for (const auto object : objects) {
+            if (!object || ignored.contains(object)) continue;
+            Handle handle{};
+            const auto index = Read<std::int32_t>(object+index_offset);
+            if (index >= 0 && index < count && static_cast<std::uint32_t>(index)/chunk_size < static_cast<std::uint32_t>(chunk_count)) {
+                const auto chunk_index = static_cast<std::uint32_t>(index)/chunk_size;
+                auto [position,inserted] = chunk_pointers.try_emplace(chunk_index);
+                if (inserted) position->second = Read<Address>(chunks+static_cast<std::size_t>(chunk_index)*sizeof(Address));
+                if (position->second) {
+                    const auto address = position->second+static_cast<std::size_t>(static_cast<std::uint32_t>(index)%chunk_size)*stride;
+                    if (core_.read_memory(core_.user,address,{item.data(),item.size()}).code != 0)
+                        LocalizedStatus("error.memory","Engine object memory is unavailable");
+                    Address registered{}; std::uint32_t serial{};
+                    std::memcpy(&registered,item.data()+object_offset,sizeof(registered));
+                    std::memcpy(&serial,item.data()+serial_offset,sizeof(serial));
+                    if (registered == object) handle = {(std::uint64_t(serial)<<32)|(std::uint64_t(index)+1),generation};
+                }
+            }
+            if (handle.id) owners.push_back(handle);
+        }
     }
     std::optional<NativeEdit> BuildRegularNativeEdit(Address actor, Address comp, std::int32_t hit_item) {
         NativeEdit edit;

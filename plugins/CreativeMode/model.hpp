@@ -186,6 +186,7 @@ struct Settings {
     std::string blueprint_file{"blueprint.anobp"};
     bool blueprint_relative{};
     bool blueprint_combine{};
+    double blueprint_load_speed{1};
     double distance{500}, height{}, move_step{50}, angle_step{15}, grid{50};
     bool snap{true}, collision{true}, follow_player{};
     Vector rotation{}, scale{1, 1, 1};
@@ -228,7 +229,8 @@ inline bool Valid(const Settings& s) {
     return range(s.nearby_radius, 10, 200) && s.nearby_query.size() <= 128 &&
         (!s.nearby_kind || *s.nearby_kind <= NativeKind::fastgeo_ism_instance) &&
         (!s.native_filters.kind || *s.native_filters.kind <= NativeKind::fastgeo_ism_instance) &&
-        s.filter.size() <= 128 && s.scene_filter.size() <= 128 && s.blueprint_file.size() <= 4096 && AssetPath(s.asset) && range(s.distance, 10, 100000) &&
+        s.filter.size() <= 128 && s.scene_filter.size() <= 128 && s.blueprint_file.size() <= 4096 &&
+        range(s.blueprint_load_speed,0.1,100) && AssetPath(s.asset) && range(s.distance, 10, 100000) &&
         range(s.height, -100000, 100000) && range(s.move_step, 0.1, 10000) &&
         range(s.angle_step, 0.1, 180) && range(s.grid, 0.1, 10000) &&
         Pose{{}, s.rotation, s.scale}.Valid() && s.category <= 9 && s.object_limit > 0 && s.folder.size() <= 512 &&
@@ -323,6 +325,7 @@ inline nlohmann::json EncodeSettings(const Settings& s) {
         {"fineTune",s.fine_tune},{"category",s.category},{"objectLimit",s.object_limit},{"followPlayer",s.follow_player},
         {"moveHandles",s.move_handles},{"rotateHandles",s.rotate_handles},{"scaleHandles",s.scale_handles},{"localMove",s.local_move},{"alignSurface",s.align_surface},
         {"folder",s.folder},{"blueprintFile",s.blueprint_file},{"blueprintRelative",s.blueprint_relative},{"blueprintCombine",s.blueprint_combine},
+        {"blueprintLoadSpeed",s.blueprint_load_speed},
         {"previewYaw",s.preview_yaw},{"previewElevation",s.preview_elevation},{"previewZoom",s.preview_zoom},
         {"favorites",s.favorites},{"recentAssets",s.recent_assets},{"favoriteFolders",s.favorite_folders},
         {"recentBlueprints",s.recent_blueprints},{"folderSortByCount",s.folder_sort_by_count},
@@ -361,6 +364,7 @@ inline Settings DecodeSettings(const nlohmann::json& s) {
     result.folder = s.value("folder",std::string{}); result.blueprint_file = s.value("blueprintFile",std::string{"blueprint.anobp"});
     result.blueprint_relative = s.value("blueprintRelative",false);
     result.blueprint_combine = s.value("blueprintCombine",false);
+    result.blueprint_load_speed = s.value("blueprintLoadSpeed",1.0);
     result.preview_yaw = s.value("previewYaw",35.0); result.preview_elevation = s.value("previewElevation",20.0); result.preview_zoom = s.value("previewZoom",1.0);
     const auto decode_paths = [&](const char* key, std::size_t limit) {
         std::vector<std::string> out;

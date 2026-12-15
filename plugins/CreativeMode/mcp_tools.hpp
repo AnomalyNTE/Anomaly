@@ -591,6 +591,7 @@ private:
             Handle pawn{}, controller{};
             if (HasObjectHandles(c_.player) && c_.player->get_object_handles(c_.player->user, &pawn, &controller).code == 0) add_ign(pawn);
             for (const auto& item : c_.items) add_ign(item.actor);
+            for (const auto& item : c_.discarded_previews) add_ign(item.actor);
             if (c_.free_cam_actor.actor.id) add_ign(c_.free_cam_actor.actor);
             if (c_.load_anchor.actor.id) add_ign(c_.load_anchor.actor);
             if (c_.selection_assembly) add_ign(c_.selection_assembly->root.actor);
@@ -655,6 +656,7 @@ private:
             Handle pawn{}, controller{};
             if (HasObjectHandles(c_.player) && c_.player->get_object_handles(c_.player->user, &pawn, &controller).code == 0) add_ign(pawn);
             for (const auto& item : c_.items) add_ign(item.actor);
+            for (const auto& item : c_.discarded_previews) add_ign(item.actor);
             if (c_.free_cam_actor.actor.id) add_ign(c_.free_cam_actor.actor);
             if (c_.load_anchor.actor.id) add_ign(c_.load_anchor.actor);
             if (c_.selection_assembly) add_ign(c_.selection_assembly->root.actor);
