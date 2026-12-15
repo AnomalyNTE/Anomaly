@@ -3317,7 +3317,7 @@ Json InvokeReflectedMethod(BackendContext& c, const Json& query) {
             if (elem_is_fstring && arr.count > 0 && arr.count <= arr.capacity && arr.count <= 4096) {
                 for (int i = 0; i < arr.count; ++i) {
                     NativeArray s{};
-                    std::memcpy(&s, reinterpret_cast<const void*>(arr.data + static_cast<std::size_t>(i) * sizeof(NativeArray)), sizeof(s));
+                    if (!ReadBytesRaw(arr.data + static_cast<std::size_t>(i) * sizeof(NativeArray), &s, sizeof(s))) break;
                     if (s.data && std::find(input_ptrs.begin(), input_ptrs.end(), s.data) == input_ptrs.end())
                         FreeNativeMemory(free_fn, s.data);
                 }

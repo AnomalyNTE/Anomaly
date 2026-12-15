@@ -45,7 +45,6 @@ struct SoftAssetReference { std::uint64_t weak{}; SoftAssetPath path; };
 struct LatentAction { std::int32_t linkage{-1},uuid{}; NativeName function{}; Address target{}; };
 static_assert(sizeof(SoftAssetPath) == 32 && sizeof(SoftAssetReference) == 40 && sizeof(LatentAction) == 24);
 std::wstring NativeWide(std::string_view text);
-std::string NativeUtf8(std::wstring_view text);
 std::string NativeContentVersion();
 bool QueryAssetRecords(Address entry,Address registry,const NativeAssetPath& type,NativeArray& records) noexcept;
 bool ReleaseAssetRecords(Address destroy,Address free_memory,NativeArray records) noexcept;
@@ -212,10 +211,6 @@ public:
         return value;
     }
     std::uint32_t Offset(std::string_view key) const { return profile_.Value(key, 1048576); }
-    bool HasOffset(std::string_view key) const noexcept {
-        const auto& layout = profile_.Document().layout;
-        return layout.find(key) != layout.end();
-    }
     template<class T> T Member(Address object, std::string_view key) const { return Read<T>(object + Offset(key)); }
     Address ObjectAt(std::uint32_t index, std::uint32_t& serial) const {
         const auto count = Member<std::int32_t>(registry_, "objects.countOffset");
@@ -258,8 +253,6 @@ public:
         return result;
     }
     std::string Name(Address object) const { return NameValue(Member<std::array<std::uint32_t, 2>>(object, "object.name")); }
-    std::string ReadName(Address field) const { return NameValue(Read<NativeName>(field)); }
-    std::string FormatName(NativeName value) const { return NameValue(value); }
     std::string Path(Address object) const {
         std::string path = Name(object);
         auto outer = Member<Address>(object, "object.outer");

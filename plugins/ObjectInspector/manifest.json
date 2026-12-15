@@ -3,7 +3,7 @@
   "id": "anomaly.object-inspector",
   "name": "Object Inspector",
   "description": "Inspect UE5 objects, reflected properties, methods, live ProcessEvent calls, and 3D world or UI mouse picking, with optional CreativeMode selection editing",
-  "author": "Anomaly",
+  "author": "CCYellowStar2",
   "license": "AGPL-3.0-only",
   "audience": "developer",
   "version": "1.1.0",

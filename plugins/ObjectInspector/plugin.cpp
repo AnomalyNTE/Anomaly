@@ -86,6 +86,7 @@ bool CollectObjectsByClassAndOutersRaw(Address chunks, std::uint32_t count, std:
 }
 bool FreeNativeMemory(Address free_memory, Address allocation) noexcept {
     if (!allocation) return true;
+    if (!free_memory) return false;
     __try { reinterpret_cast<void(__fastcall*)(Address)>(free_memory)(allocation); return true; }
     __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
@@ -320,7 +321,7 @@ struct Inspector {
     Json last_bridge;
     Json pending_bridge_query;
     std::atomic<bool> bridge_available{false};
-    Clock::time_point bridge_retry_after{};
+    std::atomic<std::int64_t> bridge_retry_after_ms{0};
     std::atomic<float> last_mouse_x{0.0f}, last_mouse_y{0.0f};
     std::atomic<bool> has_mouse_pos{false};
     char filter[128]{}, type_filter[96]{};
@@ -470,7 +471,8 @@ bool TogglePin(Inspector& c, const std::string& name) {
     return true;
 }
 void SaveSettings(Inspector& c) {
-    c.saves.Queue(Json{{"live",c.live != 0},{"filter",c.filter},{"typeFilter",c.type_filter},{"pinned",c.pinned}}.dump());
+    c.saves.Queue(Json{{"live",c.live != 0},{"filter",c.filter},{"typeFilter",c.type_filter},
+        {"pinned",c.pinned},{"pickFilterJunk",c.pick_filter_junk != 0}}.dump());
 }
 bool IsEditableReflectedType(std::string_view type) {
     return type == "BoolProperty" || type == "IntProperty" || type == "ByteProperty" ||
@@ -955,13 +957,21 @@ void ApplyResponse(Inspector& c, const Json& json) {
         if (json.contains("applied")) c.result.store(json.at("applied").get<bool>() ? 1 : -1);
     }
 }
+std::int64_t NowMs() noexcept {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch()).count();
+}
 void EnqueueLocal(Inspector& c, Json query) {
     std::scoped_lock lock(c.req_mutex);
-    if (c.local_requests.size() >= 16) c.local_requests.pop_front();
+    if (c.local_requests.size() >= 16) {
+        if (!c.local_requests.front().value("__noPending", false)) c.pending.store(false);
+        c.local_requests.pop_front();
+    }
     c.local_requests.push_back(std::move(query));
 }
 void ANOMALY_CALL ReceiveBridge(void* raw, AnomalyGenerationHandleV1, AnomalyStatusV1 status, AnomalyByteSpanV1 bytes) noexcept {
+    if (!raw) return;
     auto& c = *static_cast<Inspector*>(raw);
+    if (!c.active.load()) { c.pending.store(false); return; }
     try {
         if (Succeeded(status) && bytes.size) {
             const auto bridge = Json::parse(bytes.data, bytes.data + bytes.size);
@@ -978,14 +988,14 @@ void ANOMALY_CALL ReceiveBridge(void* raw, AnomalyGenerationHandleV1, AnomalySta
             return;
         }
         c.bridge_available.store(false);
-        c.bridge_retry_after = Clock::now() + std::chrono::seconds(3);
+        c.bridge_retry_after_ms.store(NowMs() + 3000);
         auto offline = std::make_shared<Snapshot>();
         offline->state = "no_creative_mode";
         c.snapshot.store(std::move(offline));
         c.snapshot_seq.fetch_add(1);
     } catch (...) {
         c.bridge_available.store(false);
-        c.bridge_retry_after = Clock::now() + std::chrono::seconds(3);
+        c.bridge_retry_after_ms.store(NowMs() + 3000);
     }
     c.pending.store(false);
 }
@@ -1007,7 +1017,7 @@ void SendQuery(Inspector& c, Json query) {
     }
 
     if (is_bridge_edit || is_bridge_poll) {
-        if (!c.ipc || !c.ipc->invoke_async || (!is_bridge_edit && !c.bridge_available.load() && Clock::now() < c.bridge_retry_after)) {
+        if (!c.ipc || !c.ipc->invoke_async || (!is_bridge_edit && !c.bridge_available.load() && NowMs() < c.bridge_retry_after_ms.load())) {
             if (!is_bridge_edit) {
                 auto offline = std::make_shared<Snapshot>();
                 offline->state = "no_creative_mode";
@@ -1047,7 +1057,7 @@ void SendQuery(Inspector& c, Json query) {
         if (!Succeeded(c.ipc->invoke_async(c.ipc->user, &selector,
                 {reinterpret_cast<const std::uint8_t*>(payload.data()), payload.size()}, ReceiveBridge, &c, &pending))) {
             c.bridge_available.store(false);
-            c.bridge_retry_after = Clock::now() + std::chrono::seconds(3);
+            c.bridge_retry_after_ms.store(NowMs() + 3000);
             if (!is_bridge_edit) {
                 auto offline = std::make_shared<Snapshot>();
                 offline->state = "no_creative_mode";
@@ -1135,7 +1145,7 @@ AnomalyStatusV1 ANOMALY_CALL Load(const AnomalyHostApiV1* host, void** out) noex
                 c->backend.ready = false;
             }
         }
-        constexpr std::string_view schema = R"({"type":"object","required":["filter","live"],"properties":{"filter":{"type":"string","maxLength":127},"live":{"type":"boolean"},"typeFilter":{"type":"string","maxLength":95},"pinned":{"type":"array","maxItems":64,"items":{"type":"string","maxLength":128}}},"additionalProperties":false})";
+        constexpr std::string_view schema = R"({"type":"object","required":["filter","live"],"properties":{"filter":{"type":"string","maxLength":127},"live":{"type":"boolean"},"typeFilter":{"type":"string","maxLength":95},"pickFilterJunk":{"type":"boolean"},"pinned":{"type":"array","maxItems":64,"items":{"type":"string","maxLength":128}}},"additionalProperties":false})";
         auto st = config->register_schema(config->user, StringView(SettingsId), 1,
             {reinterpret_cast<const std::uint8_t*>(schema.data()), schema.size()}, &c->schema);
         if (!Succeeded(st)) return st;
@@ -1150,6 +1160,7 @@ AnomalyStatusV1 ANOMALY_CALL Load(const AnomalyHostApiV1* host, void** out) noex
             const auto type = settings.value("typeFilter", std::string{});
             if (type.size() < sizeof(c->type_filter)) std::copy(type.begin(), type.end(), c->type_filter);
             c->live = settings.at("live").get<bool>();
+            c->pick_filter_junk = settings.value("pickFilterJunk", true) ? 1 : 0;
             if (settings.contains("pinned") && settings.at("pinned").is_array()) {
                 for (const auto& item : settings.at("pinned")) {
                     if (c->pinned.size() >= MaxPinnedProperties) break;
@@ -1201,6 +1212,7 @@ void ANOMALY_CALL DrawAhud(void* raw, const AnomalyUe5AhudFrameV1* native) noexc
 }
 
 AnomalyStatusV1 ANOMALY_CALL Start(void* raw) noexcept {
+    if (!raw) return {ANOMALY_STATUS_V1_INVALID_ARGUMENT};
     try {
         auto& c = *static_cast<Inspector*>(raw);
         const auto title = c.localizer.Text("window.title", "Object Inspector");
@@ -1222,8 +1234,10 @@ AnomalyStatusV1 ANOMALY_CALL Start(void* raw) noexcept {
     } catch (...) { return {ANOMALY_STATUS_V1_FAILED}; }
 }
 AnomalyStatusV1 ANOMALY_CALL Stop(void* raw, std::uint32_t) noexcept {
+    if (!raw) return {ANOMALY_STATUS_V1_INVALID_ARGUMENT};
     auto& c = *static_cast<Inspector*>(raw);
     c.active.store(false);
+    c.pending.store(false);
     if (c.ahud && c.ahud_sub.id && c.ahud->unsubscribe) {
         static_cast<void>(c.ahud->unsubscribe(c.ahud->user, c.ahud_sub));
         c.ahud_sub = {};
@@ -1254,8 +1268,7 @@ void ANOMALY_CALL Update(void* raw, double) noexcept {
                 AnomalyNteSessionSnapshotV1 session{sizeof(session)};
                 if (c.nte_session->snapshot(c.nte_session->user, &session).code == 0 &&
                     session.state == ANOMALY_NTE_SESSION_V1_WORLD_READY && session.world.id) {
-                    const Host api(c.host);
-                    const auto* player = api.Query<AnomalyNtePlayerServiceV1>(ANOMALY_NTE_PLAYER_SERVICE_V1_ID).get();
+                    const auto* player = c.nte_player;
                     if (player && player->struct_size >= offsetof(AnomalyNtePlayerServiceV1, get_object_handles) + sizeof(player->get_object_handles) &&
                         player->get_object_handles) {
                         AnomalyGenerationHandleV1 pawn{};
@@ -1318,11 +1331,9 @@ void ANOMALY_CALL Update(void* raw, double) noexcept {
                     ApplyResponse(c, result);
                 }
             } catch (...) {}
-            c.pending.store(false);
+            if (!req.value("__noPending", false)) c.pending.store(false);
         }
-    } catch (...) {
-        c.pending.store(false);
-    }
+    } catch (...) {}
 }
 
 #include "controls.hpp"
@@ -2805,7 +2816,7 @@ void DrawPickOverlay(Inspector& c, const AnomalyUiServiceV1& ui, bool mouse_capt
                     c.pick_cycle_until = Clock::now() + std::chrono::seconds(4);
                     EnqueueLocal(c, Json{{"action", "pick_world_click"}, {"hasScreen", true},
                                          {"screenX", mx}, {"screenY", my}, {"inspectComp", shift_down},
-                                         {"filterJunk", c.pick_filter_junk != 0}});
+                                         {"filterJunk", c.pick_filter_junk != 0}, {"__noPending", true}});
                 }
             }
         } else {
@@ -2817,7 +2828,7 @@ void DrawPickOverlay(Inspector& c, const AnomalyUiServiceV1& ui, bool mouse_capt
                 c.pick_cycle_until = Clock::now() + std::chrono::seconds(4);
                 EnqueueLocal(c, Json{{"action", "pick_world_click"}, {"hasScreen", true},
                                      {"screenX", mx}, {"screenY", my}, {"inspectComp", shift_down},
-                                     {"filterJunk", c.pick_filter_junk != 0}});
+                                     {"filterJunk", c.pick_filter_junk != 0}, {"__noPending", true}});
             }
             if (ws && ws->fastgeo_hit) {
                 char dbuf[32]{};
@@ -2960,6 +2971,6 @@ void ANOMALY_CALL Draw(void* raw,const AnomalyUiServiceV1* ui) noexcept {
 ANOMALY_SDK_EXPORT AnomalyStatusV1 ANOMALY_CALL AnomalyPluginEntryV1(AnomalyPluginDescriptorV1* out) {
     if (!out || out->struct_size < sizeof(*out)) return {ANOMALY_STATUS_V1_INVALID_ARGUMENT};
     *out = {sizeof(*out),1,0,anomaly::sdk::StringView("anomaly.object-inspector"),anomaly::sdk::StringView("Object Inspector"),
-        anomaly::sdk::StringView("Anomaly"),anomaly::sdk::StringView("1.1.0"),Load,Start,Stop,Unload,Update,Draw,nullptr};
+        anomaly::sdk::StringView("CCYellowStar2"),anomaly::sdk::StringView("1.1.0"),Load,Start,Stop,Unload,Update,Draw,nullptr};
     return anomaly::sdk::Ok();
 }

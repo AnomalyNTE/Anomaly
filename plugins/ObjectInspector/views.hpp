@@ -280,6 +280,7 @@ void DrawUiPickView(Inspector& c, const AnomalyUiServiceV1& ui) {
     if (c.pick_submode == 0) {
         next();
         if (ui.checkbox(ui.user, StringView(localizer.Text("worldpick.filter_junk", "Filter junk")), &c.pick_filter_junk)) {
+            SaveSettings(c);
             SendQuery(c, Json{{"action", "pick_world"}});
         }
     }

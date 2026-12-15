@@ -86,14 +86,6 @@ std::wstring NativeWide(std::string_view text) {
     if (!size) return {};
     std::wstring value(size,L'\0'); MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,text.data(),static_cast<int>(text.size()),value.data(),size); return value;
 }
-std::string NativeUtf8(std::wstring_view text) {
-    if (text.empty()) return {};
-    const auto size = WideCharToMultiByte(CP_UTF8,0,text.data(),static_cast<int>(text.size()),nullptr,0,nullptr,nullptr);
-    if (size <= 0) return {};
-    std::string value(static_cast<std::size_t>(size),'\0');
-    WideCharToMultiByte(CP_UTF8,0,text.data(),static_cast<int>(text.size()),value.data(),size,nullptr,nullptr);
-    return value;
-}
 std::string NativeContentVersion() {
     std::wstring name(32768,L'\0'); const auto length = GetModuleFileNameW(nullptr,name.data(),static_cast<DWORD>(name.size()));
     if (!length || length >= name.size()) return {}; name.resize(length);
@@ -3152,8 +3144,10 @@ AnomalyStatusV1 ANOMALY_CALL Stop(void* raw, std::uint32_t) noexcept {
     if (!raw) return {ANOMALY_STATUS_V1_INVALID_ARGUMENT, 0, {}};
     auto& c = *static_cast<Context*>(raw); c.active = false;
     if (c.mcp) c.mcp->Stop();
-    if (c.inspector_endpoint.id)
+    if (c.inspector_endpoint.id && c.inspector_ipc && c.inspector_ipc->unregister_endpoint) {
         c.inspector_ipc->unregister_endpoint(c.inspector_ipc->user, c.inspector_endpoint);
+        c.inspector_endpoint = {};
+    }
     inspection::Stop(c);
     if (c.input && c.input->release_hotkey) for (auto& handle : c.render.reserved_keys) if (handle.id) { c.input->release_hotkey(c.input->user,handle); handle = {}; }
     c.render.reserved_keys.clear();
