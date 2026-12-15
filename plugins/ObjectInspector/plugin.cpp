@@ -3,7 +3,7 @@
 #endif
 #include "backend.hpp"
 #include "plugins/common/creative_selection.hpp"
-#include "plugins/common/config_save_queue.hpp"
+#include <anomaly/sdk/config_save_queue.hpp>
 #include <anomaly/sdk/localization.hpp>
 #include <nlohmann/json.hpp>
 #include <algorithm>
@@ -310,7 +310,7 @@ struct Inspector {
     const AnomalyIpcServiceV1* ipc{};
     const AnomalyWindowServiceV1* windows{};
     AnomalyGenerationHandleV1 window{}, schema{};
-    anomaly::plugins::ConfigSaveQueue saves;
+    anomaly::sdk::ConfigSaveQueue saves;
     object_inspector::backend::BackendContext backend;
     std::atomic<bool> active{};
     AnomalyGenerationHandleV1 active_world{}, active_controller{};
