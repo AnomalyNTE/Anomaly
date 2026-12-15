@@ -242,29 +242,132 @@ void DrawUiPickView(Inspector& c, const AnomalyUiServiceV1& ui) {
     };
     const auto next = [&] { ui.same_line(ui.user,0,-1); };
 
+    if (select_button(localizer.Text("pick.mode_world","3D World") + "###pm_world", c.pick_submode == 0) && c.pick_submode != 0) {
+        c.pick_submode = 0;
+        SendQuery(c, Json{{"action","pick_world"}});
+    }
+    next();
+    if (select_button(localizer.Text("pick.mode_ui","UMG UI") + "###pm_ui", c.pick_submode == 1) && c.pick_submode != 1) {
+        c.pick_submode = 1;
+        SendQuery(c, Json{{"action","pick_ui"}});
+    }
+    next();
+    const char* cur_action = c.pick_submode == 0 ? "pick_world" : "pick_ui";
     if (select_button((c.ui_picking ? localizer.Text("uipick.stop","Freeze list (F8 / Middle click)")
                                     : localizer.Text("uipick.start","Start live hover pick")) + "###uip_tog", c.ui_picking)) {
         c.ui_picking = !c.ui_picking;
         if (c.ui_picking) {
             c.ui_pick_next = Clock::now();
-            SendQuery(c, Json{{"action","pick_ui"}});
+            SendQuery(c, Json{{"action", cur_action}});
         }
     }
     next();
     if (button(localizer.Text("uipick.once","Capture once") + "##uip_once"))
-        SendQuery(c, Json{{"action","pick_ui"}});
+        SendQuery(c, Json{{"action", cur_action}});
     next();
     if (button(localizer.Text("uipick.clear_list","Clear list") + "##uip_clrl")) {
         c.ui_picking = false;
-        auto empty = std::make_shared<UiPickSnapshot>();
-        empty->available = true;
-        c.ui_pick_result.store(std::move(empty));
+        if (c.pick_submode == 0) {
+            auto empty = std::make_shared<WorldPickSnapshot>();
+            empty->available = true;
+            c.world_pick_result.store(std::move(empty));
+        } else {
+            auto empty = std::make_shared<UiPickSnapshot>();
+            empty->available = true;
+            c.ui_pick_result.store(std::move(empty));
+        }
     }
-    text(localizer.Text("uipick.hint","Start live pick, hover over any game UI widget, then press F8 or Middle-click to freeze results"));
-    ui.input_text(ui.user,StringView(localizer.Text("uipick.filter","Filter widgets")),c.ui_pick_filter,sizeof(c.ui_pick_filter),0);
+    if (c.pick_submode == 0) {
+        next();
+        if (ui.checkbox(ui.user, StringView(localizer.Text("worldpick.filter_junk", "Filter junk")), &c.pick_filter_junk)) {
+            SendQuery(c, Json{{"action", "pick_world"}});
+        }
+    }
+    if (c.pick_submode == 0) {
+        text(localizer.Text("worldpick.hint","Start live pick, point at any 3D actor or native scene object, then press F8 or Middle-click to freeze results"));
+    } else {
+        text(localizer.Text("uipick.hint","Start live pick, hover over any game UI widget, then press F8 or Middle-click to freeze results"));
+    }
+    ui.input_text(ui.user,StringView(c.pick_submode == 0 ? localizer.Text("worldpick.filter","Filter hits")
+                                                         : localizer.Text("uipick.filter","Filter widgets")),
+                  c.ui_pick_filter,sizeof(c.ui_pick_filter),0);
     next();
     if (button(localizer.Text("view.clear","Clear") + "##uip_clr")) c.ui_pick_filter[0] = 0;
     ui.separator(ui.user);
+
+    if (c.pick_submode == 0) {
+        const auto ws = c.world_pick_result.load();
+        if (!ws) return text(localizer.Text("worldpick.loading","Tracing 3D world actors under cursor"));
+        if (!ws->available) return text(localizer.Text("worldpick.unavailable","3D world picking is unavailable in this state"));
+
+        const auto sx = std::to_string(static_cast<int>(std::llround(ws->screen_x)));
+        const auto sy = std::to_string(static_cast<int>(std::llround(ws->screen_y)));
+        const auto cnt = std::to_string(ws->items.size());
+        const std::array sargs{std::string_view(sx), std::string_view(sy), std::string_view(cnt)};
+        text(localizer.Format("worldpick.status","Cursor ({0}, {1}) · {2} hits (nearest first)",sargs));
+        if (ws->fastgeo_hit) {
+            char dbuf[32]{};
+            std::snprintf(dbuf, sizeof(dbuf), "%.1f", ws->fastgeo_dist / 100.0);
+            const std::array fargs{std::string_view(dbuf)};
+            text(localizer.Format("worldpick.fastgeo_note","Note: Ray also hit a FastGeo static mesh surface at {0} m (no UObject Actor)",fargs));
+        }
+
+        if (ui.begin_child(ui.user,StringView("##worldpick_list"),0,0,0)) {
+            if (ws->items.empty()) {
+                text(localizer.Text("worldpick.empty","No 3D world actors hit under cursor"));
+            } else if (ui.begin_table(ui.user,StringView("##worldpick_tbl"),3,0,0,0)) {
+                const auto cell = [&](std::string_view s) { ui.table_next_column(ui.user); text(s); };
+                ui.table_next_row(ui.user);
+                cell(localizer.Text("worldpick.col_actor","Actor"));
+                cell(localizer.Text("worldpick.col_component","Component"));
+                cell(localizer.Text("worldpick.col_info","Class / Distance"));
+                Json pending_action;
+                for (std::size_t i = 0; i < ws->items.size(); ++i) {
+                    const auto& it = ws->items[i];
+                    if (c.ui_pick_filter[0] && !ui.filter_match(ui.user,StringView(c.ui_pick_filter),
+                            StringView(it.actor_name + " " + it.actor_type + " " + it.comp_name + " " + it.comp_type + " " + it.bone_name))) continue;
+                    ui.table_next_row(ui.user);
+                    ui.table_next_column(ui.user);
+                    if (it.actor_index >= 0) {
+                        if (button(localizer.Text("search.open","Inspect") + "###wpa_" + std::to_string(i)))
+                            pending_action = Json{{"action","open_object"},{"index",it.actor_index}};
+                        next();
+                        if (button(localizer.Text("clip.copy","Copy") + "###wpac_" + std::to_string(i)))
+                            pending_action = Json{{"action","open_object"},{"index",it.actor_index},{"clipboard",true}};
+                        next();
+                        text(it.actor_name);
+                    } else {
+                        text("-");
+                    }
+                    ui.table_next_column(ui.user);
+                    if (it.comp_index >= 0) {
+                        if (button(localizer.Text("search.open","Inspect") + "###wpc_" + std::to_string(i)))
+                            pending_action = Json{{"action","open_object"},{"index",it.comp_index}};
+                        next();
+                        if (button(localizer.Text("clip.copy","Copy") + "###wpcc_" + std::to_string(i)))
+                            pending_action = Json{{"action","open_object"},{"index",it.comp_index},{"clipboard",true}};
+                        next();
+                        text(it.comp_name + (it.comp_type.empty() ? std::string{} : (" (" + it.comp_type + ")")));
+                    } else {
+                        text("-");
+                    }
+                    char dbuf[32]{};
+                    std::snprintf(dbuf, sizeof(dbuf), "%.1fm", it.distance / 100.0);
+                    std::string info = it.actor_type + " · " + dbuf;
+                    if (it.hit_item >= 0) info += " · #" + std::to_string(it.hit_item);
+                    if (!it.bone_name.empty()) info += " · " + it.bone_name;
+                    cell(info);
+                }
+                ui.end_table(ui.user);
+                if (!pending_action.is_null()) {
+                    c.ui_picking = false;
+                    SendQuery(c, std::move(pending_action));
+                }
+            }
+        }
+        ui.end_child(ui.user);
+        return;
+    }
 
     const auto snap = c.ui_pick_result.load();
     if (!snap) return text(localizer.Text("uipick.loading","Reading UMG widgets under cursor"));

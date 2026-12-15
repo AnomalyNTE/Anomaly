@@ -52,16 +52,6 @@ bool WriteNativeBytes(Address destination, const void* source, std::size_t size)
     __try { std::memcpy(reinterpret_cast<void*>(destination), source, size); return true; }
     __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
-bool ReadU32Raw(Address address, std::uint32_t* out) noexcept {
-    if (!address || !out) return false;
-    __try { *out = *reinterpret_cast<const std::uint32_t*>(address); return true; }
-    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
-}
-bool ReadBytesRaw(Address address, void* out, std::size_t size) noexcept {
-    if (!address || !out || !size) return false;
-    __try { std::memcpy(out, reinterpret_cast<const void*>(address), size); return true; }
-    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
-}
 bool CollectObjectsByClassRaw(Address chunks, std::uint32_t count, std::uint32_t chunk_count,
                               std::uint32_t chunk_size, std::uint32_t item_stride,
                               std::uint32_t object_offset, std::uint32_t class_offset,
@@ -82,43 +72,6 @@ bool CollectObjectsByClassRaw(Address chunks, std::uint32_t count, std::uint32_t
                     if (written < capacity) out[written++] = obj;
                     else break;
                 }
-            }
-        }
-        if (out_count) *out_count = written;
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        if (out_count) *out_count = written;
-        return false;
-    }
-}
-bool CollectObjectsByClassAndOutersRaw(Address chunks, std::uint32_t count, std::uint32_t chunk_count,
-                                       std::uint32_t chunk_size, std::uint32_t item_stride,
-                                       std::uint32_t object_offset, std::uint32_t class_offset,
-                                       std::uint32_t outer_offset, Address target_class,
-                                       const Address* outers, std::size_t outer_count,
-                                       Address* out, std::size_t capacity,
-                                       std::size_t* out_count) noexcept {
-    if (!chunks || !chunk_size || !item_stride || !target_class || !outers || !outer_count || !out || !capacity)
-        return false;
-    std::size_t written{};
-    __try {
-        for (std::uint32_t ci = 0; ci < chunk_count && written < capacity; ++ci) {
-            const auto chunk = *reinterpret_cast<const Address*>(chunks + static_cast<std::size_t>(ci) * sizeof(Address));
-            if (!chunk) continue;
-            const std::uint32_t base = ci * chunk_size;
-            const std::uint32_t limit = count > base ? (count - base < chunk_size ? count - base : chunk_size) : 0u;
-            for (std::uint32_t j = 0; j < limit; ++j) {
-                const auto obj = *reinterpret_cast<const Address*>(chunk + static_cast<std::size_t>(j) * item_stride + object_offset);
-                if (!obj) continue;
-                if (*reinterpret_cast<const Address*>(obj + class_offset) != target_class) continue;
-                const auto outer = *reinterpret_cast<const Address*>(obj + outer_offset);
-                for (std::size_t oi = 0; oi < outer_count; ++oi) {
-                    if (outer == outers[oi]) {
-                        if (written < capacity) out[written++] = obj;
-                        break;
-                    }
-                }
-                if (written >= capacity) break;
             }
         }
         if (out_count) *out_count = written;
@@ -487,72 +440,6 @@ struct Context {
     std::unique_ptr<CreativeMcp> mcp;
     const AnomalyIpcServiceV1* inspector_ipc{};
     Handle inspector_endpoint{};
-    std::uint64_t inspector_method_gen{};
-    std::unordered_map<Address, std::pair<nlohmann::json, bool>> inspector_method_cache;
-    struct ReflectedBackup {
-        Handle object{};
-        std::string prop;
-        std::string type;
-        int offset{};
-        int size{};
-        std::uint8_t bool_byte{};
-        std::uint8_t bool_mask{};
-        std::array<std::uint8_t, 32> bytes{};
-        nlohmann::json original_value;
-    };
-    std::vector<ReflectedBackup> inspector_field_backups;
-    struct PinnedObject {
-        std::uint64_t token{};
-        Handle handle{};
-        std::string label;
-    };
-    std::vector<PinnedObject> inspector_pinned;
-    std::uint64_t inspector_next_token{};
-    const AnomalyUe5ProcessEventServiceV1* inspector_pe{};
-    Handle inspector_pe_sub{};
-    struct HookWatch {
-        std::uint64_t id{};
-        std::string owner, method;
-        std::uint32_t fn_name_id{};
-        Handle object{};
-        Address object_addr{};
-        std::string object_label;
-        std::uint64_t hits{};
-    };
-    struct CachedHookParam {
-        std::string name, type;
-        int offset{}, size{};
-        std::uint8_t bool_byte{}, bool_mask{};
-        Address enum_obj{};
-    };
-    struct CachedHookFn {
-        std::string name;
-        bool ignored_tick{};
-        std::uint16_t parms_size{};
-        std::vector<CachedHookParam> params;
-    };
-    struct HookArgCap {
-        std::string name, type, raw;
-        std::int32_t obj_index{-1};
-    };
-    struct HookEvent {
-        std::uint64_t seq{}, tick{};
-        std::int32_t object_index{-1};
-        std::string object, type, method, args;
-        std::vector<HookArgCap> arg_values;
-    };
-    std::vector<HookWatch> inspector_hooks;
-    std::deque<HookEvent> inspector_hook_log;
-    std::unordered_map<Address, CachedHookFn> inspector_hook_fn_cache;
-    std::unordered_map<std::string, NativeName> inspector_seen_names;
-    std::unordered_map<Address, std::vector<std::pair<std::int64_t, std::string>>> inspector_enum_cache;
-    std::uint32_t inspector_hook_name_offset{}, inspector_hook_index_offset{};
-    bool inspector_hook_has_fn_rules{};
-    std::uint64_t inspector_hook_next_id{}, inspector_hook_seq{};
-    std::uint64_t inspector_hook_frame_tick{};
-    std::uint32_t inspector_hook_frame_logged{};
-    bool inspector_hook_paused{};
-    bool inspector_hook_ignore_tick{true};
     RenderState render;
     std::atomic<std::shared_ptr<const View>> view{std::make_shared<const View>()};
     std::atomic<std::uint64_t> highlight{};

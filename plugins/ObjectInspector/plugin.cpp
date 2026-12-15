@@ -1,6 +1,7 @@
 #ifndef _WINDOWS_
 #include <Windows.h>
 #endif
+#include "backend.hpp"
 #include "plugins/common/creative_selection.hpp"
 #include "plugins/common/config_save_queue.hpp"
 #include <anomaly/sdk/localization.hpp>
@@ -8,7 +9,10 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdio>
+#include <deque>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 #include <array>
@@ -16,6 +20,91 @@
 #include <unordered_map>
 #include <optional>
 #include <cmath>
+
+namespace object_inspector {
+bool InvokeNative(Address entry, Address receiver, Address function, void* parameters, std::uint32_t* fault_code) noexcept {
+    __try {
+        reinterpret_cast<void(__fastcall*)(void*, void*, void*)>(entry)(
+            reinterpret_cast<void*>(receiver), reinterpret_cast<void*>(function), parameters);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        if (fault_code) *fault_code = GetExceptionCode();
+        return false;
+    }
+}
+bool WriteNativeBytes(Address destination, const void* source, std::size_t size) noexcept {
+    if (!destination || !source || !size) return false;
+    __try { std::memcpy(reinterpret_cast<void*>(destination), source, size); return true; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+bool ReadU32Raw(Address address, std::uint32_t* out) noexcept {
+    if (!address || !out) return false;
+    __try { *out = *reinterpret_cast<const std::uint32_t*>(address); return true; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+bool ReadBytesRaw(Address address, void* out, std::size_t size) noexcept {
+    if (!address || !out || !size) return false;
+    __try { std::memcpy(out, reinterpret_cast<const void*>(address), size); return true; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+bool CollectObjectsByClassAndOutersRaw(Address chunks, std::uint32_t count, std::uint32_t chunk_count,
+                                       std::uint32_t chunk_size, std::uint32_t item_stride,
+                                       std::uint32_t object_offset, std::uint32_t class_offset,
+                                       std::uint32_t outer_offset, Address target_class,
+                                       const Address* outers, std::size_t outer_count,
+                                       Address* out, std::size_t capacity,
+                                       std::size_t* out_count) noexcept {
+    if (!chunks || !chunk_size || !item_stride || !target_class || !outers || !outer_count || !out || !capacity)
+        return false;
+    std::size_t written{};
+    __try {
+        for (std::uint32_t ci = 0; ci < chunk_count && written < capacity; ++ci) {
+            const auto chunk = *reinterpret_cast<const Address*>(chunks + static_cast<std::size_t>(ci) * sizeof(Address));
+            if (!chunk) continue;
+            const std::uint32_t base = ci * chunk_size;
+            const std::uint32_t limit = count > base ? (count - base < chunk_size ? count - base : chunk_size) : 0u;
+            for (std::uint32_t j = 0; j < limit; ++j) {
+                const auto obj = *reinterpret_cast<const Address*>(chunk + static_cast<std::size_t>(j) * item_stride + object_offset);
+                if (!obj) continue;
+                if (*reinterpret_cast<const Address*>(obj + class_offset) != target_class) continue;
+                const auto outer = *reinterpret_cast<const Address*>(obj + outer_offset);
+                for (std::size_t oi = 0; oi < outer_count; ++oi) {
+                    if (outer == outers[oi]) {
+                        if (written < capacity) out[written++] = obj;
+                        break;
+                    }
+                }
+                if (written >= capacity) break;
+            }
+        }
+        if (out_count) *out_count = written;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        if (out_count) *out_count = written;
+        return false;
+    }
+}
+bool FreeNativeMemory(Address free_memory, Address allocation) noexcept {
+    if (!allocation) return true;
+    __try { reinterpret_cast<void(__fastcall*)(Address)>(free_memory)(allocation); return true; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+std::wstring NativeWide(std::string_view text) {
+    const auto size = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(), static_cast<int>(text.size()), nullptr, 0);
+    if (!size) return {};
+    std::wstring value(static_cast<std::size_t>(size), L'\0');
+    MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(), static_cast<int>(text.size()), value.data(), size);
+    return value;
+}
+std::string NativeUtf8(std::wstring_view text) {
+    if (text.empty()) return {};
+    const auto size = WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), nullptr, 0, nullptr, nullptr);
+    if (size <= 0) return {};
+    std::string value(static_cast<std::size_t>(size), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), value.data(), size, nullptr, nullptr);
+    return value;
+}
+}
 
 namespace {
 using namespace anomaly::sdk;
@@ -97,7 +186,7 @@ struct SearchResult {
     bool has_more{};
 };
 struct OpenedObject {
-    bool ok{}, clipboard{};
+    bool ok{}, clipboard{}, reuse_pick_tab{};
     std::uint64_t token{};
     std::string name, type, full_path, open_method;
 };
@@ -145,8 +234,38 @@ struct UiPickSnapshot {
     int scanned{}, visible{};
     std::vector<UiPickItem> items;
 };
+struct WorldPickItem {
+    std::int32_t actor_index{-1}, comp_index{-1}, hit_item{-1};
+    std::string actor_name, actor_type, actor_outer;
+    std::string comp_name, comp_type, bone_name;
+    double distance{};
+    std::array<double, 3> impact{};
+    bool is_volume{};
+    bool has_corners{};
+    std::array<std::array<double, 3>, 8> corners{};
+};
+struct WireframeTarget {
+    bool has_corners{};
+    std::array<std::array<double, 3>, 8> corners{};
+    bool has_impact{};
+    std::array<double, 3> impact{};
+};
+struct ProjectedWireframe {
+    bool has_box{};
+    std::array<std::array<float, 2>, 8> pts{};
+    std::array<bool, 8> vis{};
+    bool has_impact{};
+    std::array<float, 2> impact{};
+};
+struct WorldPickSnapshot {
+    bool available{}, fastgeo_hit{};
+    double fastgeo_dist{};
+    float screen_x{}, screen_y{};
+    std::vector<WorldPickItem> items;
+};
 struct OpenTab {
     std::uint64_t token{};
+    bool pick_slot{};
     std::string title, type;
     std::string selected;
     std::size_t page{}, array_page{}, prop_page{}, method_page{};
@@ -165,6 +284,7 @@ struct Snapshot {
     Json target, controls;
     std::uint64_t revision{};
     std::uint64_t invoke_token{}, object_token{};
+    std::int32_t actor_index{-1}, component_index{-1};
     std::vector<std::string> path;
     std::vector<Node> nodes;
     std::vector<Method> methods;
@@ -176,11 +296,33 @@ struct Snapshot {
     std::vector<std::pair<std::int64_t, std::string>> enum_options;
 };
 struct Inspector {
+    const AnomalyHostApiV1* host{};
     Localizer localizer;
+    const AnomalyCoreServiceV1* core{};
+    const AnomalyUe5ObjectsServiceV1* ue_objects{};
+    const AnomalyUe5NamesServiceV1* ue_names{};
+    const AnomalyUe5FrameworkServiceV1* framework{};
+    const AnomalyUe5AhudServiceV1* ahud{};
+    AnomalyGenerationHandleV1 ahud_sub{};
+    const AnomalyNteSessionServiceV1* nte_session{};
+    const AnomalyNtePlayerServiceV1* nte_player{};
+    const AnomalyInputServiceV1* input{};
     const AnomalyIpcServiceV1* ipc{};
     const AnomalyWindowServiceV1* windows{};
     AnomalyGenerationHandleV1 window{}, schema{};
     anomaly::plugins::ConfigSaveQueue saves;
+    object_inspector::backend::BackendContext backend;
+    std::atomic<bool> active{};
+    AnomalyGenerationHandleV1 active_world{}, active_controller{};
+    std::mutex req_mutex;
+    std::deque<Json> local_requests;
+    std::mutex bridge_mutex;
+    Json last_bridge;
+    Json pending_bridge_query;
+    std::atomic<bool> bridge_available{false};
+    Clock::time_point bridge_retry_after{};
+    std::atomic<float> last_mouse_x{0.0f}, last_mouse_y{0.0f};
+    std::atomic<bool> has_mouse_pos{false};
     char filter[128]{}, type_filter[96]{};
     char search_query[128]{}, search_class[96]{}, hook_filter[128]{}, ui_pick_filter[128]{};
     bool search_world_mode{};
@@ -188,10 +330,16 @@ struct Inspector {
     std::int32_t search_outer_index{-1};
     std::string search_outer_label;
     std::size_t search_page{};
+    int pick_submode{}; // 0 = 3D World, 1 = UMG UI
+    int pick_filter_junk{1};
     bool ui_picking{};
     bool ui_freeze_down{};
+    bool pick_prev_lmb{}, pick_prev_rmb{}, pick_prev_esc{};
+    std::size_t pick_cycle_index{};
+    float pick_cycle_x{-10000.0f}, pick_cycle_y{-10000.0f};
+    Clock::time_point pick_cycle_until{};
     Clock::time_point ui_pick_next{};
-    int active_mode{}; // 0 = Selection, 1 = Search/World, 2 = Hooks, 3 = UI Pick, 4+ = open_tabs[mode - 4]
+    int active_mode{}; // 0 = Selection, 1 = Search/World, 2 = Hooks, 3 = Mouse Picker, 4+ = open_tabs[mode - 4]
     std::vector<OpenTab> open_tabs;
     std::set<std::string> collapsed;
     std::vector<std::string> pinned;
@@ -243,6 +391,9 @@ struct Inspector {
     std::atomic<std::shared_ptr<const OpenedObject>> opened_result;
     std::atomic<std::shared_ptr<const HookSnapshot>> hook_result;
     std::atomic<std::shared_ptr<const UiPickSnapshot>> ui_pick_result;
+    std::atomic<std::shared_ptr<const WorldPickSnapshot>> world_pick_result;
+    std::atomic<std::shared_ptr<const WireframeTarget>> wireframe_target;
+    std::atomic<std::shared_ptr<const ProjectedWireframe>> projected_wireframe;
     std::optional<Json> queued_action;
     std::string selected;
     std::size_t page{};
@@ -375,10 +526,10 @@ void SaveActiveTabState(Inspector& c) {
     slot->tab = c.tab;
     slot->ref_path = c.ref_path;
 }
-void SwitchMode(Inspector& c, int next_mode) {
+void SwitchMode(Inspector& c, int next_mode, bool preserve_picking = false) {
     if (next_mode == c.active_mode) return;
     SaveActiveTabState(c);
-    if (c.active_mode == 3 && next_mode != 3) c.ui_picking = false;
+    if (!preserve_picking && c.active_mode == 3 && next_mode != 3) c.ui_picking = false;
     c.active_mode = next_mode;
     ClearReflectedEditors(c);
     c.watch_scope.clear();
@@ -593,10 +744,51 @@ UiPickSnapshot DecodeUiPick(const Json& obj) {
     }
     return r;
 }
+WorldPickSnapshot DecodeWorldPick(const Json& obj) {
+    WorldPickSnapshot r;
+    r.available = obj.value("available", false);
+    r.fastgeo_hit = obj.value("fastGeoHit", false);
+    r.fastgeo_dist = obj.value("fastGeoDist", 0.0);
+    r.screen_x = obj.value("screenX", 0.0f);
+    r.screen_y = obj.value("screenY", 0.0f);
+    if (obj.contains("items") && obj.at("items").is_array()) {
+        for (const auto& it : obj.at("items")) {
+            WorldPickItem item;
+            item.actor_index = it.value("actorIndex", -1);
+            item.comp_index = it.value("compIndex", -1);
+            item.hit_item = it.value("hitItem", -1);
+            item.actor_name = it.value("actorName", std::string{});
+            item.actor_type = it.value("actorType", std::string{});
+            item.actor_outer = it.value("actorOuter", std::string{});
+            item.comp_name = it.value("compName", std::string{});
+            item.comp_type = it.value("compType", std::string{});
+            item.bone_name = it.value("boneName", std::string{});
+            item.distance = it.value("distance", 0.0);
+            item.is_volume = it.value("isVolume", false);
+            if (it.contains("impact") && it.at("impact").is_array() && it.at("impact").size() == 3) {
+                item.impact = {it.at("impact")[0].get<double>(), it.at("impact")[1].get<double>(), it.at("impact")[2].get<double>()};
+            }
+            if (it.contains("corners") && it.at("corners").is_array() && it.at("corners").size() == 8) {
+                bool valid = true;
+                for (std::size_t ci = 0; ci < 8; ++ci) {
+                    const auto& p = it.at("corners")[ci];
+                    if (p.is_array() && p.size() >= 3) {
+                        item.corners[ci] = {p[0].get<double>(), p[1].get<double>(), p[2].get<double>()};
+                    } else { valid = false; break; }
+                }
+                item.has_corners = valid;
+            }
+            r.items.push_back(std::move(item));
+        }
+    }
+    return r;
+}
 Snapshot Decode(const Json& json) {
     Snapshot result;
     result.state = json.at("state").get<std::string>();
     result.object_token = json.value("objectToken", std::uint64_t{0});
+    result.actor_index = json.value("actorIndex", std::int32_t{-1});
+    result.component_index = json.value("componentIndex", std::int32_t{-1});
     if (result.state != "ready") return result;
     result.target = json.at("target");
     result.revision = json.at("revision").get<std::uint64_t>();
@@ -731,63 +923,149 @@ Snapshot Decode(const Json& json) {
     }
     return result;
 }
-void ANOMALY_CALL Receive(void* raw, AnomalyGenerationHandleV1, AnomalyStatusV1 status, AnomalyByteSpanV1 bytes) noexcept {
+void ApplyResponse(Inspector& c, const Json& json) {
+    const auto state = json.value("state", std::string{});
+    if (state == "search" && json.contains("search")) {
+        c.search_result.store(std::make_shared<const SearchResult>(DecodeSearch(json.at("search"))));
+    } else if (state == "world_actors" && json.contains("worldActors")) {
+        c.world_result.store(std::make_shared<const SearchResult>(DecodeSearch(json.at("worldActors"))));
+    } else if (state == "opened" && json.contains("opened")) {
+        const auto& o = json.at("opened");
+        auto opened = std::make_shared<OpenedObject>();
+        opened->ok = o.value("ok", false);
+        opened->clipboard = o.value("clipboard", false);
+        opened->reuse_pick_tab = o.value("reusePickTab", false);
+        opened->token = o.value("token", std::uint64_t{0});
+        opened->name = o.value("name", std::string{});
+        opened->type = o.value("type", std::string{});
+        opened->full_path = o.value("fullPath", std::string{});
+        opened->open_method = o.value("openMethod", std::string{});
+        c.opened_result.store(std::move(opened));
+        if (!o.value("ok", false)) c.result.store(-1);
+    } else if (state == "hooks" && json.contains("hooks")) {
+        c.hook_result.store(std::make_shared<const HookSnapshot>(DecodeHooks(json.at("hooks"))));
+        if (json.contains("applied")) c.result.store(json.at("applied").get<bool>() ? 1 : -1);
+    } else if (state == "ui_pick" && json.contains("uiPick")) {
+        c.ui_pick_result.store(std::make_shared<const UiPickSnapshot>(DecodeUiPick(json.at("uiPick"))));
+    } else if (state == "world_pick" && json.contains("worldPick")) {
+        c.world_pick_result.store(std::make_shared<const WorldPickSnapshot>(DecodeWorldPick(json.at("worldPick"))));
+    } else {
+        c.snapshot.store(std::make_shared<const Snapshot>(Decode(json)));
+        c.snapshot_seq.fetch_add(1);
+        if (json.contains("applied")) c.result.store(json.at("applied").get<bool>() ? 1 : -1);
+    }
+}
+void EnqueueLocal(Inspector& c, Json query) {
+    std::scoped_lock lock(c.req_mutex);
+    if (c.local_requests.size() >= 16) c.local_requests.pop_front();
+    c.local_requests.push_back(std::move(query));
+}
+void ANOMALY_CALL ReceiveBridge(void* raw, AnomalyGenerationHandleV1, AnomalyStatusV1 status, AnomalyByteSpanV1 bytes) noexcept {
     auto& c = *static_cast<Inspector*>(raw);
     try {
         if (Succeeded(status) && bytes.size) {
-            const auto json = Json::parse(bytes.data,bytes.data+bytes.size);
-            const auto state = json.value("state", std::string{});
-            if (state == "search" && json.contains("search")) {
-                c.search_result.store(std::make_shared<const SearchResult>(DecodeSearch(json.at("search"))));
-            } else if (state == "world_actors" && json.contains("worldActors")) {
-                c.world_result.store(std::make_shared<const SearchResult>(DecodeSearch(json.at("worldActors"))));
-            } else if (state == "opened" && json.contains("opened")) {
-                const auto& o = json.at("opened");
-                auto opened = std::make_shared<OpenedObject>();
-                opened->ok = o.value("ok", false);
-                opened->clipboard = o.value("clipboard", false);
-                opened->token = o.value("token", std::uint64_t{0});
-                opened->name = o.value("name", std::string{});
-                opened->type = o.value("type", std::string{});
-                opened->full_path = o.value("fullPath", std::string{});
-                opened->open_method = o.value("openMethod", std::string{});
-                c.opened_result.store(std::move(opened));
-                if (!o.value("ok", false)) c.result.store(-1);
-            } else if (state == "hooks" && json.contains("hooks")) {
-                c.hook_result.store(std::make_shared<const HookSnapshot>(DecodeHooks(json.at("hooks"))));
-                if (json.contains("applied")) c.result.store(json.at("applied").get<bool>() ? 1 : -1);
-            } else if (state == "ui_pick" && json.contains("uiPick")) {
-                c.ui_pick_result.store(std::make_shared<const UiPickSnapshot>(DecodeUiPick(json.at("uiPick"))));
-            } else {
-                c.snapshot.store(std::make_shared<const Snapshot>(Decode(json)));
-                c.snapshot_seq.fetch_add(1);
-                if (json.contains("applied")) c.result.store(json.at("applied").get<bool>() ? 1 : -1);
+            const auto bridge = Json::parse(bytes.data, bytes.data + bytes.size);
+            c.bridge_available.store(true);
+            Json local_q;
+            {
+                std::scoped_lock lock(c.bridge_mutex);
+                c.last_bridge = bridge;
+                local_q = c.pending_bridge_query.is_object() ? c.pending_bridge_query : Json::object();
+                c.pending_bridge_query = Json();
             }
-        } else c.snapshot.store({});
-    } catch (...) { c.snapshot.store({}); }
+            local_q["__useBridge"] = true;
+            EnqueueLocal(c, std::move(local_q));
+            return;
+        }
+        c.bridge_available.store(false);
+        c.bridge_retry_after = Clock::now() + std::chrono::seconds(3);
+        auto offline = std::make_shared<Snapshot>();
+        offline->state = "no_creative_mode";
+        c.snapshot.store(std::move(offline));
+        c.snapshot_seq.fetch_add(1);
+    } catch (...) {
+        c.bridge_available.store(false);
+        c.bridge_retry_after = Clock::now() + std::chrono::seconds(3);
+    }
     c.pending.store(false);
 }
-void SendQuery(Inspector& c, const Json& query) {
+void SendQuery(Inspector& c, Json query) {
     using namespace anomaly::plugins::selection;
-    const auto payload = query.dump();
     const auto act = query.value("action", std::string{});
-    const bool bg_poll = (act == "hook_poll" || act == "pick_ui");
-    const bool mutating = query.contains("field") || (!act.empty() && !bg_poll);
+    const bool bg_poll = (act == "hook_poll" || act == "pick_ui" || act == "pick_world");
+    const bool is_bridge_edit = query.contains("field");
+    const bool is_bridge_poll = act.empty() && !is_bridge_edit && query.value("objectToken", std::uint64_t{0}) == 0;
+    const bool mutating = is_bridge_edit || (!act.empty() && !bg_poll);
+
+    if (act == "pick_world") {
+        if (!query.contains("hasScreen")) {
+            query["hasScreen"] = c.has_mouse_pos.load();
+            query["screenX"] = c.last_mouse_x.load();
+            query["screenY"] = c.last_mouse_y.load();
+        }
+        if (!query.contains("filterJunk")) query["filterJunk"] = (c.pick_filter_junk != 0);
+    }
+
+    if (is_bridge_edit || is_bridge_poll) {
+        if (!c.ipc || !c.ipc->invoke_async || (!is_bridge_edit && !c.bridge_available.load() && Clock::now() < c.bridge_retry_after)) {
+            if (!is_bridge_edit) {
+                auto offline = std::make_shared<Snapshot>();
+                offline->state = "no_creative_mode";
+                c.snapshot.store(std::move(offline));
+            } else {
+                c.result.store(-1);
+            }
+            return;
+        }
+        if (c.pending.exchange(true)) {
+            if (mutating) c.queued_action = std::move(query);
+            return;
+        }
+        c.next = Clock::now() + std::chrono::milliseconds(500);
+        Json ipc_req = Json::object();
+        if (is_bridge_edit) {
+            ipc_req["field"] = query.at("field");
+            if (query.contains("value")) ipc_req["value"] = query.at("value");
+            if (query.contains("index")) ipc_req["index"] = query.at("index");
+            if (query.contains("target")) ipc_req["target"] = query.at("target");
+            if (query.contains("revision")) ipc_req["revision"] = query.at("revision");
+        }
+        {
+            std::scoped_lock lock(c.bridge_mutex);
+            c.pending_bridge_query = query;
+            c.pending_bridge_query.erase("field");
+            c.pending_bridge_query.erase("value");
+            c.pending_bridge_query.erase("index");
+        }
+        const auto payload = ipc_req.dump();
+        AnomalyIpcEndpointSelectorV1 selector{sizeof(selector)};
+        selector.endpoint_id = Endpoint;
+        selector.major_version = 1;
+        selector.request_schema = Request;
+        selector.response_schema = Response;
+        AnomalyGenerationHandleV1 pending{};
+        if (!Succeeded(c.ipc->invoke_async(c.ipc->user, &selector,
+                {reinterpret_cast<const std::uint8_t*>(payload.data()), payload.size()}, ReceiveBridge, &c, &pending))) {
+            c.bridge_available.store(false);
+            c.bridge_retry_after = Clock::now() + std::chrono::seconds(3);
+            if (!is_bridge_edit) {
+                auto offline = std::make_shared<Snapshot>();
+                offline->state = "no_creative_mode";
+                c.snapshot.store(std::move(offline));
+            } else {
+                c.result.store(-1);
+            }
+            c.pending.store(false);
+        }
+        return;
+    }
+
     if (c.pending.exchange(true)) {
-        if (mutating) c.queued_action = query;
+        if (mutating) c.queued_action = std::move(query);
         return;
     }
     c.next = Clock::now() + std::chrono::milliseconds(500);
-    AnomalyIpcEndpointSelectorV1 selector{sizeof(selector)};
-    selector.endpoint_id = Endpoint;
-    selector.major_version = 1;
-    selector.request_schema = Request;
-    selector.response_schema = Response;
-    AnomalyGenerationHandleV1 pending{};
-    if (!Succeeded(c.ipc->invoke_async(c.ipc->user,&selector,{reinterpret_cast<const std::uint8_t*>(payload.data()),payload.size()},Receive,&c,&pending))) {
-        c.snapshot.store({});
-        c.pending.store(false);
-    }
+    EnqueueLocal(c, std::move(query));
 }
 void Refresh(Inspector& c, Json query = Json::object()) {
     const bool mutating = query.contains("field") || query.contains("action");
@@ -797,6 +1075,11 @@ void Refresh(Inspector& c, Json query = Json::object()) {
     } else {
         if (!mutating) query["target"] = c.target;
         if (c.invoke_token) query["invokeToken"] = c.invoke_token;
+        if (const auto snap = c.snapshot.load(); snap && snap->object_token == 0) {
+            if (snap->actor_index >= 0 && !query.contains("actorIndex")) query["actorIndex"] = snap->actor_index;
+            if (snap->component_index >= 0 && !query.contains("componentIndex")) query["componentIndex"] = snap->component_index;
+        }
+        if (query.contains("action") && !query.contains("__useBridge")) query["__useBridge"] = true;
     }
     query["page"] = c.page;
     query["node"] = c.selected;
@@ -813,96 +1096,278 @@ void Refresh(Inspector& c, Json query = Json::object()) {
         if (c.pinned_only) query["pinnedOnly"] = true;
         if (!c.pinned.empty()) query["pinned"] = c.pinned;
     }
-    SendQuery(c, query);
+    SendQuery(c, std::move(query));
 }
 AnomalyStatusV1 ANOMALY_CALL Load(const AnomalyHostApiV1* host, void** out) noexcept {
     if (!out) return {ANOMALY_STATUS_V1_INVALID_ARGUMENT};
     *out = nullptr;
     try {
         auto c = std::make_unique<Inspector>();
+        c->host = host;
         c->localizer = Localizer(host);
         const Host api(host);
+        c->core = api.Query<AnomalyCoreServiceV1>(ANOMALY_CORE_SERVICE_V1_ID).get();
+        c->ue_objects = api.Query<AnomalyUe5ObjectsServiceV1>(ANOMALY_UE5_OBJECTS_SERVICE_V1_ID).get();
+        c->ue_names = api.Query<AnomalyUe5NamesServiceV1>(ANOMALY_UE5_NAMES_SERVICE_V1_ID).get();
+        c->framework = api.Query<AnomalyUe5FrameworkServiceV1>(ANOMALY_UE5_FRAMEWORK_SERVICE_V1_ID).get();
+        c->nte_session = api.Query<AnomalyNteSessionServiceV1>(ANOMALY_NTE_SESSION_SERVICE_V1_ID).get();
+        c->nte_player = api.Query<AnomalyNtePlayerServiceV1>(ANOMALY_NTE_PLAYER_SERVICE_V1_ID).get();
+        c->input = api.Query<AnomalyInputServiceV1>(ANOMALY_INPUT_SERVICE_V1_ID).get();
         c->ipc = api.Query<AnomalyIpcServiceV1>(ANOMALY_IPC_SERVICE_V1_ID).get();
         c->windows = api.Query<AnomalyWindowServiceV1>(ANOMALY_WINDOW_SERVICE_V1_ID).get();
         const auto* config = api.Query<AnomalyConfigServiceV1>(ANOMALY_CONFIG_SERVICE_V1_ID).get();
-        if (!c->ipc || c->ipc->struct_size < sizeof(*c->ipc) || !c->ipc->invoke_async ||
-            !c->windows || c->windows->struct_size < sizeof(*c->windows) || !c->windows->register_window ||
+        if (!c->windows || c->windows->struct_size < sizeof(*c->windows) || !c->windows->register_window ||
             !c->windows->begin || !c->windows->end || !c->windows->release_window ||
             !config || config->struct_size < sizeof(*config) || !config->register_schema ||
             !config->read || !config->write_atomic) return {ANOMALY_STATUS_V1_UNAVAILABLE};
+        c->backend.framework = c->framework;
+        c->backend.inspector_pe = api.Query<AnomalyUe5ProcessEventServiceV1>(ANOMALY_UE5_PROCESS_EVENT_SERVICE_V1_ID).get();
+        if (c->core && c->core->struct_size >= sizeof(*c->core) && c->core->read_memory &&
+            c->ue_objects && c->ue_objects->struct_size >= sizeof(*c->ue_objects) && c->ue_objects->generation &&
+            c->ue_names && c->ue_names->struct_size >= offsetof(AnomalyUe5NamesServiceV1, resolve_utf8) + sizeof(c->ue_names->resolve_utf8) && c->ue_names->resolve_utf8 &&
+            c->framework && c->framework->struct_size >= sizeof(*c->framework) && c->framework->is_game_thread) {
+            try {
+                c->backend.engine = std::make_unique<object_inspector::Engine>(*c->core, *c->ue_objects, *c->ue_names, *c->framework, c->localizer);
+                c->backend.engine->Initialize(host);
+                c->backend.ready = c->backend.engine->Initialized();
+            } catch (...) {
+                c->backend.engine.reset();
+                c->backend.ready = false;
+            }
+        }
         constexpr std::string_view schema = R"({"type":"object","required":["filter","live"],"properties":{"filter":{"type":"string","maxLength":127},"live":{"type":"boolean"},"typeFilter":{"type":"string","maxLength":95},"pinned":{"type":"array","maxItems":64,"items":{"type":"string","maxLength":128}}},"additionalProperties":false})";
-        auto st = config->register_schema(config->user,StringView(SettingsId),1,
-            {reinterpret_cast<const std::uint8_t*>(schema.data()),schema.size()},&c->schema);
+        auto st = config->register_schema(config->user, StringView(SettingsId), 1,
+            {reinterpret_cast<const std::uint8_t*>(schema.data()), schema.size()}, &c->schema);
         if (!Succeeded(st)) return st;
         std::uint32_t version{};
         std::vector<std::uint8_t> buffer(16384);
         std::size_t size = buffer.size();
-        st = config->read(config->user,StringView(SettingsId),&version,{buffer.data(),buffer.size()},&size);
+        st = config->read(config->user, StringView(SettingsId), &version, {buffer.data(), buffer.size()}, &size);
         if (Succeeded(st) && version == 1 && size <= buffer.size()) {
-            const auto settings = Json::parse(buffer.data(),buffer.data()+size);
+            const auto settings = Json::parse(buffer.data(), buffer.data() + size);
             const auto filter = settings.at("filter").get<std::string>();
-            if (filter.size() < sizeof(c->filter)) std::copy(filter.begin(),filter.end(),c->filter);
-            const auto type = settings.value("typeFilter",std::string{});
-            if (type.size() < sizeof(c->type_filter)) std::copy(type.begin(),type.end(),c->type_filter);
+            if (filter.size() < sizeof(c->filter)) std::copy(filter.begin(), filter.end(), c->filter);
+            const auto type = settings.value("typeFilter", std::string{});
+            if (type.size() < sizeof(c->type_filter)) std::copy(type.begin(), type.end(), c->type_filter);
             c->live = settings.at("live").get<bool>();
             if (settings.contains("pinned") && settings.at("pinned").is_array()) {
                 for (const auto& item : settings.at("pinned")) {
                     if (c->pinned.size() >= MaxPinnedProperties) break;
                     if (item.is_string()) {
                         const auto s = item.get<std::string>();
-                        if (!s.empty() && s.size() <= 128 && !IsPinned(*c,s)) c->pinned.push_back(s);
+                        if (!s.empty() && s.size() <= 128 && !IsPinned(*c, s)) c->pinned.push_back(s);
                     }
                 }
             }
         } else if (st.code != ANOMALY_STATUS_V1_NOT_FOUND) return {ANOMALY_STATUS_V1_FAILED};
-        c->saves.Bind(host,config,SettingsId,1);
+        c->saves.Bind(host, config, SettingsId, 1);
         *out = c.release();
         return Ok();
     } catch (...) { return {ANOMALY_STATUS_V1_FAILED}; }
 }
+void ANOMALY_CALL DrawAhud(void* raw, const AnomalyUe5AhudFrameV1* native) noexcept {
+    if (!raw || !native || native->struct_size < sizeof(*native) || !native->project ||
+        !native->viewport_width || !native->viewport_height) return;
+    auto& c = *static_cast<Inspector*>(raw);
+    try {
+        if (!c.active.load()) { c.projected_wireframe.store({}); return; }
+        const auto target = c.wireframe_target.load();
+        if (!target || (!target->has_corners && !target->has_impact)) {
+            c.projected_wireframe.store({});
+            return;
+        }
+        auto proj = std::make_shared<ProjectedWireframe>();
+        const auto project_pt = [&](const std::array<double, 3>& w, std::array<float, 2>& out_xy) -> bool {
+            double z{};
+            if (!native->project(native->user, w.data(), out_xy.data(), &z) || !(z > 0.0) ||
+                !std::isfinite(z) || !std::isfinite(out_xy[0]) || !std::isfinite(out_xy[1])) return false;
+            return true;
+        };
+        if (target->has_corners) {
+            bool any_vis = false;
+            for (std::size_t ci = 0; ci < 8; ++ci) {
+                proj->vis[ci] = project_pt(target->corners[ci], proj->pts[ci]);
+                any_vis |= proj->vis[ci];
+            }
+            proj->has_box = any_vis;
+        }
+        if (target->has_impact) {
+            proj->has_impact = project_pt(target->impact, proj->impact);
+        }
+        c.projected_wireframe.store(std::move(proj));
+    } catch (...) {
+        c.projected_wireframe.store({});
+    }
+}
+
 AnomalyStatusV1 ANOMALY_CALL Start(void* raw) noexcept {
     try {
         auto& c = *static_cast<Inspector*>(raw);
-        const auto title = c.localizer.Text("window.title","Object Inspector");
+        const auto title = c.localizer.Text("window.title", "Object Inspector");
         AnomalyWindowSpecV1 spec{sizeof(spec)};
         spec.id = StringView("object-inspector");
         spec.title = StringView(title);
         spec.initial_width = 860; spec.initial_height = 680;
         spec.minimum_width = 560; spec.minimum_height = 380;
         spec.default_open = 1;
-        return c.windows->register_window(c.windows->user,&spec,&c.window);
+        const auto st = c.windows->register_window(c.windows->user, &spec, &c.window);
+        if (!Succeeded(st)) return st;
+        c.active.store(true);
+        const Host api(c.host);
+        c.ahud = api.Query<AnomalyUe5AhudServiceV1>(ANOMALY_UE5_AHUD_SERVICE_V1_ID).get();
+        if (c.ahud && c.ahud->struct_size >= sizeof(*c.ahud) && c.ahud->subscribe && c.ahud->unsubscribe && !c.ahud_sub.id) {
+            static_cast<void>(c.ahud->subscribe(c.ahud->user, DrawAhud, &c, &c.ahud_sub));
+        }
+        return Ok();
     } catch (...) { return {ANOMALY_STATUS_V1_FAILED}; }
 }
 AnomalyStatusV1 ANOMALY_CALL Stop(void* raw, std::uint32_t) noexcept {
     auto& c = *static_cast<Inspector*>(raw);
-    if (c.window.id) c.windows->release_window(c.windows->user,c.window);
+    c.active.store(false);
+    if (c.ahud && c.ahud_sub.id && c.ahud->unsubscribe) {
+        static_cast<void>(c.ahud->unsubscribe(c.ahud->user, c.ahud_sub));
+        c.ahud_sub = {};
+    }
+    c.wireframe_target.store({});
+    c.projected_wireframe.store({});
+    object_inspector::backend::Stop(c.backend);
+    {
+        std::scoped_lock lock(c.req_mutex);
+        c.local_requests.clear();
+    }
+    if (c.window.id) {
+        c.windows->release_window(c.windows->user, c.window);
+        c.window = {};
+    }
     return c.saves.Flush() ? Ok() : AnomalyStatusV1{ANOMALY_STATUS_V1_FAILED};
 }
 void ANOMALY_CALL Unload(void* raw) noexcept { delete static_cast<Inspector*>(raw); }
+
+void ANOMALY_CALL Update(void* raw, double) noexcept {
+    if (!raw) return;
+    auto& c = *static_cast<Inspector*>(raw);
+    if (!c.active.load() || !c.framework || !c.framework->is_game_thread(c.framework->user)) return;
+    try {
+        if (c.backend.ready && c.backend.engine) {
+            AnomalyGenerationHandleV1 world{}, controller{};
+            if (c.nte_session && c.nte_session->snapshot) {
+                AnomalyNteSessionSnapshotV1 session{sizeof(session)};
+                if (c.nte_session->snapshot(c.nte_session->user, &session).code == 0 &&
+                    session.state == ANOMALY_NTE_SESSION_V1_WORLD_READY && session.world.id) {
+                    const Host api(c.host);
+                    const auto* player = api.Query<AnomalyNtePlayerServiceV1>(ANOMALY_NTE_PLAYER_SERVICE_V1_ID).get();
+                    if (player && player->struct_size >= offsetof(AnomalyNtePlayerServiceV1, get_object_handles) + sizeof(player->get_object_handles) &&
+                        player->get_object_handles) {
+                        AnomalyGenerationHandleV1 pawn{};
+                        if (player->get_object_handles(player->user, &pawn, &controller).code == 0) {
+                            try { world = c.backend.engine->WorldForActor(pawn.id ? pawn : controller); } catch (...) {}
+                        }
+                    }
+                }
+            }
+            if (!object_inspector::Same(world, c.active_world)) {
+                c.active_world = world;
+                c.backend.engine->ClearBindings();
+            }
+            c.active_controller = controller;
+            c.backend.engine->SetWorld(world);
+            c.backend.engine->SetController(controller);
+        }
+
+        for (int processed = 0; processed < 4; ++processed) {
+            Json req;
+            {
+                std::scoped_lock lock(c.req_mutex);
+                if (c.local_requests.empty()) break;
+                req = std::move(c.local_requests.front());
+                c.local_requests.pop_front();
+            }
+            try {
+                const auto act = req.value("action", std::string{});
+                if (act == "pick_world_click") {
+                    // Exact-click pick: raycast at the exact click coordinates and immediately open the hit in the same Game tick.
+                    Json pick_q = req;
+                    pick_q["action"] = "pick_world";
+                    const auto wres = object_inspector::backend::HandleRequest(c.backend, pick_q, nullptr);
+                    ApplyResponse(c, wres);
+                    if (wres.contains("worldPick") && wres.at("worldPick").contains("items") &&
+                        wres.at("worldPick").at("items").is_array() && !wres.at("worldPick").at("items").empty()) {
+                        const auto& hit = wres.at("worldPick").at("items").at(0);
+                        const bool want_comp = req.value("inspectComp", false);
+                        const std::int32_t aidx = hit.value("actorIndex", -1);
+                        const std::int32_t cidx = hit.value("compIndex", -1);
+                        const std::int32_t obj_idx = (want_comp && cidx >= 0) ? cidx : (aidx >= 0 ? aidx : cidx);
+                        if (obj_idx >= 0) {
+                            const auto opened = object_inspector::backend::HandleRequest(
+                                c.backend, Json{{"action", "open_object"}, {"index", obj_idx}, {"reusePickTab", true}}, nullptr);
+                            ApplyResponse(c, opened);
+                        }
+                    }
+                } else {
+                    const bool use_bridge = req.value("__useBridge", false);
+                    Json bridge_copy;
+                    const Json* bridge_ptr = nullptr;
+                    if (use_bridge) {
+                        std::scoped_lock lock(c.bridge_mutex);
+                        if (c.last_bridge.is_object()) {
+                            bridge_copy = c.last_bridge;
+                            bridge_ptr = &bridge_copy;
+                        }
+                    }
+                    const auto result = object_inspector::backend::HandleRequest(c.backend, req, bridge_ptr);
+                    ApplyResponse(c, result);
+                }
+            } catch (...) {}
+            c.pending.store(false);
+        }
+    } catch (...) {
+        c.pending.store(false);
+    }
+}
 
 #include "controls.hpp"
 #include "views.hpp"
 
 void OpenOrFocusTab(Inspector& c, std::uint64_t token, const std::string& name, const std::string& type,
-                    std::string_view focus_method = {}) {
+                    std::string_view focus_method = {}, bool reuse_pick_tab = false) {
     if (!token) return;
     int target_mode = -1;
     for (std::size_t i = 0; i < c.open_tabs.size(); ++i) {
         if (c.open_tabs[i].token == token) {
+            if (!reuse_pick_tab) c.open_tabs[i].pick_slot = false;
             target_mode = static_cast<int>(FirstOpenTabMode + i);
             break;
+        }
+    }
+    if (target_mode < 0 && reuse_pick_tab) {
+        for (std::size_t i = 0; i < c.open_tabs.size(); ++i) {
+            if (c.open_tabs[i].pick_slot) {
+                OpenTab t;
+                t.token = token;
+                t.pick_slot = true;
+                t.title = name.empty() ? ("#" + std::to_string(token)) : name;
+                t.type = type;
+                c.open_tabs[i] = std::move(t);
+                target_mode = static_cast<int>(FirstOpenTabMode + i);
+                if (c.active_mode == target_mode) {
+                    // Force state reload for the replaced object in the same tab slot
+                    c.active_mode = -1;
+                }
+                break;
+            }
         }
     }
     if (target_mode < 0) {
         if (c.open_tabs.size() >= MaxOpenTabs) c.open_tabs.erase(c.open_tabs.begin());
         OpenTab t;
         t.token = token;
+        t.pick_slot = reuse_pick_tab;
         t.title = name.empty() ? ("#" + std::to_string(token)) : name;
         t.type = type;
         c.open_tabs.push_back(std::move(t));
         target_mode = static_cast<int>(FirstOpenTabMode + c.open_tabs.size() - 1);
     }
-    SwitchMode(c, target_mode);
+    SwitchMode(c, target_mode, reuse_pick_tab);
     if (!focus_method.empty()) {
         c.tab = 1;
         c.method_page = 0;
@@ -937,7 +1402,7 @@ void Contents(Inspector& c, const AnomalyUiServiceV1& ui) {
                 c.feedback = 1;
                 c.until = Clock::now() + std::chrono::seconds(2);
             } else {
-                OpenOrFocusTab(c, opened->token, opened->name, opened->type, opened->open_method);
+                OpenOrFocusTab(c, opened->token, opened->name, opened->type, opened->open_method, opened->reuse_pick_tab);
             }
         }
     }
@@ -968,17 +1433,32 @@ void Contents(Inspector& c, const AnomalyUiServiceV1& ui) {
         SendQuery(c, Json{{"action","hook_poll"}});
     }
     next();
-    if (select_button(localizer.Text("mode.ui_pick","UI Picker") + "###m_uipick", c.active_mode == 3) && c.active_mode != 3) {
+    if (select_button(localizer.Text("mode.picker","Mouse Picker") + "###m_uipick", c.active_mode == 3) && c.active_mode != 3) {
         SwitchMode(c, 3);
-        SendQuery(c, Json{{"action","pick_ui"}});
+        SendQuery(c, Json{{"action", c.pick_submode == 0 ? "pick_world" : "pick_ui"}});
+    }
+    next();
+    if (select_button((c.ui_picking ? localizer.Text("pick.quick_stop","Stop Pick (RMB/ESC)")
+                                    : localizer.Text("pick.quick_start","Pick in 3D")) + "###m_qpick", c.ui_picking)) {
+        if (c.ui_picking) {
+            c.ui_picking = false;
+        } else {
+            c.pick_submode = 0;
+            c.ui_picking = true;
+            c.pick_cycle_index = 0;
+            c.ui_pick_next = Clock::now();
+            SendQuery(c, Json{{"action","pick_world"}});
+        }
     }
     if (!c.open_tabs.empty()) {
         int close_idx = -1;
         for (std::size_t ti = 0; ti < c.open_tabs.size(); ++ti) {
             const int mode = static_cast<int>(FirstOpenTabMode + ti);
             if (ti > 0) next();
-            const std::string caption = c.open_tabs[ti].title.size() > 22
+            const std::string raw_caption = c.open_tabs[ti].title.size() > 22
                 ? (c.open_tabs[ti].title.substr(0, 20) + "..") : c.open_tabs[ti].title;
+            const std::string caption = c.open_tabs[ti].pick_slot
+                ? (localizer.Text("pick.tab_prefix", "[Pick] ") + raw_caption) : raw_caption;
             if (select_button(caption + "###otab_" + std::to_string(c.open_tabs[ti].token), c.active_mode == mode) && c.active_mode != mode) {
                 SwitchMode(c, mode);
                 Refresh(c);
@@ -1076,6 +1556,21 @@ void Contents(Inspector& c, const AnomalyUiServiceV1& ui) {
     if (!snapshot->enum_prop.empty() && snapshot->enum_prop == c.edit_prop) {
         c.edit_enum_prop = snapshot->enum_prop;
         c.edit_enum_options = snapshot->enum_options;
+    }
+    if (snapshot->state == "no_creative_mode") {
+        text(localizer.Text("state.standalone_hint","CreativeMode is not active. Object Inspector works standalone — pick any 3D world actor or UI widget, or search UE5 objects directly"));
+        if (button(localizer.Text("state.goto_world_pick","Pick 3D World Object") + "##go_wpick")) {
+            c.pick_submode = 0;
+            c.ui_picking = true;
+            c.pick_cycle_index = 0;
+            SwitchMode(c, 3);
+            SendQuery(c, Json{{"action","pick_world"}});
+        }
+        next();
+        if (button(localizer.Text("state.goto_search","Open Object Search") + "##go_src")) {
+            SwitchMode(c, 1);
+        }
+        return;
     }
     if (snapshot->state == "waiting") return text(localizer.Text("state.waiting","Waiting for the game world"));
     if (snapshot->state == "empty") return text(localizer.Text("state.empty","Select a placed or native object in CreativeMode"));
@@ -2202,6 +2697,196 @@ void Contents(Inspector& c, const AnomalyUiServiceV1& ui) {
     }
     ui.end_child(ui.user);
 }
+void DrawPickOverlay(Inspector& c, const AnomalyUiServiceV1& ui, bool mouse_captured, bool lmb, bool rmb, bool esc, bool shift_down) {
+    const bool lmb_pressed = lmb && !c.pick_prev_lmb;
+    const bool rmb_pressed = rmb && !c.pick_prev_rmb;
+    const bool esc_pressed = esc && !c.pick_prev_esc;
+    c.pick_prev_lmb = lmb;
+    c.pick_prev_rmb = rmb;
+    c.pick_prev_esc = esc;
+
+    if (!c.ui_picking) {
+        c.wireframe_target.store({});
+        return;
+    }
+
+    const auto& localizer = c.localizer;
+    const bool over_ui = ui.frame_state && ((ui.frame_state(ui.user) & ANOMALY_UI_FRAME_V1_WANT_CAPTURE_MOUSE) != 0);
+    if (esc_pressed || (rmb_pressed && !over_ui)) {
+        c.ui_picking = false;
+        c.wireframe_target.store({});
+        return;
+    }
+
+    const float mx = c.last_mouse_x.load();
+    const float my = c.last_mouse_y.load();
+    const float dx = mx - c.pick_cycle_x;
+    const float dy = my - c.pick_cycle_y;
+    const bool moved_away = (dx * dx + dy * dy) > (14.0f * 14.0f);
+    if (moved_away || Clock::now() > c.pick_cycle_until) {
+        c.pick_cycle_index = 0;
+    }
+
+    // Poll at ~50 ms for snappy live hover while cursor is over the game viewport
+    if (!over_ui && Clock::now() >= c.ui_pick_next && !c.pending.load()) {
+        c.ui_pick_next = Clock::now() + std::chrono::milliseconds(50);
+        if (c.pick_submode == 0) SendQuery(c, Json{{"action", "pick_world"}, {"includeObb", false}});
+        else SendQuery(c, Json{{"action", "pick_ui"}});
+    }
+
+    std::string line1, line2;
+    if (c.pick_submode == 0) {
+        const auto ws = c.world_pick_result.load();
+        std::vector<AnomalyUiScreenPrimitiveV1> prims;
+        if (c.has_mouse_pos.load() && !over_ui) {
+            constexpr std::uint32_t cross_col = ANOMALY_RGBA_V1(80, 235, 255, 220);
+            prims.push_back({sizeof(AnomalyUiScreenPrimitiveV1), ANOMALY_UI_SCREEN_PRIMITIVE_V1_LINE, cross_col, mx - 9.0f, my, mx - 3.0f, my, 1.5f});
+            prims.push_back({sizeof(AnomalyUiScreenPrimitiveV1), ANOMALY_UI_SCREEN_PRIMITIVE_V1_LINE, cross_col, mx + 3.0f, my, mx + 9.0f, my, 1.5f});
+            prims.push_back({sizeof(AnomalyUiScreenPrimitiveV1), ANOMALY_UI_SCREEN_PRIMITIVE_V1_LINE, cross_col, mx, my - 9.0f, mx, my - 3.0f, 1.5f});
+            prims.push_back({sizeof(AnomalyUiScreenPrimitiveV1), ANOMALY_UI_SCREEN_PRIMITIVE_V1_LINE, cross_col, mx, my + 3.0f, mx, my + 9.0f, 1.5f});
+        }
+        if (ws && ws->available && !ws->items.empty()) {
+            const std::size_t n = ws->items.size();
+            const std::size_t active_idx = c.pick_cycle_index % n;
+            const auto& hit = ws->items[active_idx];
+
+            // Publish world-space 3D OBB corners + impact point for per-frame AHUD::Project (pixel-exact, zero DPI drift, zero lag)
+            auto wf = std::make_shared<WireframeTarget>();
+            wf->has_corners = hit.has_corners;
+            wf->corners = hit.corners;
+            wf->has_impact = true;
+            wf->impact = hit.impact;
+            c.wireframe_target.store(std::move(wf));
+
+            if (const auto proj = c.projected_wireframe.load()) {
+                if (proj->has_box) {
+                    static constexpr std::array<std::array<std::size_t, 2>, 12> kEdges{{
+                        {0,1},{2,3},{4,5},{6,7},{0,2},{1,3},{4,6},{5,7},{0,4},{1,5},{2,6},{3,7}
+                    }};
+                    constexpr std::uint32_t box_col = ANOMALY_RGBA_V1(80, 235, 255, 235);
+                    for (const auto& e : kEdges) {
+                        if (proj->vis[e[0]] && proj->vis[e[1]]) {
+                            prims.push_back({sizeof(AnomalyUiScreenPrimitiveV1), ANOMALY_UI_SCREEN_PRIMITIVE_V1_LINE, box_col,
+                                             proj->pts[e[0]][0], proj->pts[e[0]][1], proj->pts[e[1]][0], proj->pts[e[1]][1], 1.6f});
+                        }
+                    }
+                }
+                if (proj->has_impact) {
+                    prims.push_back({sizeof(AnomalyUiScreenPrimitiveV1), ANOMALY_UI_SCREEN_PRIMITIVE_V1_FILLED_CIRCLE,
+                                     ANOMALY_RGBA_V1(255, 230, 90, 235), proj->impact[0], proj->impact[1], 4.0f, 0.0f, 1.0f});
+                }
+            }
+
+            char dbuf[32]{};
+            std::snprintf(dbuf, sizeof(dbuf), "%.1fm", hit.distance / 100.0);
+            const std::string target_label = (shift_down && !hit.comp_name.empty())
+                ? (hit.comp_name + " (" + hit.comp_type + ")")
+                : (hit.actor_name + " (" + hit.actor_type + ")");
+            line1 = "[" + std::to_string(active_idx + 1) + "/" + std::to_string(n) + "] " + target_label + " · " + dbuf;
+            line2 = localizer.Text("pick.hud_hint_world", "LMB: Inspect · Same spot: Cycle · Shift+LMB: Component · RMB/ESC: Exit");
+
+            if (lmb_pressed && !over_ui && mouse_captured) {
+                if (!moved_away && Clock::now() <= c.pick_cycle_until && n > 1) {
+                    // Same-spot click: cycle to the next overlapping hit immediately
+                    c.pick_cycle_index = (c.pick_cycle_index + 1) % n;
+                    c.pick_cycle_x = mx;
+                    c.pick_cycle_y = my;
+                    c.pick_cycle_until = Clock::now() + std::chrono::seconds(4);
+                    const auto& chosen = ws->items[c.pick_cycle_index];
+                    const std::int32_t obj_idx = (shift_down && chosen.comp_index >= 0)
+                        ? chosen.comp_index
+                        : (chosen.actor_index >= 0 ? chosen.actor_index : chosen.comp_index);
+                    if (obj_idx >= 0) SendQuery(c, Json{{"action", "open_object"}, {"index", obj_idx}, {"reusePickTab", true}});
+                } else {
+                    // New spot: raycast at exact click pixel and open hit[0] atomically on Game thread (zero stale hover mismatch!)
+                    c.pick_cycle_index = 0;
+                    c.pick_cycle_x = mx;
+                    c.pick_cycle_y = my;
+                    c.pick_cycle_until = Clock::now() + std::chrono::seconds(4);
+                    EnqueueLocal(c, Json{{"action", "pick_world_click"}, {"hasScreen", true},
+                                         {"screenX", mx}, {"screenY", my}, {"inspectComp", shift_down},
+                                         {"filterJunk", c.pick_filter_junk != 0}});
+                }
+            }
+        } else {
+            c.wireframe_target.store({});
+            if (lmb_pressed && !over_ui && mouse_captured) {
+                c.pick_cycle_index = 0;
+                c.pick_cycle_x = mx;
+                c.pick_cycle_y = my;
+                c.pick_cycle_until = Clock::now() + std::chrono::seconds(4);
+                EnqueueLocal(c, Json{{"action", "pick_world_click"}, {"hasScreen", true},
+                                     {"screenX", mx}, {"screenY", my}, {"inspectComp", shift_down},
+                                     {"filterJunk", c.pick_filter_junk != 0}});
+            }
+            if (ws && ws->fastgeo_hit) {
+                char dbuf[32]{};
+                std::snprintf(dbuf, sizeof(dbuf), "%.1f", ws->fastgeo_dist / 100.0);
+                const std::array fargs{std::string_view(dbuf)};
+                line1 = localizer.Format("worldpick.fastgeo_note", "Note: Ray also hit a FastGeo static mesh surface at {0} m (no UObject Actor)", fargs);
+                line2 = localizer.Text("pick.hud_hint_exit", "RMB / ESC to exit pick mode");
+            } else {
+                line1 = localizer.Text("worldpick.empty", "No 3D world actors hit under cursor");
+                line2 = localizer.Text("pick.hud_hint_exit", "RMB / ESC to exit pick mode");
+            }
+        }
+        if (!prims.empty() && ui.struct_size >= offsetof(AnomalyUiServiceV1, draw_screen_primitives) + sizeof(ui.draw_screen_primitives) &&
+            ui.draw_screen_primitives) {
+            ui.draw_screen_primitives(ui.user, prims.data(), prims.size());
+        }
+    } else {
+        c.wireframe_target.store({});
+        const auto us = c.ui_pick_result.load();
+        if (us && us->available && !us->items.empty()) {
+            const std::size_t n = us->items.size();
+            const std::size_t active_idx = c.pick_cycle_index % n;
+            const auto& hit = us->items[active_idx];
+            line1 = "[" + std::to_string(active_idx + 1) + "/" + std::to_string(n) + "] " +
+                    hit.name + " (" + hit.type + ") · " + std::to_string(hit.width) + "x" + std::to_string(hit.height);
+            line2 = localizer.Text("pick.hud_hint_ui", "LMB: Inspect widget · Same spot: Cycle · RMB/ESC: Exit");
+            if (lmb_pressed && !over_ui && mouse_captured) {
+                std::size_t open_idx = active_idx;
+                if (!moved_away && Clock::now() <= c.pick_cycle_until && n > 1) {
+                    c.pick_cycle_index = (c.pick_cycle_index + 1) % n;
+                    open_idx = c.pick_cycle_index;
+                } else {
+                    c.pick_cycle_index = 0;
+                    open_idx = 0;
+                }
+                c.pick_cycle_x = mx;
+                c.pick_cycle_y = my;
+                c.pick_cycle_until = Clock::now() + std::chrono::seconds(4);
+                const auto& chosen = us->items[open_idx];
+                if (chosen.index >= 0) SendQuery(c, Json{{"action", "open_object"}, {"index", chosen.index}, {"reusePickTab", true}});
+            }
+        } else {
+            line1 = localizer.Text("uipick.empty", "No visible UMG widgets under cursor");
+            line2 = localizer.Text("pick.hud_hint_exit", "RMB / ESC to exit pick mode");
+        }
+    }
+
+    if (!over_ui && !line1.empty() && c.has_mouse_pos.load() &&
+        ui.struct_size >= offsetof(AnomalyUiServiceV1, overlay_text) + sizeof(ui.overlay_text) &&
+        ui.overlay_rect_filled && ui.overlay_text && ui.overlay_measure_text) {
+        float w1{}, h1{}, w2{}, h2{};
+        ui.overlay_measure_text(ui.user, StringView(line1), 0, &w1, &h1);
+        if (!line2.empty()) ui.overlay_measure_text(ui.user, StringView(line2), 0, &w2, &h2);
+        const float bw = std::max(w1, w2) + 18.0f;
+        const float bh = h1 + (line2.empty() ? 0.0f : (h2 + 4.0f)) + 12.0f;
+        float px = mx + 18.0f, py = my + 16.0f;
+        if (ui.overlay_viewport_size) {
+            float vw{}, vh{};
+            ui.overlay_viewport_size(ui.user, &vw, &vh);
+            if (vw > 0 && px + bw + 8.0f > vw) px = std::max(8.0f, mx - bw - 14.0f);
+            if (vh > 0 && py + bh + 8.0f > vh) py = std::max(8.0f, my - bh - 14.0f);
+        }
+        ui.overlay_rect_filled(ui.user, px, py, bw, bh, ANOMALY_RGBA_V1(16, 20, 28, 228), 6.0f);
+        ui.overlay_text(ui.user, px + 9.0f, py + 6.0f, StringView(line1), ANOMALY_RGBA_V1(110, 240, 255, 255), 0);
+        if (!line2.empty())
+            ui.overlay_text(ui.user, px + 9.0f, py + 6.0f + h1 + 4.0f, StringView(line2), ANOMALY_RGBA_V1(210, 220, 232, 235), 0);
+    }
+}
+
 void ANOMALY_CALL Draw(void* raw,const AnomalyUiServiceV1* ui) noexcept {
     if (!ui || ui->struct_size < offsetof(AnomalyUiServiceV1,same_line)+sizeof(ui->same_line) ||
         !ui->text || !ui->button || !ui->checkbox || !ui->input_text || !ui->separator || !ui->filter_match ||
@@ -2209,6 +2894,52 @@ void ANOMALY_CALL Draw(void* raw,const AnomalyUiServiceV1* ui) noexcept {
         !ui->begin_table || !ui->end_table || !ui->table_next_row || !ui->table_next_column) return;
     auto& c = *static_cast<Inspector*>(raw);
     try {
+        bool got_mouse = false;
+        bool mouse_captured = true;
+        bool lmb = false, rmb = false, esc = false, shift_down = false;
+        if (c.input && c.input->snapshot) {
+            AnomalyInputSnapshotV1 inp{sizeof(inp)};
+            if (c.input->snapshot(c.input->user, &inp).code == 0 && std::isfinite(inp.mouse_x) && std::isfinite(inp.mouse_y)) {
+                mouse_captured = (inp.capture_flags & ANOMALY_INPUT_CAPTURE_V1_MOUSE) != 0;
+                float mx = inp.mouse_x, my = inp.mouse_y;
+                if (!mouse_captured && ui->struct_size >= offsetof(AnomalyUiServiceV1, overlay_viewport_size) + sizeof(ui->overlay_viewport_size) &&
+                    ui->overlay_viewport_size) {
+                    float vw{}, vh{};
+                    ui->overlay_viewport_size(ui->user, &vw, &vh);
+                    if (vw > 1.0f && vh > 1.0f) { mx = vw * 0.5f; my = vh * 0.5f; }
+                }
+                c.last_mouse_x.store(mx);
+                c.last_mouse_y.store(my);
+                c.has_mouse_pos.store(true);
+                lmb = (inp.mouse_buttons & 1u) != 0;
+                rmb = (inp.mouse_buttons & 2u) != 0;
+                esc = (inp.keys[VK_ESCAPE / 8] & (1u << (VK_ESCAPE % 8))) != 0;
+                shift_down = (inp.modifiers & ANOMALY_INPUT_MODIFIER_V1_SHIFT) != 0;
+                got_mouse = true;
+            }
+        }
+        if (!got_mouse) {
+            POINT pt{};
+            HWND fg = ::GetForegroundWindow();
+            DWORD pid{};
+            if (fg && ::GetWindowThreadProcessId(fg, &pid) && pid == ::GetCurrentProcessId() &&
+                ::GetCursorPos(&pt) && ::ScreenToClient(fg, &pt)) {
+                c.last_mouse_x.store(static_cast<float>(pt.x));
+                c.last_mouse_y.store(static_cast<float>(pt.y));
+                c.has_mouse_pos.store(true);
+            }
+            lmb = (::GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+            rmb = (::GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
+            esc = (::GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
+            shift_down = (::GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+        }
+        const bool freeze_key = ((::GetAsyncKeyState(VK_F8) & 0x8000) != 0) ||
+                                ((::GetAsyncKeyState(VK_MBUTTON) & 0x8000) != 0);
+        if (freeze_key && !c.ui_freeze_down && (c.active_mode == 3 || c.ui_picking)) c.ui_picking = !c.ui_picking;
+        c.ui_freeze_down = freeze_key;
+
+        DrawPickOverlay(c, *ui, mouse_captured, lmb, rmb, esc, shift_down);
+
         int visible{};
         if (!Succeeded(c.windows->begin(c.windows->user,c.window,0,&visible))) return;
         struct End { Inspector& c; ~End(){ c.windows->end(c.windows->user,c.window); } } end{c};
@@ -2217,17 +2948,8 @@ void ANOMALY_CALL Draw(void* raw,const AnomalyUiServiceV1* ui) noexcept {
             if (c.queued_action.has_value() && !c.pending.load()) {
                 Json q = std::move(*c.queued_action);
                 c.queued_action.reset();
-                SendQuery(c, q);
-            } else if (c.active_mode == 3) {
-                const bool freeze_key = ((::GetAsyncKeyState(VK_F8) & 0x8000) != 0) ||
-                                        ((::GetAsyncKeyState(VK_MBUTTON) & 0x8000) != 0);
-                if (freeze_key && !c.ui_freeze_down) c.ui_picking = !c.ui_picking;
-                c.ui_freeze_down = freeze_key;
-                if (c.ui_picking && Clock::now() >= c.ui_pick_next && !c.pending.load()) {
-                    c.ui_pick_next = Clock::now() + std::chrono::milliseconds(250);
-                    SendQuery(c, Json{{"action","pick_ui"}});
-                }
-            } else if (c.live && Clock::now() >= c.next) {
+                SendQuery(c, std::move(q));
+            } else if (c.live && Clock::now() >= c.next && !c.ui_picking) {
                 if (c.active_mode == 2) SendQuery(c, Json{{"action","hook_poll"}});
                 else if (c.active_mode == 0 || c.active_mode >= FirstOpenTabMode) Refresh(c);
             }
@@ -2238,6 +2960,6 @@ void ANOMALY_CALL Draw(void* raw,const AnomalyUiServiceV1* ui) noexcept {
 ANOMALY_SDK_EXPORT AnomalyStatusV1 ANOMALY_CALL AnomalyPluginEntryV1(AnomalyPluginDescriptorV1* out) {
     if (!out || out->struct_size < sizeof(*out)) return {ANOMALY_STATUS_V1_INVALID_ARGUMENT};
     *out = {sizeof(*out),1,0,anomaly::sdk::StringView("anomaly.object-inspector"),anomaly::sdk::StringView("Object Inspector"),
-        anomaly::sdk::StringView("Anomaly"),anomaly::sdk::StringView("1.0.0"),Load,Start,Stop,Unload,nullptr,Draw,nullptr};
+        anomaly::sdk::StringView("Anomaly"),anomaly::sdk::StringView("1.1.0"),Load,Start,Stop,Unload,Update,Draw,nullptr};
     return anomaly::sdk::Ok();
 }
