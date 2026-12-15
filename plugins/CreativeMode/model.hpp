@@ -166,7 +166,15 @@ struct Item {
     bool locked{};
     bool hidden{};
     std::vector<float> custom_data;
+    // Keep editor scale positive. Bits 0..2 mirror the mesh along local X/Y/Z.
+    std::uint8_t mirror_axes{};
 };
+inline Transform PlacedTransform(const Item& item, const Pose& pose) {
+    auto transform = NativeTransform(pose);
+    for (unsigned axis = 0; axis < 3; ++axis)
+        if (item.mirror_axes & (1u << axis)) transform.scale[axis] *= -1;
+    return transform;
+}
 enum class NativeKind : std::uint8_t { static_mesh, ism_instance, fastgeo_static_mesh, fastgeo_ism_instance };
 struct NativeFilters {
     std::optional<NativeKind> kind;
@@ -282,6 +290,7 @@ inline void from_json(const nlohmann::json& j, Pose& p) {
 }
 inline void to_json(nlohmann::json& j, const Item& i) {
     j = {{"asset", i.asset}, {"pose", i.pose}, {"collision", i.collision}};
+    if (i.mirror_axes) j["mirrorAxes"] = i.mirror_axes;
     if (i.group) j["group"] = i.group;
     if (!i.subgroups.empty()) j["subgroups"] = i.subgroups;
     if (i.locked) j["locked"] = true;
@@ -290,6 +299,9 @@ inline void to_json(nlohmann::json& j, const Item& i) {
 }
 inline void from_json(const nlohmann::json& j, Item& i) {
     j.at("asset").get_to(i.asset); j.at("pose").get_to(i.pose); j.at("collision").get_to(i.collision);
+    const auto axes = j.value("mirrorAxes",0);
+    if (axes < 0 || axes > 7) throw std::runtime_error("Invalid mirror axes");
+    i.mirror_axes = static_cast<std::uint8_t>(axes);
     i.group = j.value("group",0u);
     i.subgroups = j.value("subgroups",std::vector<std::uint32_t>{});
     i.locked = j.value("locked",false);

@@ -70,7 +70,7 @@ struct Decompressor {
 };
 // v4 is section-based: adding an optional section does not alter the object
 // records. Counts, asset indices and group IDs always use 32-bit wire fields.
-enum class Section : std::uint32_t { scene = 1,assets = 2,objects = 3,groups = 4,locks = 5,hidden = 6,custom_data = 7 };
+enum class Section : std::uint32_t { scene = 1,assets = 2,objects = 3,groups = 4,locks = 5,hidden = 6,custom_data = 7, mirrors = 8 };
 inline void AppendSection(Writer& output,Section kind,const Writer& body) {
     Require(body.bytes.size() <= MaximumBytes);
     output.Integer(static_cast<std::uint32_t>(kind),4); output.Integer(body.bytes.size(),4);
@@ -132,6 +132,15 @@ inline std::vector<std::uint8_t> Encode(const Blueprint& blueprint) {
         for (std::size_t i = 0; i < blueprint.items.size(); ++i) if (blueprint.items[i].hidden) hidden.Integer(i,4);
         AppendSection(raw,Section::hidden,hidden);
     }
+    Writer mirrors;
+    for (std::size_t i = 0; i < blueprint.items.size(); ++i) {
+        const auto axes = blueprint.items[i].mirror_axes;
+        if (!axes) continue;
+        Require(axes <= 7);
+        mirrors.Integer(i,4);
+        mirrors.Integer(axes,1);
+    }
+    if (!mirrors.bytes.empty()) AppendSection(raw,Section::mirrors,mirrors);
     std::vector<std::pair<std::uint32_t,std::vector<float>>> cdata_records;
     for (std::size_t i = 0; i < blueprint.items.size(); ++i) {
         auto cd = blueprint.items[i].custom_data;
@@ -174,7 +183,7 @@ inline Blueprint Decode(std::span<const std::uint8_t> file) {
         payload = unpacked;
     } else Require(payload.size() == raw_size);
     Require(Checksum(payload) == checksum);
-    std::array<std::span<const std::uint8_t>,7> sections; Reader directory{payload};
+    std::array<std::span<const std::uint8_t>,8> sections; Reader directory{payload};
     while (directory.offset < payload.size()) {
         const auto kind = directory.Integer(4),length = directory.Integer(4);
         Require(length <= payload.size()-directory.offset);
@@ -267,6 +276,12 @@ inline Blueprint Decode(std::span<const std::uint8_t> file) {
             NormalizeCustomData(target);
         }
         Require(cdata.offset == cdata.bytes.size());
+    }
+    Reader mirrors{sections[7]};
+    while (mirrors.offset < mirrors.bytes.size()) {
+        const auto index = mirrors.Integer(4), axes = mirrors.Integer(1);
+        Require(index < count && axes && axes <= 7 && !result.items[index].mirror_axes);
+        result.items[index].mirror_axes = static_cast<std::uint8_t>(axes);
     }
     return result;
 }

@@ -156,7 +156,7 @@ struct SelectionAssembly {
                 for (const auto& point : item.corners) { low = std::min(low,point[a]); high = std::max(high,point[a]); }
                 item.center[a] = std::midpoint(low,high); item.extent[a] = (high-low)/2;
             }
-            item.anchor = item.has_local_anchor ? editor::TransformPoint(NativeTransform(item.item.pose),item.local_anchor) : item.center;
+            item.anchor = item.has_local_anchor ? editor::TransformPoint(PlacedTransform(item.item, item.item.pose),item.local_anchor) : item.center;
         }
     }
 };

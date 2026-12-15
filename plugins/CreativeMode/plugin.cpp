@@ -604,12 +604,14 @@ void PruneUnmodifiedNative(Context& c) {
         return !Contains(c.selected_native_ids, edit.id) && !IsNativeModified(edit);
     });
 }
-std::size_t RestoreNativeTargets(Context& c, std::span<const std::uint64_t> ids, bool all) {
+struct NativeRestoreResult { std::size_t restored{}, skipped{}; };
+NativeRestoreResult RestoreNativeTargets(Context& c, std::span<const std::uint64_t> ids, bool all) {
     std::exception_ptr failure;
+    std::unordered_set<std::uint64_t> skipped;
     for (auto& edit : c.native_edits) {
         if (!all && !Contains(ids, edit.id)) continue;
         try {
-            c.engine->RestoreNative(edit);
+            if (!c.engine->RestoreNative(edit)) skipped.insert(edit.id);
         } catch (...) {
             if (!failure) failure = std::current_exception();
             continue;
@@ -617,7 +619,8 @@ std::size_t RestoreNativeTargets(Context& c, std::span<const std::uint64_t> ids,
         std::erase(c.selected_native_ids, edit.id);
         edit.id = 0;
     }
-    const auto restored = std::erase_if(c.native_edits, [](const NativeEdit& edit) { return !edit.id; });
+    c.history.ForgetUnavailable(skipped);
+    const auto removed = std::erase_if(c.native_edits, [](const NativeEdit& edit) { return !edit.id; });
     c.native_drag = {};
     if (all && c.native_edits.empty()) {
         c.next_native_group_id = 1;
@@ -630,7 +633,7 @@ std::size_t RestoreNativeTargets(Context& c, std::span<const std::uint64_t> ids,
     ++c.edit_revision;
     ++c.scene_revision;
     if (failure) std::rethrow_exception(failure);
-    return restored;
+    return {removed - skipped.size(), skipped.size()};
 }
 std::uint32_t NativeSelectionSingleGroup(const std::vector<NativeEdit>& edits, std::span<const std::uint64_t> ids) {
     if (ids.size() < 2) return 0;
@@ -657,6 +660,7 @@ std::vector<Item> NativeCloneItems(const Context& c, std::span<const NativeEdit*
         const auto group = edit->group;
         const bool complete = group && selected[group] > 1 && selected[group] == total[group];
         Item spec{edit->asset, edit->pose, true, complete ? group : 0u, {}, false, false, edit->custom_data};
+        spec.mirror_axes = edit->MirrorAxes();
         spec.pose.position = editor::geometry::Add(spec.pose.position, offset);
         NormalizeCustomData(spec.custom_data);
         items.push_back(std::move(spec));
@@ -1446,7 +1450,7 @@ std::uint64_t AddQueued(Context& c, const QueuedSpawn& entry, Handle pawn) {
         throw std::runtime_error(c.localizer.Text("error.limit", "The scene object limit has been reached"));
     if (c.items.size() == c.items.capacity()) c.items.reserve(std::min(limit, std::max(std::size_t{16}, c.items.size() * 2)));
     if (entry.mode == SpawnMode::anchor) {
-        Item spec{entry.item.asset, entry.item.pose, false, entry.item.group, entry.item.subgroups, entry.item.locked, false, entry.item.custom_data};
+        Item spec{entry.item.asset, entry.item.pose, false, entry.item.group, entry.item.subgroups, entry.item.locked, false, entry.item.custom_data, entry.item.mirror_axes};
         auto live = c.engine->Spawn(spec, c.next_id++, true);
         try {
             CenterAt(*c.engine, live, entry.item.pose.position);
@@ -1471,7 +1475,7 @@ std::uint64_t AddQueued(Context& c, const QueuedSpawn& entry, Handle pawn) {
     Pose target = entry.item.pose;
     target.position = point;
     if (entry.align_surface) target.rotation = editor::AlignRotationToNormal(target.rotation, normal);
-    Item spec{entry.item.asset, target, false, entry.item.group, entry.item.subgroups, entry.item.locked, false, entry.item.custom_data};
+    Item spec{entry.item.asset, target, false, entry.item.group, entry.item.subgroups, entry.item.locked, false, entry.item.custom_data, entry.item.mirror_axes};
     auto live = c.engine->Spawn(spec, c.next_id++, true);
     try {
         PositionOnSurface(*c.engine, live, target, normal);
@@ -1650,7 +1654,7 @@ void TickHistory(Context& c) {
                 else c.locked_ids.erase(change.id);
                 if (target->hidden) c.hidden_ids.insert(change.id);
                 else c.hidden_ids.erase(change.id);
-            } else if (found->item.asset != target->asset) {
+            } else if (found->item.asset != target->asset || found->item.mirror_axes != target->mirror_axes) {
                 if (!EnsureWorldAsset(c,target->asset)) return;
                 auto live = c.engine->Spawn(*target,change.id,false);
                 c.discarded_previews.push_back(std::move(*found));
@@ -2667,26 +2671,22 @@ void ExecuteAction(Context& c, const Command& command) {
         }
         break;
     }
-    case Action::restore_native: {
-        std::vector<std::uint64_t> target_ids;
-        if (command.id) target_ids.push_back(command.id);
-        else target_ids = c.selected_native_ids;
-        const auto restored = RestoreNativeTargets(c, target_ids, false);
-        if (!restored) break;
-        if (restored == 1) {
+    case Action::restore_native:
+    case Action::restore_all_native: {
+        const bool all = command.action == Action::restore_all_native;
+        const auto ids = command.id ? std::span(&command.id, 1) : std::span<const std::uint64_t>(c.selected_native_ids);
+        const auto [restored, skipped] = RestoreNativeTargets(c, ids, all);
+        const auto count = std::to_string(restored);
+        if (skipped) {
+            const auto missed = std::to_string(skipped);
+            const std::array args{std::string_view(count), std::string_view(missed)};
+            EditFeedback(c, c.localizer.Format("native.restore_skipped", "Restored {0} objects · Skipped {1} unavailable", args));
+        } else if (restored == 1) {
             EditFeedback(c, c.localizer.Text("native.restored_feedback", "Native scene object restored"));
-        } else {
-            const auto count_str = std::to_string(restored);
-            const std::array args{std::string_view(count_str)};
+        } else if (restored || all) {
+            const std::array args{std::string_view(count)};
             EditFeedback(c, c.localizer.Format("native.restored_multi_feedback", "Restored {0} native scene objects", args));
         }
-        break;
-    }
-    case Action::restore_all_native: {
-        const auto restored = RestoreNativeTargets(c, {}, true);
-        const auto count_str = std::to_string(restored);
-        const std::array args{std::string_view(count_str)};
-        EditFeedback(c, c.localizer.Format("native.restored_all_feedback", "Restored {0} native scene objects", args));
         break;
     }
     case Action::move_native: {

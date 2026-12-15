@@ -590,7 +590,7 @@
     "native.hidden_feedback": "已隐藏原生物体",
     "native.shown_feedback": "已显示原生物体",
     "native.restored_feedback": "已还原原生物体",
-    "native.restored_all_feedback": "已还原 {0} 个原生物体",
+    "native.restore_skipped": "已还原 {0} 个物体，跳过 {1} 个不可用物体",
     "native.fastgeo_unsupported": "此物体为引擎 FastGeo 静态烘焙几何（非独立 Actor），当前不支持编辑",
     "history.variant": "修改配色样式",
     "status.variant_applied": "已更新 {0} 个物体的配色样式",

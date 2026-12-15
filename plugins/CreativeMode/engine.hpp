@@ -152,6 +152,11 @@ struct NativeEdit {
     Pose original_pose;
     Pose pose;
     Vector scale_signs{1, 1, 1};
+    std::uint8_t MirrorAxes() const {
+        return static_cast<std::uint8_t>((scale_signs[0] < 0 ? 1 : 0) |
+                                         (scale_signs[1] < 0 ? 2 : 0) |
+                                         (scale_signs[2] < 0 ? 4 : 0));
+    }
     bool hidden{};
     bool mobility_changed{};
     std::uint8_t original_mobility{};
@@ -800,7 +805,7 @@ public:
         const auto statics = Require("/Script/Engine.Default__GameplayStatics");
         const auto world = World();
         if (!world || !IsA(world, "World")) LocalizedStatus("error.world", "The current world is unavailable");
-        const auto transform = NativeTransform(item.pose);
+        const auto transform = PlacedTransform(item, item.pose);
         const auto actor = Call("/Script/Engine.GameplayStatics:BeginDeferredActorSpawnFromClass", statics,
             [&](Parameters& p) {
                 p.Put("WorldContextObject", world); p.Put("ActorClass", type); p.Put("SpawnTransform", transform);
@@ -870,7 +875,7 @@ public:
         if (!pose.Valid()) LocalizedStatus("error.pose", "Position, angles and positive scale must be valid numbers");
         const auto actor = Resolve(item.actor);
         if (!actor) LocalizedStatus("error.stale", "This placed object no longer exists");
-        const auto requested = NativeTransform(pose);
+        const auto requested = PlacedTransform(item.item, pose);
         const auto moved = Call("/Script/Engine.Actor:K2_SetActorTransform", actor, [&](Parameters& p) {
             p.Put("NewTransform", requested); p.Put("bSweep", false); p.Put("bTeleport", true);
         }).Get<bool>("ReturnValue");
@@ -1258,6 +1263,15 @@ public:
         if (IsFastGeo(edit.kind)) return FastGeoAliveComp(edit) != 0;
         return ValidObject(Resolve(edit.component)) && (!edit.actor.id || ActorAlive(edit.actor));
     }
+    void UpdateInstance(Address comp, std::int32_t index, const Transform& tf, bool dirty) {
+        if (ism_upd_tf_state_ <= 0 || !Call("/Script/Engine.InstancedStaticMeshComponent:UpdateInstanceTransform", comp, [&](Parameters& p) {
+            p.Put("InstanceIndex", index);
+            p.Put("NewInstanceTransform", tf);
+            p.Put("bWorldSpace", true);
+            p.Put("bMarkRenderStateDirty", dirty);
+            p.Put("bTeleport", true);
+        }).Get<bool>("ReturnValue")) LocalizedStatus("error.native_write", "Could not apply native object changes");
+    }
     std::optional<std::pair<Vector, Vector>> TraceGroundForNative(NativeEdit& edit, std::span<Address> extra_ignored) {
         if (!EnsureNativeEdit() || !NativeAlive(edit)) return std::nullopt;
         const bool is_fg = IsFastGeo(edit.kind);
@@ -1278,14 +1292,7 @@ public:
             ~TempExclude() {
                 if (parked_ism) {
                     try {
-                        const auto tf = NativeWorldTransform(*edit, edit->pose);
-                        engine->Call("/Script/Engine.InstancedStaticMeshComponent:UpdateInstanceTransform", comp, [&](Parameters& p) {
-                            p.Put("InstanceIndex", edit->instance_index);
-                            p.Put("NewInstanceTransform", tf);
-                            p.Put("bWorldSpace", true);
-                            p.Put("bMarkRenderStateDirty", false);
-                            p.Put("bTeleport", true);
-                        });
+                        engine->UpdateInstance(comp, edit->instance_index, NativeWorldTransform(*edit, edit->pose), false);
                     } catch (...) {}
                 }
                 if (disabled_col) {
@@ -1310,13 +1317,7 @@ public:
             Pose parked = edit.pose;
             parked.position[2] -= 50000.0;
             parked.scale = {0.0001, 0.0001, 0.0001};
-            Call("/Script/Engine.InstancedStaticMeshComponent:UpdateInstanceTransform", comp, [&](Parameters& p) {
-                p.Put("InstanceIndex", edit.instance_index);
-                p.Put("NewInstanceTransform", NativeTransform(parked));
-                p.Put("bWorldSpace", true);
-                p.Put("bMarkRenderStateDirty", false);
-                p.Put("bTeleport", true);
-            });
+            UpdateInstance(comp, edit.instance_index, NativeTransform(parked), false);
             exclude.parked_ism = true;
         } else if (edit.kind == NativeKind::static_mesh) {
             try {
@@ -1327,6 +1328,14 @@ public:
                 }
             } catch (...) {}
         }
+        const auto result = TraceNativeSurface(edit, ignored);
+        if (exclude.parked_ism) {
+            UpdateInstance(comp, edit.instance_index, NativeWorldTransform(edit, edit.pose), false);
+            exclude.parked_ism = false;
+        }
+        return result;
+    }
+    std::optional<std::pair<Vector, Vector>> TraceNativeSurface(const NativeEdit& edit, std::vector<Address>& ignored) {
         double top_z = edit.corners[0][2], bottom_z = edit.corners[0][2];
         for (const auto& pt : edit.corners) {
             top_z = std::max(top_z, pt[2]);
@@ -2280,14 +2289,7 @@ public:
         if (!comp) LocalizedStatus("error.stale", "This placed object no longer exists");
         const auto tf = NativeWorldTransform(edit, pose);
         if (edit.kind == NativeKind::ism_instance) {
-            if (ism_upd_tf_state_ <= 0) return;
-            Call("/Script/Engine.InstancedStaticMeshComponent:UpdateInstanceTransform", comp, [&](Parameters& p) {
-                p.Put("InstanceIndex", edit.instance_index);
-                p.Put("NewInstanceTransform", tf);
-                p.Put("bWorldSpace", true);
-                p.Put("bMarkRenderStateDirty", true);
-                p.Put("bTeleport", true);
-            });
+            UpdateInstance(comp, edit.instance_index, tf, true);
         } else {
             if (!edit.mobility_changed && edit.original_mobility != 2) {
                 Set(comp, "SceneComponent:SetMobility", "NewMobility", std::uint8_t{2});
@@ -2311,7 +2313,6 @@ public:
         const auto comp = Resolve(edit.component);
         if (!comp) LocalizedStatus("error.stale", "This placed object no longer exists");
         if (edit.kind == NativeKind::ism_instance) {
-            if (ism_upd_tf_state_ <= 0) return;
             Transform tf{};
             if (hidden) {
                 Pose parked = edit.pose;
@@ -2321,13 +2322,7 @@ public:
             } else {
                 tf = NativeWorldTransform(edit, edit.pose);
             }
-            Call("/Script/Engine.InstancedStaticMeshComponent:UpdateInstanceTransform", comp, [&](Parameters& p) {
-                p.Put("InstanceIndex", edit.instance_index);
-                p.Put("NewInstanceTransform", tf);
-                p.Put("bWorldSpace", true);
-                p.Put("bMarkRenderStateDirty", true);
-                p.Put("bTeleport", true);
-            });
+            UpdateInstance(comp, edit.instance_index, tf, true);
         } else {
             Call("/Script/Engine.SceneComponent:SetVisibility", comp, [&](Parameters& p) {
                 p.Put("bNewVisibility", !hidden);
@@ -2352,7 +2347,7 @@ public:
                 if (inst_arr.count <= 0 || edit.instance_index < 0 || edit.instance_index >= inst_arr.count ||
                     !cd_arr.data || cd_arr.count <= 0 || (cd_arr.count % inst_arr.count) != 0) return false;
                 const auto stride = static_cast<std::size_t>(cd_arr.count / inst_arr.count);
-                if (stride == 0 || stride > MaxCustomDataFloats) return false;
+                if (stride == 0 || stride > MaxCustomDataFloats || next.size() > stride) return false;
                 std::vector<float> buf(stride, 0.0f);
                 for (std::size_t i = 0; i < std::min(stride, next.size()); ++i) buf[i] = next[i];
                 const auto destination = cd_arr.data + static_cast<Address>(edit.instance_index) * stride * sizeof(float);
@@ -2366,6 +2361,7 @@ public:
             const auto comp_cd = Read<NativeArray>(comp + fg_.custom_primitive_data_offset);
             if (!comp_cd.data || comp_cd.count <= 0 || comp_cd.count > static_cast<std::int32_t>(MaxCustomDataFloats)) return false;
             const auto count = static_cast<std::size_t>(comp_cd.count);
+            if (next.size() > count) return false;
             std::vector<float> buf(count, 0.0f);
             for (std::size_t i = 0; i < std::min(count, next.size()); ++i) buf[i] = next[i];
             WriteFastGeoFields({{comp_cd.data, buf.data(), count * sizeof(float)}});
@@ -2386,18 +2382,31 @@ public:
             if (stride <= 0 || stride > static_cast<std::int32_t>(MaxCustomDataFloats)) return false;
             if (!EnsureInstanceColorApi()) return false;
             const auto count = static_cast<std::size_t>(stride);
-            std::vector<float> applied(count, 0.0f);
-            for (std::size_t i = 0; i < std::min(count, next.size()); ++i) applied[i] = next[i];
-            for (std::size_t i = 0; i < count; ++i) {
-                Call("/Script/Engine.InstancedStaticMeshComponent:SetCustomDataValue", comp, [&](Parameters& p) {
+            if (next.size() > count) return false;
+            const auto write = [&](std::size_t i, float value, bool dirty) {
+                return Call("/Script/Engine.InstancedStaticMeshComponent:SetCustomDataValue", comp, [&](Parameters& p) {
                     p.Put("InstanceIndex", edit.instance_index);
                     p.Put("CustomDataIndex", static_cast<std::int32_t>(i));
-                    p.Put("CustomDataValue", applied[i]);
-                    p.Put("bMarkRenderStateDirty", i + 1 == count);
-                });
+                    p.Put("CustomDataValue", value);
+                    p.Put("bMarkRenderStateDirty", dirty);
+                }).Get<bool>("ReturnValue");
+            };
+            std::size_t written{};
+            try {
+                for (; written < count; ++written)
+                    if (!write(written, ColorSlot(next, written), written + 1 == count))
+                        LocalizedStatus("error.native_write", "Could not apply native object changes");
+            } catch (...) {
+                // Keep any slot that could not be rolled back visible to history and restore.
+                while (written) {
+                    const auto i = --written;
+                    try { if (write(i, ColorSlot(edit.custom_data, i), i == 0)) continue; }
+                    catch (...) {}
+                    SetColorSlot(edit.custom_data, i, ColorSlot(next, i));
+                }
+                throw;
             }
-            NormalizeCustomData(applied);
-            edit.custom_data = std::move(applied);
+            edit.custom_data = std::move(next);
             return true;
         }
         if (!EnsureCustomDataApi()) return false;
@@ -2413,12 +2422,12 @@ public:
         edit.custom_data = std::move(next);
         return true;
     }
-    void RestoreNative(NativeEdit& edit) {
-        if (!NativeAlive(edit)) return;
+    bool RestoreNative(NativeEdit& edit) {
+        if (!NativeAlive(edit)) return false;
         if (!EnsureNativeEdit()) LocalizedStatus("error.native_write", "Could not apply native object changes");
         if (IsFastGeo(edit.kind)) {
             RestoreFastGeoNative(edit);
-            return;
+            return true;
         }
         if (edit.hidden) SetNativeHidden(edit, false);
         if (edit.custom_data != edit.original_custom_data && !SetNativeCustomData(edit, edit.original_custom_data))
@@ -2430,6 +2439,7 @@ public:
             }
             edit.mobility_changed = false;
         }
+        return true;
     }
     void Attach(const LiveItem& item,const LiveItem& parent) {
         Bind("/Script/Engine.Actor:K2_AttachToActor",{{"ParentActor","ObjectProperty",8},{"SocketName","NameProperty",sizeof(NativeName)},
@@ -2635,7 +2645,7 @@ private:
         return local;
     }
     std::optional<Vector> ProbeSurfaceAnchor(Address body, const LiveItem& record) {
-        const auto actual = NativeTransform(record.item.pose);
+        const auto actual = PlacedTransform(record.item, record.item.pose);
         if (TryBindOptional(closest_point_state_, "/Script/Engine.PrimitiveComponent:GetClosestPointOnCollision", {
             {"Point", "StructProperty", sizeof(Vector), "Vector"},
             {"OutPointOnBody", "StructProperty", sizeof(Vector), "Vector"},
@@ -2716,7 +2726,7 @@ private:
             if (found->second) {
                 record.local_anchor = *found->second;
                 record.has_local_anchor = true;
-                record.anchor = editor::TransformPoint(NativeTransform(record.item.pose), record.local_anchor);
+                record.anchor = editor::TransformPoint(PlacedTransform(record.item, record.item.pose), record.local_anchor);
             }
             return;
         }
@@ -2730,7 +2740,7 @@ private:
         if (local) {
             record.local_anchor = *local;
             record.has_local_anchor = true;
-            record.anchor = editor::TransformPoint(NativeTransform(record.item.pose), record.local_anchor);
+            record.anchor = editor::TransformPoint(PlacedTransform(record.item, record.item.pose), record.local_anchor);
         }
     }
     struct FastGeoLayout {
@@ -3221,7 +3231,7 @@ private:
         const auto comp = FastGeoAliveComp(edit);
         if (!comp) LocalizedStatus("error.stale", "This placed object no longer exists");
         const auto* vt = ValidateFastGeoVtable(comp);
-        if (!vt || !vt->render_valid) return;
+        if (!vt || !vt->render_valid) LocalizedStatus("error.native_write", "Could not apply native object changes");
         const auto tf = NativeWorldTransform(edit, pose);
         if (edit.kind == NativeKind::fastgeo_static_mesh) {
             NativeEdit updated;
@@ -3262,7 +3272,7 @@ private:
         const auto comp = FastGeoAliveComp(edit);
         if (!comp) LocalizedStatus("error.stale", "This placed object no longer exists");
         const auto* vt = ValidateFastGeoVtable(comp);
-        if (!vt || !vt->render_valid) return;
+        if (!vt || !vt->render_valid) LocalizedStatus("error.native_write", "Could not apply native object changes");
         if (edit.kind == NativeKind::fastgeo_static_mesh) {
             if (hidden) {
                 FastGeoRebuildRender(comp, *vt, false);
@@ -3302,9 +3312,9 @@ private:
             return;
         }
         const auto comp = FastGeoAliveComp(edit);
-        if (!comp) return;
+        if (!comp) LocalizedStatus("error.stale", "This placed object no longer exists");
         const auto* vt = ValidateFastGeoVtable(comp);
-        if (!vt || !vt->render_valid) return;
+        if (!vt || !vt->render_valid) LocalizedStatus("error.native_write", "Could not apply native object changes");
         WriteFastGeoInstance(comp, edit, edit.original_instance_matrix);
         FastGeoRebuildRender(comp, *vt, true);
         if (edit.fastgeo_has_physics) {

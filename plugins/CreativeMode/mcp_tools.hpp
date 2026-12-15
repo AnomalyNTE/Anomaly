@@ -430,6 +430,11 @@ private:
             {"instance_index", edit.instance_index},
             {"pose", edit.pose},
             {"original_pose", edit.original_pose},
+            {"scale_signs", edit.scale_signs},
+            {"mirror_axes", edit.MirrorAxes()},
+            {"color_slots", edit.color_slots ? Json(*edit.color_slots) : Json(nullptr)},
+            {"can_color", edit.can_color},
+            {"can_transform", edit.can_transform},
             {"anchor", Finite(edit.anchor) ? edit.anchor : edit.center},
             {"bounds", {{"center", edit.center}, {"extent", edit.extent}}},
             {"hidden", edit.hidden},
@@ -911,14 +916,18 @@ private:
                 target_ids = NativeTargetIds(args, true);
                 Check(!target_ids.empty(), "mcp.error_ids", "Invalid or missing object IDs");
             }
+            NativeRestoreResult result;
             if (!c_.native_edits.empty()) {
                 BeginEdit(c_, EditKind::restore);
                 try {
-                    RestoreNativeTargets(c_, target_ids, all);
+                    result = RestoreNativeTargets(c_, target_ids, all);
                 } catch (...) { FinishEdit(c_); throw; }
                 FinishEdit(c_);
             }
-            return StatusInfo();
+            auto response = StatusInfo();
+            response["restored"] = result.restored;
+            response["skipped"] = result.skipped;
+            return response;
         }
         if (name == "selection.transform") {
             auto ids = SelectionIds(args); Check(!ids.empty(),"mcp.error_ids","Invalid or missing object IDs");

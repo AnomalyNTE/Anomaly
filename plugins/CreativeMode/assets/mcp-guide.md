@@ -31,12 +31,13 @@ destroying game actors.
 - Scale is `[x, y, z]` in multipliers; `1` means 100 percent
 - Group transforms should use uniform scale to preserve the arrangement
 - Object bounds have a world-space center and axis-aligned half extents
-- Each `scene.list` item also reports `anchor` (its compensated visual/surface pivot for off-center meshes such as road segments), `locked`, `hidden`, and optional `customData` (CustomPrimitiveData color/style variant floats)
+- Each `scene.list` item also reports `anchor` (its compensated visual/surface pivot for off-center meshes such as road segments), `locked`, `hidden`, optional `mirrorAxes` (X=1, Y=2, Z=4, combined as a bit mask), and optional `customData` (CustomPrimitiveData color/style variant floats)
 - `objects.spawn` items accept optional `placement`: `"raw"` (default actor pose), `"anchor"` (place `anchor` at `pose.position`), or `"surface"` (raycast downward and rest flush on terrain or placed collision surfaces, with optional `align_surface: true` to tilt onto slopes and `ignore_placed: true` to ignore existing placed objects), plus optional `variant` (`0`-`32`) or `custom_data` float array for color/style variants
 - `objects.set_variant` updates `variant` or `custom_data` on existing placed objects (`0` or `[]` resets to default); changes persist in layouts and v4 blueprints and support undo
 - `native.pick_ray` discovers and tracks editable native world props, foliage instances or FastGeo geometry along a world ray (`start` to `end`), and `native.scan_area` scans a sphere (`center` defaults to player/camera, `radius` up to 20000 cm, optional `query` filter and `track: true` / `select: true`) to discover or batch-track native objects; use `native.list`, `native.transform`, `native.hide`, `native.group`, `native.ungroup` and `native.restore` to edit or restore them non-destructively (all undoable)
 - `selection.set` and `selection.transform` accept `expand_group: false` to select or transform individual members inside a group without ungrouping; `selection.transform` also accepts `anchor: true` to pivot a single off-center object around its `anchor`
 - A blueprint pose positions its combined root, not its first object
+- Native records from `native.list`, `native.scan_area` and `native.pick_ray` include `scale_signs` (multiply each positive pose scale by its sign), `mirror_axes` (X=1, Y=2, Z=4), `can_transform` and `can_color`. `color_slots` is the observed slot count, including trailing zeros, or null if unknown. Ordinary static meshes can grow their array up to 32 slots when writable.
 - Stable object IDs belong to the current loaded editing session
 - After a world change, plugin reload or blueprint reimport, list objects again
 - Search the catalog for real asset paths; never invent paths from display names
@@ -186,9 +187,9 @@ not call a scene accepted while the latest images still show a known defect.
 | `native.hide` | Hide or show tracked native objects (`ids`, selection, or `all: true`) via `hidden: true/false`; optional `expand_group` |
 | `native.group` | Group two or more tracked native objects (`ids` or selection) for rigid transforms |
 | `native.ungroup` | Remove native group membership from `ids` or selection |
-| `native.set_variant` | Set `variant` (`0`-`32`) or `custom_data` in place on tracked native objects (`ids` or selection); supports undo and restore |
-| `native.clone_to_placed` | Clone tracked native objects into CreativeMode-owned placed objects preserving pose, variant and group; optional `offset` in cm |
-| `native.restore` | Restore supplied `ids`, selection, or all (`all: true`) tracked native objects to their original transforms and visibility |
+| `native.set_variant` | Set `variant` (`0`-`32`) or `custom_data` in place on tracked native objects (`ids` or selection); data exceeding writable capacity is counted as `unsupported` without changing the object; supports undo and restore |
+| `native.clone_to_placed` | Clone tracked native objects into CreativeMode-owned placed objects preserving pose, mirror axes, variant and each fully selected group; optional `offset` in cm |
+| `native.restore` | Restore supplied `ids`, selection, or all (`all: true`) tracked native objects to their original transforms, visibility and colors. Returns `restored` and `skipped` counts. Unavailable objects are untracked and excluded from undo |
 | `history.undo` | Undo the previous completed edit |
 | `history.redo` | Redo an undone edit |
 | `layout.save` | Persist the current world's editing layout |

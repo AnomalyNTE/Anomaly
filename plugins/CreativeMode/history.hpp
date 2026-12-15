@@ -8,7 +8,7 @@
 
 namespace creative_mode {
 inline bool SamePose(const Pose& a,const Pose& b) { return a.position == b.position && a.rotation == b.rotation && a.scale == b.scale; }
-inline bool SameItem(const Item& a,const Item& b) { return a.asset == b.asset && SamePose(a.pose,b.pose) && a.collision == b.collision && a.group == b.group && a.subgroups == b.subgroups && a.locked == b.locked && a.hidden == b.hidden && a.custom_data == b.custom_data; }
+inline bool SameItem(const Item& a,const Item& b) { return a.asset == b.asset && a.mirror_axes == b.mirror_axes && SamePose(a.pose,b.pose) && a.collision == b.collision && a.group == b.group && a.subgroups == b.subgroups && a.locked == b.locked && a.hidden == b.hidden && a.custom_data == b.custom_data; }
 inline bool SameNativeKey(const NativeEdit& a,const NativeEdit& b) {
     if (a.kind != b.kind) return false;
     if (IsFastGeo(a.kind)) {
@@ -59,7 +59,7 @@ struct HistoryEntry {
     std::shared_ptr<const std::vector<NativeEdit>> plan_before,plan_after;
     bool MetadataOnly() const {
         return native_changes.empty() && std::all_of(changes.begin(),changes.end(),[](const auto& change) {
-            return change.before && change.after && change.before->asset == change.after->asset &&
+            return change.before && change.after && change.before->asset == change.after->asset && change.before->mirror_axes == change.after->mirror_axes &&
                 SamePose(change.before->pose,change.after->pose) && change.before->collision == change.after->collision &&
                 change.before->hidden == change.after->hidden && change.before->custom_data == change.after->custom_data;
         });
@@ -136,6 +136,17 @@ public:
     static constexpr std::size_t MaximumSteps = 64,MaximumBytes = 64*1024*1024;
     struct Pending { EditKind kind; HistoryState before; std::uint64_t gesture{}; };
     const Pending* Current() const { return pending_ ? &*pending_ : nullptr; }
+    void ForgetUnavailable(const std::unordered_set<std::uint64_t>& ids) {
+        if (!pending_ || ids.empty()) return;
+        auto& before = pending_->before;
+        std::erase_if(before.native_edits, [&](const NativeEdit& edit) { return ids.contains(edit.id); });
+        std::erase_if(before.native_selection, [&](auto id) { return ids.contains(id); });
+        if (before.applied_plan) {
+            auto plan = std::make_shared<std::vector<NativeEdit>>(*before.applied_plan);
+            std::erase_if(*plan, [&](const NativeEdit& edit) { return ids.contains(edit.id); });
+            before.applied_plan = plan->empty() ? nullptr : std::move(plan);
+        }
+    }
     void Begin(EditKind kind,HistoryState state,std::uint64_t gesture = 0) { pending_ = Pending{kind,std::move(state),gesture}; }
     std::optional<EditKind> Commit(HistoryState state) {
         if (!pending_) return {};
