@@ -5,6 +5,7 @@
 #include "plugins/common/creative_selection.hpp"
 #include <anomaly/sdk/config_save_queue.hpp>
 #include <anomaly/sdk/localization.hpp>
+#include <anomaly/sdk/services/mcp.h>
 #include <nlohmann/json.hpp>
 #include <algorithm>
 #include <atomic>
@@ -300,6 +301,39 @@ struct Snapshot {
     std::string enum_prop;
     std::vector<std::pair<std::int64_t, std::string>> enum_options;
 };
+struct McpActivityItem {
+    std::uint64_t seq{};
+    std::string kind;
+    std::uint64_t token{};
+    std::string object_name;
+    std::string object_type;
+    std::string node;
+    std::vector<std::string> ref_path;
+    std::string focus_prop;
+    std::string focus_method;
+    std::string summary;
+    bool ok{};
+};
+struct McpActivitySnapshot {
+    std::vector<McpActivityItem> items;
+};
+struct UiFocusTab {
+    std::uint64_t token{};
+    std::string title;
+    std::string type;
+    bool pick_slot{};
+};
+struct UiFocusState {
+    int active_mode{};
+    std::uint64_t object_token{};
+    std::string name;
+    std::string type;
+    std::string node;
+    std::vector<std::string> ref_path;
+    int tab{};
+    std::vector<UiFocusTab> open_tabs;
+};
+
 struct Inspector {
     const AnomalyHostApiV1* host{};
     Localizer localizer;
@@ -403,6 +437,16 @@ struct Inspector {
     std::string selected;
     std::size_t page{};
     OpenTab selection_state;
+    std::unique_ptr<class InspectorMcp> mcp;
+    std::atomic<bool> mcp_available{false};
+    std::atomic<bool> mcp_write_enabled{false};
+    std::atomic<std::shared_ptr<const McpActivitySnapshot>> mcp_activity;
+    std::atomic<std::shared_ptr<const UiFocusState>> ui_focus;
+    std::atomic<std::uint64_t> mcp_activity_seq{0};
+    std::atomic<std::uint64_t> mcp_activity_cleared_seq{0};
+    std::uint64_t seen_mcp_activity_seq{0};
+    bool mcp_activity_expanded{false};
+    ~Inspector();
 };
 
 std::string RowKey(const Row& row) { return row.name + "\x1f" + row.type; }
@@ -476,7 +520,8 @@ bool TogglePin(Inspector& c, const std::string& name) {
 }
 void SaveSettings(Inspector& c) {
     c.saves.Queue(Json{{"live",c.live != 0},{"filter",c.filter},{"typeFilter",c.type_filter},
-        {"pinned",c.pinned},{"pickFilterJunk",c.pick_filter_junk != 0}}.dump());
+        {"pinned",c.pinned},{"pickFilterJunk",c.pick_filter_junk != 0},
+        {"mcpWriteEnabled",c.mcp_write_enabled.load()}}.dump());
 }
 bool IsEditableReflectedType(std::string_view type) {
     return type == "BoolProperty" || type == "IntProperty" || type == "ByteProperty" ||
@@ -1149,7 +1194,7 @@ AnomalyStatusV1 ANOMALY_CALL Load(const AnomalyHostApiV1* host, void** out) noex
                 c->backend.ready = false;
             }
         }
-        constexpr std::string_view schema = R"({"type":"object","required":["filter","live"],"properties":{"filter":{"type":"string","maxLength":127},"live":{"type":"boolean"},"typeFilter":{"type":"string","maxLength":95},"pickFilterJunk":{"type":"boolean"},"pinned":{"type":"array","maxItems":64,"items":{"type":"string","maxLength":128}}},"additionalProperties":false})";
+        constexpr std::string_view schema = R"({"type":"object","required":["filter","live"],"properties":{"filter":{"type":"string","maxLength":127},"live":{"type":"boolean"},"typeFilter":{"type":"string","maxLength":95},"pickFilterJunk":{"type":"boolean"},"mcpWriteEnabled":{"type":"boolean"},"pinned":{"type":"array","maxItems":64,"items":{"type":"string","maxLength":128}}},"additionalProperties":false})";
         auto st = config->register_schema(config->user, StringView(SettingsId), 1,
             {reinterpret_cast<const std::uint8_t*>(schema.data()), schema.size()}, &c->schema);
         if (!Succeeded(st)) return st;
@@ -1170,6 +1215,8 @@ AnomalyStatusV1 ANOMALY_CALL Load(const AnomalyHostApiV1* host, void** out) noex
                     ? (settings.at("live").get<bool>() ? 1 : 0) : 1;
                 const int pick_filter_junk = (settings.contains("pickFilterJunk") && settings.at("pickFilterJunk").is_boolean())
                     ? (settings.at("pickFilterJunk").get<bool>() ? 1 : 0) : 1;
+                const bool mcp_write_enabled = (settings.contains("mcpWriteEnabled") && settings.at("mcpWriteEnabled").is_boolean())
+                    ? settings.at("mcpWriteEnabled").get<bool>() : false;
                 std::vector<std::string> pinned;
                 if (settings.contains("pinned") && settings.at("pinned").is_array()) {
                     for (const auto& item : settings.at("pinned")) {
@@ -1192,6 +1239,7 @@ AnomalyStatusV1 ANOMALY_CALL Load(const AnomalyHostApiV1* host, void** out) noex
                 }
                 c->live = live;
                 c->pick_filter_junk = pick_filter_junk;
+                c->mcp_write_enabled.store(mcp_write_enabled);
                 c->pinned = std::move(pinned);
             } catch (...) {}
         }
@@ -1235,6 +1283,9 @@ void ANOMALY_CALL DrawAhud(void* raw, const AnomalyUe5AhudFrameV1* native) noexc
     }
 }
 
+#include "mcp_tools.hpp"
+Inspector::~Inspector() = default;
+
 AnomalyStatusV1 ANOMALY_CALL Start(void* raw) noexcept {
     if (!raw) return {ANOMALY_STATUS_V1_INVALID_ARGUMENT};
     try {
@@ -1253,6 +1304,12 @@ AnomalyStatusV1 ANOMALY_CALL Start(void* raw) noexcept {
         if (c.ahud && c.ahud->subscribe && c.ahud->unsubscribe && !c.ahud_sub.id) {
             static_cast<void>(c.ahud->subscribe(c.ahud->user, DrawAhud, &c, &c.ahud_sub));
         }
+        try {
+            if (!c.mcp) c.mcp = std::make_unique<InspectorMcp>(c);
+            c.mcp_available.store(c.mcp->Start(c.host));
+        } catch (...) {
+            c.mcp_available.store(false);
+        }
         return Ok();
     } catch (...) { return {ANOMALY_STATUS_V1_FAILED}; }
 }
@@ -1262,6 +1319,14 @@ AnomalyStatusV1 ANOMALY_CALL Stop(void* raw, std::uint32_t) noexcept {
         auto& c = *static_cast<Inspector*>(raw);
         c.active.store(false);
         c.pending.store(false);
+        c.mcp_available.store(false);
+        c.mcp_activity.store({});
+        c.ui_focus.store({});
+        c.mcp_activity_seq.store(0);
+        c.mcp_activity_cleared_seq.store(0);
+        c.seen_mcp_activity_seq = 0;
+        c.mcp_activity_expanded = false;
+        if (c.mcp) c.mcp->Stop();
         if (c.ahud && c.ahud_sub.id && c.ahud->unsubscribe) {
             static_cast<void>(c.ahud->unsubscribe(c.ahud->user, c.ahud_sub));
             c.ahud_sub = {};
@@ -1388,6 +1453,24 @@ void ANOMALY_CALL Update(void* raw, double) noexcept {
                         }
                     }
                 } else {
+                    if (act == "open_object" && req.contains("quick") && req.at("quick").is_string() &&
+                        c.backend.ready && c.backend.engine) {
+                        const auto quick = req.at("quick").get<std::string>();
+                        object_inspector::Address addr{};
+                        if (quick == "world") {
+                            addr = c.backend.engine->World();
+                        } else if (quick == "controller") {
+                            addr = c.backend.engine->Controller();
+                        } else if (quick == "player" && c.nte_player && c.nte_player->get_object_handles) {
+                            AnomalyGenerationHandleV1 pawn{}, ctrl{};
+                            if (c.nte_player->get_object_handles(c.nte_player->user, &pawn, &ctrl).code == 0 && pawn.id) {
+                                try { addr = c.backend.engine->Resolve(pawn); } catch (...) {}
+                            }
+                        }
+                        if (addr) {
+                            try { req["index"] = c.backend.engine->Member<std::int32_t>(addr, "object.internalIndex"); } catch (...) {}
+                        }
+                    }
                     const bool use_bridge = req.value("__useBridge", false);
                     Json bridge_copy;
                     const Json* bridge_ptr = nullptr;
@@ -1404,6 +1487,7 @@ void ANOMALY_CALL Update(void* raw, double) noexcept {
             } catch (...) {}
             if (!req.value("__noPending", false)) c.pending.store(false);
         }
+        if (c.mcp) c.mcp->Tick();
     } catch (...) {}
 }
 
@@ -1432,7 +1516,7 @@ struct TableScope {
 #include "views.hpp"
 
 void OpenOrFocusTab(Inspector& c, std::uint64_t token, const std::string& name, const std::string& type,
-                    std::string_view focus_method = {}, bool reuse_pick_tab = false) {
+                    std::string_view focus_method = {}, bool reuse_pick_tab = false, bool auto_refresh = true) {
     if (!token) return;
     int target_mode = -1;
     for (std::size_t i = 0; i < c.open_tabs.size(); ++i) {
@@ -1480,7 +1564,7 @@ void OpenOrFocusTab(Inspector& c, std::uint64_t token, const std::string& name, 
         std::copy_n(focus_method.data(), len, c.filter);
         c.filter[len] = '\0';
     }
-    Refresh(c);
+    if (auto_refresh) Refresh(c);
 }
 
 void Contents(Inspector& c, const AnomalyUiServiceV1& ui) {
@@ -1513,6 +1597,45 @@ void Contents(Inspector& c, const AnomalyUiServiceV1& ui) {
         c.feedback = result;
         c.until = Clock::now()+std::chrono::seconds(3);
         c.field.clear();
+    }
+    if (const auto cur_mcp_seq = c.mcp_activity_seq.load(); cur_mcp_seq != c.seen_mcp_activity_seq) {
+        c.seen_mcp_activity_seq = cur_mcp_seq;
+        if (c.active_mode == 0 || c.active_mode >= FirstOpenTabMode) c.next = Clock::now();
+    }
+    {
+        const auto cur_tok = ActiveObjectToken(c);
+        const auto prev = c.ui_focus.load();
+        bool changed = !prev || prev->active_mode != c.active_mode || prev->object_token != cur_tok ||
+                       prev->node != c.selected || prev->ref_path != c.ref_path || prev->tab != c.tab ||
+                       prev->open_tabs.size() != c.open_tabs.size();
+        if (!changed) {
+            for (std::size_t ti = 0; ti < c.open_tabs.size(); ++ti) {
+                if (prev->open_tabs[ti].token != c.open_tabs[ti].token ||
+                    prev->open_tabs[ti].pick_slot != c.open_tabs[ti].pick_slot) {
+                    changed = true;
+                    break;
+                }
+            }
+        }
+        if (changed) {
+            auto focus = std::make_shared<UiFocusState>();
+            focus->active_mode = c.active_mode;
+            focus->object_token = cur_tok;
+            focus->node = c.selected;
+            focus->ref_path = c.ref_path;
+            focus->tab = c.tab;
+            focus->open_tabs.reserve(c.open_tabs.size());
+            for (const auto& ot : c.open_tabs)
+                focus->open_tabs.push_back({ot.token, ot.title, ot.type, ot.pick_slot});
+            if (c.active_mode >= FirstOpenTabMode) {
+                const auto idx = static_cast<std::size_t>(c.active_mode - FirstOpenTabMode);
+                if (idx < c.open_tabs.size()) {
+                    focus->name = c.open_tabs[idx].title;
+                    focus->type = c.open_tabs[idx].type;
+                }
+            }
+            c.ui_focus.store(std::move(focus));
+        }
     }
 
     // Top-level mode and multi-tab bar
@@ -1551,6 +1674,14 @@ void Contents(Inspector& c, const AnomalyUiServiceV1& ui) {
             c.pick_cycle_index = 0;
             c.ui_pick_next = Clock::now();
             SendQuery(c, Json{{"action","pick_world"}});
+        }
+    }
+    if (c.mcp_available.load()) {
+        next();
+        int mcp_write = c.mcp_write_enabled.load() ? 1 : 0;
+        if (ui.checkbox(ui.user, StringView(localizer.Text("mcp.allow_write", "Allow MCP write/invoke") + "###mcp_wr"), &mcp_write)) {
+            c.mcp_write_enabled.store(mcp_write != 0);
+            SaveSettings(c);
         }
     }
     if (!c.open_tabs.empty()) {
@@ -1598,6 +1729,80 @@ void Contents(Inspector& c, const AnomalyUiServiceV1& ui) {
         }
         next();
         if (button(localizer.Text("view.clear","Clear") + "##clip_clr")) c.clipboard = {};
+    }
+    if (const auto mcp_act = c.mcp_activity.load(); mcp_act && !mcp_act->items.empty()) {
+        const auto jump_mcp = [&](const McpActivityItem& item) {
+            if (!item.token) return;
+            OpenOrFocusTab(c, item.token, item.object_name, item.object_type, {}, false, false);
+            if (!item.node.empty()) c.selected = item.node;
+            c.ref_path = item.ref_path;
+            c.array_page = 0;
+            c.prop_page = 0;
+            c.method_page = 0;
+            if (!item.focus_method.empty()) {
+                c.tab = 1;
+                c.own_methods_only = 0;
+                const auto len = std::min(item.focus_method.size(), sizeof(c.filter) - 1);
+                std::copy_n(item.focus_method.data(), len, c.filter);
+                c.filter[len] = '\0';
+            } else {
+                c.tab = 0;
+                c.pinned_only = 0;
+                c.changed_only = 0;
+                const auto len = std::min(item.focus_prop.size(), sizeof(c.filter) - 1);
+                std::copy_n(item.focus_prop.data(), len, c.filter);
+                c.filter[len] = '\0';
+            }
+            ClearReflectedEditors(c);
+            Refresh(c);
+        };
+        const auto format_mcp_item = [&](const McpActivityItem& item) {
+            const std::string tag = item.kind == "write" ? localizer.Text("mcp.act_write", "Write")
+                                  : item.kind == "restore" ? localizer.Text("mcp.act_restore", "Restore")
+                                                           : localizer.Text("mcp.act_invoke", "Invoke");
+            std::string loc = item.object_name.empty() ? ("#" + std::to_string(item.token)) : item.object_name;
+            if (!item.node.empty()) loc += " / " + item.node;
+            for (const auto& hop : item.ref_path) loc += " -> " + hop;
+            const std::array args{std::string_view(tag), std::string_view(loc), std::string_view(item.summary)};
+            return localizer.Format("mcp.act_entry", "MCP [{0}] {1} : {2}", args);
+        };
+        const auto& latest = mcp_act->items.front();
+        text(format_mcp_item(latest));
+        next();
+        if (button(localizer.Text("mcp.jump_btn", "Locate") + "##mcp_j0")) {
+            jump_mcp(latest);
+            return;
+        }
+        if (mcp_act->items.size() > 1) {
+            next();
+            const auto cnt_s = std::to_string(mcp_act->items.size());
+            const std::array hargs{std::string_view(cnt_s)};
+            if (select_button(localizer.Format("mcp.history_btn", "History ({0})", hargs) + "###mcp_hist", c.mcp_activity_expanded))
+                c.mcp_activity_expanded = !c.mcp_activity_expanded;
+        }
+        next();
+        if (button(localizer.Text("view.clear", "Clear") + "##mcp_act_clr")) {
+            c.mcp_activity_cleared_seq.store(c.mcp_activity_seq.load());
+            c.mcp_activity.store({});
+            c.mcp_activity_expanded = false;
+        }
+        if (c.mcp_activity_expanded && mcp_act->items.size() > 1) {
+            const float h = std::min(120.0f, 30.0f + 26.0f * static_cast<float>(mcp_act->items.size()));
+            const McpActivityItem* chosen{};
+            if (ChildScope child(ui, "##mcp_act_list", 0, h); child) {
+                for (std::size_t ai = 0; ai < mcp_act->items.size(); ++ai) {
+                    const auto& item = mcp_act->items[ai];
+                    if (button(localizer.Text("mcp.jump_btn", "Locate") + "###mcp_ji_" + std::to_string(item.seq)))
+                        chosen = &item;
+                    next();
+                    text(format_mcp_item(item));
+                }
+            }
+            if (chosen) {
+                jump_mcp(*chosen);
+                return;
+            }
+        }
     }
     ui.separator(ui.user);
 
@@ -3046,6 +3251,6 @@ void ANOMALY_CALL Draw(void* raw,const AnomalyUiServiceV1* ui) noexcept {
 ANOMALY_SDK_EXPORT AnomalyStatusV1 ANOMALY_CALL AnomalyPluginEntryV1(AnomalyPluginDescriptorV1* out) {
     if (!out || out->struct_size < sizeof(*out)) return {ANOMALY_STATUS_V1_INVALID_ARGUMENT};
     *out = {sizeof(*out),1,0,anomaly::sdk::StringView("anomaly.object-inspector"),anomaly::sdk::StringView("Object Inspector"),
-        anomaly::sdk::StringView("CCYellowStar2"),anomaly::sdk::StringView("1.1.0"),Load,Start,Stop,Unload,Update,Draw,nullptr};
+        anomaly::sdk::StringView("CCYellowStar2"),anomaly::sdk::StringView("1.2.0"),Load,Start,Stop,Unload,Update,Draw,nullptr};
     return anomaly::sdk::Ok();
 }

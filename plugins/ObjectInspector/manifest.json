@@ -6,7 +6,7 @@
   "author": "CCYellowStar2",
   "license": "AGPL-3.0-only",
   "audience": "developer",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "entry": "plugin.dll",
   "api": { "major": 1, "minMinor": 0, "maxMinor": 0 },
   "games": ["nte"],
@@ -31,9 +31,11 @@
     {"id": "anomaly.nte.session", "minVersion": 1, "optional": true},
     {"id": "anomaly.nte.player", "minVersion": 1, "optional": true},
     {"id": "anomaly.ue5.process-event", "minVersion": 1, "optional": true},
-    {"id": "anomaly.ipc", "minVersion": 1, "optional": true}
+    {"id": "anomaly.ipc", "minVersion": 1, "optional": true},
+    {"id": "anomaly.mcp", "minVersion": 1, "optional": true}
   ],
   "capabilities": [
+    "mcp",
     "ui",
     "ui-window",
     "ui-overlay",

@@ -598,7 +598,7 @@ public:
         std::vector<UiPickHit> hits;
     };
 
-    UiPickResult PickUiWidgets() {
+    UiPickResult PickUiWidgets(bool all_visible = false) {
         UiPickResult res;
         const bool ok_mouse = TryBindOptional(ui_mouse_pos_state_, "/Script/UMG.WidgetLayoutLibrary:GetMousePositionOnPlatform", {
             {"ReturnValue", "StructProperty", 16}
@@ -759,8 +759,12 @@ public:
                     p.Put("AbsoluteCoordinate", mouse_pos);
                 }).Get<std::array<double, 2>>("ReturnValue");
             } catch (...) { continue; }
-            if (!std::isfinite(local[0]) || !std::isfinite(local[1]) ||
-                local[0] < 0.0 || local[1] < 0.0 || local[0] > wsize[0] || local[1] > wsize[1]) continue;
+            if (!all_visible) {
+                if (!std::isfinite(local[0]) || !std::isfinite(local[1]) ||
+                    local[0] < 0.0 || local[1] < 0.0 || local[0] > wsize[0] || local[1] > wsize[1]) continue;
+            } else if (res.hits.size() >= 512) {
+                break;
+            }
             bool hovered = false;
             if (ok_hov) {
                 try { hovered = Call("/Script/UMG.Widget:IsHovered", obj).Get<bool>("ReturnValue"); } catch (...) {}
