@@ -13,7 +13,8 @@
   "loadPhase": "game-ready",
   "services": [
     {"id": "anomaly.core", "minVersion": 1},
-    {"id": "anomaly.ue5.names", "minVersion": 2},
+    {"id": "anomaly.game-lifecycle", "minVersion": 1},
+    {"id": "anomaly.ue5.names", "minVersion": 1},
     {"id": "anomaly.ue5.ahud", "minVersion": 1},
     {"id": "anomaly.profile", "minVersion": 1},
     {"id": "anomaly.json", "minVersion": 1},
@@ -22,6 +23,7 @@
   "capabilities": [
     "memory-read",
     "memory-write",
+    "game-events",
     "ue5-names",
     "ue5-ahud",
     "interop-signature",

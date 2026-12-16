@@ -457,7 +457,7 @@ choose another key or use **Finish with full stars**.
 
 While enabled it keeps the local character's health at its maximum every frame, opens the game's own damage-limit switches (`LimitCanbeDamage`, `LimitReduceHP`, `LimitHitBack`, `LimitBeLinked`, `LimitSuppress`, `LimitFloating_HitDown`, `LimitFloating_Floating`, `LimitTraction`, `LimitHitPause`), closes `IgnoreLimitCanbeDamage`, and clears local fall damage with a raised fall-damage threshold.
 
-Every field it changes is recorded before the first write and restored when the plugin is stopped or reloaded. The damage limits and health fields are resolved by reflected property names, and the engine globals come from Profile signatures; only the two fall-damage floats use fixed offsets, and they are verified against reflected offsets and field types before use, skipping that part while the rest keeps working when they do not match.
+Every field it changes is recorded before the first write and restored on the game thread when the plugin is stopped or reloaded. The damage limits, fall-damage floats, and health fields are all resolved by reflected property names and verified by field type before use, while the engine globals and base layout come from the Profile; if any field fails verification, that part is skipped while the rest keeps working.
 
 ## Managing plugins
 

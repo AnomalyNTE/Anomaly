@@ -709,7 +709,7 @@ Actor/Entity 快照。点击 **Export JSON** 会通过 Host storage 原子写出
 
 启用期间它每帧把本地角色的生命值保持在最大值，并打开游戏自身的伤害限制开关（`LimitCanbeDamage`、`LimitReduceHP`、`LimitHitBack`、`LimitBeLinked`、`LimitSuppress`、`LimitFloating_HitDown`、`LimitFloating_Floating`、`LimitTraction`、`LimitHitPause`），关闭 `IgnoreLimitCanbeDamage`，同时清零本地角色的坠落伤害并抬高坠落伤害阈值。
 
-所有被改动的字段在第一次写入前都会被记录原值，停用或重载插件时按记录恢复。伤害限制与生命值字段通过反射按属性名解析，引擎全局地址来自 Profile 的签名；只有坠落伤害两个字段使用固定偏移，且写入前会用反射得到的属性偏移与字段类型校验，不匹配时跳过该项并保留其余功能。
+所有被改动的字段在第一次写入前都会被记录原值，停用或重载插件时在游戏线程按记录恢复。伤害限制、坠落伤害与生命值字段均通过反射按属性名与字段类型校验后解析，引擎全局地址与基础结构布局来自 Profile；任一字段校验不匹配时跳过该项并保留其余功能。
 
 ## 管理插件
 
