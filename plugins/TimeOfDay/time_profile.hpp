@@ -41,9 +41,13 @@ inline constexpr anomaly::sdk::ProfileContract kContract{"nte", "HTGame.exe", ".
 
 inline bool LoadCompatibility(const AnomalyHostApiV1* host) noexcept {
     try {
-        // `known_entries` 表示「只按入口字节校验、不解析地址」，所以需要地址的符号
-        // （`Objects`）必须留在它外面，按正常流程扫描。
-        if (!compatibility.Load(host, "compatibility.profile.json", kContract)) return false;
+        // `Objects` 是布局符号，必须唯一解析并通过入口字节校验；加载失败时立即返回，
+        // 不在 Game 回调里反复空转重试。
+        if (!compatibility.Load(host, "compatibility.profile.json", kContract, {}, true,
+                                "Objects") ||
+            compatibility.Address("Objects") == 0) {
+            return false;
+        }
         Layout parsed;
         parsed.kUeObjectClassOffset = compatibility.Value("kUeObjectClassOffset", 4096, 4);
         parsed.kUeObjectNameOffset = compatibility.Value("kUeObjectNameOffset", 4096, 4);
@@ -68,7 +72,8 @@ inline bool LoadCompatibility(const AnomalyHostApiV1* host) noexcept {
         parsed.ObjectStride = compatibility.Value("ObjectStride", 4096, 1);
         parsed.RipDisplacement = compatibility.Value("RipDisplacement", 64, 1);
         parsed.RipSize = compatibility.Value("RipSize", 64, 1);
-        if (parsed.ObjectsPerChunk == 0 || parsed.RipSize <= parsed.RipDisplacement ||
+        if (parsed.ObjectsPerChunk == 0 ||
+            parsed.RipSize < parsed.RipDisplacement + sizeof(std::int32_t) ||
             parsed.ObjectStride < parsed.RegistrySerial + sizeof(std::uint32_t) ||
             parsed.ObjectStride % alignof(std::uintptr_t) != 0) {
             return false;

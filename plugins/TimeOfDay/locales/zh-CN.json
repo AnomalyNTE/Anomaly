@@ -3,7 +3,7 @@
   "locale": "zh-CN",
   "messages": {
     "window.title": "时间控制",
-    "plugin.description": "把本地世界时间跳到指定时刻，并可锁定时间",
+    "plugin.description": "把本地世界时间跳到指定时刻并可锁定时间，也可切换并锁定天气",
     "label.current_time": "当前时间",
     "label.hour": "小时",
     "label.minute": "分钟",
@@ -18,7 +18,6 @@
     "status.idle": "空闲",
     "status.not_in_world": "等待进入世界",
     "status.locating": "正在定位天气对象…",
-    "status.class_missing": "未找到天气类，游戏版本可能已变化",
     "status.contract_missing": "时间函数契约不匹配，详见日志",
     "status.scanning": "正在扫描对象：{0}/{1}",
     "status.ready": "就绪",

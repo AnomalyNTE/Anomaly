@@ -1,9 +1,9 @@
 {
   "schemaVersion": 2,
-  "id": "anomaly.time-of-day",
+  "id": "tpwalk1145.time-of-day",
   "name": "Time of Day",
-  "description": "Jumps the local world time to a chosen hour and can lock it there. Writes go through the game's own weather actor, so the change is local visual state only and may be corrected by server replication.",
-  "author": "Anomaly",
+  "description": "Jumps the local world time to a chosen hour and can lock it there. Also switches or locks the local weather through the game's own weather actor. These changes are local visual state only and may be corrected by server replication.",
+  "author": "Tpwalk1145",
   "license": "AGPL-3.0-only",
   "audience": "user",
   "version": "1.0.0",

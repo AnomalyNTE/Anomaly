@@ -442,9 +442,10 @@ final star rating and rewards.
 
 Click **Hotkey** and press a new key to save it, or press `Esc` to cancel. If the key is already in use,
 choose another key or use **Finish with full stars**.
+
 ## Time of Day
 
-`Time of Day` (`anomaly.time-of-day`) jumps the local world time to a chosen hour and can lock it there.
+`Time of Day` (`tpwalk1145.time-of-day`) jumps the local world time to a chosen hour and can lock it there.
 
 Once in the world the window shows the current game time. Pick the target with the **Hour** and **Minute** fields and click **Apply** to jump; **Sync now** fills the fields with the current time, and the **Dawn 06:00 / Noon 12:00 / Dusk 18:00 / Midnight 00:00** presets jump immediately. **Lock time** keeps re-applying the locked moment; the button turns into **Unlock time**, and clicking it again lets time flow again.
 

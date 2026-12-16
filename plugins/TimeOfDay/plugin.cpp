@@ -69,7 +69,7 @@ constexpr double kLockDrift = 0.002;  // 约 0.05 游戏分钟
 constexpr std::uint32_t kFailureLimit = 5;
 constexpr std::size_t kMaximumSettingsBytes = 512;
 
-constexpr std::string_view kSchemaId = "anomaly.time-of-day.settings";
+constexpr std::string_view kSchemaId = "tpwalk1145.time-of-day.settings";
 constexpr std::uint32_t kSchemaVersion = 1;
 constexpr std::string_view kSettingsSchema = R"json(
 {
@@ -88,7 +88,6 @@ enum class Status : int {
     idle = 0,
     not_in_world = 1,
     locating = 2,
-    class_missing = 3,
     contract_missing = 4,
     scanning = 5,
     ready = 6,
@@ -147,9 +146,12 @@ struct State final {
 
 struct Binding final {
     Phase phase{Phase::idle};
+    Status failed_status{Status::idle};
     std::uintptr_t instance_class{};
     bool path_tried{};
     bool functions_ready{};
+    bool weather_search_started{};
+    bool weather_search_done{};
     time_of_day_ue::FunctionInfo writer;
     time_of_day_ue::FunctionInfo reader;
     bool can_write{};
@@ -181,6 +183,8 @@ struct Binding final {
     int weather_index{-1};
     Clock::time_point next_weather_read{};
     Clock::time_point next_weather_apply{};
+    std::uint32_t weather_failures{};
+    Clock::time_point next_weather_scan{};
 };
 
 // 按名字扫描 UFunction 的进度。只在对象路径失效时使用，结果会缓存到 Binding。
@@ -212,13 +216,124 @@ bool HasField(const Struct* value, std::size_t offset) noexcept {
     return value != nullptr && value->struct_size >= offset + sizeof(Field);
 }
 
+bool HasCoreFunctions(const AnomalyCoreServiceV1* core) noexcept {
+    return HasField<AnomalyCoreServiceV1, decltype(AnomalyCoreServiceV1::read_memory)>(
+               core, offsetof(AnomalyCoreServiceV1, read_memory)) &&
+           core->log != nullptr && core->read_memory != nullptr;
+}
+
+bool HasNamesFunctions(const AnomalyUe5NamesServiceV1* names) noexcept {
+    return HasField<AnomalyUe5NamesServiceV1, decltype(AnomalyUe5NamesServiceV1::resolve_utf8)>(
+               names, offsetof(AnomalyUe5NamesServiceV1, resolve_utf8)) &&
+           names->resolve_utf8 != nullptr;
+}
+
+bool HasObjectsFunctions(const AnomalyUe5ObjectsServiceV1* objects) noexcept {
+    return HasField<AnomalyUe5ObjectsServiceV1, decltype(AnomalyUe5ObjectsServiceV1::find_exact)>(
+               objects, offsetof(AnomalyUe5ObjectsServiceV1, find_exact)) &&
+           objects->count != nullptr && objects->snapshot_at != nullptr &&
+           objects->snapshot_by_handle != nullptr && objects->find_exact != nullptr;
+}
+
+bool HasProcessEventFunctions(const AnomalyUe5ProcessEventServiceV1* events) noexcept {
+    return HasField<AnomalyUe5ProcessEventServiceV1, decltype(AnomalyUe5ProcessEventServiceV1::invoke)>(
+               events, offsetof(AnomalyUe5ProcessEventServiceV1, invoke)) &&
+           events->invoke != nullptr;
+}
+
+bool HasWorldFunctions(const AnomalyUe5WorldServiceV1* world) noexcept {
+    return HasField<AnomalyUe5WorldServiceV1, decltype(AnomalyUe5WorldServiceV1::current)>(
+               world, offsetof(AnomalyUe5WorldServiceV1, current)) &&
+           world->current != nullptr;
+}
+
+bool HasSessionFunctions(const AnomalyNteSessionServiceV1* session) noexcept {
+    return HasField<AnomalyNteSessionServiceV1, decltype(AnomalyNteSessionServiceV1::snapshot)>(
+               session, offsetof(AnomalyNteSessionServiceV1, snapshot)) &&
+           session->snapshot != nullptr;
+}
+
+bool HasPlayerFunctions(const AnomalyNtePlayerServiceV1* player) noexcept {
+    return HasField<AnomalyNtePlayerServiceV1,
+                     decltype(AnomalyNtePlayerServiceV1::get_object_handles)>(
+               player, offsetof(AnomalyNtePlayerServiceV1, get_object_handles)) &&
+           player->get_object_handles != nullptr;
+}
+
+bool HasJsonFunctions(const AnomalyJsonServiceV1* json) noexcept {
+    return HasField<AnomalyJsonServiceV1, decltype(AnomalyJsonServiceV1::object_find)>(
+               json, offsetof(AnomalyJsonServiceV1, object_find)) &&
+           json->parse != nullptr && json->object_find != nullptr &&
+           json->number_value != nullptr && json->release != nullptr;
+}
+
+bool HasUiText(const AnomalyUiServiceV1* ui) noexcept {
+    return HasField<AnomalyUiServiceV1, decltype(AnomalyUiServiceV1::text)>(
+               ui, offsetof(AnomalyUiServiceV1, text)) &&
+           ui->text != nullptr;
+}
+
+bool HasUiWindow(const AnomalyUiServiceV1* ui) noexcept {
+    return HasField<AnomalyUiServiceV1, decltype(AnomalyUiServiceV1::text)>(
+               ui, offsetof(AnomalyUiServiceV1, text)) &&
+           ui->begin_window != nullptr && ui->end_window != nullptr && ui->text != nullptr;
+}
+
+bool HasUiButton(const AnomalyUiServiceV1* ui) noexcept {
+    return HasField<AnomalyUiServiceV1, decltype(AnomalyUiServiceV1::button_enabled)>(
+               ui, offsetof(AnomalyUiServiceV1, button_enabled)) &&
+           ui->button_enabled != nullptr;
+}
+
+bool HasUiSameLine(const AnomalyUiServiceV1* ui) noexcept {
+    return HasField<AnomalyUiServiceV1, decltype(AnomalyUiServiceV1::same_line)>(
+               ui, offsetof(AnomalyUiServiceV1, same_line)) &&
+           ui->same_line != nullptr;
+}
+
+bool HasUiSeparator(const AnomalyUiServiceV1* ui) noexcept {
+    return HasField<AnomalyUiServiceV1, decltype(AnomalyUiServiceV1::separator)>(
+               ui, offsetof(AnomalyUiServiceV1, separator)) &&
+           ui->separator != nullptr;
+}
+
+bool HasUiInputUint32(const AnomalyUiServiceV1* ui) noexcept {
+    return HasField<AnomalyUiServiceV1, decltype(AnomalyUiServiceV1::input_uint32)>(
+               ui, offsetof(AnomalyUiServiceV1, input_uint32)) &&
+           ui->input_uint32 != nullptr;
+}
+
+bool HasUiNextItemWidth(const AnomalyUiServiceV1* ui) noexcept {
+    return HasField<AnomalyUiServiceV1, decltype(AnomalyUiServiceV1::set_next_item_width)>(
+               ui, offsetof(AnomalyUiServiceV1, set_next_item_width)) &&
+           ui->set_next_item_width != nullptr;
+}
+
+bool HasUiWindowConstraints(const AnomalyUiServiceV1* ui) noexcept {
+    return HasField<AnomalyUiServiceV1,
+                     decltype(AnomalyUiServiceV1::set_next_window_size_constraints)>(
+               ui, offsetof(AnomalyUiServiceV1, set_next_window_size_constraints)) &&
+           ui->set_next_window_size_constraints != nullptr;
+}
+
+bool HasUiNextWindowSize(const AnomalyUiServiceV1* ui) noexcept {
+    return HasField<AnomalyUiServiceV1, decltype(AnomalyUiServiceV1::set_next_window_size)>(
+               ui, offsetof(AnomalyUiServiceV1, set_next_window_size)) &&
+           ui->set_next_window_size != nullptr;
+}
+
 void Log(const std::uint32_t level, const std::string_view message) {
-    if (g_state.core == nullptr || g_state.core->log == nullptr) return;
+    if (g_state.core == nullptr ||
+        !HasField<AnomalyCoreServiceV1, decltype(AnomalyCoreServiceV1::log)>(
+            g_state.core, offsetof(AnomalyCoreServiceV1, log)) ||
+        g_state.core->log == nullptr) {
+        return;
+    }
     g_state.core->log(g_state.core->user, level, StringView(message));
 }
 
 void Text(const AnomalyUiServiceV1* ui, const std::string_view text) {
-    if (ui != nullptr && ui->text != nullptr) ui->text(ui->user, StringView(text));
+    if (HasUiText(ui)) ui->text(ui->user, StringView(text));
 }
 
 bool HasConfigFunctions(const AnomalyConfigServiceV1* config) noexcept {
@@ -245,10 +360,7 @@ bool ReadIntegerField(const AnomalyJsonServiceV1& json, const AnomalyGenerationH
 
 bool ParseSettings(const char* document, const std::size_t size) {
     const AnomalyJsonServiceV1* json = g_state.json;
-    if (json == nullptr || json->parse == nullptr || json->object_find == nullptr ||
-        json->number_value == nullptr || json->release == nullptr) {
-        return false;
-    }
+    if (!HasJsonFunctions(json)) return false;
     AnomalyGenerationHandleV1 root{};
     if (json->parse(json->user, AnomalyStringViewV1{document, size}, &root).code !=
             ANOMALY_STATUS_V1_OK ||
@@ -337,9 +449,12 @@ void Publish(const Status status) {
 
 void ResetBinding() {
     g_binding.phase = Phase::idle;
+    g_binding.failed_status = Status::idle;
     g_binding.instance_class = 0;
     g_binding.path_tried = false;
     g_binding.functions_ready = false;
+    g_binding.weather_search_started = false;
+    g_binding.weather_search_done = false;
     g_function_search = FunctionSearch{};
     g_binding.writer = {};
     g_binding.reader = {};
@@ -357,6 +472,8 @@ void ResetBinding() {
     g_binding.next_apply = {};
     g_binding.retry_at = {};
     g_binding.failures = 0;
+    g_binding.applies = 0;
+    g_binding.faults = 0;
     g_binding.weather_class = 0;
     g_binding.weather_actor = {};
     g_binding.weather_setter = {};
@@ -368,10 +485,12 @@ void ResetBinding() {
     g_binding.weather_index = -1;
     g_binding.next_weather_read = {};
     g_binding.next_weather_apply = {};
+    g_binding.weather_failures = 0;
+    g_binding.next_weather_scan = {};
 }
 
 bool InWorld() {
-    if (g_state.session == nullptr || g_state.session->snapshot == nullptr) return true;
+    if (!HasSessionFunctions(g_state.session)) return true;
     AnomalyNteSessionSnapshotV1 snapshot{};
     snapshot.struct_size = sizeof(snapshot);
     if (g_state.session->snapshot(g_state.session->user, &snapshot).code != ANOMALY_STATUS_V1_OK)
@@ -382,10 +501,7 @@ bool InWorld() {
 // 世界句柄是 world 域的 {1, generation} 标识，不是 objects 句柄；用本地玩家控制器的
 // Outer 链（Controller -> Level -> World）取当前世界指针，供天气对象筛选使用。
 std::uintptr_t ResolveWorldPointer() {
-    if (g_state.player != nullptr && g_state.player->get_object_handles != nullptr &&
-        HasField<AnomalyNtePlayerServiceV1,
-                 decltype(AnomalyNtePlayerServiceV1::get_object_handles)>(
-            g_state.player, offsetof(AnomalyNtePlayerServiceV1, get_object_handles))) {
+    if (HasPlayerFunctions(g_state.player)) {
         AnomalyGenerationHandleV1 pawn{};
         AnomalyGenerationHandleV1 controller{};
         if (g_state.player->get_object_handles(g_state.player->user, &pawn, &controller).code ==
@@ -400,12 +516,12 @@ std::uintptr_t ResolveWorldPointer() {
             }
         }
     }
-    return time_of_day_ue::ResolveHandle(g_binding.world, true);
+    return 0;
 }
 
 
 void TrackWorld() {
-    if (g_state.world == nullptr || g_state.world->current == nullptr) return;
+    if (!HasWorldFunctions(g_state.world)) return;
     AnomalyGenerationHandleV1 current{};
     if (g_state.world->current(g_state.world->user, &current).code != ANOMALY_STATUS_V1_OK ||
         current.id == 0) {
@@ -505,6 +621,11 @@ bool ResolveFunctionsByPath() {
 
 void StartFunctionSearch() {
     g_function_search = FunctionSearch{};
+    // 路径快速通道已解析的时间函数按「已找到」计入，避免按名扫描覆盖路径结果。
+    if (g_binding.functions_ready) {
+        g_function_search.write_found = g_binding.can_write;
+        g_function_search.read_found = g_binding.can_read;
+    }
     AnomalyGenerationHandleV1 handle{};
     if (!time_of_day_ue::FindPath(kFunctionClassPath, handle)) {
         Log(ANOMALY_CORE_LOG_LEVEL_V1_WARNING,
@@ -724,6 +845,8 @@ bool ScanStep() {
         }
         if (is_weather) {
             g_binding.weather_actor = snapshot.handle;
+            g_binding.weather_index = -1;
+            g_binding.weather_failures = 0;
             Log(ANOMALY_CORE_LOG_LEVEL_V1_INFO,
                 "time-of-day weather actor bound: " + name + " class=" + class_name +
                     " index=" + index);
@@ -743,6 +866,7 @@ bool ScanStep() {
             return true;
         }
         g_binding.phase = Phase::failed;
+        g_binding.failed_status = Status::locating;
         g_binding.retry_at = Clock::now() + kActorRetry;
         Log(ANOMALY_CORE_LOG_LEVEL_V1_WARNING,
             "time-of-day actor not found in " + std::to_string(g_binding.scan_total) +
@@ -780,6 +904,7 @@ bool ApplyNormalized(const float normalized, const Clock::time_point now) {
             "time-of-day setter call failed (fault " + std::to_string(g_binding.faults) + ")");
         if (g_binding.failures >= kFailureLimit) {
             g_binding.phase = Phase::failed;
+            g_binding.failed_status = Status::invoke_failed;
             g_binding.retry_at = now + kActorRetry;
             g_binding.actor = {};
             g_binding.scanning = false;
@@ -803,20 +928,24 @@ bool ApplyNormalized(const float normalized, const Clock::time_point now) {
     return true;
 }
 
-bool ApplyWeather(const int index) {
+bool ApplyWeather(const int index, const Clock::time_point now) {
     if (!g_binding.can_set_weather || g_binding.weather_actor.id == 0) return false;
     const time_of_day_ue::FunctionInfo& function = g_binding.weather_setter;
-    if (function.parameters.size() != 1) return false;
-    const time_of_day_ue::ParameterInfo& parameter = function.parameters[0];
-    if (parameter.offset < 0 ||
-        static_cast<std::uint32_t>(parameter.offset) + parameter.size > function.parms_size) {
+    const time_of_day_ue::ParameterInfo* parameter = nullptr;
+    for (const time_of_day_ue::ParameterInfo& candidate : function.parameters) {
+        if (candidate.name == "ReturnValue") continue;
+        if (parameter != nullptr) return false;
+        parameter = &candidate;
+    }
+    if (parameter == nullptr || parameter->offset < 0 ||
+        static_cast<std::uint32_t>(parameter->offset) + parameter->size > function.parms_size) {
         return false;
     }
     std::array<std::uint8_t, time_of_day_ue::kMaximumParmsSize> buffer{};
-    const auto offset = static_cast<std::size_t>(parameter.offset);
-    if (parameter.size == 1) {
+    const auto offset = static_cast<std::size_t>(parameter->offset);
+    if (parameter->size == 1) {
         buffer[offset] = static_cast<std::uint8_t>(index);
-    } else if (parameter.size == 4) {
+    } else if (parameter->size == 4) {
         std::memcpy(buffer.data() + offset, &index, sizeof(index));
     } else {
         return false;
@@ -824,10 +953,19 @@ bool ApplyWeather(const int index) {
     if (!time_of_day_ue::Invoke(g_binding.weather_actor, function.handle, buffer.data(),
                                 function.parms_size)) {
         ++g_binding.faults;
+        ++g_binding.weather_failures;
         Log(ANOMALY_CORE_LOG_LEVEL_V1_WARNING,
             "time-of-day weather call failed (fault " + std::to_string(g_binding.faults) + ")");
+        if (g_binding.weather_failures >= kFailureLimit) {
+            g_binding.weather_failures = 0;
+            g_binding.weather_actor = {};
+            g_binding.weather_index = -1;
+            g_binding.scanning = false;
+            g_binding.next_weather_scan = now + kActorRetry;
+        }
         return false;
     }
+    g_binding.weather_failures = 0;
     g_binding.weather_index = index;
     Log(ANOMALY_CORE_LOG_LEVEL_V1_INFO,
         "time-of-day weather request sent: index=" + std::to_string(index));
@@ -868,8 +1006,16 @@ bool ReadWeather() {
 void TickBound(const Clock::time_point now) {
     if (g_binding.actor.id == 0) {
         g_binding.phase = Phase::failed;
+        g_binding.failed_status = Status::locating;
         g_binding.retry_at = now + kActorRetry;
         return;
+    }
+
+    // 天气 Actor 可能比天空 Actor 晚流式加载；未绑定时低频重试扫描。
+    if (g_binding.weather_actor.id == 0 && g_binding.weather_class != 0 &&
+        now >= g_binding.next_weather_scan) {
+        g_binding.next_weather_scan = now + kActorRetry;
+        StartScan();
     }
 
     if (g_binding.can_read && now >= g_binding.next_read) {
@@ -896,7 +1042,7 @@ void TickBound(const Clock::time_point now) {
     }
 
     const int requested_weather = g_state.weather_request.exchange(-1);
-    if (requested_weather >= 0 && ApplyWeather(requested_weather) && g_binding.weather_locked) {
+    if (requested_weather >= 0 && ApplyWeather(requested_weather, now) && g_binding.weather_locked) {
         g_binding.weather_target = requested_weather;
     }
     if (g_state.weather_lock_toggle.exchange(0) != 0) {
@@ -905,17 +1051,17 @@ void TickBound(const Clock::time_point now) {
             g_binding.weather_target = g_binding.weather_index >= 0
                                             ? g_binding.weather_index
                                             : kWeatherDefaultTarget;
-            static_cast<void>(ApplyWeather(g_binding.weather_target));
+            static_cast<void>(ApplyWeather(g_binding.weather_target, now));
             Log(ANOMALY_CORE_LOG_LEVEL_V1_INFO, "time-of-day weather lock engaged");
         } else {
             Log(ANOMALY_CORE_LOG_LEVEL_V1_INFO, "time-of-day weather lock released");
         }
     }
     if (g_binding.weather_locked && g_binding.can_set_weather &&
-        now >= g_binding.next_weather_apply) {
+        g_binding.weather_actor.id != 0 && now >= g_binding.next_weather_apply) {
         g_binding.next_weather_apply = now + std::chrono::milliseconds(500);
         if (!g_binding.can_get_weather || g_binding.weather_index != g_binding.weather_target) {
-            static_cast<void>(ApplyWeather(g_binding.weather_target));
+            static_cast<void>(ApplyWeather(g_binding.weather_target, now));
         }
     }
 
@@ -930,13 +1076,14 @@ void TickBound(const Clock::time_point now) {
     }
 
     if (g_binding.locked && g_binding.can_write && now >= g_binding.next_apply &&
-        time_of_day::CircularDistance(g_binding.current, g_binding.lock_value) > kLockDrift) {
+        (!g_binding.can_read ||
+         time_of_day::CircularDistance(g_binding.current, g_binding.lock_value) > kLockDrift)) {
         g_binding.next_apply = now + kApplyPeriod;
         static_cast<void>(ApplyNormalized(static_cast<float>(g_binding.lock_value), now));
     }
 }
 
-void ANOMALY_CALL Update(void*, double) {
+void UpdateImpl() {
     if (g_state.core == nullptr || g_state.objects == nullptr || g_state.names == nullptr ||
         g_state.process_events == nullptr) {
         return;
@@ -961,10 +1108,13 @@ void ANOMALY_CALL Update(void*, double) {
 
     if (g_binding.phase == Phase::failed) {
         if (now < g_binding.retry_at) {
-            Publish(g_binding.can_read ? Status::read_only : Status::scanning);
+            Publish(g_binding.failed_status != Status::idle
+                        ? g_binding.failed_status
+                        : (g_binding.can_read ? Status::read_only : Status::scanning));
             return;
         }
         g_binding.phase = Phase::locating;
+        g_binding.failed_status = Status::idle;
         g_binding.scanning = false;
         g_binding.path_tried = false;
         g_function_search = FunctionSearch{};
@@ -980,6 +1130,7 @@ void ANOMALY_CALL Update(void*, double) {
                 if (!g_function_search.active) StartFunctionSearch();
                 if (!g_function_search.active) {
                     g_binding.phase = Phase::failed;
+                    g_binding.failed_status = Status::contract_missing;
                     g_binding.retry_at = now + kFunctionRetry;
                     Publish(Status::contract_missing);
                     return;
@@ -995,33 +1146,83 @@ void ANOMALY_CALL Update(void*, double) {
                     g_binding.scan_cursor = 0;
                     g_binding.scan_total = 0;
                     g_binding.phase = Phase::failed;
+                    g_binding.failed_status = Status::contract_missing;
                     g_binding.retry_at = now + kFunctionRetry;
                     Publish(Status::contract_missing);
                     return;
                 }
                 g_binding.functions_ready = true;
+                g_binding.weather_search_done = true;
             }
         }
         if (!g_binding.functions_ready || g_binding.instance_class == 0) {
             g_binding.phase = Phase::failed;
+            g_binding.failed_status = Status::contract_missing;
             g_binding.retry_at = now + kFunctionRetry;
             Publish(Status::contract_missing);
             return;
         }
+        // 路径快速通道只解析时间函数；天气函数仍按名扫描，扫描结果不阻塞时间功能。
+        if (!g_binding.weather_search_started && !g_binding.weather_search_done &&
+            !(g_binding.can_set_weather && g_binding.can_get_weather)) {
+            g_binding.weather_search_started = true;
+            StartFunctionSearch();
+            if (!g_function_search.active) g_binding.weather_search_done = true;
+        }
+        if (g_binding.weather_search_started && !g_binding.weather_search_done) {
+            if (!g_function_search.active) {
+                g_binding.weather_search_done = true;
+            } else {
+                const SearchStep step = StepFunctionSearch();
+                if (step == SearchStep::running) {
+                    g_binding.scan_cursor = g_function_search.cursor;
+                    g_binding.scan_total = g_function_search.total;
+                    Publish(Status::scanning);
+                    return;
+                }
+                g_binding.scan_cursor = 0;
+                g_binding.scan_total = 0;
+                g_binding.weather_search_done = true;
+            }
+        }
         if (g_binding.world_pointer == 0) g_binding.world_pointer = ResolveWorldPointer();
         if (!g_binding.scanning) StartScan();
         if (!ScanStep()) {
+            if (g_binding.phase == Phase::failed) {
+                Publish(g_binding.failed_status);
+                return;
+            }
             Publish(g_binding.scan_total != 0 ? Status::scanning : Status::locating);
             return;
         }
         g_binding.phase = Phase::bound;
+        if (g_binding.weather_class != 0 && g_binding.weather_actor.id == 0) {
+            g_binding.next_weather_scan = now + kActorRetry;
+        }
     }
 
-    if (g_binding.phase == Phase::bound) TickBound(now);
+    if (g_binding.phase == Phase::bound) {
+        TickBound(now);
+        if (g_binding.phase == Phase::bound && g_binding.scanning) {
+            static_cast<void>(ScanStep());
+        }
+    }
+    if (g_binding.phase == Phase::failed) {
+        Publish(g_binding.failed_status != Status::idle ? g_binding.failed_status
+                                                        : Status::invoke_failed);
+        return;
+    }
     const Status status = !g_binding.can_write
                               ? Status::read_only
                               : (g_binding.failures != 0 ? Status::invoke_failed : Status::ready);
     Publish(status);
+}
+
+void ANOMALY_CALL Update(void*, double) {
+    try {
+        UpdateImpl();
+    } catch (...) {
+    }
 }
 
 std::string StatusText(const View& view) {
@@ -1030,10 +1231,6 @@ std::string StatusText(const View& view) {
         return g_state.localizer.Text("status.not_in_world", "Waiting for the world");
     case Status::locating:
         return g_state.localizer.Text("status.locating", "Locating the weather object...");
-    case Status::class_missing:
-        return g_state.localizer.Text(
-            "status.class_missing",
-            "The weather class was not found (the game build may have changed)");
     case Status::contract_missing:
         return g_state.localizer.Text(
             "status.contract_missing",
@@ -1065,11 +1262,10 @@ void DrawMain(const AnomalyUiServiceV1* ui) {
         view = g_state.view;
     }
 
-    const bool has_button = ui->button_enabled != nullptr;
-    const bool has_input =
-        HasField<AnomalyUiServiceV1, decltype(AnomalyUiServiceV1::input_uint32)>(
-            ui, offsetof(AnomalyUiServiceV1, input_uint32)) &&
-        ui->input_uint32 != nullptr;
+    const bool has_button = HasUiButton(ui);
+    const bool has_same_line = HasUiSameLine(ui);
+    const bool has_separator = HasUiSeparator(ui);
+    const bool has_input = HasUiInputUint32(ui);
 
     char clock[16]{};
     if (view.have_time != 0) {
@@ -1086,10 +1282,7 @@ void DrawMain(const AnomalyUiServiceV1* ui) {
     bool dirty = false;
     if (has_input) {
         // 时间只有两位数字，用宿主的 next-item 宽度把输入框压窄，避免占满整行。
-        const bool can_size_next =
-            HasField<AnomalyUiServiceV1, decltype(AnomalyUiServiceV1::set_next_item_width)>(
-                ui, offsetof(AnomalyUiServiceV1, set_next_item_width)) &&
-            ui->set_next_item_width != nullptr;
+        const bool can_size_next = HasUiNextItemWidth(ui);
         const std::string hour_label = g_state.localizer.Text("label.hour", "Hour");
         if (can_size_next) ui->set_next_item_width(ui->user, 110.0F);
         if (ui->input_uint32(ui->user, StringView(hour_label), &hour, 1, 5) != 0) dirty = true;
@@ -1097,7 +1290,7 @@ void DrawMain(const AnomalyUiServiceV1* ui) {
             hour = 23;
             dirty = true;
         }
-        if (ui->same_line != nullptr) ui->same_line(ui->user, 0.0F, 12.0F);
+        if (has_same_line) ui->same_line(ui->user, 0.0F, 12.0F);
         const std::string minute_label = g_state.localizer.Text("label.minute", "Minute");
         if (can_size_next) ui->set_next_item_width(ui->user, 110.0F);
         if (ui->input_uint32(ui->user, StringView(minute_label), &minute, 1, 5) != 0) dirty = true;
@@ -1115,7 +1308,7 @@ void DrawMain(const AnomalyUiServiceV1* ui) {
             g_state.jump_minute.store(minute, std::memory_order_relaxed);
             g_state.jump_request.store(1, std::memory_order_release);
         }
-        if (ui->same_line != nullptr) ui->same_line(ui->user, 0.0F, 8.0F);
+        if (has_same_line) ui->same_line(ui->user, 0.0F, 8.0F);
         const std::string sync_label = g_state.localizer.Text("action.sync", "Sync now");
         if (ui->button_enabled(ui->user, StringView(sync_label), 120.0F, 0.0F,
                                view.have_time != 0 ? 1 : 0) != 0) {
@@ -1138,7 +1331,7 @@ void DrawMain(const AnomalyUiServiceV1* ui) {
         const std::array<Preset, 4> presets{{{&dawn, 6, 0}, {&noon, 12, 0}, {&dusk, 18, 0},
                                              {&midnight, 0, 0}}};
         for (std::size_t index = 0; index < presets.size(); ++index) {
-            if (index != 0 && ui->same_line != nullptr) ui->same_line(ui->user, 0.0F, 6.0F);
+            if (index != 0 && has_same_line) ui->same_line(ui->user, 0.0F, 6.0F);
             if (ui->button_enabled(ui->user, StringView(*presets[index].label), 0.0F, 0.0F,
                                    view.can_write != 0 ? 1 : 0) == 0) {
                 continue;
@@ -1162,7 +1355,7 @@ void DrawMain(const AnomalyUiServiceV1* ui) {
         }
     }
 
-    if (ui->separator != nullptr) ui->separator(ui->user);
+    if (has_separator) ui->separator(ui->user);
     {
         char index_text[16]{};
         if (view.weather_index >= 0) {
@@ -1181,7 +1374,7 @@ void DrawMain(const AnomalyUiServiceV1* ui) {
             g_state.localizer.Text("weather.rain", "Rain"),
             g_state.localizer.Text("weather.snow", "Snow")};
         for (int index = 0; index < kWeatherCount; ++index) {
-            if (index != 0 && ui->same_line != nullptr) ui->same_line(ui->user, 0.0F, 6.0F);
+            if (index != 0 && has_same_line) ui->same_line(ui->user, 0.0F, 6.0F);
             if (ui->button_enabled(ui->user, StringView(labels[index]), 0.0F, 0.0F,
                                    view.can_set_weather != 0 ? 1 : 0) == 0) {
                 continue;
@@ -1207,7 +1400,7 @@ void DrawMain(const AnomalyUiServiceV1* ui) {
     }
     if (g_state.settings_dirty.load(std::memory_order_acquire) != 0) QueueSettingsSave();
 
-    if (ui->separator != nullptr) ui->separator(ui->user);
+    if (has_separator) ui->separator(ui->user);
     Text(ui, StatusText(view));
 
     if (view.write_parms != 0 || view.read_parms != 0) {
@@ -1227,22 +1420,26 @@ void DrawMain(const AnomalyUiServiceV1* ui) {
     }
 }
 
-void ANOMALY_CALL Draw(void*, const AnomalyUiServiceV1* supplied) {
+void DrawImpl(const AnomalyUiServiceV1* supplied) {
     const AnomalyUiServiceV1* ui = supplied != nullptr ? supplied : g_state.ui;
-    if (ui == nullptr || ui->begin_window == nullptr || ui->end_window == nullptr ||
-        ui->text == nullptr) {
-        return;
-    }
-    if (ui->set_next_window_size_constraints != nullptr) {
+    if (!HasUiWindow(ui)) return;
+    if (HasUiWindowConstraints(ui)) {
         ui->set_next_window_size_constraints(ui->user, 420.0F, 260.0F, 100000.0F, 100000.0F);
     }
-    if (ui->set_next_window_size != nullptr) {
+    if (HasUiNextWindowSize(ui)) {
         ui->set_next_window_size(ui->user, 560.0F, 380.0F, 4u);
     }
     int open = 1;
     const std::string title = g_state.localizer.Text("window.title", "Time of Day");
-    if (ui->begin_window(ui->user, StringView(title), &open, 0u) != 0) DrawMain(ui);
-    ui->end_window(ui->user);
+    anomaly::sdk::UiWindow window(ui, title, &open, 0u);
+    if (window) DrawMain(ui);
+}
+
+void ANOMALY_CALL Draw(void*, const AnomalyUiServiceV1* supplied) {
+    try {
+        DrawImpl(supplied);
+    } catch (...) {
+    }
 }
 
 void ResetState() {
@@ -1268,17 +1465,20 @@ void ResetState() {
     g_state.weather_request.store(-1, std::memory_order_relaxed);
     g_state.weather_lock_toggle.store(0, std::memory_order_relaxed);
     g_function_search = FunctionSearch{};
+    g_registry_log_at = {};
+    g_setter_log_at = {};
     std::scoped_lock lock(g_state.view_mutex);
     g_state.view = View{};
 }
 
-AnomalyStatusV1 ANOMALY_CALL Load(const AnomalyHostApiV1* host, void** context) {
+AnomalyStatusV1 LoadImpl(const AnomalyHostApiV1* host, void** context) {
     if (host == nullptr || context == nullptr) return {ANOMALY_STATUS_V1_INVALID_ARGUMENT, 0, {}};
     *context = nullptr;
     if (!time_of_day_profile::LoadCompatibility(host)) {
         return {ANOMALY_STATUS_V1_UNAVAILABLE, 0, {}};
     }
     ResetState();
+    time_of_day_ue::Reset();
 
     const Host view(host);
     const auto ui = view.Query<AnomalyUiServiceV1>(ANOMALY_UI_SERVICE_V1_ID,
@@ -1296,7 +1496,10 @@ AnomalyStatusV1 ANOMALY_CALL Load(const AnomalyHostApiV1* host, void** context) 
     const auto json = view.Query<AnomalyJsonServiceV1>(ANOMALY_JSON_SERVICE_V1_ID,
                                                        ANOMALY_JSON_SERVICE_V1_VERSION);
     if (!ui || !core || !names || !objects || !process_events || !config || !json ||
-        !HasConfigFunctions(config.get())) {
+        !HasConfigFunctions(config.get()) || !HasUiWindow(ui.get()) ||
+        !HasCoreFunctions(core.get()) || !HasNamesFunctions(names.get()) ||
+        !HasObjectsFunctions(objects.get()) || !HasProcessEventFunctions(process_events.get()) ||
+        !HasJsonFunctions(json.get())) {
         return {ANOMALY_STATUS_V1_UNAVAILABLE, 0, {}};
     }
 
@@ -1312,13 +1515,13 @@ AnomalyStatusV1 ANOMALY_CALL Load(const AnomalyHostApiV1* host, void** context) 
 
     const auto world = view.Query<AnomalyUe5WorldServiceV1>(ANOMALY_UE5_WORLD_SERVICE_V1_ID,
                                                             ANOMALY_UE5_WORLD_SERVICE_V1_VERSION);
-    g_state.world = world ? world.get() : nullptr;
+    g_state.world = world && HasWorldFunctions(world.get()) ? world.get() : nullptr;
     const auto session = view.Query<AnomalyNteSessionServiceV1>(
         ANOMALY_NTE_SESSION_SERVICE_V1_ID, ANOMALY_NTE_SESSION_SERVICE_V1_VERSION);
-    g_state.session = session ? session.get() : nullptr;
+    g_state.session = session && HasSessionFunctions(session.get()) ? session.get() : nullptr;
     const auto player = view.Query<AnomalyNtePlayerServiceV1>(
         ANOMALY_NTE_PLAYER_SERVICE_V1_ID, ANOMALY_NTE_PLAYER_SERVICE_V1_VERSION);
-    g_state.player = player ? player.get() : nullptr;
+    g_state.player = player && HasPlayerFunctions(player.get()) ? player.get() : nullptr;
 
     time_of_day_ue::g_core = g_state.core;
     time_of_day_ue::g_names = g_state.names;
@@ -1336,6 +1539,7 @@ AnomalyStatusV1 ANOMALY_CALL Load(const AnomalyHostApiV1* host, void** context) 
                 ? AnomalyStatusV1{ANOMALY_STATUS_V1_FAILED, 0, {}}
                 : registered;
         ResetState();
+        time_of_day_ue::Reset();
         return result;
     }
 
@@ -1353,29 +1557,64 @@ AnomalyStatusV1 ANOMALY_CALL Load(const AnomalyHostApiV1* host, void** context) 
     return anomaly::sdk::Ok();
 }
 
-AnomalyStatusV1 ANOMALY_CALL Start(void*) {
+AnomalyStatusV1 ANOMALY_CALL Load(const AnomalyHostApiV1* host, void** context) {
+    try {
+        return LoadImpl(host, context);
+    } catch (...) {
+        return {ANOMALY_STATUS_V1_FAILED, 0, {}};
+    }
+}
+
+AnomalyStatusV1 StartImpl() {
     ResetBinding();
     g_binding.world = {};
     g_binding.world_pointer = 0;
+    return anomaly::sdk::Ok();
+}
+
+AnomalyStatusV1 ANOMALY_CALL Start(void*) {
+    try {
+        return StartImpl();
+    } catch (...) {
+        return {ANOMALY_STATUS_V1_FAILED, 0, {}};
+    }
+}
+
+AnomalyStatusV1 StopImpl() {
+    if (g_state.settings_dirty.load(std::memory_order_acquire) != 0) {
+        QueueSettingsSave();
+    }
+    try {
+        g_state.save_queue.Flush();
+    } catch (...) {
+    }
+    ResetBinding();
+    g_binding.world = {};
+    g_binding.world_pointer = 0;
+    g_state.jump_request.store(0, std::memory_order_release);
+    g_state.lock_toggle.store(0, std::memory_order_release);
+    g_state.weather_request.store(-1, std::memory_order_release);
+    g_state.weather_lock_toggle.store(0, std::memory_order_release);
+    g_registry_log_at = {};
+    g_setter_log_at = {};
+    {
+        std::scoped_lock lock(g_state.view_mutex);
+        g_state.view = View{};
+    }
     return anomaly::sdk::Ok();
 }
 
 AnomalyStatusV1 ANOMALY_CALL Stop(void*, std::uint32_t) {
     try {
-        g_state.save_queue.Flush();
+        return StopImpl();
     } catch (...) {
+        return {ANOMALY_STATUS_V1_FAILED, 0, {}};
     }
-    g_state.save_queue.Reset();
-    ResetBinding();
-    g_binding.world = {};
-    g_binding.world_pointer = 0;
-    return anomaly::sdk::Ok();
 }
 
-void ANOMALY_CALL Unload(void*) {
+void UnloadImpl() {
     try {
-        if (g_state.config != nullptr && g_state.settings_schema.id != 0 &&
-            g_state.config->unregister_schema != nullptr) {
+        if (g_state.settings_schema.id != 0 && HasConfigFunctions(g_state.config)) {
             g_state.config->unregister_schema(g_state.config->user, g_state.settings_schema);
         }
     } catch (...) {
@@ -1384,6 +1623,13 @@ void ANOMALY_CALL Unload(void*) {
     ResetBinding();
     time_of_day_ue::Reset();
     ResetState();
+}
+
+void ANOMALY_CALL Unload(void*) {
+    try {
+        UnloadImpl();
+    } catch (...) {
+    }
 }
 
 }  // 命名空间
@@ -1395,8 +1641,8 @@ ANOMALY_SDK_EXPORT AnomalyStatusV1 ANOMALY_CALL AnomalyPluginEntryV1(
         return {ANOMALY_STATUS_V1_INVALID_ARGUMENT, 0, {}};
     }
     *descriptor = {sizeof(*descriptor), ANOMALY_PLUGIN_API_V1_MAJOR, ANOMALY_PLUGIN_API_V1_MINOR,
-                   StringView("anomaly.time-of-day"), StringView("Time of Day"),
-                   StringView("Anomaly"), StringView("1.0.0"), Load, Start, Stop, Unload,
+                   StringView("tpwalk1145.time-of-day"), StringView("Time of Day"),
+                   StringView("Tpwalk1145"), StringView("1.0.0"), Load, Start, Stop, Unload,
                    Update, Draw};
     return anomaly::sdk::Ok();
 }

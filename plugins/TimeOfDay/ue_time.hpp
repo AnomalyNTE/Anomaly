@@ -23,6 +23,11 @@ namespace time_of_day_ue {
 
 using anomaly::sdk::StringView;
 
+template <typename Struct, typename Field>
+bool HasField(const Struct* value, const std::size_t offset) noexcept {
+    return value != nullptr && value->struct_size >= offset + sizeof(Field);
+}
+
 // 游戏反射出的一项 UFunction 参数。
 struct ParameterInfo final {
     std::string name;
@@ -58,8 +63,11 @@ inline std::chrono::steady_clock::time_point g_registry_retry{};
 
 inline bool ReadBytes(const std::uintptr_t address, void* destination,
                       const std::size_t size) noexcept {
-    if (g_core == nullptr || g_core->read_memory == nullptr || destination == nullptr ||
-        size == 0 || address < 0x10000) {
+    if (g_core == nullptr ||
+        !HasField<AnomalyCoreServiceV1, decltype(AnomalyCoreServiceV1::read_memory)>(
+            g_core, offsetof(AnomalyCoreServiceV1, read_memory)) ||
+        g_core->read_memory == nullptr || destination == nullptr || size == 0 ||
+        address < 0x10000) {
         return false;
     }
     AnomalyMutableByteSpanV1 span{static_cast<std::uint8_t*>(destination), size};
@@ -72,7 +80,12 @@ inline bool Read(const std::uintptr_t address, T& value) noexcept {
 }
 
 inline std::string NameString(const std::uint32_t name_id) {
-    if (g_names == nullptr || g_names->resolve_utf8 == nullptr || name_id == 0) return {};
+    if (g_names == nullptr ||
+        !HasField<AnomalyUe5NamesServiceV1, decltype(AnomalyUe5NamesServiceV1::resolve_utf8)>(
+            g_names, offsetof(AnomalyUe5NamesServiceV1, resolve_utf8)) ||
+        g_names->resolve_utf8 == nullptr || name_id == 0) {
+        return {};
+    }
     char buffer[192]{};
     std::size_t size = sizeof(buffer);
     if (g_names->resolve_utf8(g_names->user, name_id, buffer, &size).code != ANOMALY_STATUS_V1_OK)
@@ -167,7 +180,13 @@ inline void ResetRegistry() noexcept {
 inline std::uintptr_t ResolveHandle(const AnomalyGenerationHandleV1 handle, const bool verify) {
     if (g_registry == 0 || handle.id == 0) return 0;
     if (verify) {
-        if (g_objects == nullptr || g_objects->snapshot_by_handle == nullptr) return 0;
+        if (g_objects == nullptr ||
+            !HasField<AnomalyUe5ObjectsServiceV1,
+                      decltype(AnomalyUe5ObjectsServiceV1::snapshot_by_handle)>(
+                g_objects, offsetof(AnomalyUe5ObjectsServiceV1, snapshot_by_handle)) ||
+            g_objects->snapshot_by_handle == nullptr) {
+            return 0;
+        }
         AnomalyUe5ObjectSnapshotV1 snapshot{};
         snapshot.struct_size = sizeof(snapshot);
         if (g_objects->snapshot_by_handle(g_objects->user, handle, &snapshot).code !=
@@ -210,7 +229,12 @@ inline std::uintptr_t ResolveHandle(const AnomalyGenerationHandleV1 handle, cons
 
 inline bool FindPath(const std::string_view path, AnomalyGenerationHandleV1& handle) {
     handle = {};
-    if (g_objects == nullptr || g_objects->find_exact == nullptr) return false;
+    if (g_objects == nullptr ||
+        !HasField<AnomalyUe5ObjectsServiceV1, decltype(AnomalyUe5ObjectsServiceV1::find_exact)>(
+            g_objects, offsetof(AnomalyUe5ObjectsServiceV1, find_exact)) ||
+        g_objects->find_exact == nullptr) {
+        return false;
+    }
     return g_objects->find_exact(g_objects->user, StringView(path), &handle).code ==
                ANOMALY_STATUS_V1_OK &&
            handle.id != 0;
@@ -219,13 +243,21 @@ inline bool FindPath(const std::string_view path, AnomalyGenerationHandleV1& han
 inline bool SnapshotAt(const std::uint32_t index, AnomalyUe5ObjectSnapshotV1& snapshot) {
     snapshot = {};
     snapshot.struct_size = sizeof(snapshot);
-    return g_objects != nullptr && g_objects->snapshot_at != nullptr &&
+    return g_objects != nullptr &&
+           HasField<AnomalyUe5ObjectsServiceV1, decltype(AnomalyUe5ObjectsServiceV1::snapshot_at)>(
+               g_objects, offsetof(AnomalyUe5ObjectsServiceV1, snapshot_at)) &&
+           g_objects->snapshot_at != nullptr &&
            g_objects->snapshot_at(g_objects->user, index, &snapshot).code ==
                ANOMALY_STATUS_V1_OK;
 }
 
 inline std::uint32_t ObjectCount() noexcept {
-    if (g_objects == nullptr || g_objects->count == nullptr) return 0;
+    if (g_objects == nullptr ||
+        !HasField<AnomalyUe5ObjectsServiceV1, decltype(AnomalyUe5ObjectsServiceV1::count)>(
+            g_objects, offsetof(AnomalyUe5ObjectsServiceV1, count)) ||
+        g_objects->count == nullptr) {
+        return 0;
+    }
     const std::uint64_t count = g_objects->count(g_objects->user);
     return count > kMaximumObjectCount ? kMaximumObjectCount
                                        : static_cast<std::uint32_t>(count);
@@ -366,15 +398,31 @@ inline bool IsFloatGetter(const FunctionInfo& function) {
 }
 
 // ChangeWeather(EWeatherIndex)：偏移 0 处一个整型参数（按字节存储的枚举或 int32），
-// 可选 bool/void 返回。
+// 可选一个 bool ReturnValue（void 返回时没有 ReturnValue）。
 inline bool IsIntegerWriter(const FunctionInfo& function) {
-    if (function.parameters.size() != 1) return false;
-    const ParameterInfo& parameter = function.parameters[0];
-    if (parameter.name == "ReturnValue" || parameter.offset != 0) return false;
-    const bool byte_like = (parameter.type == "ByteProperty" || parameter.type == "EnumProperty") &&
-                           parameter.size == 1;
-    const bool int_like = parameter.type == "IntProperty" && parameter.size == 4;
-    return (byte_like || int_like) && function.parms_size >= parameter.size;
+    const ParameterInfo* value = nullptr;
+    const ParameterInfo* result = nullptr;
+    for (const ParameterInfo& parameter : function.parameters) {
+        if (parameter.name == "ReturnValue") {
+            if (result != nullptr || parameter.type != "BoolProperty" || parameter.size != 1)
+                return false;
+            result = &parameter;
+            continue;
+        }
+        if (value != nullptr) return false;
+        value = &parameter;
+    }
+    if (value == nullptr || value->offset != 0) return false;
+    const bool byte_like =
+        (value->type == "ByteProperty" || value->type == "EnumProperty") && value->size == 1;
+    const bool int_like = value->type == "IntProperty" && value->size == 4;
+    if (!(byte_like || int_like) || function.parms_size < value->size) return false;
+    if (result != nullptr &&
+        (result->offset < 0 ||
+         static_cast<std::uint32_t>(result->offset) + result->size > function.parms_size)) {
+        return false;
+    }
+    return true;
 }
 
 // GetCurrentWeatherIndex()：无入参，偏移 0 处一个整型 ReturnValue。
@@ -391,11 +439,12 @@ inline bool IsIntegerGetter(const FunctionInfo& function) {
 inline bool Invoke(const AnomalyGenerationHandleV1 object,
                    const AnomalyGenerationHandleV1 function, void* parameters,
                    const std::size_t size) {
-    if (g_process_events == nullptr || g_process_events->invoke == nullptr) return false;
+    if (g_process_events == nullptr) return false;
     constexpr std::size_t required =
         offsetof(AnomalyUe5ProcessEventServiceV1, invoke) +
         sizeof(AnomalyUe5ProcessEventServiceV1::invoke);
-    if (g_process_events->struct_size < required) return false;
+    if (g_process_events->struct_size < required || g_process_events->invoke == nullptr)
+        return false;
     return g_process_events->invoke(g_process_events->user, object, function, parameters, size).code ==
            ANOMALY_STATUS_V1_OK;
 }
