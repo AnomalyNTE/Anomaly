@@ -13,6 +13,7 @@ struct Limits {
     static constexpr std::size_t HierarchyDepth = 1024;
     static constexpr std::size_t SpawnBatch = 1024;
     static constexpr std::size_t ScenePage = 16;
+    static constexpr std::size_t SourceLightingCacheEntries = 1024;
     static constexpr std::size_t LayoutBytes = 64*1024*1024;
     static constexpr std::size_t ConfigBytes = 1024*1024;
     static constexpr std::size_t StorageEntryBytes = 4*1024*1024;

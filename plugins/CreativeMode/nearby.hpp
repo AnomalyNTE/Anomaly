@@ -197,11 +197,7 @@ void TickNearby(Context& c, Handle pawn) {
         if (job.cursor.phase == Engine::AreaCursor::Phase::actors && !job.cursor.initialized) {
             const auto ignore = [&](Handle h) { if (const auto address = c.engine->Resolve(h)) ignored.push_back(address); };
             ignore(pawn);
-            for (const auto& item : c.items) ignore(item.actor);
-            for (const auto& item : c.discarded_previews) ignore(item.actor);
-            ignore(c.free_cam_actor.actor);
-            ignore(c.load_anchor.actor);
-            if (c.selection_assembly) ignore(c.selection_assembly->root.actor);
+            AppendIgnoredSceneActors(c,ignored);
         }
         auto slice = c.engine->ScanNativeInArea(job.results.center,job.radius,job.query,Limits::SpawnBatch,ignored,&job.cursor);
         auto& results = job.results;

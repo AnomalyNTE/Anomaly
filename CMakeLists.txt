@@ -2355,6 +2355,9 @@ if(ANOMALY_BUILD_BUILTIN_PLUGINS)
         set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
             "${CMAKE_SOURCE_DIR}/plugins/CreativeMode/assets/mcp-guide.md")
         file(READ "${CMAKE_SOURCE_DIR}/plugins/CreativeMode/assets/mcp-guide.md" ANOMALY_CREATIVE_MCP_GUIDE)
+        # Split at section headings to stay below MSVC's 16 KiB per-literal limit.
+        string(REPLACE "\n## " "\n)ANO_MCP_GUIDE\"\nR\"ANO_MCP_GUIDE(## "
+            ANOMALY_CREATIVE_MCP_GUIDE "${ANOMALY_CREATIVE_MCP_GUIDE}")
         configure_file("${CMAKE_SOURCE_DIR}/plugins/CreativeMode/mcp_guide.hpp.in"
             "${CMAKE_CURRENT_BINARY_DIR}/creative_mcp_guide.hpp" @ONLY)
         target_include_directories(anomaly_builtin_creative_mode PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")

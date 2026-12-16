@@ -22,8 +22,8 @@ class CreativeMcp {
         Json overlaps = Json::array();
     };
     enum class Phase { idle,queue,selection,file_import,preview,placing,file_export };
-    struct Binding { CreativeMcp* self{}; std::string name; Handle handle; };
-    struct CallRequest { Handle request,world; std::string name; Json arguments; };
+    struct Binding { CreativeMcp* self{}; std::string name; Handle handle; bool read_only{}; };
+    struct CallRequest { Handle request,world; std::string name; Json arguments; bool read_only{}; };
     struct Reply { Handle request; Json data; bool error{}; };
     struct Job {
         std::uint64_t id{}; std::string operation,state{"idle"},error,path;
@@ -53,14 +53,34 @@ public:
         const auto page = Json{{"offset",{{"type","integer"},{"minimum",0}}},{"limit",{{"type","integer"},{"minimum",1},{"maximum",128}}}};
         const auto custom_data_schema = Json{{"type","array"},{"maxItems",MaxCustomDataFloats},{"items",{{"type","number"}}}};
         const auto variant_schema = Json{{"type","integer"},{"minimum",0},{"maximum",32}};
+        const auto light_color = Json{{"type","array"},{"minItems",3},{"maxItems",3},{"items",{{"type","number"},{"minimum",0},{"maximum",1}}}};
+        const auto light_offset = Json{{"type","array"},{"minItems",3},{"maxItems",3},{"items",{{"type","number"},{"minimum",-100000},{"maximum",100000}}}};
+        const auto light_settings = Json{{"type","object"},{"additionalProperties",false},
+            {"required",Json::array({"intensity","radius","color","offset","enabled","shadows"})},{"properties",{
+                {"intensity",{{"type","number"},{"minimum",0},{"maximum",1000000}}},
+                {"radius",{{"type","number"},{"minimum",1},{"maximum",20000}}},
+                {"color",light_color},{"offset",light_offset},{"enabled",{{"type","boolean"}}},{"shadows",{{"type","boolean"}}}}}};
+        const auto light_schema = Json{{"anyOf",Json::array({light_settings,Json{{"type","null"}}})}};
+        const auto source_lights_schema = Json{{"type","array"},{"maxItems",MaxSourceLights},{"items",{
+            {"type","object"},{"additionalProperties",false},{"required",Json::array({"asset","object","offset","rotation","enabled"})},
+            {"properties",{{"asset",{{"type","string"},{"maxLength",512}}},{"object",{{"type","string"},{"maxLength",1024}}},
+                {"offset",light_offset},{"rotation",array},{"enabled",{{"type","boolean"}}}}}}}};
+        const auto mesh_source_settings = Json{{"type","object"},{"additionalProperties",false},{"required",Json::array({"asset","object"})},
+            {"properties",{{"asset",{{"type","string"},{"maxLength",512}}},{"object",{{"type","string"},{"maxLength",1024}}}}}};
+        const auto mesh_source_schema = Json{{"anyOf",Json::array({mesh_source_settings,Json{{"type","null"}}})}};
         const auto object = Json{{"type","object"},{"additionalProperties",false},{"required",Json::array({"asset"})},{"properties",{
             {"asset",{{"type","string"},{"maxLength",512}}},{"pose",pose},{"collision",{{"type","boolean"}}},{"hidden",{{"type","boolean"}}},
-            {"variant",variant_schema},{"custom_data",custom_data_schema},
+            {"variant",variant_schema},{"custom_data",custom_data_schema},{"light",light_schema},{"source_lights",source_lights_schema},{"mesh_source",mesh_source_schema},
+            {"furniture_class",{{"type","string"},{"maxLength",512}}},
             {"placement",{{"type","string"},{"enum",Json::array({"raw","anchor","surface"})}}},
             {"align_surface",{{"type","boolean"}}},{"ignore_placed",{{"type","boolean"}}}}}};
         const auto add = [&](const char* name,const char* key,const char* title,const char* description,Json properties,Json required,F flags = ANOMALY_MCP_TOOL_V1_NONE) {
-            Binding binding; binding.self = this; binding.name = name; bindings_.push_back(std::move(binding)); auto& stored = bindings_.back();
-            const auto localized_title = c_.localizer.Text(key,title),localized_description = c_.localizer.Text(std::string(key)+".description",description);
+            Binding binding; binding.self = this; binding.name = name; binding.read_only = (flags & read) != 0;
+            bindings_.push_back(std::move(binding)); auto& stored = bindings_.back();
+            const auto localized_title = c_.localizer.Text(key,title);
+            auto localized_description = c_.localizer.Text(std::string(key)+".description",description);
+            if (!(flags & ANOMALY_MCP_TOOL_V1_READ_ONLY)) localized_description += " " + c_.localizer.Text("mcp.scope_notice",
+                "Scope: guide (once per world)");
             const auto schema = Json{{"type","object"},{"additionalProperties",false},{"properties",std::move(properties)},{"required",std::move(required)}}.dump();
             AnomalyMcpToolSpecV1 spec{sizeof(spec)}; spec.domain = ANOMALY_MCP_DOMAIN_V1_WORKER; spec.flags = flags;
             spec.name = StringView(name); spec.title = StringView(localized_title); spec.description = StringView(localized_description); spec.input_schema = StringView(schema);
@@ -68,7 +88,10 @@ public:
         };
         try {
             add("status","mcp.status","Scene status","Read world readiness, job progress, selection, camera and undo/redo availability",Json::object(),Json::array(),read);
-            add("guide","mcp.guide","Scene editing guide","Read the general scene editing workflow, tool contracts, intentional intersections and visual acceptance rules before editing",Json::object(),Json::array(),read);
+            add("assets.inspect","mcp.asset_inspect","Inspect source asset","Load an asset without placing it and inspect named source objects through validated runtime reflection; poll while loading",{
+                {"asset",{{"type","string"},{"maxLength",512}}},
+                {"objects",{{"type","array"},{"minItems",1},{"maxItems",8},{"items",{{"type","string"},{"maxLength",1024}}}}}},Json::array({"asset"}),read);
+            add("guide","mcp.guide","Scene editing guide","Read once per world session: scope, workflow, tool contracts and acceptance rules",Json::object(),Json::array(),read);
             add("scene.list","mcp.scene","List scene objects","List only CreativeMode-owned objects with stable IDs, exact world poses in centimeters and group hierarchy",page,Json::array(),read);
             add("scene.trace","mcp.trace","Trace world surface","Trace one collision ray in world centimeters and return surface position and normal; placed editor objects are ignored by default",{{"start",array},{"end",array},{"ignore_placed",{{"type","boolean"}}}},Json::array({"start","end"}),read);
             add("scene.check_collision","mcp.collision","Report scene intersections","Report native world box sweeps for planned boxes, supplied object IDs or all placed objects, processed incrementally; intentional intersections may be valid and no object is modified",{
@@ -82,6 +105,26 @@ public:
             add("selection.set","mcp.select","Select objects","Select stable object IDs; complete outer groups are selected together unless expand_group is false",{{"ids",ids},{"mode",{{"type","string"},{"enum",Json::array({"replace","add","toggle"})}}},{"expand_group",{{"type","boolean"}}}},Json::array({"ids"}),write);
             add("objects.spawn","mcp.spawn","Place objects","Place objects in bounded batches asynchronously in one undo step; placement supports raw (default), anchor (compensated visual/surface pivot) or surface (raycast flush on surface with optional align_surface and ignore_placed); optional variant or custom_data sets style variant; poll status until the job completes",{{"items",{{"type","array"},{"minItems",1},{"maxItems",Limits::SpawnBatch},{"items",object}}}},Json::array({"items"}),write);
             add("objects.set_variant","mcp.variant","Set style variant","Set CustomPrimitiveData style variant (variant integer 0-32 or custom_data float array; 0 or empty resets default) on selected objects or supplied IDs; persists in layouts and blueprints and supports undo",{{"ids",ids},{"variant",variant_schema},{"custom_data",custom_data_schema},{"expand_group",{{"type","boolean"}}}},Json::array(),write);
+            add("objects.set_light","mcp.light","Set lighting","Set or remove a real point light on placed objects; persists in layouts and blueprints and supports undo",{{"ids",ids},{"light",light_schema},{"expand_group",{{"type","boolean"}}}},Json::array({"light"}),write);
+            add("objects.set_source_lights","mcp.source_lights","Restore original lighting","Recreate original light components from source assets on placed objects, preserving their lighting properties; poll while loading",{
+                {"ids",ids},{"source_lights",source_lights_schema},{"mesh_source",mesh_source_schema},{"expand_group",{{"type","boolean"}}}},Json::array({"source_lights"}),write);
+            add("objects.set_furniture","mcp.furniture","Restore furniture functionality","Omit furniture_class to bind known unbound meshes individually. Supply a matching class to replace, or an empty string to clear. Asset and collision overrides require an explicit furniture_class. Poll while loading.",{
+                {"ids",ids},{"furniture_class",{{"type","string"},{"maxLength",512}}},{"asset",{{"type","string"},{"maxLength",512}}},
+                {"collision",{{"type","boolean"}}},{"expand_group",{{"type","boolean"}}}},Json::array(),write);
+            add("objects.furniture_info","mcp.furniture_info","Inspect furniture functionality","Inspect a placed furniture object's native components and interaction readiness",{{"id",{{"type","integer"},{"minimum",1}}}},Json::array({"id"}),read);
+            add("objects.lighting_info","mcp.lighting_info","Inspect placed lighting","Read the placed mesh's lighting flags and its actual light components through validated reflection",{{"id",{{"type","integer"},{"minimum",1}}}},Json::array({"id"}),read);
+            add("objects.capabilities","mcp.capabilities","List interaction and lighting capabilities","Read configured native interactions and light configuration, without interacting, initializing entries or verifying rendered effects; filters use stored bindings",{
+                {"ids",ids},{"kind",{{"type","string"},{"enum",Json::array({"all","interactive","lights"})}}},
+                {"offset",{{"type","integer"},{"minimum",0}}},{"limit",{{"type","integer"},{"minimum",1},{"maximum",32}}}},Json::array(),read);
+            add("objects.game_ui","mcp.game_ui","Inspect furniture interface","Inspect the original active sleep or piano interface for an owned furniture object",{{"id",{{"type","integer"},{"minimum",1}}}},Json::array({"id"}),read);
+            add("objects.close_ui","mcp.close_ui","Close furniture interface","Close the original active sleep or piano interface for an owned furniture object",{
+                {"id",{{"type","integer"},{"minimum",1}}},{"kind",{{"type","string"},{"enum",Json::array({"sleep","piano"})}}}},Json::array({"id","kind"}),write);
+            add("objects.piano_key","mcp.piano_key","Play an original piano key","Press or release a real key in the active original piano interface for an owned piano",{
+                {"id",{{"type","integer"},{"minimum",1}}},{"slot",{{"type","integer"},{"minimum",0},{"maximum",255}}},
+                {"scale",{{"type","integer"},{"minimum",0},{"maximum",255}}},{"pressed",{{"type","boolean"}}}},Json::array({"id","slot","scale","pressed"}),write);
+            add("objects.interact","mcp.interact","Interact with placed furniture","Use an original client-side interaction on a placed furniture object",{
+                {"id",{{"type","integer"},{"minimum",1}}},{"index",{{"type","integer"},{"minimum",0},{"maximum",31}}}},Json::array({"id"}),write);
+            add("player.teleport","mcp.player_teleport","Teleport player","Teleport the local player to a world position in centimeters using the host player teleport service",{{"position",array}},Json::array({"position"}),write);
             add("selection.transform","mcp.transform","Transform selection","Move, rotate or scale the selection; ids optionally replaces selection, expand_group=false edits members inside groups without ungrouping, anchor=true pivots a single object around its compensated visual anchor, delta adds position/angles and multiplies scale",{{"ids",ids},{"pose",pose},{"delta",{{"type","boolean"}}},{"expand_group",{{"type","boolean"}}},{"anchor",{{"type","boolean"}}}},Json::array({"pose"}),write);
             add("objects.lock","mcp.lock","Lock or unlock objects","Lock or unlock selected objects or supplied IDs to protect them from viewport selection, movement and deletion",{{"ids",ids},{"locked",{{"type","boolean"}}},{"expand_group",{{"type","boolean"}}}},Json::array({"locked"}),write);
             add("objects.hide","mcp.hide","Hide or show objects","Hide or show selected objects, supplied IDs, or all objects (all=true); hidden objects are excluded from viewport picking and have collision disabled until shown; persists in layouts and blueprints and supports undo",{{"ids",ids},{"hidden",{{"type","boolean"}}},{"expand_group",{{"type","boolean"}}},{"all",{{"type","boolean"}}}},Json::array({"hidden"}),write);
@@ -114,8 +157,10 @@ public:
             return false;
         }
     }
+    void ResetGuide() noexcept { guide_read_.Reset(); }
     void Stop() noexcept {
         accepting_.store(false);
+        ResetGuide();
         if (service_) for (const auto& binding : bindings_) if (binding.handle.id) static_cast<void>(service_->release_tool(service_->user,binding.handle));
         bindings_.clear(); service_ = nullptr;
         { std::scoped_lock lock(calls_mutex_); calls_.clear(); }
@@ -131,7 +176,8 @@ public:
         if (call) {
             try {
                 Check(call->name == "status" || Same(call->world,c_.world),"error.changed","The world changed; submit the action again");
-                if (call->name == "scene.capture") BeginSceneImage(call->request,call->arguments);
+                if (!call->read_only && !guide_read_.Read()) ReplyGuideRequired(call->request);
+                else if (call->name == "scene.capture") BeginSceneImage(call->request,call->arguments);
                 else if (call->name == "scene.check_collision") BeginCollisionReport(call->request,call->arguments);
                 else ReplyData(call->request,Call(call->name,call->arguments));
             }
@@ -227,8 +273,8 @@ private:
         }
         for (const auto& item : c_.items) {
             if (!args.contains("boxes") && (!args.contains("ids") || Contains(wanted,item.id))) report->items.push_back(item);
-            if (const auto actor = c_.engine->Resolve(item.actor)) report->ignored.push_back(actor);
         }
+        AppendIgnoredSceneActors(c_,report->ignored);
         Handle pawn{},controller{};
         if (HasObjectHandles(c_.player) && c_.player->get_object_handles(c_.player->user,&pawn,&controller).code == 0)
             if (const auto actor = c_.engine->Resolve(pawn)) report->ignored.push_back(actor);
@@ -337,6 +383,98 @@ private:
     }
     static void CheckImage(CreativeMcp& self,bool value) { self.Check(value,"mcp.error_capture","Scene capture failed"); }
     void Check(bool condition,const char* key,const char* fallback) const { if (!condition) throw std::runtime_error(c_.localizer.Text(key,fallback)); }
+    std::optional<PointLightSettings> ParseLight(const Json& value) const {
+        if (value.is_null()) return {};
+        try { return DecodePointLight(value); }
+        catch (const std::exception&) { throw std::runtime_error(c_.localizer.Text("error.light_settings","Point lighting settings are invalid")); }
+    }
+    std::vector<LightSource> ParseSourceLights(const Json& value) const {
+        Check(value.is_array() && value.size() <= MaxSourceLights,"error.source_lights","Original lighting is unavailable or incompatible");
+        std::vector<LightSource> result; result.reserve(value.size());
+        try { for (const auto& source : value) result.push_back(DecodeLightSource(source)); }
+        catch (const std::exception&) { throw std::runtime_error(c_.localizer.Text("error.source_lights","Original lighting is unavailable or incompatible")); }
+        return result;
+    }
+    std::optional<MeshSource> ParseMeshSource(const Json& value) const {
+        if (value.is_null()) return {};
+        try { return DecodeMeshSource(value); }
+        catch (const std::exception&) { throw std::runtime_error(c_.localizer.Text("error.source_mesh","Original mesh lighting is unavailable or incompatible")); }
+    }
+    bool PrepareItem(Item& item,FurniturePolicy policy = FurniturePolicy::strict) {
+        c_.asset_inspection_loading = true;
+        try { if (!EnsurePlacementAssets(c_,item,policy)) return false; }
+        catch (...) { c_.asset_inspection_loading = false; throw; }
+        c_.asset_inspection_loading = false;
+        return true;
+    }
+    Handle PlayerController() const {
+        Handle pawn{},controller{};
+        if (HasObjectHandles(c_.player)) static_cast<void>(c_.player->get_object_handles(c_.player->user,&pawn,&controller));
+        return controller;
+    }
+    Json InspectFurniture(const Json& args) {
+        const auto id = args.at("id").get<std::uint64_t>();
+        const auto found = std::find_if(c_.items.begin(),c_.items.end(),[&](const auto& item) { return item.id == id; });
+        Check(found != c_.items.end() && c_.engine->Alive(*found),"mcp.error_ids","Invalid or missing object IDs");
+        auto info = c_.engine->FurnitureInfo(*found,PlayerController()); info["id"] = id;
+        return info;
+    }
+    Json InspectLightComponents(const LiveItem& item) {
+        Json lights = Json::array();
+        const auto inspect = [&](Handle actor) {
+            const auto object = c_.engine->Resolve(actor);
+            if (object) if (const auto component = c_.engine->ObjectField(object,"RootComponent"))
+                lights.push_back(c_.engine->InspectObject(c_.engine->Path(component)));
+        };
+        if (item.light_actor.id) inspect(item.light_actor);
+        for (const auto& light : item.source_light_actors) inspect(light.actor);
+        return lights;
+    }
+    Json InspectLighting(const Json& args) {
+        const auto id = args.at("id").get<std::uint64_t>();
+        const auto found = std::find_if(c_.items.begin(),c_.items.end(),[&](const auto& item) { return item.id == id; });
+        Check(found != c_.items.end() && c_.engine->Alive(*found),"mcp.error_ids","Invalid or missing object IDs");
+        const auto mesh = c_.engine->PrimaryComponent(*found);
+        return {{"id",id},{"mesh",mesh ? c_.engine->InspectObject(c_.engine->Path(mesh)) : Json(nullptr)},{"lights",InspectLightComponents(*found)}};
+    }
+    Json Capabilities(const Json& args) {
+        const auto kind = args.value("kind",std::string("all"));
+        Check(kind == "all" || kind == "interactive" || kind == "lights","mcp.error_arguments","Invalid tool arguments");
+        const auto offset = args.value("offset",std::size_t{}),limit = args.value("limit",std::size_t{16});
+        Check(limit > 0 && limit <= 32,"mcp.error_arguments","Invalid tool arguments");
+        const auto ids = args.contains("ids") ? Ids(args) : std::vector<std::uint64_t>{};
+        const std::unordered_set<std::uint64_t> requested(ids.begin(),ids.end());
+        std::vector<const LiveItem*> matched;
+        for (const auto& live : c_.items) {
+            if (args.contains("ids") && !requested.contains(live.id)) continue;
+            if (kind == "interactive" && live.item.furniture_class.empty()) continue;
+            if (kind == "lights" && !live.item.light && live.item.source_lights.empty()) continue;
+            matched.push_back(&live);
+        }
+        std::sort(matched.begin(),matched.end(),[](auto left,auto right) { return left->id < right->id; });
+        const auto controller = PlayerController(); Json items = Json::array();
+        for (std::size_t at = std::min(offset,matched.size()); at < matched.size() && items.size() < limit; ++at) {
+            const auto& live = *matched[at];
+            Json row{{"id",live.id},{"asset",live.item.asset},{"hidden",live.item.hidden},{"collision",live.item.collision},
+                {"interaction",{{"status","unknown"},{"reason","runtime_inspection_unavailable"}}},
+                {"lighting",{{"status","unknown"},{"reason","runtime_inspection_unavailable"}}}};
+            if (live.item.furniture_class.empty()) {
+                const auto binding = DefaultFurnitureClass(live.item.asset);
+                if (!binding.empty()) row["suggested_furniture_class"] = binding;
+            }
+            if (!c_.engine->Alive(live)) { row["reason"] = "object_unavailable"; items.push_back(std::move(row)); continue; }
+            try { row["interaction"] = c_.engine->FurnitureCapabilities(live,controller); } catch (const std::exception&) {}
+            try {
+                const auto expected = static_cast<std::size_t>(live.item.light.has_value())+live.item.source_lights.size();
+                const Json observed{{"lights",expected ? InspectLightComponents(live) : Json::array()}};
+                row["lighting"] = LightingCapabilities(observed,expected,live.item.hidden);
+            } catch (const std::exception&) {}
+            items.push_back(std::move(row));
+        }
+        const auto next = std::min(offset,matched.size())+items.size();
+        return {{"total",matched.size()},{"offset",offset},{"next_offset",next < matched.size() ? Json(next) : Json(nullptr)},
+            {"filter_basis","stored_bindings"},{"items",std::move(items)}};
+    }
     Settings SettingsNow() const { const auto settings = c_.editor_settings.load(); return settings ? *settings : Settings{}; }
     bool Busy() const { return job_.phase != Phase::idle || c_.nearby_job.has_value() || HistoryBatch(c_) || c_.history_replay.has_value() || c_.waiting_command.has_value() || c_.history.Current() != nullptr; }
     Json JobInfo() const {
@@ -349,6 +487,7 @@ private:
         return {{"ready",c_.ready},{"busy",Busy()},{"world",c_.world_path},{"revision",c_.edit_revision},{"count",c_.items.size()},{"locked_count",c_.locked_ids.size()},{"hidden_count",c_.hidden_ids.size()},{"native_edit_count",c_.native_edits.size()},{"limit",SceneLimit(c_)},
             {"selected_ids",c_.selected_ids},{"selected_native_ids",c_.selected_native_ids},{"selection_pose",SelectionPose(c_)},{"selection_ready",SelectionReady(c_)},{"clipboard_count",c_.clipboard ? c_.clipboard->items.size() : 0},{"can_undo",c_.history.UndoCount() != 0 || c_.history.Current() != nullptr},
             {"can_redo",c_.history.RedoCount() != 0},{"history_busy",c_.history_replay.has_value()},{"job",JobInfo()},{"camera",std::move(camera)},
+            {"player",{{"valid",c_.player_valid},{"position",c_.player_position}}},
             {"units",{{"position","centimeters"},{"rotation","pitch_yaw_roll_degrees"},{"scale","multipliers"}}},{"game_screenshot_available",ImagesAvailable()}};
     }
     void Begin(std::string operation,Phase phase,std::size_t total = 0) {
@@ -524,6 +663,15 @@ private:
         if (name == "scene.list") return Scene(args);
         if (name == "native.list") return NativeList(args);
         Check(c_.active && c_.ready,"mcp.error_world","The current world is not ready for editing");
+        if (name == "objects.furniture_info") return InspectFurniture(args);
+        if (name == "objects.lighting_info") return InspectLighting(args);
+        if (name == "objects.capabilities") return Capabilities(args);
+        if (name == "objects.game_ui") {
+            const auto id = args.at("id").get<std::uint64_t>();
+            const auto item = std::find_if(c_.items.begin(),c_.items.end(),[&](const auto& entry) { return entry.id == id; });
+            Check(item != c_.items.end() && c_.engine->Alive(*item),"mcp.error_ids","Invalid or missing object IDs");
+            auto info = c_.engine->FurnitureGameUI(*item,PlayerController()); info["id"] = id; return info;
+        }
         if (name == "scene.trace") {
             const auto start = args.at("start").get<Vector>(),end = args.at("end").get<Vector>();
             Check(Finite(start) && Finite(end),"mcp.error_arguments","Invalid tool arguments");
@@ -531,14 +679,60 @@ private:
             Handle pawn{},controller{};
             if (HasObjectHandles(c_.player) && c_.player->get_object_handles(c_.player->user,&pawn,&controller).code == 0)
                 if (const auto actor = c_.engine->Resolve(pawn)) ignored.push_back(actor);
-            if (args.value("ignore_placed",true)) for (const auto& item : c_.items)
-                if (const auto actor = c_.engine->Resolve(item.actor)) ignored.push_back(actor);
+            if (args.value("ignore_placed",true)) AppendIgnoredSceneActors(c_,ignored);
             const auto hit = c_.engine->TraceRay(start,end,ignored);
             if (!hit) return {{"hit",false}};
             return {{"hit",true},{"position",hit->first},{"normal",hit->second},{"distance",editor::geometry::Length(editor::geometry::Sub(hit->first,start))}};
         }
         Check(!Busy(),"mcp.error_busy","Another scene operation is still running; poll status before editing again");
+        if (name == "objects.close_ui" || name == "objects.piano_key") {
+            const auto id = args.at("id").get<std::uint64_t>();
+            const auto item = std::find_if(c_.items.begin(),c_.items.end(),[&](const auto& entry) { return entry.id == id; });
+            Check(item != c_.items.end() && c_.engine->Alive(*item),"mcp.error_ids","Invalid or missing object IDs");
+            if (name == "objects.close_ui") c_.engine->FurnitureCloseUI(*item,PlayerController(),args.at("kind").get<std::string>());
+            else {
+                Check(args.at("slot").is_number_integer() && args.at("scale").is_number_integer(),"mcp.error_arguments","Invalid tool arguments");
+                const auto slot = args.at("slot").get<std::int64_t>(),scale = args.at("scale").get<std::int64_t>();
+                Check(slot >= 0 && slot <= 255 && scale >= 0 && scale <= 255,"mcp.error_arguments","Invalid tool arguments");
+                c_.engine->FurniturePianoKey(*item,PlayerController(),static_cast<std::uint8_t>(slot),static_cast<std::uint8_t>(scale),args.at("pressed").get<bool>());
+            }
+            return {{"accepted",true}};
+        }
+        if (name == "assets.inspect") {
+            const auto asset = args.at("asset").get<std::string>();
+            Check(AssetPath(asset),"mcp.error_arguments","Invalid tool arguments");
+            const auto paths = args.value("objects",std::vector<std::string>{asset});
+            const auto package = asset.substr(0,asset.rfind('.'))+".";
+            Check(!paths.empty() && paths.size() <= 8 && std::all_of(paths.begin(),paths.end(),[&](const auto& path) {
+                return path.size() <= 1024 && path.starts_with(package);
+            }),"mcp.error_arguments","Invalid tool arguments");
+            c_.asset_inspection_loading = true;
+            try {
+                if (!EnsureWorldAsset(c_,asset)) return {{"loading",true},{"asset",asset}};
+            } catch (...) { c_.asset_inspection_loading = false; throw; }
+            c_.asset_inspection_loading = false;
+            Json objects = Json::array();
+            for (const auto& path : paths) objects.push_back(c_.engine->InspectObject(path));
+            return {{"loading",false},{"asset",asset},{"objects",std::move(objects)}};
+        }
         if (name == "selection.set") { SelectIds(args,true); return StatusInfo(); }
+        if (name == "player.teleport") {
+            const auto& position = args.at("position");
+            Check(position.is_array() && position.size() == 3,"mcp.error_arguments","Invalid tool arguments");
+            Pose destination; destination.position = position.get<Vector>();
+            Check(destination.Valid(),"mcp.error_arguments","Invalid tool arguments");
+            Check(c_.player && c_.player->snapshot && c_.player_teleport && c_.player_teleport->teleport && c_.session_world.id,
+                "error.teleport_unavailable","Player teleport is unavailable");
+            AnomalyNtePlayerSnapshotV1 player{sizeof(player)};
+            Check(c_.player->snapshot(c_.player->user,&player).code == 0 && (player.flags&ANOMALY_NTE_SNAPSHOT_V1_VALID) &&
+                !(player.flags&ANOMALY_NTE_SNAPSHOT_V1_STALE) && player.handle.id,"error.teleport_unavailable","Player teleport is unavailable");
+            AnomalyNtePlayerTeleportRequestV1 request{sizeof(request)};
+            request.world = c_.session_world; request.player = player.handle;
+            std::copy(destination.position.begin(),destination.position.end(),request.position);
+            Check(c_.player_teleport->teleport(c_.player_teleport->user,&request).code == 0,
+                "error.player_teleport_failed","Could not teleport the player");
+            return {{"accepted",true},{"position",destination.position}};
+        }
         if (name == "objects.spawn") {
             const auto& source = args.at("items"); Check(source.is_array() && !source.empty() && source.size() <= Limits::SpawnBatch,"mcp.error_arguments","Invalid tool arguments");
             Check(c_.items.size()+source.size() <= SceneLimit(c_),"error.limit","The scene object limit has been reached");
@@ -546,14 +740,138 @@ private:
             for (const auto& value : source) {
                 Item item; item.asset = value.at("asset").get<std::string>(); item.pose = Patch({},value.value("pose",Json::object()),false); item.collision = value.value("collision",true); item.hidden = value.value("hidden",false);
                 bool has_cd{}; item.custom_data = ParseCustomData(value, has_cd);
+                if (value.contains("light")) item.light = ParseLight(value.at("light"));
+                if (value.contains("source_lights")) item.source_lights = ParseSourceLights(value.at("source_lights"));
+                if (value.contains("mesh_source")) item.source_mesh = ParseMeshSource(value.at("mesh_source"));
+                item.furniture_class = value.contains("furniture_class")
+                    ? value.at("furniture_class").get<std::string>() : DefaultFurnitureClass(item.asset);
+                Check(item.furniture_class.empty() || FurnitureClassPath(item.furniture_class),"error.furniture_class","The furniture class is unavailable or incompatible");
                 Check(AssetPath(item.asset),"error.mesh","The engine did not accept this mesh");
                 const auto placement = value.value("placement",std::string{"raw"});
                 Check(placement == "raw" || placement == "anchor" || placement == "surface","mcp.error_arguments","Invalid tool arguments");
                 const SpawnMode mode = placement == "surface" ? SpawnMode::surface : placement == "anchor" ? SpawnMode::anchor : SpawnMode::raw;
                 items.emplace_back(std::move(item), mode, value.value("align_surface",false), value.value("ignore_placed",false));
+                if (!value.contains("furniture_class")) items.back().furniture_policy = FurniturePolicy::automatic;
             }
             Begin("spawn",Phase::queue,items.size()); BeginEdit(c_,EditKind::place); c_.restore_queue.assign(items.begin(),items.end()); c_.spawn_selection.clear(); c_.select_spawned = true;
             return {{"accepted",true},{"job",JobInfo()}};
+        }
+        if (name == "objects.set_furniture" || name == "objects.set_source_lights") {
+            const bool furniture = name == "objects.set_furniture";
+            std::optional<std::string> actor_class;
+            std::optional<bool> collision;
+            if (furniture && args.contains("furniture_class")) actor_class = args.at("furniture_class").get<std::string>();
+            if (furniture && args.contains("collision")) collision = args.at("collision").get<bool>();
+            Check(!actor_class || actor_class->empty() || FurnitureClassPath(*actor_class),"error.furniture_class","The furniture class is unavailable or incompatible");
+            const auto asset = furniture ? args.value("asset",std::string{}) : std::string{};
+            Check(!furniture || actor_class || (!args.contains("asset") && !collision.has_value()),"mcp.error_arguments","Invalid tool arguments");
+            Check(asset.empty() || AssetPath(asset),"error.asset","Only valid /Game or /Engine asset paths are accepted");
+            const auto sources = furniture ? std::vector<LightSource>{} : ParseSourceLights(args.at("source_lights"));
+            const bool set_mesh_source = !furniture && args.contains("mesh_source");
+            const auto mesh_source = set_mesh_source ? ParseMeshSource(args.at("mesh_source")) : std::optional<MeshSource>{};
+            const auto target_ids = args.contains("ids")
+                ? (args.value("expand_group",!furniture || actor_class.has_value()) ? SelectItems(c_.items,{},Ids(args),SelectionMode::replace) : Ids(args))
+                : c_.selected_ids;
+            Check(!target_ids.empty(),"mcp.error_ids","Invalid or missing object IDs");
+            Check(!AnyLocked(c_,target_ids),"status.locked","Selected objects are locked; unlock them first");
+            const std::unordered_set<std::uint64_t> targets(target_ids.begin(),target_ids.end());
+            std::unordered_map<std::uint64_t,Item> replacements;
+            const bool automatic = furniture && !actor_class.has_value();
+            std::vector<std::uint64_t> fallback_ids;
+            for (const auto& live : c_.items) if (targets.contains(live.id)) {
+                if (furniture) {
+                    auto next = FurnitureReplacement(live.item,actor_class,asset,collision);
+                    if (!next) continue;
+                    if (!PrepareItem(*next,automatic ? FurniturePolicy::automatic : FurniturePolicy::strict))
+                        return {{"loading",true},{"asset",c_.loading_path}};
+                    // A failed class load ends preflight before any existing actor is replaced.
+                    if (automatic && next->furniture_class.empty())
+                        return {{"loading",false},{"updated",0},{"count",c_.items.size()},{"fallback_ids",Json::array({live.id})}};
+                    replacements.emplace(live.id,std::move(*next));
+                } else {
+                    auto spec = live.item;
+                    spec.source_lights = sources;
+                    if (set_mesh_source) spec.source_mesh = mesh_source;
+                    if ((live.item.source_mesh != spec.source_mesh || !SameSourceLightLayout(live.item.source_lights,sources)) &&
+                        !PrepareItem(spec)) return {{"loading",true},{"asset",c_.loading_path}};
+                    if (set_mesh_source && live.item.source_mesh != mesh_source)
+                        replacements.emplace(live.id,std::move(spec));
+                }
+            }
+            if (furniture && replacements.empty()) return {{"loading",false},{"updated",0},{"count",c_.items.size()}};
+            BeginEdit(c_,furniture ? EditKind::furniture : EditKind::lighting);
+            std::size_t updated{};
+            bool selection_cleared{};
+            try {
+                for (auto& live : c_.items) if (targets.contains(live.id)) {
+                    if (const auto next = replacements.find(live.id); next != replacements.end()) {
+                        LiveItem replacement;
+                        try { replacement = c_.engine->Spawn(next->second,live.id,false); }
+                        catch (const std::runtime_error& error) {
+                            if (!automatic || c_.engine->Faulted()) throw;
+                            // The original object is already a mesh. Keep it and its stable actor handle.
+                            WarnFurnitureFallback(c_,next->second.furniture_class,error.what());
+                            fallback_ids.push_back(live.id);
+                            continue;
+                        }
+                        try { if (!selection_cleared) { SetSelection(c_,{}); selection_cleared = true; } }
+                        catch (...) { try { c_.engine->Destroy(replacement); } catch (...) {} throw; }
+                        try { c_.discarded_previews.push_back(std::move(live)); }
+                        catch (...) { try { c_.engine->Destroy(replacement); } catch (...) {} throw; }
+                        live = std::move(replacement);
+                    } else {
+                        if (furniture || live.item.source_lights == sources) continue;
+                        c_.engine->SetSourceLights(live,sources);
+                    }
+                    ++updated;
+                }
+            } catch (...) {
+                FinishEdit(c_);
+                if (updated) { ++c_.edit_revision; ++c_.scene_revision; c_.editor_frame.store({}); }
+                throw;
+            }
+            FinishEdit(c_);
+            if (updated) { ++c_.edit_revision; ++c_.scene_revision; c_.editor_frame.store({}); }
+            Json result{{"loading",false},{"updated",updated},{"count",c_.items.size()}};
+            if (!fallback_ids.empty()) result["fallback_ids"] = std::move(fallback_ids);
+            return result;
+        }
+        if (name == "objects.interact") {
+            const auto id = args.at("id").get<std::uint64_t>();
+            const auto found = std::find_if(c_.items.begin(),c_.items.end(),[&](const auto& item) { return item.id == id; });
+            Check(found != c_.items.end() && c_.engine->Alive(*found),"mcp.error_ids","Invalid or missing object IDs");
+            Check(!c_.locked_ids.contains(id),"status.locked","Selected objects are locked; unlock them first");
+            const auto controller = PlayerController();
+            if (args.contains("index")) {
+                Check(args.at("index").is_number_integer(),"mcp.error_arguments","Invalid tool arguments");
+                const auto index = args.at("index").get<std::int64_t>();
+                Check(index >= 0 && index <= 31,"mcp.error_arguments","Invalid tool arguments");
+                c_.engine->InteractFurniture(*found,controller,static_cast<std::int32_t>(index));
+            } else c_.engine->InteractFurniture(*found,controller);
+            auto info = c_.engine->FurnitureInfo(*found,controller); info["id"] = id;
+            return info;
+        }
+        if (name == "objects.set_light") {
+            const auto light = ParseLight(args.at("light"));
+            const auto target_ids = args.contains("ids")
+                ? (args.value("expand_group",true) ? SelectItems(c_.items,{},Ids(args),SelectionMode::replace) : Ids(args))
+                : c_.selected_ids;
+            Check(!target_ids.empty(),"mcp.error_ids","Invalid or missing object IDs");
+            Check(!AnyLocked(c_,target_ids),"status.locked","Selected objects are locked; unlock them first");
+            const std::unordered_set<std::uint64_t> target_set(target_ids.begin(),target_ids.end());
+            BeginEdit(c_,EditKind::lighting);
+            std::size_t updated{};
+            try {
+                for (auto& item : c_.items)
+                    if (target_set.contains(item.id) && item.item.light != light) { c_.engine->SetLight(item,light); ++updated; }
+            } catch (...) {
+                FinishEdit(c_);
+                if (updated) { ++c_.edit_revision; ++c_.scene_revision; c_.editor_frame.store({}); }
+                throw;
+            }
+            FinishEdit(c_);
+            if (updated) { ++c_.edit_revision; ++c_.scene_revision; c_.editor_frame.store({}); }
+            return StatusInfo();
         }
         if (name == "objects.set_variant") {
             bool provided{};
@@ -590,11 +908,7 @@ private:
             const auto add_ign = [&](Handle h) { if (const auto a = c_.engine->Resolve(h)) ignored.push_back(a); };
             Handle pawn{}, controller{};
             if (HasObjectHandles(c_.player) && c_.player->get_object_handles(c_.player->user, &pawn, &controller).code == 0) add_ign(pawn);
-            for (const auto& item : c_.items) add_ign(item.actor);
-            for (const auto& item : c_.discarded_previews) add_ign(item.actor);
-            if (c_.free_cam_actor.actor.id) add_ign(c_.free_cam_actor.actor);
-            if (c_.load_anchor.actor.id) add_ign(c_.load_anchor.actor);
-            if (c_.selection_assembly) add_ign(c_.selection_assembly->root.actor);
+            AppendIgnoredSceneActors(c_,ignored);
             auto pick_res = c_.engine->PickNativeAlongRay(start, diff, dist, ignored);
             if (pick_res.candidates.empty()) {
                 return {{"hit", false}, {"hit_fastgeo", pick_res.hit_fastgeo}, {"picked_id", nullptr}, {"candidates", Json::array()}};
@@ -655,11 +969,7 @@ private:
             const auto add_ign = [&](Handle h) { if (const auto a = c_.engine->Resolve(h)) ignored.push_back(a); };
             Handle pawn{}, controller{};
             if (HasObjectHandles(c_.player) && c_.player->get_object_handles(c_.player->user, &pawn, &controller).code == 0) add_ign(pawn);
-            for (const auto& item : c_.items) add_ign(item.actor);
-            for (const auto& item : c_.discarded_previews) add_ign(item.actor);
-            if (c_.free_cam_actor.actor.id) add_ign(c_.free_cam_actor.actor);
-            if (c_.load_anchor.actor.id) add_ign(c_.load_anchor.actor);
-            if (c_.selection_assembly) add_ign(c_.selection_assembly->root.actor);
+            AppendIgnoredSceneActors(c_,ignored);
             auto scan = c_.engine->ScanNativeInArea(center, radius, query, limit, ignored);
             Json items = Json::array();
             std::vector<std::uint64_t> tracked_ids;
@@ -1034,22 +1344,30 @@ private:
         { std::scoped_lock lock(replies_mutex_); replies_.push_back({request,std::move(data),error}); schedule = !reply_scheduled_; reply_scheduled_ = true; }
         if (schedule) { Handle task{}; if (scheduler_->schedule(scheduler_->user,0,Flush,this,&task).code != 0) { std::scoped_lock lock(replies_mutex_); reply_scheduled_ = false; replies_.clear(); } }
     }
+    void ReplyGuideRequired(Handle request) {
+        ReplyData(request,{{"error",{{"code","guide_required"},{"message",c_.localizer.Text("mcp.error_guide_required",
+            "Call anomaly.creative-mode.guide before changing this scene")}}}},true);
+    }
     static void ANOMALY_CALL Invoke(void* raw,Handle request,AnomalyStringViewV1 arguments) noexcept {
         auto& binding = *static_cast<Binding*>(raw); auto& self = *binding.self;
         try {
             if (!self.accepting_.load()) { self.ReplyData(request,{{"error",{{"code","tools_initializing"}}}},true); return; }
             const auto view = self.c_.view.load();
             auto args = Json::parse(arguments.data,arguments.data+arguments.size);
+            if (!binding.read_only && !self.guide_read_.ReadAfterDelivery()) { self.ReplyGuideRequired(request); return; }
             if (binding.name == "guide") {
-                const auto result = Json{{"content",Json::array({{{"type","text"},{"text",std::string(McpGuideText)}}})}}.dump();
-                static_cast<void>(self.service_->complete(self.service_->user,request,StringView(result)));
+                const auto snapshot = self.guide_read_.Snapshot();
+                const auto result = Json{{"content",Json::array({{{"type","text"},{"text",ScopedMcpGuide(McpGuideText)}}})}}.dump();
+                self.guide_read_.Deliver(snapshot,[&] {
+                    return self.service_->complete(self.service_->user,request,StringView(result)).code == 0;
+                });
             } else if (binding.name == "catalog.search") self.ReplyData(request,self.Catalog(args));
             else if (binding.name == "scene.list") self.ReplyData(request,self.Scene(args));
             else if (binding.name == "native.list") self.ReplyData(request,self.NativeList(args));
             else if (!view->ready) {
                 if (binding.name == "status") self.ReplyData(request,{{"ready",false},{"busy",false},{"world",view->world_path},{"count",view->items.size()},{"native_edit_count",view->native_edits ? view->native_edits->size() : 0},{"status",view->status},{"revision",view->edit_revision},{"selected_ids",view->selected_ids},{"selected_native_ids",view->selected_native_ids},{"game_screenshot_available",false}});
                 else self.ReplyData(request,{{"error",{{"code","world_not_ready"},{"message",view->status}}}},true);
-            } else { std::scoped_lock lock(self.calls_mutex_); self.calls_.push_back({request,view->world,binding.name,std::move(args)}); }
+            } else { std::scoped_lock lock(self.calls_mutex_); self.calls_.push_back({request,view->world,binding.name,std::move(args),binding.read_only}); }
         }
         catch (const std::exception& error) { try { self.ReplyData(request,{{"error",{{"code","operation_failed"},{"message",error.what()}}}},true); } catch (...) {} }
         catch (...) { try { self.ReplyData(request,{{"error",{{"code","operation_failed"},{"message",self.c_.localizer.Text("error.update","The editor operation failed")}}}},true); } catch (...) {} }
@@ -1080,6 +1398,7 @@ private:
     unsigned image_phase_{};
     std::deque<Binding> bindings_;
     std::atomic_bool accepting_{};
+    McpGuideGate guide_read_;
     std::mutex calls_mutex_;
     std::deque<CallRequest> calls_;
     std::mutex replies_mutex_;
