@@ -6,7 +6,7 @@ The runtime package ships with user-facing built-in plugins. Like third-party pl
 > Features such as coordinates, Entity ESP and WalletCollector depend on a [Profile](nte-profiles.md). When the active Profile is missing a signature or offset, or validation does not pass, the plugin still loads but its features show as unavailable.
 
 > [!NOTE]
-> `Nearby Pickup`, `Movement Hold Probe`, `Map Spawn Exporter`, `Teleport Landmarks Probe` and Navmesh Demo are developer test packages: neither the default build nor the released runtime package contains them, and only a runtime package built with `build.cmd testplugins` includes them (see [Building from source](../developer-guide/building.md)). The other plugins ship with the release runtime package.
+> `Nearby Pickup`, `Movement Hold Probe`, `Map Spawn Exporter`, `ModNameExport`, `Teleport Landmarks Probe` and Navmesh Demo are developer test packages. Only a runtime package built with `build.cmd testplugins` includes them (see [Building from source](../developer-guide/building.md)). The other plugins ship with the release runtime package.
 
 ## Better Pose
 
@@ -182,6 +182,14 @@ On the Pink Paw map the plugin also broadcasts compatible coordinate messages, f
 > [!NOTE]
 > The Custom UID manifest currently declares `builds: ["nte-*"]`, but the signatures and layouts built into the plugin have only been validated on known game versions. The host only provides generic signature scanning, scheduling, object snapshots and name resolution; the plugin checks its own signatures, object layouts and vtables at runtime, shows as unavailable when a check fails, and never writes anyway.
 
+## Light Draw Distance
+
+Enable `anomaly.light-distance` under **Plugins > Installed**. Use the slider to adjust the draw distance of loaded lights in homes, CreativeMode, and city streets from 1× to 10× in 0.1 steps. The presets are 1× (original), 2×, 3× (default), and 5×. The plugin saves your selection automatically. **Applied** means the game confirmed both rendering settings.
+
+At 3×, a light with an 80 m draw limit can render up to 240 m away. Occlusion, fading, and scene loading still affect visibility. The plugin leaves brightness, color, and illumination radius unchanged. Longer distances can increase GPU load.
+
+Disabling the plugin restores the previous values where possible and preserves subsequent changes made by other tools. If the world is unavailable during a map change, restoration may fail. The plugin logs restoration and save failures and continues unloading. An invalid saved multiplier falls back to 3×.
+
 ## Camera Tools
 
 | | |
@@ -214,6 +222,12 @@ Disable the original `NTETeleportCamera` mod first. Restart the game once if its
 loaded. The plugin supports hot reload. Disabling or reloading it mid-flight restores the view and interface.
 If the game had already paused world rendering and the same loading screen is still active, the plugin
 restores that pause once the interface is visible again. The next qualifying transfer starts a new sequence.
+
+## Auto Daily
+
+Enable `yu-1021.daily` under **Plugins > Installed**. Turn on the main switch and select the stages you want to run. You can run dungeons, collect café income, and claim daily and periodic rewards. The dungeon stage uses Clone Enter and lets you select the dungeon, difficulty, and number of runs.
+
+Enable automatic startup to run the selected stages in order after the world loads. You can stop the routine from the panel at any time.
 
 ## WalletCollector
 
@@ -280,17 +294,22 @@ Besides ordinary buttons, the catalog also lists tabs / radio buttons (type show
 | --- | --- |
 | **ID** | `anomaly.creative-mode` |
 | **Purpose** | Browses rendered model thumbnails, places furniture, roads, shapes and parked vehicles in the current world, and edits/saves placements with world-space handles. |
-| **Required services** | `anomaly.ui/window/input/texture/texture.gpu/localization/core/config/storage/scheduler/profile/json`, `anomaly.interop.signature`, `anomaly.ue5.build/ahud/objects/framework`, and `anomaly.nte.session/player` (V1); `anomaly.ue5.names` (V2) |
+| **Required services** | `anomaly.ui/window/input/texture/texture.gpu/localization/core/config/storage/scheduler/profile/json/mcp/game-lifecycle`, `anomaly.interop.signature`, `anomaly.ue5.build/ahud/objects/framework`, and `anomaly.nte.session/player` (V1), plus `anomaly.ue5.names` (V2) |
 | **Requires Profile** | Yes; the packaged `profile/compatibility.profile.json` and reflected native function contracts must validate. |
+
+CreativeMode ships with the standard runtime. Enable it under **Plugins > Installed** to open the asset browser and editing toolbar.
 
 The **Asset browser** has categories and folders on the left, thumbnail cards in the center, and a model viewer on the right. The engine renders models offscreen and shares their GPU textures directly, without CPU readback. It generates 256×256 images one at a time for the current page and selected model, caching up to 64 images. A single material-preview pipeline retains base color and emissive materials with fixed exposure, a plain dark background and no vignette or world color grading. Right-drag to orbit and use the wheel to zoom. Dragging prioritizes the viewer, reuses its model, render target and imported GPU texture, and coalesces requests every 33 ms. Hiding the browser stops capture. UI, categories and common object names support Chinese; resource paths retain their original identifiers. The catalog comes from the engine asset registry, including unloaded StaticMesh and SkeletalMesh assets. A Worker builds the catalog and caches it by game build under the plugin state directory's `asset-catalog-v1-*.json`. The same version reads this cache directly; a changed game build or manual refresh queries the registry again. Cache shards stay below the Host's 4 MiB entry limit, commit their index last, and rebuild when damaged. Enter a complete mesh path under **Fine adjustment** if needed. Selecting or dropping an unloaded model starts asynchronous loading and completes its preview or placement afterward, without visiting its original area. Time waiting in the queue does not count as a generation timeout.
 
 With the host menu open and the cursor released, drag an asset card out of the window and release over a world surface to place the model there. Cards can also be selected and placed while their thumbnail is loading or unavailable. Alternatively, **Place** starts a collision-free preview with a yellow outline that follows the view, and **Place here** fixes it. Dragging a preview handle stops it following the camera; start the preview again to resume following.
 
-Click a placed object in the world or select it in **Edit placements**. The selected object has a blue outline. Move arrows, rotation rings and scale squares are visible together by default; drag the appropriate handle to adjust the same object without switching modes. The toolbar and W / E / R independently toggle each handle group's visibility. Hold Shift for fine adjustment or Ctrl to snap, and right-click or press Esc to cancel the current drag. Numeric fields are collapsed under **Details and fine adjustment**. Duplicate along world X, snap to grid, or delete from the placement panel. Up to 512 objects can be placed. Vehicles are fixed models without driving or vehicle interactions. Collision requires the mesh's original collision body or physics asset; scaled basic cubes are useful for solid platforms.
+Click a placed object in the world or select it in **Edit placements**. The selected object has a blue outline. Drag the arrows, rings, or squares to move, rotate, or scale it. The toolbar and W / E / R independently toggle each handle group's visibility. Hold Shift for fine adjustment or Ctrl to snap, and right-click or press Esc to cancel the current drag. Numeric fields are collapsed under **Details and fine adjustment**. The object limit defaults to 100,000 and can be adjusted in **Layout and settings**. Vehicles are fixed models without driving or vehicle interactions. Collision requires the mesh's original collision body or physics asset.
 
-Settings save automatically through `anomaly.config`. **Save current layout** separately replaces the previously saved layout and excludes the preview. Restore requires an empty placement list in the same world, adds one object per update, and can be stopped while keeping completed placements. Restoration is manual and the game's original map data is never changed.
-Disabling or reloading lets engine-owned lifespans remove the objects within five unpaused game seconds. Save before stopping. Camera Tools' free camera can be used alongside this plugin.
+**Furniture and lights.** CreativeMode automatically binds native interactions for recognized furniture. If binding fails, it displays a warning and keeps the static model. Leave space to approach seats. **Never scale interactive furniture or a group containing it.** Scaling can misalign seated animations, interaction points, and piano cameras. For objects with original lighting, you can toggle their lights in the panel.
+
+**Layouts and blueprints.** Save your layout or export a blueprint before disabling or reloading the plugin. **Save current layout** replaces the previous save and excludes previews. To restore it, return to the same world and clear the placement list. In the blueprint tab, export the selection or all placed objects to an `.anobp` file. On import, restore the original positions in the same world or place the blueprint in front of the player.
+
+**Native objects.** You can move, hide, and restore supported world objects. On shutdown, the plugin attempts to restore tracked native objects. The engine removes spawned objects as game time advances. Larger scenes can take longer.
 
 ## Scene Loader
 
@@ -424,6 +443,16 @@ final star rating and rewards.
 Click **Hotkey** and press a new key to save it, or press `Esc` to cancel. If the key is already in use,
 choose another key or use **Finish with full stars**.
 
+## Time of Day
+
+`Time of Day` (`tpwalk1145.time-of-day`) jumps the local world time to a chosen hour and can lock it there.
+
+Once in the world the window shows the current game time. Pick the target with the **Hour** and **Minute** fields and click **Apply** to jump; **Sync now** fills the fields with the current time, and the **Dawn 06:00 / Noon 12:00 / Dusk 18:00 / Midnight 00:00** presets jump immediately. **Lock time** keeps re-applying the locked moment; the button turns into **Unlock time**, and clicking it again lets time flow again.
+
+The bottom of the window also controls the weather: it shows the current weather index, the **Default / Sunny / Rain / Snow** buttons call the game's own weather switch, and **Lock weather** keeps re-applying the selected value until you unlock it.
+
+Both time and weather writes go through the game's world sky object (`UltraDynamicSkyBase`, live instance `Ultra_Dynamic_Sky_HT_C`). The plugin validates the reflected function signatures before binding and degrades the affected feature with a reason when one does not match; the `ParmsSize` values and call counters at the bottom of the window are there for diagnosis. These features only change local visuals and never touch server state; time and weather are replicated by the server, so an online session may correct them. Disabling or reloading the plugin releases the locks.
+
 ## autofish
 
 `autofish` (`b1ank.autofish`) supports automatic casting at ordinary fishing spots, reeling in after a bite, following the green bar while reeling, and continuous fishing. Open the fishing interface and aim at the water first; after changing fishing spots, cast once manually, then turn on **Enable autofish**.
@@ -431,6 +460,14 @@ choose another key or use **Finish with full stars**.
 **Auto-buy bait when empty** lets you pick the bait type and the amount per purchase, and shows the unit price, total cost and stock. When the currently equipped bait runs out, it equips existing stock of the selected bait first and only buys when there is no stock, waiting for the purchase to arrive before continuing. This feature spends in-game currency, and it pauses when the balance is insufficient or a request does not complete, to avoid duplicate purchases.
 
 **Auto sell fish** shows the storage count and the locked count, and once the adjustable threshold is reached it calls the game's one-click fish selling flow and follows its retention rules. Selling only happens between fishing sessions, and fishing continues after the stock decreases. The configuration and the cast point are saved by a background task. The fish-catch display is sped up; the plugin does not offer experimental features such as instant bites or skipping the reeling minigame.
+
+## GodMode
+
+`GodMode` (`nekoniko.godmode`) takes effect as soon as it is enabled and restores the game's original values when it is disabled. The plugin has no window and no separate toggle: enabling the plugin is the switch.
+
+While enabled it keeps the local character's health at its maximum every frame, opens the game's own damage-limit switches (`LimitCanbeDamage`, `LimitReduceHP`, `LimitHitBack`, `LimitBeLinked`, `LimitSuppress`, `LimitFloating_HitDown`, `LimitFloating_Floating`, `LimitTraction`, `LimitHitPause`), closes `IgnoreLimitCanbeDamage`, and clears local fall damage with a raised fall-damage threshold.
+
+Every field it changes is recorded before the first write and restored on the game thread when the plugin is stopped or reloaded. The damage limits, fall-damage floats, and health fields are all resolved by reflected property names and verified by field type before use, while the engine globals and base layout come from the Profile; if any field fails verification, that part is skipped while the rest keeps working.
 
 ## Managing plugins
 

@@ -36,6 +36,9 @@ inline bool AssetPath(std::string_view path) {
         path.find_first_of(":\\\"'\r\n\t ") == std::string_view::npos &&
         path.find('\0') == std::string_view::npos;
 }
+inline bool FurnitureClassPath(std::string_view path) {
+    return path.starts_with("/Game/") && path.ends_with("_C") && AssetPath(path);
+}
 inline bool FolderPath(std::string_view path) {
     if (path.size() < 6 || path.size() > 512 || !(path.starts_with("/Game/") || path.starts_with("/Engine/")) || !path.ends_with('/')) return false;
     return path.find("..") == std::string_view::npos && path.find("//") == std::string_view::npos &&
@@ -157,6 +160,97 @@ inline void SetColorSlot(std::vector<float>& data, std::size_t index, float valu
     data[index] = value;
     NormalizeCustomData(data);
 }
+struct PointLightSettings {
+    double intensity{1500};
+    double radius{500};
+    Vector color{1,0.78,0.55};
+    Vector offset{}; // Local mesh coordinates, in centimeters.
+    bool enabled{true};
+    bool shadows{true};
+    bool operator==(const PointLightSettings&) const = default;
+};
+inline bool ValidPointLight(const PointLightSettings& light) {
+    const auto range = [](double value,double low,double high) { return std::isfinite(value) && value >= low && value <= high; };
+    return range(light.intensity,0,1000000) && range(light.radius,1,20000) &&
+        std::all_of(light.color.begin(),light.color.end(),[&](double value) { return range(value,0,1); }) &&
+        std::all_of(light.offset.begin(),light.offset.end(),[&](double value) { return range(value,-100000,100000); });
+}
+inline nlohmann::json EncodePointLight(const PointLightSettings& light) {
+    if (!ValidPointLight(light)) throw std::runtime_error("Invalid point light settings");
+    return {{"intensity",light.intensity},{"radius",light.radius},{"color",light.color},{"offset",light.offset},
+        {"enabled",light.enabled},{"shadows",light.shadows}};
+}
+inline PointLightSettings DecodePointLight(const nlohmann::json& json) {
+    PointLightSettings light;
+    json.at("intensity").get_to(light.intensity); json.at("radius").get_to(light.radius);
+    const auto& color = json.at("color"); const auto& offset = json.at("offset");
+    if (!color.is_array() || color.size() != 3 || !offset.is_array() || offset.size() != 3)
+        throw std::runtime_error("Invalid point light vector");
+    color.get_to(light.color); offset.get_to(light.offset);
+    json.at("enabled").get_to(light.enabled); json.at("shadows").get_to(light.shadows);
+    if (!ValidPointLight(light)) throw std::runtime_error("Invalid point light settings");
+    return light;
+}
+inline bool SourceObjectPath(std::string_view asset,std::string_view object) {
+    if (!asset.starts_with("/Game/") || !AssetPath(asset)) return false;
+    const auto package = asset.substr(0,asset.rfind('.'));
+    const auto control = [](unsigned char value) { return value < 0x20 || value == 0x7f; };
+    return object.size() > package.size()+1 && object.size() <= 1024 && object.starts_with(package) &&
+        object[package.size()] == '.' && !object.ends_with('.') && !object.ends_with(':') &&
+        object.find("..") == std::string_view::npos && object.find("::") == std::string_view::npos &&
+        object.find_first_of("\\\"' ") == std::string_view::npos &&
+        std::none_of(asset.begin(),asset.end(),control) && std::none_of(object.begin(),object.end(),control);
+}
+struct MeshSource {
+    std::string asset;
+    std::string object;
+    bool operator==(const MeshSource&) const = default;
+};
+inline bool ValidMeshSource(const MeshSource& mesh) { return SourceObjectPath(mesh.asset,mesh.object); }
+inline nlohmann::json EncodeMeshSource(const MeshSource& mesh) {
+    if (!ValidMeshSource(mesh)) throw std::runtime_error("Invalid source mesh reference");
+    return {{"asset",mesh.asset},{"object",mesh.object}};
+}
+inline MeshSource DecodeMeshSource(const nlohmann::json& json) {
+    MeshSource mesh;
+    json.at("asset").get_to(mesh.asset); json.at("object").get_to(mesh.object);
+    if (!ValidMeshSource(mesh)) throw std::runtime_error("Invalid source mesh reference");
+    return mesh;
+}
+inline constexpr std::size_t MaxSourceLights = 32;
+struct LightSource {
+    std::string asset;
+    std::string object;
+    Vector offset{};
+    Vector rotation{};
+    bool enabled{true};
+    bool operator==(const LightSource&) const = default;
+};
+inline bool SameSourceLightLayout(const std::vector<LightSource>& a,const std::vector<LightSource>& b) {
+    return std::equal(a.begin(),a.end(),b.begin(),b.end(),[](const LightSource& x,const LightSource& y) {
+        return x.asset == y.asset && x.object == y.object && x.offset == y.offset && x.rotation == y.rotation;
+    });
+}
+inline bool ValidLightSource(const LightSource& light) {
+    const auto range = [](double value,double limit) { return std::isfinite(value) && value >= -limit && value <= limit; };
+    return SourceObjectPath(light.asset,light.object) &&
+        std::all_of(light.offset.begin(),light.offset.end(),[&](double value) { return range(value,100000); }) &&
+        std::all_of(light.rotation.begin(),light.rotation.end(),[&](double value) { return range(value,360000); });
+}
+inline nlohmann::json EncodeLightSource(const LightSource& light) {
+    if (!ValidLightSource(light)) throw std::runtime_error("Invalid source light reference");
+    return {{"asset",light.asset},{"object",light.object},{"offset",light.offset},{"rotation",light.rotation},{"enabled",light.enabled}};
+}
+inline LightSource DecodeLightSource(const nlohmann::json& json) {
+    LightSource light;
+    json.at("asset").get_to(light.asset); json.at("object").get_to(light.object);
+    const auto& offset = json.at("offset"); const auto& rotation = json.at("rotation");
+    if (!offset.is_array() || offset.size() != 3 || !rotation.is_array() || rotation.size() != 3)
+        throw std::runtime_error("Invalid source light transform");
+    offset.get_to(light.offset); rotation.get_to(light.rotation); json.at("enabled").get_to(light.enabled);
+    if (!ValidLightSource(light)) throw std::runtime_error("Invalid source light reference");
+    return light;
+}
 struct Item {
     std::string asset;
     Pose pose;
@@ -168,6 +262,10 @@ struct Item {
     std::vector<float> custom_data;
     // Keep editor scale positive. Bits 0..2 mirror the mesh along local X/Y/Z.
     std::uint8_t mirror_axes{};
+    std::optional<PointLightSettings> light;
+    std::string furniture_class;
+    std::vector<LightSource> source_lights;
+    std::optional<MeshSource> source_mesh;
 };
 inline Transform PlacedTransform(const Item& item, const Pose& pose) {
     auto transform = NativeTransform(pose);
@@ -186,6 +284,7 @@ struct Settings {
     std::string blueprint_file{"blueprint.anobp"};
     bool blueprint_relative{};
     bool blueprint_combine{};
+    double blueprint_load_speed{1};
     double distance{500}, height{}, move_step{50}, angle_step{15}, grid{50};
     bool snap{true}, collision{true}, follow_player{};
     Vector rotation{}, scale{1, 1, 1};
@@ -228,7 +327,8 @@ inline bool Valid(const Settings& s) {
     return range(s.nearby_radius, 10, 200) && s.nearby_query.size() <= 128 &&
         (!s.nearby_kind || *s.nearby_kind <= NativeKind::fastgeo_ism_instance) &&
         (!s.native_filters.kind || *s.native_filters.kind <= NativeKind::fastgeo_ism_instance) &&
-        s.filter.size() <= 128 && s.scene_filter.size() <= 128 && s.blueprint_file.size() <= 4096 && AssetPath(s.asset) && range(s.distance, 10, 100000) &&
+        s.filter.size() <= 128 && s.scene_filter.size() <= 128 && s.blueprint_file.size() <= 4096 &&
+        range(s.blueprint_load_speed,0.1,100) && AssetPath(s.asset) && range(s.distance, 10, 100000) &&
         range(s.height, -100000, 100000) && range(s.move_step, 0.1, 10000) &&
         range(s.angle_step, 0.1, 180) && range(s.grid, 0.1, 10000) &&
         Pose{{}, s.rotation, s.scale}.Valid() && s.category <= 9 && s.object_limit > 0 && s.folder.size() <= 512 &&
@@ -296,6 +396,18 @@ inline void to_json(nlohmann::json& j, const Item& i) {
     if (i.locked) j["locked"] = true;
     if (i.hidden) j["hidden"] = true;
     if (!i.custom_data.empty()) j["customData"] = i.custom_data;
+    if (i.light) j["light"] = EncodePointLight(*i.light);
+    if (!i.furniture_class.empty()) {
+        if (!FurnitureClassPath(i.furniture_class)) throw std::runtime_error("Invalid furniture class path");
+        j["furnitureClass"] = i.furniture_class;
+    }
+    if (i.source_lights.size() > MaxSourceLights) throw std::runtime_error("Too many source lights");
+    if (!i.source_lights.empty()) {
+        auto lights = nlohmann::json::array();
+        for (const auto& light : i.source_lights) lights.push_back(EncodeLightSource(light));
+        j["sourceLights"] = std::move(lights);
+    }
+    if (i.source_mesh) j["sourceMesh"] = EncodeMeshSource(*i.source_mesh);
 }
 inline void from_json(const nlohmann::json& j, Item& i) {
     j.at("asset").get_to(i.asset); j.at("pose").get_to(i.pose); j.at("collision").get_to(i.collision);
@@ -308,7 +420,19 @@ inline void from_json(const nlohmann::json& j, Item& i) {
     i.hidden = j.value("hidden",false);
     i.custom_data = j.value("customData",std::vector<float>{});
     NormalizeCustomData(i.custom_data);
+    if (const auto light = j.find("light"); light != j.end() && !light->is_null()) i.light = DecodePointLight(*light);
+    else i.light.reset();
+    i.furniture_class = j.value("furnitureClass",std::string{});
+    i.source_lights.clear();
+    if (const auto lights = j.find("sourceLights"); lights != j.end()) {
+        if (!lights->is_array() || lights->size() > MaxSourceLights) throw std::runtime_error("Invalid source light list");
+        i.source_lights.reserve(lights->size());
+        for (const auto& light : *lights) i.source_lights.push_back(DecodeLightSource(light));
+    }
+    if (const auto mesh = j.find("sourceMesh"); mesh != j.end() && !mesh->is_null()) i.source_mesh = DecodeMeshSource(*mesh);
+    else i.source_mesh.reset();
     if (!AssetPath(i.asset) || !ValidCustomData(i.custom_data) || i.subgroups.size() > Limits::HierarchyDepth ||
+        (!i.furniture_class.empty() && !FurnitureClassPath(i.furniture_class)) ||
         std::any_of(i.subgroups.begin(),i.subgroups.end(),[](auto id) { return !id || id > MaximumGroups; })) throw std::runtime_error("Invalid placement asset path or group");
 }
 inline nlohmann::json EncodeSettings(const Settings& s) {
@@ -323,6 +447,7 @@ inline nlohmann::json EncodeSettings(const Settings& s) {
         {"fineTune",s.fine_tune},{"category",s.category},{"objectLimit",s.object_limit},{"followPlayer",s.follow_player},
         {"moveHandles",s.move_handles},{"rotateHandles",s.rotate_handles},{"scaleHandles",s.scale_handles},{"localMove",s.local_move},{"alignSurface",s.align_surface},
         {"folder",s.folder},{"blueprintFile",s.blueprint_file},{"blueprintRelative",s.blueprint_relative},{"blueprintCombine",s.blueprint_combine},
+        {"blueprintLoadSpeed",s.blueprint_load_speed},
         {"previewYaw",s.preview_yaw},{"previewElevation",s.preview_elevation},{"previewZoom",s.preview_zoom},
         {"favorites",s.favorites},{"recentAssets",s.recent_assets},{"favoriteFolders",s.favorite_folders},
         {"recentBlueprints",s.recent_blueprints},{"folderSortByCount",s.folder_sort_by_count},
@@ -361,6 +486,7 @@ inline Settings DecodeSettings(const nlohmann::json& s) {
     result.folder = s.value("folder",std::string{}); result.blueprint_file = s.value("blueprintFile",std::string{"blueprint.anobp"});
     result.blueprint_relative = s.value("blueprintRelative",false);
     result.blueprint_combine = s.value("blueprintCombine",false);
+    result.blueprint_load_speed = s.value("blueprintLoadSpeed",1.0);
     result.preview_yaw = s.value("previewYaw",35.0); result.preview_elevation = s.value("previewElevation",20.0); result.preview_zoom = s.value("previewZoom",1.0);
     const auto decode_paths = [&](const char* key, std::size_t limit) {
         std::vector<std::string> out;

@@ -943,11 +943,10 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                         s.scene_filter = r.scene_filter; r.item_page = 0; changed = true;
                     }
                     {
-                        std::size_t n_hidden{}, n_locked{}, n_nocol{};
+                        std::size_t n_hidden{}, n_locked{};
                         for (const auto& item : view->items) {
                             if (view->hidden_ids && view->hidden_ids->contains(item.id)) ++n_hidden;
                             if (view->locked_ids && view->locked_ids->contains(item.id)) ++n_locked;
-                            if (!item.item.collision) ++n_nocol;
                         }
                         if (TablePanel status_filters{ui,"scene-status-filters",4}; status_filters.visible) {
                             const auto filter_chip = [&](RenderState::SceneFilter kind, std::string label) {
@@ -963,7 +962,7 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                             ui.table_next_column(ui.user);
                             filter_chip(RenderState::SceneFilter::locked, TextLocalized("scene.filter_locked","Locked") + (n_locked ? (" (" + std::to_string(n_locked) + ")") : ""));
                             ui.table_next_column(ui.user);
-                            filter_chip(RenderState::SceneFilter::no_collision, TextLocalized("scene.filter_no_col","No col") + (n_nocol ? (" (" + std::to_string(n_nocol) + ")") : ""));
+                            filter_chip(RenderState::SceneFilter::no_collision, TextLocalized("scene.filter_no_col","No col"));
                         }
                     }
                     UpdateSceneRows(c,*view,ui);
@@ -1416,7 +1415,9 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                 line();
                 if (view->nearby_busy) {
                     if (button(TextLocalized("nearby.cancel","Cancel scan"))) send(Action::cancel_nearby);
-                } else if (button(TextLocalized("nearby.scan","Scan nearby"),enabled && (view->player_valid || view->camera_valid))) {
+                } else if (button(TextLocalized("nearby.scan","Scan nearby"),view->ready && !view->restoring && !view->blueprint_placing &&
+                                  (view->player_valid || view->camera_valid))) {
+                    ExitBrushMode(c);
                     send(Action::scan_nearby);
                 }
                 line();
@@ -1513,7 +1514,6 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
             PagePanel content{ui,"native-plans",760};
             if (content.visible) {
                 const bool enabled = view->ready && !view->has_preview && !view->restoring && !view->nearby_busy;
-                wrapped(TextLocalized("plans.help","Save native edits in this world. Apply manually near the original locations. Unloaded or ambiguous objects are skipped"));
                 text(TextLocalized("plans.name","Plan name"));
                 if (set_width) set_width(ui.user,-1);
                 if (ui.input_text(ui.user,StringView("##native-plan-name"),r.plan_name,sizeof(r.plan_name),0)) r.confirm_delete.clear();
@@ -1659,6 +1659,11 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                         Command cmd{Action::blueprint_mode,view->world,s}; cmd.combine = s.blueprint_combine; Request(c,std::move(cmd));
                     }
                 }
+                if (number(TextLocalized("blueprint.load_speed","Blueprint loading speed (x)"),s.blueprint_load_speed,0.1)) {
+                    s.blueprint_load_speed = std::isfinite(s.blueprint_load_speed) ? std::clamp(s.blueprint_load_speed,0.1,100.0) : 1.0;
+                    changed = true;
+                }
+                wrapped(TextLocalized("blueprint.load_speed_hint","0.1x–100x, default 1x"));
                 if (file->busy) text(TextLocalized("blueprint.working","Processing file"));
                 else if (!file->message.empty()) wrapped(file->message);
                 if (file->blueprint) {
@@ -1768,6 +1773,9 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                         for (auto& existing : lib_rows) if (existing.meta.path == path) { existing.recent = true; break; }
                     }
                 }
+                std::sort(lib_rows.begin(),lib_rows.end(),[](const LibRow& a,const LibRow& b) {
+                    return BlueprintFiles::LibraryEntryLess(a.meta,b.meta);
+                });
                 std::string remove_recent_bp;
                 std::size_t shown_bp{};
                 for (const auto& row : lib_rows) {

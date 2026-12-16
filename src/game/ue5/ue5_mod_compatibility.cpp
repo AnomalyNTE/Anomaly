@@ -746,6 +746,18 @@ std::filesystem::path WriteOverlay(const std::filesystem::path& candidate,
     constexpr char hex[] = "0123456789abcdef";
     std::string stem = "schema-";
     for (std::size_t i{}; i < 12; ++i) { stem += hex[digest[i] >> 4]; stem += hex[digest[i] & 15]; }
+    // FPakPlatformFile adds a filename-based priority bonus to patch paks before
+    // mounting IoStore. Match it so the overlay's requested +1 survives the mount.
+    const auto source = candidate.stem().u8string();
+    if (source.ends_with(u8"_P") || source.ends_with(u8"_p")) {
+        const auto prefix = std::u8string_view(source).substr(0, source.size() - 2);
+        const auto separator = prefix.rfind(u8'_');
+        if (separator != prefix.npos && separator + 1 < prefix.size() &&
+            prefix.find_first_not_of(u8"+-.0123456789", separator + 1) == prefix.npos) {
+            stem.append(prefix.begin() + separator, prefix.end());
+        }
+        stem += "_P";
+    }
     const auto container_id = Reader{digest}.Get<std::uint64_t>();
     const auto container_header = ContainerHeader(container_id, packages);
     Bytes ids, offsets, blocks, metadata, data;

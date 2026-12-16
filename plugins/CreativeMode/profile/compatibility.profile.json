@@ -27,6 +27,33 @@
     "property.offset": 68,
     "property.next": 72,
     "property.struct": 112,
+    "property.arrayInner": 120,
+    "property.mapKey": 112,
+    "property.mapValue": 120,
+    "interaction.interfaceOffset": 872,
+    "interaction.serverSlot": 120,
+    "interaction.stateSmartObject": 29,
+    "interaction.stateSleep": 43,
+    "interaction.stateSitting": 48,
+    "interactionMap.size": 80,
+    "interactionMap.valueSize": 16,
+    "interactionMap.elementStride": 28,
+    "interactionMap.keyOffset": 0,
+    "interactionMap.valueOffset": 4,
+    "interactionMap.data": 0,
+    "interactionMap.count": 8,
+    "interactionMap.capacity": 12,
+    "interactionMap.numFree": 52,
+    "interactionMap.flagsInline": 16,
+    "interactionMap.flagsData": 32,
+    "interactionMap.flagsCount": 40,
+    "interactionMap.flagsCapacity": 44,
+    "interactionMap.inlineBits": 128,
+    "pianoSeatMap.size": 80,
+    "pianoSeatMap.valueSize": 56,
+    "pianoSeatMap.elementStride": 68,
+    "pianoSeatMap.keyOffset": 0,
+    "pianoSeatMap.valueOffset": 4,
     "bool.byteOffset": 113,
     "bool.fieldMask": 115,
     "function.flags": 176,
@@ -78,6 +105,16 @@
             "instructionSize": 7,
             "subtract": 16
           }
+        }
+      ]
+    },
+    {
+      "name": "interaction.LocalOnly.entry",
+      "candidates": [
+        {
+          "pattern": "32 C0 C3",
+          "entry": "32 C0 C3",
+          "values": {}
         }
       ]
     },

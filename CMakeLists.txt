@@ -1558,6 +1558,11 @@ if(ANOMALY_BUILD_BUILTIN_PLUGINS)
         MANIFEST plugins/Night999/manifest.json
         PACKAGE_NAME Night999
         OUTPUT_DIRECTORY "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/builtin-plugins/Night999")
+    anomaly_add_plugin(anomaly_builtin_godmode
+        SOURCES plugins/GodMode/plugin.cpp
+        MANIFEST plugins/GodMode/manifest.json
+        PACKAGE_NAME GodMode
+        OUTPUT_DIRECTORY "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/builtin-plugins/GodMode")
     anomaly_add_plugin(anomaly_builtin_nte_movement_hold TEST_PLUGIN
         SOURCES plugins/NteMovementHold/plugin.cpp
         MANIFEST plugins/NteMovementHold/manifest.json
@@ -1597,11 +1602,22 @@ if(ANOMALY_BUILD_BUILTIN_PLUGINS)
         OUTPUT_DIRECTORY "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/builtin-plugins/SummonLab")
     target_link_libraries(anomaly_builtin_summon_lab PRIVATE nlohmann_json::nlohmann_json)
     target_compile_options(anomaly_builtin_summon_lab PRIVATE /utf-8)
-    anomaly_add_plugin(anomaly_builtin_creative_mode TEST_PLUGIN
+    anomaly_add_plugin(anomaly_builtin_creative_mode
         SOURCES plugins/CreativeMode/plugin.cpp
         MANIFEST plugins/CreativeMode/manifest.json
         PACKAGE_NAME CreativeMode
         OUTPUT_DIRECTORY "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/builtin-plugins/CreativeMode")
+    target_link_libraries(anomaly_builtin_creative_mode PRIVATE nlohmann_json::nlohmann_json Cabinet windowscodecs ole32)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+        "${CMAKE_SOURCE_DIR}/plugins/CreativeMode/assets/mcp-guide.md")
+    file(READ "${CMAKE_SOURCE_DIR}/plugins/CreativeMode/assets/mcp-guide.md" ANOMALY_CREATIVE_MCP_GUIDE)
+    # Split at section headings to stay below MSVC's 16 KiB per-literal limit.
+    string(REPLACE "\n## " "\n)ANO_MCP_GUIDE\"\nR\"ANO_MCP_GUIDE(## "
+        ANOMALY_CREATIVE_MCP_GUIDE "${ANOMALY_CREATIVE_MCP_GUIDE}")
+    configure_file("${CMAKE_SOURCE_DIR}/plugins/CreativeMode/mcp_guide.hpp.in"
+        "${CMAKE_CURRENT_BINARY_DIR}/creative_mcp_guide.hpp" @ONLY)
+    target_include_directories(anomaly_builtin_creative_mode PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+    target_compile_options(anomaly_builtin_creative_mode PRIVATE /utf-8)
     anomaly_add_plugin(anomaly_builtin_object_inspector
         SOURCES plugins/ObjectInspector/plugin.cpp
         MANIFEST plugins/ObjectInspector/manifest.json
@@ -1665,6 +1681,12 @@ if(ANOMALY_BUILD_BUILTIN_PLUGINS)
         PACKAGE_NAME FpsUnlocker
         OUTPUT_DIRECTORY "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/builtin-plugins/FpsUnlocker")
     target_compile_options(anomaly_builtin_fps_unlocker PRIVATE /utf-8)
+    anomaly_add_plugin(anomaly_builtin_light_distance
+        SOURCES plugins/LightDistance/plugin.cpp
+        MANIFEST plugins/LightDistance/manifest.json
+        PACKAGE_NAME LightDistance
+        OUTPUT_DIRECTORY "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/builtin-plugins/LightDistance")
+    target_compile_options(anomaly_builtin_light_distance PRIVATE /utf-8)
     anomaly_add_plugin(anomaly_builtin_remote_shop
         SOURCES plugins/RemoteShop/plugin.cpp
         MANIFEST plugins/RemoteShop/manifest.json
@@ -2156,6 +2178,11 @@ if(ANOMALY_BUILD_BUILTIN_PLUGINS)
         MANIFEST plugins/TimeAccel/manifest.json
         PACKAGE_NAME TimeAccel
         OUTPUT_DIRECTORY "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/builtin-plugins/TimeAccel")
+    anomaly_add_plugin(anomaly_builtin_time_of_day
+        SOURCES plugins/TimeOfDay/plugin.cpp
+        MANIFEST plugins/TimeOfDay/manifest.json
+        PACKAGE_NAME TimeOfDay
+        OUTPUT_DIRECTORY "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/builtin-plugins/TimeOfDay")
     # 插件源码把中文直接写在字符串字面量里（非 locale），MSVC 需按 UTF-8 读源码并编码窄字符串。
     target_compile_options(anomaly_builtin_time_accel PRIVATE /utf-8)
     target_link_libraries(anomaly_builtin_fake_uid PRIVATE nlohmann_json::nlohmann_json)
@@ -2335,10 +2362,11 @@ if(ANOMALY_BUILD_BUILTIN_PLUGINS)
         anomaly_builtin_entity_esp anomaly_builtin_pink_paw_heist_esp
         anomaly_builtin_fake_uid anomaly_builtin_camera_tools anomaly_builtin_teleport_camera
         anomaly_builtin_camera_blur_fix anomaly_builtin_better_pose anomaly_builtin_fps_unlocker
+        anomaly_builtin_light_distance
         anomaly_builtin_remote_shop
         anomaly_builtin_haunted_house anomaly_builtin_volleyball_win
         anomaly_builtin_wallet_collector anomaly_builtin_box_auto anomaly_builtin_combat_box
-        anomaly_builtin_clone_enter anomaly_builtin_auto_daily anomaly_builtin_scene_loader
+        anomaly_builtin_clone_enter anomaly_builtin_auto_daily anomaly_builtin_creative_mode anomaly_builtin_scene_loader
         anomaly_builtin_nte_quick_ultimate
         anomaly_builtin_nte_free_fly anomaly_builtin_vehicle_flight
         anomaly_builtin_skin_changer anomaly_builtin_ui_buttons
@@ -2348,24 +2376,16 @@ if(ANOMALY_BUILD_BUILTIN_PLUGINS)
         anomaly_builtin_deserted anomaly_builtin_jelly anomaly_builtin_night999
         anomaly_builtin_npc_summon anomaly_builtin_training_dummy
         anomaly_builtin_summon_lab anomaly_builtin_health_display anomaly_builtin_memory_dump anomaly_builtin_nailong
-        anomaly_builtin_better_tv anomaly_builtin_nte_combat_tracker anomaly_builtin_object_inspector)
+        anomaly_builtin_better_tv anomaly_builtin_nte_combat_tracker anomaly_builtin_godmode anomaly_builtin_time_of_day
+        anomaly_builtin_object_inspector)
 
     if(ANOMALY_BUILD_TEST_PLUGINS)
         list(APPEND ANOMALY_BUILTIN_PLUGIN_TARGETS
-            anomaly_builtin_creative_mode
             anomaly_builtin_nte_movement_hold
             anomaly_builtin_nte_navigation anomaly_builtin_nte_pickup_demo
             anomaly_builtin_teleport_landmarks_probe
             anomaly_builtin_map_spawn_exporter
             anomaly_builtin_mod_name_export)
-        target_link_libraries(anomaly_builtin_creative_mode PRIVATE nlohmann_json::nlohmann_json Cabinet windowscodecs ole32)
-        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-            "${CMAKE_SOURCE_DIR}/plugins/CreativeMode/assets/mcp-guide.md")
-        file(READ "${CMAKE_SOURCE_DIR}/plugins/CreativeMode/assets/mcp-guide.md" ANOMALY_CREATIVE_MCP_GUIDE)
-        configure_file("${CMAKE_SOURCE_DIR}/plugins/CreativeMode/mcp_guide.hpp.in"
-            "${CMAKE_CURRENT_BINARY_DIR}/creative_mcp_guide.hpp" @ONLY)
-        target_include_directories(anomaly_builtin_creative_mode PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
-        target_compile_options(anomaly_builtin_creative_mode PRIVATE /utf-8)
         target_link_libraries(anomaly_builtin_mod_name_export PRIVATE nlohmann_json::nlohmann_json)
         target_compile_options(anomaly_builtin_mod_name_export PRIVATE /utf-8)
     endif()

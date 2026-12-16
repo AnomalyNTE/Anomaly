@@ -8,7 +8,7 @@
 
 namespace creative_mode {
 inline bool SamePose(const Pose& a,const Pose& b) { return a.position == b.position && a.rotation == b.rotation && a.scale == b.scale; }
-inline bool SameItem(const Item& a,const Item& b) { return a.asset == b.asset && a.mirror_axes == b.mirror_axes && SamePose(a.pose,b.pose) && a.collision == b.collision && a.group == b.group && a.subgroups == b.subgroups && a.locked == b.locked && a.hidden == b.hidden && a.custom_data == b.custom_data; }
+inline bool SameItem(const Item& a,const Item& b) { return a.asset == b.asset && a.mirror_axes == b.mirror_axes && SamePose(a.pose,b.pose) && a.collision == b.collision && a.group == b.group && a.subgroups == b.subgroups && a.locked == b.locked && a.hidden == b.hidden && a.custom_data == b.custom_data && a.light == b.light && a.furniture_class == b.furniture_class && a.source_lights == b.source_lights && a.source_mesh == b.source_mesh; }
 inline bool SameNativeKey(const NativeEdit& a,const NativeEdit& b) {
     if (a.kind != b.kind) return false;
     if (IsFastGeo(a.kind)) {
@@ -27,7 +27,7 @@ inline bool MatchesNativeFilters(const NativeEdit& edit, const NativeFilters& fi
 inline bool SameNativeState(const NativeEdit& a,const NativeEdit& b) {
     return SamePose(a.pose,b.pose) && a.hidden == b.hidden && a.group == b.group && a.custom_data == b.custom_data;
 }
-enum class EditKind { place,remove,transform,duplicate,group,ungroup,restore,clear,rename,lock,replace,collision,hide,variant };
+enum class EditKind { place,remove,transform,duplicate,group,ungroup,restore,clear,rename,lock,replace,collision,hide,variant,lighting,furniture };
 struct HistoryObject { std::uint64_t id{}; Item item; };
 struct HistoryRoot { std::uint64_t id{}; Pose pose; };
 struct HistoryState {
@@ -61,7 +61,9 @@ struct HistoryEntry {
         return native_changes.empty() && std::all_of(changes.begin(),changes.end(),[](const auto& change) {
             return change.before && change.after && change.before->asset == change.after->asset && change.before->mirror_axes == change.after->mirror_axes &&
                 SamePose(change.before->pose,change.after->pose) && change.before->collision == change.after->collision &&
-                change.before->hidden == change.after->hidden && change.before->custom_data == change.after->custom_data;
+                change.before->hidden == change.after->hidden && change.before->custom_data == change.after->custom_data && change.before->light == change.after->light &&
+                change.before->furniture_class == change.after->furniture_class && change.before->source_lights == change.after->source_lights &&
+                change.before->source_mesh == change.after->source_mesh;
         });
     }
     std::size_t Bytes() const {
@@ -79,7 +81,11 @@ struct HistoryEntry {
             for (const auto& edit : *plan) size += native_bytes(edit);
         }
         const auto item_bytes = [](const Item& item) {
-            return item.asset.capacity()+1+item.subgroups.capacity()*sizeof(std::uint32_t)+item.custom_data.capacity()*sizeof(float);
+            auto size = item.asset.capacity()+1+item.furniture_class.capacity()+1+item.subgroups.capacity()*sizeof(std::uint32_t)+item.custom_data.capacity()*sizeof(float)+
+                item.source_lights.capacity()*sizeof(LightSource);
+            for (const auto& light : item.source_lights) size += light.asset.capacity()+1+light.object.capacity()+1;
+            if (const auto& mesh = item.source_mesh) size += mesh->asset.capacity()+1+mesh->object.capacity()+1;
+            return size;
         };
         for (const auto& change : changes) { if (change.before) size += item_bytes(*change.before); if (change.after) size += item_bytes(*change.after); }
         for (const auto* names : {&names_before,&names_after}) if (*names) for (const auto& [id,name] : **names) size += sizeof(GroupNames::value_type)+4*sizeof(void*)+name.capacity()+1;

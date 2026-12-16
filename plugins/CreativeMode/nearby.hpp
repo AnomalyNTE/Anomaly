@@ -41,15 +41,14 @@ void NearbyCommand(Context& c, const Command& command) {
         c.nearby_job.reset();
         return;
     }
-    if (!c.ready || c.nearby_job || c.history.Current() || HistoryBatch(c) || c.preview || c.blueprint_preview) return;
+    if (!c.ready || c.nearby_job || c.history.Current() || HistoryBatch(c)) return;
     const auto& settings = command.settings;
-    c.nearby_message.clear();
-    if (command.action == Action::select_nearby) {
-        SelectNearby(c,command);
-        return;
-    }
     if (command.action == Action::scan_nearby) {
         if (!c.player_valid && !c.camera_valid) return;
+        c.nearby_message.clear();
+        CancelPreview(c);
+        c.waiting_command.reset();
+        c.drop_preview_intent.store({});
         auto& job = c.nearby_job.emplace();
         job.results.center = c.player_valid && (!c.free_cam_active || !c.camera_valid) ? c.player_position :
             Vector{c.camera.position[0],c.camera.position[1],c.camera.position[2]};
@@ -58,6 +57,12 @@ void NearbyCommand(Context& c, const Command& command) {
         job.cursor.kind = settings.nearby_kind;
         job.colorable = settings.nearby_colorable;
         job.revision = c.edit_revision;
+        return;
+    }
+    if (c.preview || c.blueprint_preview) return;
+    c.nearby_message.clear();
+    if (command.action == Action::select_nearby) {
+        SelectNearby(c,command);
         return;
     }
     const auto plans = c.persistence.Plans();
@@ -192,10 +197,7 @@ void TickNearby(Context& c, Handle pawn) {
         if (job.cursor.phase == Engine::AreaCursor::Phase::actors && !job.cursor.initialized) {
             const auto ignore = [&](Handle h) { if (const auto address = c.engine->Resolve(h)) ignored.push_back(address); };
             ignore(pawn);
-            for (const auto& item : c.items) ignore(item.actor);
-            ignore(c.free_cam_actor.actor);
-            ignore(c.load_anchor.actor);
-            if (c.selection_assembly) ignore(c.selection_assembly->root.actor);
+            AppendIgnoredSceneActors(c,ignored);
         }
         auto slice = c.engine->ScanNativeInArea(job.results.center,job.radius,job.query,Limits::SpawnBatch,ignored,&job.cursor);
         auto& results = job.results;

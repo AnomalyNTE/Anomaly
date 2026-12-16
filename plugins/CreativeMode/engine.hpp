@@ -7,7 +7,9 @@
 #include <chrono>
 #include <atomic>
 #include <cstring>
+#include <exception>
 #include <initializer_list>
+#include <iterator>
 #include <map>
 #include <set>
 #include <stdexcept>
@@ -39,6 +41,7 @@ static_assert(sizeof(NativeArray) == 16);
 using NativeName = std::array<std::uint32_t,2>;
 enum class CaptureSource : std::uint8_t { FinalColorLDR = 2 };
 enum class CaptureUnlitViewmode : std::uint8_t { Capture = 1 };
+enum class LightIntensityUnits : std::uint8_t { Lumens = 2 };
 struct NativeAssetPath { NativeName package,asset; };
 struct SoftAssetPath { NativeAssetPath asset; NativeArray subpath; };
 struct SoftAssetReference { std::uint64_t weak{}; SoftAssetPath path; };
@@ -57,6 +60,7 @@ struct Field {
     std::size_t offset{}, size{};
     std::array<std::uint32_t,2> name{};
     std::uint8_t bool_byte{},bool_mask{255};
+    Address definition{};
 };
 struct Function { Handle handle; std::size_t size{}; std::map<std::string, Field, std::less<>> fields; };
 struct Parameters {
@@ -114,6 +118,8 @@ struct RegistryBinding {
     NativeAssetPath static_mesh,skeletal_mesh;
     std::size_t stride{},package_offset{},name_offset{};
 };
+struct SourceLightActor { Handle actor; bool source_visible{true},source_hidden{}; };
+struct FurnitureActorState { Handle actor; bool hidden{},collision{true}; };
 struct LiveItem {
     std::uint64_t id{};
     Item item;
@@ -123,6 +129,11 @@ struct LiveItem {
     bool has_local_anchor{};
     bool has_collision_data{};
     std::array<Vector,8> corners{};
+    Handle light_actor{};
+    Handle primary_component{};
+    Transform furniture_mesh_local;
+    std::vector<FurnitureActorState> furniture_actors;
+    std::vector<SourceLightActor> source_light_actors;
 };
 inline bool IsFastGeo(NativeKind kind) noexcept {
     return kind == NativeKind::fastgeo_static_mesh || kind == NativeKind::fastgeo_ism_instance;
@@ -182,6 +193,7 @@ public:
     void Initialize(const AnomalyHostApiV1* host) {
         if (!profile_.Load(host, "compatibility.profile.json", {"nte", "HTGame.exe", ".text", "creative-mode-v1"},
                            {"ue5.ProcessEvent.prologue","ue5.RenderTarget.RhiRef.entry","ue5.RHITexture.NativeResource.entry","ue5.AssetRegistry.Query.entry",
+                            "interaction.LocalOnly.entry",
                             "fastgeo.DestroyRenderState.entry","fastgeo.Subobj.CreateRenderState.entry",
                             "fastgeo.SM.CreatePhysicsState.entry","fastgeo.SM.FinalizeCreatePhysicsState.entry",
                             "fastgeo.SM.DestroyPhysicsState.entry","fastgeo.FinalizeDestroyPhysicsState.entry",
@@ -201,6 +213,7 @@ public:
             Offset("objects.objectOffset") + sizeof(Address) > Offset("objects.itemStride") ||
             Offset("objects.serialOffset") + sizeof(std::uint32_t) > Offset("objects.itemStride"))
             LocalizedStatus("error.profile", "The compatibility profile could not be loaded");
+        LoadFurnitureStates();
         LoadFastGeoLayout();
     }
     template<class T> T Read(Address address) const {
@@ -292,6 +305,7 @@ public:
                         LocalizedStatus("error.property", "Engine field contract mismatch: {0}", spec.name);
                 }
                 Field result{static_cast<std::size_t>(offset),spec.size,name};
+                result.definition = field;
                 if (kind == "BoolProperty") {
                     result.bool_byte = Member<std::uint8_t>(field,"bool.byteOffset");
                     result.bool_mask = Member<std::uint8_t>(field,"bool.fieldMask");
@@ -307,6 +321,145 @@ public:
     }
     Address ObjectField(Address object, const char* name) const {
         return Read<Address>(object + Property(Class(object), {name, "ObjectProperty", sizeof(Address)}).offset);
+    }
+    nlohmann::json InspectObject(std::string_view path) const {
+        using Json = nlohmann::json;
+        Json result{{"requested_path",path},{"found",false}};
+        const auto object = Find(path);
+        if (!object) return result;
+        const auto type = Class(object);
+        const auto outer = Member<Address>(object,"object.outer");
+        result["found"] = true;
+        result["path"] = Path(object);
+        result["class"] = Path(type);
+        result["outer"] = outer ? Json(Path(outer)) : Json(nullptr);
+        auto& values = result["properties"] = Json::object();
+        auto& unavailable = result["unavailable"] = Json::array();
+        const auto object_size = Member<std::int32_t>(type,"struct.size");
+        // Inspect only the declared fields below. Every read uses the current
+        // runtime FProperty contract rather than cooked-package schema guesses.
+        const auto inspect = [&](const FieldSpec& spec,const auto& decode) {
+            try {
+                const auto field = Property(type,spec,false);
+                if (object_size <= 0 || field.offset > static_cast<std::size_t>(object_size) ||
+                    field.size > static_cast<std::size_t>(object_size)-field.offset)
+                    throw std::runtime_error("field_bounds");
+                values[spec.name] = decode(object+field.offset,field);
+            } catch (const std::exception&) { unavailable.push_back(spec.name); }
+        };
+        const auto reference = [&](const char* name,const char* kind = "ObjectProperty") {
+            inspect({name,kind,sizeof(Address)},[&](Address address,const Field&) -> Json {
+                const auto value = Read<Address>(address);
+                return value ? Json(Path(value)) : Json(nullptr);
+            });
+        };
+        const auto number = [&](const char* name) {
+            inspect({name,"FloatProperty",sizeof(float)},[&](Address address,const Field&) {
+                const auto value = Read<float>(address);
+                if (!std::isfinite(value)) throw std::runtime_error("non_finite");
+                return value;
+            });
+        };
+        const auto boolean = [&](const char* name) {
+            inspect({name,"BoolProperty",sizeof(std::uint8_t)},[&](Address address,const Field& field) {
+                return (Read<std::uint8_t>(address+field.bool_byte)&field.bool_mask) != 0;
+            });
+        };
+        const auto byte = [&](const char* name) {
+            inspect({name,"EnumProperty|ByteProperty",sizeof(std::uint8_t)},[&](Address address,const Field&) {
+                return Read<std::uint8_t>(address);
+            });
+        };
+        const auto vector = [&](const char* name,const char* structure) {
+            inspect({name,"StructProperty",sizeof(Vector),structure},[&](Address address,const Field&) {
+                const auto value = Read<Vector>(address);
+                if (!Finite(value)) throw std::runtime_error("non_finite");
+                return value;
+            });
+        };
+        const auto color = [&](const char* name) {
+            inspect({name,"StructProperty",4,"Color"},[&](Address address,const Field&) {
+                return Json{{"format","BGRA8"},{"bytes",Read<std::array<std::uint8_t,4>>(address)}};
+            });
+        };
+        const auto lighting_channels = [&] {
+            inspect({"LightingChannels","StructProperty",1,"LightingChannels"},[&](Address address,const Field& container) {
+                const auto channel_type = Require("/Script/Engine.LightingChannels");
+                Json channels = Json::object();
+                for (const char* name : {"bChannel0","bChannel1","bChannel2"}) {
+                    const auto field = Property(channel_type,{name,"BoolProperty",1},false);
+                    if (field.offset >= container.size || field.size > container.size-field.offset)
+                        throw std::runtime_error("field_bounds");
+                    channels[name] = (Read<std::uint8_t>(address+field.offset+field.bool_byte)&field.bool_mask) != 0;
+                }
+                return channels;
+            });
+        };
+        if (IsA(object,"SceneComponent")) {
+            vector("RelativeLocation","Vector"); vector("RelativeRotation","Rotator"); vector("RelativeScale3D","Vector");
+            reference("AttachParent"); byte("Mobility");
+            for (const char* name : {"bVisible","bHiddenInGame","bAbsoluteLocation","bAbsoluteRotation","bAbsoluteScale"}) boolean(name);
+        }
+        if (IsA(object,"Actor")) reference("RootComponent");
+        if (IsA(object,"StaticMeshActor")) reference("StaticMeshComponent");
+        if (IsA(object,"StaticMeshComponent")) reference("StaticMesh");
+        if (IsA(object,"PrimitiveComponent")) {
+            for (const char* name : {"bEmissiveLightSource","bAffectDynamicIndirectLighting","bAffectDistanceFieldLighting",
+                                    "CastShadow","bVisibleInRayTracing"}) boolean(name);
+            for (const char* name : {"MinDrawDistance","LDMaxDrawDistance","CachedMaxDrawDistance"}) number(name);
+            lighting_channels();
+        }
+        if (IsA(object,"Light")) reference("LightComponent");
+        if (IsA(object,"PointLight")) reference("PointLightComponent");
+        if (IsA(object,"SpotLight")) reference("SpotLightComponent");
+        if (IsA(object,"RectLight")) reference("RectLightComponent");
+        if (IsA(object,"ChildActorComponent")) {
+            reference("ChildActorClass","ClassProperty|ObjectProperty"); reference("ChildActorTemplate");
+        }
+        if (IsA(object,"LightComponentBase")) {
+            for (const char* name : {"Brightness","Intensity","IndirectLightingIntensity","VolumetricScatteringIntensity"}) number(name);
+            color("LightColor");
+            for (const char* name : {"bAffectsWorld","CastShadows","CastStaticShadows","CastDynamicShadows",
+                                    "bAffectTranslucentLighting","bTransmission","bCastVolumetricShadow","bCastDeepShadow",
+                                    "bCastRaytracedShadow","bAffectReflection","bAffectGlobalIllumination","bLowImpactShadow"}) boolean(name);
+            byte("CastRaytracedShadow");
+        }
+        if (IsA(object,"LightComponent")) {
+            for (const char* name : {"Temperature","MaxDrawDistance","MaxDistanceFadeRange","SpecularScale","DiffuseScale",
+                                    "ShadowResolutionScale","ShadowBias","ShadowSlopeBias","ShadowSharpen","ContactShadowLength",
+                                    "IESBrightnessScale","LightFunctionFadeDistance","DisabledBrightness"}) number(name);
+            for (const char* name : {"bUseTemperature","ContactShadowLengthInWS","CastTranslucentShadows","bUseIESBrightness",
+                                    "bCastShadowsInLevelInstanceOnly"}) boolean(name);
+            reference("IESTexture"); reference("LightFunctionMaterial");
+            lighting_channels();
+        }
+        if (IsA(object,"LocalLightComponent")) {
+            byte("IntensityUnits"); number("AttenuationRadius"); number("InverseExposureBlend");
+        }
+        if (IsA(object,"PointLightComponent")) {
+            result["light_type"] = IsA(object,"SpotLightComponent") ? "spot" : "point";
+            boolean("bUseInverseSquaredFalloff");
+            for (const char* name : {"LightFalloffExponent","SourceRadius","SoftSourceRadius","SourceLength"}) number(name);
+        }
+        if (IsA(object,"SpotLightComponent")) { number("InnerConeAngle"); number("OuterConeAngle"); }
+        if (IsA(object,"RectLightComponent")) {
+            result["light_type"] = "rect";
+            for (const char* name : {"SourceWidth","SourceHeight","BarnDoorAngle","BarnDoorLength","LightFunctionConeAngle"}) number(name);
+            reference("SourceTexture");
+            for (const char* name : {"SourceTextureScale","SourceTextureOffset"})
+                inspect({name,"StructProperty",sizeof(std::array<float,2>),"Vector2f"},[&](Address address,const Field&) {
+                    const auto value = Read<std::array<float,2>>(address);
+                    if (!std::isfinite(value[0]) || !std::isfinite(value[1])) throw std::runtime_error("non_finite");
+                    return value;
+                });
+        }
+        if (IsA(object,"HTFurnitureActor")) {
+            for (const char* name : {"ItemID","UsedItemID","DefaultUsedItemId"})
+                inspect({name,"NameProperty",sizeof(NativeName)},[&](Address address,const Field&) { return NameValue(Read<NativeName>(address)); });
+            for (const char* name : {"bWorldLayout","IsOnlineActor","IsStatic","bIsInRoomVolume","bIsChildFurniture","bIsClaimed"}) boolean(name);
+            reference("mStaticMesh");
+        }
+        return result;
     }
     Function& Bind(const std::string& path, std::initializer_list<FieldSpec> specs) {
         auto found = functions_.find(path);
@@ -611,7 +764,9 @@ public:
             Set(actor,"Actor:SetActorEnableCollision","bNewActorEnableCollision",false);
             Set(ObjectField(actor,"RootComponent"),"SceneComponent:SetMobility","NewMobility",std::uint8_t{2});
             Set(actor,"Actor:SetLifeSpan","InLifespan",lease_seconds_);
-            return {0,Item{{},pose,false},Pin(actor)};
+            const auto handle = Pin(actor);
+            if (!handle.id) LocalizedStatus("error.spawn", "The engine could not create this object");
+            return {0,Item{{},pose,false},handle};
         } catch (...) { try { Call("/Script/Engine.Actor:K2_DestroyActor",actor); } catch (...) {} throw; }
     }
     template<class T> void SetNamed(Address object,const char* property,const char* method,const T& value) {
@@ -717,7 +872,13 @@ public:
         if (!world || !IsA(world,"World")) return {};
         return Pin(world);
     }
-    void SetWorld(Handle world) { active_world_ = world; }
+    void SetWorld(Handle world,Handle controller) {
+        if (active_world_.id != world.id || active_world_.generation != world.generation) {
+            source_lighting_cache_.clear(); source_mesh_lighting_cache_.clear();
+        }
+        active_world_ = world;
+        active_controller_ = controller;
+    }
     Address World() const {
         const auto world = Resolve(active_world_);
         if (!world) LocalizedStatus("error.changed","The world changed; submit the action again");
@@ -795,9 +956,157 @@ public:
         if (!Finite(bounds.origin) || !Finite(bounds.extent)) LocalizedStatus("error.preview_bounds","The model has invalid bounds");
         return ModelPreviewPose(bounds,stage);
     }
+    Address PrimaryComponent(const LiveItem& item) const {
+        if (item.primary_component.id) return Resolve(item.primary_component);
+        const auto actor = Resolve(item.actor);
+        if (!actor) return 0;
+        return ObjectField(actor,IsA(actor,"SkeletalMeshActor") ? "SkeletalMeshComponent" : "StaticMeshComponent");
+    }
+    Transform VisibleTransform(const LiveItem& item) {
+        if (item.primary_component.id)
+            return Call("/Script/Engine.SceneComponent:K2_GetComponentToWorld",PrimaryComponent(item)).Get<Transform>("ReturnValue");
+        return Call("/Script/Engine.Actor:GetTransform",Resolve(item.actor)).Get<Transform>("ReturnValue");
+    }
+    Pose ActorPose(const LiveItem& item) {
+        const auto transform = VisibleTransform(item);
+        Pose result{transform.translation,editor::Euler(transform.rotation),transform.scale};
+        for (auto& scale : result.scale) scale = std::abs(scale);
+        return result;
+    }
+    static Transform FurnitureMeshRelative(const Transform& mesh,const Transform& actor) {
+        Transform result;
+        result.rotation = editor::Multiply(editor::Inverse(actor.rotation),mesh.rotation);
+        result.translation = editor::Rotated(editor::Inverse(actor.rotation),editor::geometry::Sub(mesh.translation,actor.translation));
+        for (std::size_t axis = 0; axis < 3; ++axis) {
+            result.translation[axis] /= actor.scale[axis];
+            result.scale[axis] = mesh.scale[axis]/actor.scale[axis];
+        }
+        return result;
+    }
+    static Transform FurnitureRootTransform(const Transform& mesh,const Transform& local) {
+        Transform result;
+        result.rotation = editor::Multiply(mesh.rotation,editor::Inverse(local.rotation));
+        Vector offset = local.translation;
+        for (std::size_t axis = 0; axis < 3; ++axis) {
+            result.scale[axis] = mesh.scale[axis]/local.scale[axis];
+            offset[axis] *= result.scale[axis];
+        }
+        result.translation = editor::geometry::Sub(mesh.translation,editor::Rotated(result.rotation,offset));
+        return result;
+    }
+    void RefreshFurniture(const LiveItem& item) {
+        if (item.primary_component.id)
+            Call("/Script/HTGame.HTFurnitureActor:RefreshSmartObjectTransform",Resolve(item.actor));
+    }
+    void CaptureFurnitureActors(LiveItem& item) {
+        const auto free_memory = profile_.Address("ue5.FMemory.Free");
+        if (!free_memory) LocalizedStatus("error.furniture_class","The furniture class is unavailable or incompatible");
+        struct ArrayGuard {
+            NativeArray array; Address free_memory;
+            ~ArrayGuard() { if (array.data) FreeNativeMemory(free_memory,array.data); }
+        } children{Call("/Script/Engine.Actor:GetAllChildActors",Resolve(item.actor),[](Parameters& p) {
+            p.Put("bIncludeDescendants",true);
+        }).Get<NativeArray>("ChildActors"),free_memory};
+        if (children.array.count < 0 || children.array.capacity < children.array.count ||
+            children.array.count > static_cast<std::int32_t>(Limits::SpawnBatch) || (children.array.count && !children.array.data))
+            LocalizedStatus("error.furniture_class","The furniture class is unavailable or incompatible");
+        const auto add = [&](Address actor) {
+            const auto handle = Pin(actor);
+            if (!handle.id || !IsA(actor,"Actor")) LocalizedStatus("error.furniture_class","The furniture class is unavailable or incompatible");
+            const auto hidden = Property(Class(actor),{"bHidden","BoolProperty",1},false);
+            const bool original_hidden = (Read<std::uint8_t>(actor+hidden.offset+hidden.bool_byte)&hidden.bool_mask) != 0;
+            const bool original_collision = Call("/Script/Engine.Actor:GetActorEnableCollision",actor).Get<bool>("ReturnValue");
+            Set(actor,"Actor:SetReplicates","bInReplicates",false);
+            Set(actor,"Actor:SetReplicateMovement","bInReplicateMovement",false);
+            item.furniture_actors.push_back({handle,original_hidden,original_collision});
+        };
+        add(Resolve(item.actor));
+        for (std::int32_t index = 0; index < children.array.count; ++index)
+            add(Read<Address>(children.array.data+static_cast<std::size_t>(index)*sizeof(Address)));
+    }
+    void SetFurnitureFlags(const LiveItem& item,bool hidden,bool collision) {
+        for (const auto& state : item.furniture_actors) if (const auto actor = Resolve(state.actor)) {
+            Set(actor,"Actor:SetActorHiddenInGame","bNewHidden",hidden || state.hidden);
+            Set(actor,"Actor:SetActorEnableCollision","bNewActorEnableCollision",!hidden && collision && state.collision);
+        }
+        Call("/Script/HTGame.HTFurnitureActor:SetSmartObjectComponentsEnabled",Resolve(item.actor),[&](Parameters& p) {
+            p.Put("bEnabled",!hidden);
+        });
+    }
+    LiveItem SpawnFurniture(const Item& item,std::uint64_t id) {
+        if (!FurnitureClassPath(item.furniture_class)) LocalizedStatus("error.furniture_class","The furniture class is unavailable or incompatible");
+        const auto type = Find(item.furniture_class);
+        bool furniture_type{};
+        auto base = type;
+        for (unsigned depth = 0; base && depth < 64 && !furniture_type; ++depth) {
+            furniture_type = Name(base) == "HTFurnitureActor";
+            base = Member<Address>(base,"struct.super");
+        }
+        if (!type || !IsA(type,"BlueprintGeneratedClass") || !furniture_type)
+            LocalizedStatus("error.furniture_class","The furniture class is unavailable or incompatible");
+        const auto mesh = LoadedMesh(item.asset);
+        if (!IsA(mesh,"StaticMesh")) LocalizedStatus("error.furniture_mesh","The furniture blueprint does not match this mesh");
+        Bind("/Script/HTGame.HTFurnitureActor:GetStaticMeshComp",{{"ReturnValue","ObjectProperty",sizeof(Address)}});
+        Bind("/Script/HTGame.HTFurnitureActor:GetItemId",{{"ReturnValue","NameProperty",sizeof(NativeName)}});
+        Bind("/Script/HTGame.HTFurnitureActor:SetLayout",{});
+        Bind("/Script/HTGame.HTFurnitureActor:RefreshSmartObjectTransform",{});
+        Bind("/Script/HTGame.HTFurnitureActor:SetSmartObjectComponentsEnabled",{{"bEnabled","BoolProperty",1}});
+        Bind("/Script/Engine.Actor:GetAllChildActors",{{"ChildActors","ArrayProperty",sizeof(NativeArray)},{"bIncludeDescendants","BoolProperty",1}});
+        Bind("/Script/Engine.Actor:GetActorEnableCollision",{{"ReturnValue","BoolProperty",1}});
+        Bind("/Script/Engine.Actor:SetActorHiddenInGame",{{"bNewHidden","BoolProperty",1}});
+        Bind("/Script/Engine.SceneComponent:K2_GetComponentToWorld",{{"ReturnValue","StructProperty",sizeof(Transform),"Transform"}});
+        const auto statics = Require("/Script/Engine.Default__GameplayStatics");
+        const auto world = World();
+        if (!world || !IsA(world,"World")) LocalizedStatus("error.world","The current world is unavailable");
+        const auto transform = PlacedTransform(item,item.pose);
+        const auto actor = Call("/Script/Engine.GameplayStatics:BeginDeferredActorSpawnFromClass",statics,[&](Parameters& p) {
+            p.Put("WorldContextObject",world); p.Put("ActorClass",type); p.Put("SpawnTransform",transform);
+            p.Put("CollisionHandlingOverride",std::uint8_t{1}); p.Put("Owner",Address{}); p.Put("TransformScaleMethod",std::uint8_t{0});
+        }).Get<Address>("ReturnValue");
+        if (!actor) LocalizedStatus("error.spawn","The engine could not create this object");
+        LiveItem record{id,item};
+        try {
+            Set(actor,"Actor:SetLifeSpan","InLifespan",lease_seconds_);
+            Set(actor,"Actor:SetReplicates","bInReplicates",false);
+            Set(actor,"Actor:SetReplicateMovement","bInReplicateMovement",false);
+            if (Call("/Script/Engine.GameplayStatics:FinishSpawningActor",statics,[&](Parameters& p) {
+                p.Put("Actor",actor); p.Put("SpawnTransform",transform); p.Put("TransformScaleMethod",std::uint8_t{0});
+            }).Get<Address>("ReturnValue") != actor) LocalizedStatus("error.spawn","The engine could not create this object");
+            record.actor = Pin(actor);
+            if (!record.actor.id) LocalizedStatus("error.spawn","The engine could not create this object");
+            Set(actor,"Actor:SetLifeSpan","InLifespan",lease_seconds_);
+            const auto body = Call("/Script/HTGame.HTFurnitureActor:GetStaticMeshComp",actor).Get<Address>("ReturnValue");
+            if (!IsA(body,"StaticMeshComponent") || ObjectField(body,"StaticMesh") != mesh)
+                LocalizedStatus("error.furniture_mesh","The furniture blueprint does not match this mesh");
+            record.primary_component = Pin(body);
+            if (!record.primary_component.id) LocalizedStatus("error.furniture_mesh","The furniture blueprint does not match this mesh");
+            Set(ObjectField(actor,"RootComponent"),"SceneComponent:SetMobility","NewMobility",std::uint8_t{2});
+            Set(body,"SceneComponent:SetMobility","NewMobility",std::uint8_t{2});
+            Call("/Script/HTGame.HTFurnitureActor:SetLayout",actor);
+            const auto root_transform = Call("/Script/Engine.Actor:GetTransform",actor).Get<Transform>("ReturnValue");
+            record.furniture_mesh_local = FurnitureMeshRelative(VisibleTransform(record),root_transform);
+            if (!Finite(record.furniture_mesh_local.translation) || !Finite(record.furniture_mesh_local.scale) ||
+                std::any_of(record.furniture_mesh_local.scale.begin(),record.furniture_mesh_local.scale.end(),[](double scale) { return std::abs(scale) < 1e-8; }))
+                LocalizedStatus("error.furniture_mesh","The furniture blueprint does not match this mesh");
+            record.has_collision_data = ObjectField(mesh,"BodySetup") != 0;
+            Move(record,item.pose);
+            CaptureFurnitureActors(record);
+            InitializeFurnitureClientSeats(record);
+            if (!item.custom_data.empty()) ApplyCustomDataToBody(body,item.custom_data);
+            SetFurnitureFlags(record,item.hidden,item.collision);
+            if (item.source_mesh) ApplySourceMesh(record,*item.source_mesh);
+            if (item.light) SetLight(record,item.light);
+            if (!item.source_lights.empty()) SetSourceLights(record,item.source_lights);
+            return record;
+        } catch (...) {
+            try { if (record.actor.id) Destroy(record); else Call("/Script/Engine.Actor:K2_DestroyActor",actor); } catch (...) {}
+            throw;
+        }
+    }
     LiveItem Spawn(const Item& item, std::uint64_t id, bool preview, bool probe_anchor = true) {
         if (!item.pose.Valid()) LocalizedStatus("error.pose", "Position, angles and positive scale must be valid numbers");
         Preflight();
+        if (!preview && !item.furniture_class.empty()) return SpawnFurniture(item,id);
         const auto mesh = LoadedMesh(item.asset);
         const bool skeletal = IsA(mesh, "SkeletalMesh");
         const bool has_collision_data = ObjectField(mesh, skeletal ? "PhysicsAsset" : "BodySetup") != 0;
@@ -813,6 +1122,7 @@ public:
                 p.Put("TransformScaleMethod", std::uint8_t{0});
             }).Get<Address>("ReturnValue");
         if (!actor) LocalizedStatus("error.spawn", "The engine could not create this object");
+        LiveItem record{id,item};
         try {
             // Engine-owned expiry survives plugin stop. No delegate or callback
             // into this DLL is ever installed on a generated actor.
@@ -834,18 +1144,27 @@ public:
                 [&](Parameters& p) { p.Put("Actor", actor); p.Put("SpawnTransform", transform);
                     p.Put("TransformScaleMethod", std::uint8_t{0}); }).Get<Address>("ReturnValue") != actor)
                 LocalizedStatus("error.spawn", "The engine could not create this object");
-            LiveItem record{id, item, Pin(actor)};
+            record.actor = Pin(actor);
             if (!item.custom_data.empty()) ApplyCustomDataToBody(body, item.custom_data);
             if (!record.actor.id) LocalizedStatus("error.spawn", "The engine could not create this object");
             record.has_collision_data = has_collision_data;
             Set(actor, "Actor:SetLifeSpan", "InLifespan", lease_seconds_);
             Move(record, item.pose);
-            if (probe_anchor && !skeletal && has_collision_data) ApplySurfaceAnchor(actor, body, record);
+            // Furniture keeps the primary mesh bounds center as its anchor. Use
+            // that same point on the temporary mesh so committing cannot lift it.
+            if (probe_anchor && item.furniture_class.empty() && !skeletal && has_collision_data)
+                ApplySurfaceAnchor(actor, body, record);
             if (!preview && item.hidden) ApplyHidden(actor, body, true, item.collision);
             else Collision(actor, body, item.collision && !preview);
+            if (item.source_mesh) ApplySourceMesh(record,*item.source_mesh);
+            // A furniture preview is discarded on promotion. Only its final actor owns lights.
+            if (item.furniture_class.empty()) {
+                if (item.light) SetLight(record,item.light);
+                if (!item.source_lights.empty()) SetSourceLights(record,item.source_lights);
+            }
             return record;
         } catch (...) {
-            try { Call("/Script/Engine.Actor:K2_DestroyActor", actor); } catch (...) {}
+            try { if (record.actor.id) Destroy(record); else Call("/Script/Engine.Actor:K2_DestroyActor", actor); } catch (...) {}
             throw;
         }
     }
@@ -865,10 +1184,20 @@ public:
     }
     bool Alive(const LiveItem& item) { return ActorAlive(item.actor); }
     void Destroy(const LiveItem& item) {
-        if (const auto actor = Resolve(item.actor); actor && Alive(item)) Call("/Script/Engine.Actor:K2_DestroyActor", actor);
+        std::exception_ptr failure;
+        auto source_lights = item.source_light_actors;
+        try { DestroySourceLights(source_lights); } catch (...) { failure = std::current_exception(); }
+        for (const auto handle : {item.light_actor,item.actor}) {
+            try {
+                if (const auto actor = Resolve(handle); actor && ActorAlive(handle)) Call("/Script/Engine.Actor:K2_DestroyActor", actor);
+            } catch (...) { if (!failure) failure = std::current_exception(); }
+        }
+        if (failure) std::rethrow_exception(failure);
     }
     void Renew(const LiveItem& item) {
-        Set(Resolve(item.actor), "Actor:SetLifeSpan", "InLifespan", lease_seconds_);
+        if (const auto actor = Resolve(item.actor)) Set(actor, "Actor:SetLifeSpan", "InLifespan", lease_seconds_);
+        if (const auto actor = Resolve(item.light_actor)) Set(actor, "Actor:SetLifeSpan", "InLifespan", lease_seconds_);
+        RenewSourceLights(item);
     }
     void SetSceneSize(std::size_t count) { lease_seconds_ = std::max(LeaseSeconds,static_cast<float>(count)/1000); }
     void Move(LiveItem& item, const Pose& pose,bool update_bounds = true) {
@@ -876,10 +1205,11 @@ public:
         const auto actor = Resolve(item.actor);
         if (!actor) LocalizedStatus("error.stale", "This placed object no longer exists");
         const auto requested = PlacedTransform(item.item, pose);
+        const auto actor_transform = item.primary_component.id ? FurnitureRootTransform(requested,item.furniture_mesh_local) : requested;
         const auto moved = Call("/Script/Engine.Actor:K2_SetActorTransform", actor, [&](Parameters& p) {
-            p.Put("NewTransform", requested); p.Put("bSweep", false); p.Put("bTeleport", true);
+            p.Put("NewTransform", actor_transform); p.Put("bSweep", false); p.Put("bTeleport", true);
         }).Get<bool>("ReturnValue");
-        const auto actual = Call("/Script/Engine.Actor:GetTransform", actor).Get<Transform>("ReturnValue");
+        const auto actual = VisibleTransform(item);
         double quaternion_dot{};
         for (std::size_t i = 0; i < 4; ++i) quaternion_dot += requested.rotation[i] * actual.rotation[i];
         const auto reject = [&] {
@@ -899,13 +1229,10 @@ public:
         if (!std::isfinite(quaternion_dot) || std::abs(std::abs(quaternion_dot) - 1) > 0.0001)
             reject();
         item.item.pose = pose;
+        RefreshFurniture(item);
         if (!update_bounds) return;
-        const auto bounds = Call("/Script/Engine.Actor:GetActorBounds", actor, [&](Parameters& p) {
-            p.Put("bOnlyCollidingComponents", false); p.Put("bIncludeFromChildActors", false);
-        });
-        item.center = bounds.Get<Vector>("Origin"); item.extent = bounds.Get<Vector>("BoxExtent");
-        if (IsA(actor,"StaticMeshActor")) {
-            const auto body = ObjectField(actor,"StaticMeshComponent");
+        if (item.primary_component.id || IsA(actor,"StaticMeshActor")) {
+            const auto body = PrimaryComponent(item);
             const auto local = Call("/Script/Engine.StaticMeshComponent:GetLocalBounds",body);
             const auto minimum = local.Get<Vector>("Min"), maximum = local.Get<Vector>("Max");
             for (std::size_t i = 0; i < 8; ++i) {
@@ -913,9 +1240,15 @@ public:
                 for (std::size_t axis = 0; axis < 3; ++axis) point[axis] = (i & (std::size_t{1} << axis)) ? maximum[axis] : minimum[axis];
                 item.corners[i] = editor::TransformPoint(actual,point);
             }
-        } else for (std::size_t i = 0; i < 8; ++i)
-            for (std::size_t axis = 0; axis < 3; ++axis)
-                item.corners[i][axis] = item.center[axis] + ((i & (std::size_t{1} << axis)) ? 1 : -1)*item.extent[axis];
+        } else {
+            const auto bounds = Call("/Script/Engine.Actor:GetActorBounds", actor, [&](Parameters& p) {
+                p.Put("bOnlyCollidingComponents", false); p.Put("bIncludeFromChildActors", false);
+            });
+            item.center = bounds.Get<Vector>("Origin"); item.extent = bounds.Get<Vector>("BoxExtent");
+            for (std::size_t i = 0; i < 8; ++i)
+                for (std::size_t axis = 0; axis < 3; ++axis)
+                    item.corners[i][axis] = item.center[axis] + ((i & (std::size_t{1} << axis)) ? 1 : -1)*item.extent[axis];
+        }
         for (std::size_t axis = 0; axis < 3; ++axis) {
             double low = item.corners[0][axis], high = low;
             for (const auto& point : item.corners) { low = std::min(low,point[axis]); high = std::max(high,point[axis]); }
@@ -944,7 +1277,7 @@ public:
     bool SetCustomData(LiveItem& item, const std::vector<float>& data) {
         const auto actor = Resolve(item.actor);
         if (!actor) LocalizedStatus("error.stale", "This placed object no longer exists");
-        const auto body = ObjectField(actor, IsA(actor, "SkeletalMeshActor") ? "SkeletalMeshComponent" : "StaticMeshComponent");
+        const auto body = PrimaryComponent(item);
         if (!body) return false;
         auto normalized = data;
         NormalizeCustomData(normalized);
@@ -953,17 +1286,79 @@ public:
         item.item.custom_data = std::move(normalized);
         return true;
     }
+    void SetLight(LiveItem& item,const std::optional<PointLightSettings>& settings) {
+        if (settings && !ValidPointLight(*settings)) LocalizedStatus("error.light_settings","Point lighting settings are invalid");
+        if (!settings) {
+            if (item.light_actor.id) {
+                LiveItem light; light.actor = item.light_actor;
+                Destroy(light);
+                item.light_actor = {};
+            }
+            item.item.light.reset();
+            return;
+        }
+        if (!Resolve(item.actor)) LocalizedStatus("error.stale", "This placed object no longer exists");
+        try {
+            Property(Require("/Script/Engine.PointLight"),{"PointLightComponent","ObjectProperty",sizeof(Address)});
+            Bind("/Script/Engine.Light:SetBrightness",{{"NewBrightness","FloatProperty",4}});
+            Bind("/Script/Engine.Light:SetEnabled",{{"bSetEnabled","BoolProperty",1}});
+            Bind("/Script/Engine.Light:SetLightColor",{{"NewLightColor","StructProperty",16,"LinearColor"}});
+            Bind("/Script/Engine.PointLight:SetRadius",{{"NewRadius","FloatProperty",4}});
+            Bind("/Script/Engine.LocalLightComponent:SetIntensityUnits",{{"NewIntensityUnits","EnumProperty|ByteProperty",1}});
+            Bind("/Script/Engine.LightComponentBase:SetCastShadows",{{"bNewValue","BoolProperty",1}});
+            Bind("/Script/Engine.SceneComponent:SetAbsolute",{{"bNewAbsoluteLocation","BoolProperty",1},
+                {"bNewAbsoluteRotation","BoolProperty",1},{"bNewAbsoluteScale","BoolProperty",1}});
+            Bind("/Script/Engine.SceneComponent:K2_SetRelativeTransform",{{"NewTransform","StructProperty",sizeof(Transform),"Transform"},
+                {"bSweep","BoolProperty",1},{"SweepHitResult","StructProperty",264,"HitResult"},{"bTeleport","BoolProperty",1}});
+        } catch (...) { LocalizedStatus("error.light","Point lighting is unavailable"); }
+        LiveItem light; light.actor = item.light_actor;
+        const bool created = !Resolve(light.actor);
+        if (created) light = SpawnAuxiliary("/Script/Engine.PointLight",Pose{});
+        try {
+            const auto actor = Resolve(light.actor);
+            const auto component = ObjectField(actor,"PointLightComponent");
+            if (!IsA(component,"PointLightComponent")) LocalizedStatus("error.light","Point lighting is unavailable");
+            AttachLightToMesh(light.actor,item,settings->offset,{});
+            Set(component,"LocalLightComponent:SetIntensityUnits","NewIntensityUnits",LightIntensityUnits::Lumens);
+            Set(actor,"Light:SetBrightness","NewBrightness",static_cast<float>(settings->intensity));
+            Set(actor,"PointLight:SetRadius","NewRadius",static_cast<float>(settings->radius));
+            Set(actor,"Light:SetLightColor","NewLightColor",std::array<float,4>{static_cast<float>(settings->color[0]),
+                static_cast<float>(settings->color[1]),static_cast<float>(settings->color[2]),1});
+            Set(component,"LightComponentBase:SetCastShadows","bNewValue",settings->shadows);
+            Set(actor,"Light:SetEnabled","bSetEnabled",settings->enabled && !item.item.hidden);
+        } catch (...) {
+            if (created) { try { Destroy(light); } catch (...) {} }
+            throw;
+        }
+        item.light_actor = light.actor;
+        item.item.light = settings;
+    }
+private:
+#include "source_lighting.hpp"
+private:
+#include "source_mesh.hpp"
+#include "furniture_interaction.hpp"
+private:
+#include "furniture_bed.hpp"
+#include "furniture_piano.hpp"
+#include "furniture_ui.hpp"
+public:
+#include "furniture_capabilities.hpp"
     void SetCollision(LiveItem& item, bool enabled) {
         const auto actor = Resolve(item.actor);
         if (!actor) LocalizedStatus("error.stale", "This placed object no longer exists");
-        const auto body = ObjectField(actor, IsA(actor, "SkeletalMeshActor") ? "SkeletalMeshComponent" : "StaticMeshComponent");
-        Collision(actor, body, item.item.hidden ? false : enabled); item.item.collision = enabled;
+        if (item.primary_component.id) SetFurnitureFlags(item,item.item.hidden,enabled);
+        else Collision(actor,PrimaryComponent(item),item.item.hidden ? false : enabled);
+        item.item.collision = enabled;
     }
     void SetHidden(LiveItem& item, bool hidden) {
         const auto actor = Resolve(item.actor);
         if (!actor) LocalizedStatus("error.stale", "This placed object no longer exists");
-        const auto body = ObjectField(actor, IsA(actor, "SkeletalMeshActor") ? "SkeletalMeshComponent" : "StaticMeshComponent");
-        ApplyHidden(actor, body, hidden, item.item.collision);
+        if (item.primary_component.id) SetFurnitureFlags(item,hidden,item.item.collision);
+        else ApplyHidden(actor,PrimaryComponent(item),hidden,item.item.collision);
+        if (item.item.light) if (const auto light = Resolve(item.light_actor))
+            Set(light,"Light:SetEnabled","bSetEnabled",item.item.light->enabled && !hidden);
+        ApplySourceVisibility(item,hidden);
         item.item.hidden = hidden;
     }
     bool EnsureFreeCamera() {
@@ -1976,10 +2371,11 @@ public:
                         }).Get<NativeArray>("OutActors");
                     } catch (...) { if (cursor) throw; }
                     if (cursor) {
-                        for (int i = 0; i < actors_guard.arr.count; ++i) {
-                            const auto actor = Read<Address>(actors_guard.arr.data + i * sizeof(Address));
-                            if (actor && !ignored_set.contains(actor)) cursor->owners.push_back(Pin(actor));
-                        }
+                        std::vector<Address> actors(static_cast<std::size_t>(std::max(0,actors_guard.arr.count)));
+                        if (!actors.empty() && (!actors_guard.arr.data || core_.read_memory(core_.user,actors_guard.arr.data,
+                                {reinterpret_cast<std::uint8_t*>(actors.data()),actors.size()*sizeof(Address)}).code != 0))
+                            LocalizedStatus("error.memory","Engine object memory is unavailable");
+                        PinAreaOwners(actors,ignored_set,cursor->owners);
                         cursor->initialized = true;
                         return result;
                     }
@@ -2103,8 +2499,7 @@ public:
                             fg_class, containers.data(), containers.size(), &found_count)) {
                         if (found_count && found_count == containers.size()) result.truncated = true;
                         if (cursor && !cursor->initialized) {
-                            cursor->owners.reserve(found_count);
-                            for (std::size_t i = 0; i < found_count; ++i) cursor->owners.push_back(Pin(containers[i]));
+                            PinAreaOwners(std::span<const Address>(containers.data(),found_count),{},cursor->owners);
                             cursor->initialized = true;
                             return result;
                         }
@@ -2509,6 +2904,38 @@ private:
         } catch (...) { return; }
         edit.can_color = edit.color_slots.value_or(0) > 0;
         edit.original_custom_data = edit.custom_data;
+    }
+    void PinAreaOwners(std::span<const Address> objects,const std::unordered_set<Address>& ignored,std::vector<Handle>& owners) {
+        if (objects.empty()) return;
+        const auto count = Member<std::int32_t>(registry_,"objects.countOffset"),chunk_count = Member<std::int32_t>(registry_,"objects.numChunksOffset");
+        if (count <= 0 || chunk_count <= 0) return;
+        const auto chunks = Member<Address>(registry_,"objects.itemsOffset");
+        if (!chunks) return;
+        const auto chunk_size = Offset("objects.chunkSize"),stride = Offset("objects.itemStride"),object_offset = Offset("objects.objectOffset"),serial_offset = Offset("objects.serialOffset"),index_offset = Offset("object.internalIndex");
+        const auto generation = objects_.generation(objects_.user);
+        std::unordered_map<std::uint32_t,Address> chunk_pointers;
+        std::vector<std::uint8_t> item(std::max(object_offset+sizeof(Address),serial_offset+sizeof(std::uint32_t)));
+        owners.reserve(owners.size()+objects.size());
+        for (const auto object : objects) {
+            if (!object || ignored.contains(object)) continue;
+            Handle handle{};
+            const auto index = Read<std::int32_t>(object+index_offset);
+            if (index >= 0 && index < count && static_cast<std::uint32_t>(index)/chunk_size < static_cast<std::uint32_t>(chunk_count)) {
+                const auto chunk_index = static_cast<std::uint32_t>(index)/chunk_size;
+                auto [position,inserted] = chunk_pointers.try_emplace(chunk_index);
+                if (inserted) position->second = Read<Address>(chunks+static_cast<std::size_t>(chunk_index)*sizeof(Address));
+                if (position->second) {
+                    const auto address = position->second+static_cast<std::size_t>(static_cast<std::uint32_t>(index)%chunk_size)*stride;
+                    if (core_.read_memory(core_.user,address,{item.data(),item.size()}).code != 0)
+                        LocalizedStatus("error.memory","Engine object memory is unavailable");
+                    Address registered{}; std::uint32_t serial{};
+                    std::memcpy(&registered,item.data()+object_offset,sizeof(registered));
+                    std::memcpy(&serial,item.data()+serial_offset,sizeof(serial));
+                    if (registered == object) handle = {(std::uint64_t(serial)<<32)|(std::uint64_t(index)+1),generation};
+                }
+            }
+            if (handle.id) owners.push_back(handle);
+        }
     }
     std::optional<NativeEdit> BuildRegularNativeEdit(Address actor, Address comp, std::int32_t hit_item) {
         NativeEdit edit;
@@ -3351,7 +3778,7 @@ private:
     float lease_seconds_{LeaseSeconds};
     Address registry_{}, entry_{}, level_{};
     Field level_world_{};
-    Handle active_world_{};
+    Handle active_world_{},active_controller_{};
     bool faulted_{};
     std::int8_t closest_point_state_{}, line_trace_component_state_{}, hidden_state_{}, visibility_state_{};
     std::int8_t view_target_set_state_{}, view_target_get_state_{}, view_target_get_pc_state_{}, set_bool_prop_state_{};

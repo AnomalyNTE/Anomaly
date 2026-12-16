@@ -752,22 +752,20 @@ bool SceneInput(Context& c, const AnomalyUiServiceV1& ui) {
                 changed |= r.settings.follow_player; r.settings.follow_player = false;
                 send(Action::freeze_preview);
             }
+        } else if (!frame->preview && r.world_edit_mode) {
+            const auto now = GetTickCount64();
+            const bool double_click = !control && r.last_pick_time != 0 && (now-r.last_pick_time) <= 350 &&
+                std::hypot(mouse[0]-r.last_pick_pos[0],mouse[1]-r.last_pick_pos[1]) <= 6.0;
+            r.last_pick_time = control || double_click ? 0 : now;
+            r.last_pick_pos = mouse;
+            Command command{Action::pick_native,frame->world,r.settings};
+            command.cursor = mouse;
+            command.expand_group = !double_click;
+            command.selection_mode = control ? SelectionMode::toggle : SelectionMode::replace;
+            Request(c,std::move(command));
         } else if (!frame->preview) {
-            if (r.world_edit_mode) {
-                const ULONGLONG now = GetTickCount64();
-                const bool double_click = (now - r.last_pick_time) <= 350 &&
-                    std::hypot(mouse[0] - r.last_pick_pos[0], mouse[1] - r.last_pick_pos[1]) <= 6.0;
-                r.last_pick_time = double_click ? 0 : now;
-                r.last_pick_pos = mouse;
-                Command command{Action::pick_native, frame->world, r.settings};
-                command.cursor = mouse;
-                command.selection_mode = control ? SelectionMode::toggle : SelectionMode::replace;
-                command.expand_group = !double_click;
-                Request(c, std::move(command));
-            } else {
-                r.selecting = true; r.selection_start = r.selection_end = mouse;
-                r.selection_additive = (input.modifiers&ANOMALY_INPUT_MODIFIER_V1_CONTROL) != 0;
-            }
+            r.selecting = true; r.selection_start = r.selection_end = mouse;
+            r.selection_additive = (input.modifiers&ANOMALY_INPUT_MODIFIER_V1_CONTROL) != 0;
         }
     }
     return changed;
@@ -1143,6 +1141,97 @@ bool DrawEditorToolbar(Context& c, const AnomalyUiServiceV1& ui) {
         Request(c,{Action::remove,v->world,s});
     const auto help = c.localizer.Text("editor.help","Help");
     if (flow_button(help, true)) ui.open_popup(ui.user,StringView(help));
+    if (editable && !any_locked && v->selected_ids.size() == 1) {
+        const auto selected = std::find_if(v->items.begin(),v->items.end(),[&](const LiveItem& item) {
+            return item.id == v->selected_ids.front();
+        });
+        if (selected != v->items.end()) {
+            if (!selected->item.furniture_class.empty() && flow_button(c.localizer.Text("furniture.interact","Interact"),!selected->item.hidden))
+                Request(c,{Action::interact_furniture,v->world,s,selected->id});
+            ui.separator(ui.user);
+            if (!selected->item.source_lights.empty()) {
+                int enabled = std::any_of(selected->item.source_lights.begin(),selected->item.source_lights.end(),[](const auto& source) { return source.enabled; });
+                if (ui.checkbox(ui.user,StringView(c.localizer.Text("light.original_enabled","Original lighting")),&enabled)) {
+                    Command command{Action::set_source_light_enabled,v->world,s,selected->id};
+                    command.source_light_enabled = enabled != 0;
+                    Request(c,std::move(command));
+                }
+            }
+            bool has_light = selected->item.light.has_value();
+            auto light = selected->item.light.value_or(PointLightSettings{});
+            if (!has_light) {
+                const auto transform = PlacedTransform(selected->item,selected->item.pose);
+                const editor::Quaternion inverse{-transform.rotation[0],-transform.rotation[1],-transform.rotation[2],transform.rotation[3]};
+                light.offset = editor::Rotated(inverse,editor::geometry::Sub(selected->center,transform.translation));
+                for (std::size_t axis = 0; axis < 3; ++axis)
+                    light.offset[axis] = std::clamp(light.offset[axis]/transform.scale[axis],-100000.0,100000.0);
+            }
+            bool light_changed{};
+            std::uint64_t light_gesture{};
+            const auto light_check = [&](const std::string& label,bool& value) {
+                int checked = value;
+                if (!ui.checkbox(ui.user,StringView(label),&checked)) return false;
+                value = checked != 0;
+                return true;
+            };
+            if (TablePanel switches{ui,"point-light-switches",3,0,controls_width}; switches.visible) {
+                ui.table_next_row(ui.user); ui.table_next_column(ui.user);
+                light_changed |= light_check(c.localizer.Text("light.present","Lighting"),has_light);
+                if (has_light) {
+                    ui.table_next_column(ui.user);
+                    light_changed |= light_check(c.localizer.Text("light.enabled","Enabled"),light.enabled);
+                    ui.table_next_column(ui.user);
+                    light_changed |= light_check(c.localizer.Text("light.shadows","Cast shadows"),light.shadows);
+                }
+            }
+            const auto light_set_width = ui.struct_size >= offsetof(AnomalyUiServiceV1,set_next_item_width)+sizeof(ui.set_next_item_width)
+                ? ui.set_next_item_width : nullptr;
+            const auto light_number = [&](const std::string& label,const char* id,double& value,double step,double minimum,double maximum) {
+                ui.text(ui.user,StringView(label));
+                if (light_set_width) light_set_width(ui.user,-1);
+                const bool changed = ui.input_double(ui.user,StringView(id),&value,step,step*10) != 0;
+                const bool active = ui.frame_state && (ui.frame_state(ui.user)&ANOMALY_UI_FRAME_V1_ITEM_ACTIVE);
+                if (active) {
+                    const auto key = std::to_string(selected->id)+id;
+                    if (c.render.active_slot != key) { c.render.active_slot = key; ++c.render.next_gesture; }
+                    c.render.slot_gesture = c.render.next_gesture;
+                    if (changed) light_gesture = c.render.slot_gesture;
+                }
+                if (!changed) return false;
+                if (std::isfinite(value)) value = std::clamp(value,minimum,maximum);
+                return true;
+            };
+            if (has_light) {
+                if (TablePanel power{ui,"point-light-power",2,0,controls_width}; power.visible) {
+                    ui.table_next_row(ui.user); ui.table_next_column(ui.user);
+                    light_changed |= light_number(c.localizer.Text("light.intensity","Intensity (lm)"),"##point-light-intensity",light.intensity,100,0,1000000);
+                    ui.table_next_column(ui.user);
+                    light_changed |= light_number(c.localizer.Text("light.radius","Radius (cm)"),"##point-light-radius",light.radius,50,1,20000);
+                }
+                if (TablePanel vectors{ui,"point-light-vectors",3,0,controls_width}; vectors.visible) {
+                    ui.table_next_row(ui.user); ui.table_next_column(ui.user);
+                    light_changed |= light_number(c.localizer.Text("light.red","Linear red (0–1)"),"##point-light-red",light.color[0],0.05,0,1);
+                    ui.table_next_column(ui.user);
+                    light_changed |= light_number(c.localizer.Text("light.green","Linear green (0–1)"),"##point-light-green",light.color[1],0.05,0,1);
+                    ui.table_next_column(ui.user);
+                    light_changed |= light_number(c.localizer.Text("light.blue","Linear blue (0–1)"),"##point-light-blue",light.color[2],0.05,0,1);
+                    ui.table_next_row(ui.user); ui.table_next_column(ui.user);
+                    light_changed |= light_number(c.localizer.Text("light.offset_x","Local X offset (cm)"),"##point-light-offset-x",light.offset[0],10,-100000,100000);
+                    ui.table_next_column(ui.user);
+                    light_changed |= light_number(c.localizer.Text("light.offset_y","Local Y offset (cm)"),"##point-light-offset-y",light.offset[1],10,-100000,100000);
+                    ui.table_next_column(ui.user);
+                    light_changed |= light_number(c.localizer.Text("light.offset_z","Local Z offset (cm)"),"##point-light-offset-z",light.offset[2],10,-100000,100000);
+                }
+            }
+            if (light_changed && (!has_light || ValidPointLight(light))) {
+                Command command{Action::set_light,v->world,s,selected->id};
+                if (has_light) command.light = light;
+                command.color_gesture = light_gesture;
+                command.color_targets = {selected->id};
+                Request(c,std::move(command));
+            }
+        }
+    }
     if (c.render.free_cam_active) {
         ui.separator(ui.user);
         const bool ctrl_down = (c.render.input.modifiers & ANOMALY_INPUT_MODIFIER_V1_CONTROL) != 0;
@@ -1240,7 +1329,7 @@ bool DrawEditorToolbar(Context& c, const AnomalyUiServiceV1& ui) {
         } else if (!v->edit_feedback.empty()) {
             hint(v->edit_feedback);
         } else {
-            hint(c.localizer.Text("native.prompt", "Native edit mode: click any world prop or foliage to select; Ctrl+click to multi-select"));
+            hint(c.localizer.Text("native.prompt", "Native edit mode: click to select; Ctrl+click adds or removes objects"));
         }
         bool native_first = true;
         const auto native_btn = [&](const std::string& label, bool enabled) {

@@ -70,7 +70,7 @@ struct Decompressor {
 };
 // v4 is section-based: adding an optional section does not alter the object
 // records. Counts, asset indices and group IDs always use 32-bit wire fields.
-enum class Section : std::uint32_t { scene = 1,assets = 2,objects = 3,groups = 4,locks = 5,hidden = 6,custom_data = 7, mirrors = 8 };
+enum class Section : std::uint32_t { scene = 1,assets = 2,objects = 3,groups = 4,locks = 5,hidden = 6,custom_data = 7,mirrors = 8,lights = 9,furniture = 10,source_lights = 11,source_mesh = 12 };
 inline void AppendSection(Writer& output,Section kind,const Writer& body) {
     Require(body.bytes.size() <= MaximumBytes);
     output.Integer(static_cast<std::uint32_t>(kind),4); output.Integer(body.bytes.size(),4);
@@ -82,7 +82,9 @@ inline std::vector<std::uint8_t> Encode(const Blueprint& blueprint) {
     std::vector<std::string_view> paths; std::vector<std::uint32_t> indices;
     std::unordered_map<std::string_view,std::uint32_t> path_indices;
     for (const auto& item : blueprint.items) {
-        Require(AssetPath(item.asset) && item.pose.Valid());
+        Require(AssetPath(item.asset) && item.pose.Valid() && (!item.light || ValidPointLight(*item.light)) &&
+            (item.furniture_class.empty() || FurnitureClassPath(item.furniture_class)) && item.source_lights.size() <= MaxSourceLights &&
+            std::all_of(item.source_lights.begin(),item.source_lights.end(),ValidLightSource) && (!item.source_mesh || ValidMeshSource(*item.source_mesh)));
         auto [found,inserted] = path_indices.try_emplace(item.asset,static_cast<std::uint32_t>(paths.size()));
         if (inserted) paths.push_back(item.asset);
         indices.push_back(found->second);
@@ -158,6 +160,67 @@ inline std::vector<std::uint8_t> Encode(const Blueprint& blueprint) {
         }
         AppendSection(raw,Section::custom_data,cdata);
     }
+    const auto light_count = std::count_if(blueprint.items.begin(),blueprint.items.end(),[](const Item& item) { return item.light.has_value(); });
+    if (light_count) {
+        // uint32 count; each record is uint32 item index, eight IEEE-754 binary64
+        // values (intensity, radius, RGB, local XYZ), then uint8 flags.
+        // Flag bit 0 enables the light and bit 1 enables shadows.
+        Writer lights; lights.Integer(static_cast<std::uint64_t>(light_count),4);
+        for (std::size_t i = 0; i < blueprint.items.size(); ++i) if (const auto& light = blueprint.items[i].light) {
+            lights.Integer(i,4); lights.Double(light->intensity); lights.Double(light->radius);
+            for (const auto value : light->color) lights.Double(value);
+            for (const auto value : light->offset) lights.Double(value);
+            lights.Integer((light->enabled ? 1u : 0u)|(light->shadows ? 2u : 0u),1);
+        }
+        AppendSection(raw,Section::lights,lights);
+    }
+    const auto furniture_count = std::count_if(blueprint.items.begin(),blueprint.items.end(),[](const Item& item) { return !item.furniture_class.empty(); });
+    if (furniture_count) {
+        // uint32 count; each record is uint32 item index, uint16 UTF-8 byte
+        // length, then the top-level generated class path bytes.
+        Writer furniture; furniture.Integer(static_cast<std::uint64_t>(furniture_count),4);
+        for (std::size_t i = 0; i < blueprint.items.size(); ++i) {
+            const auto& path = blueprint.items[i].furniture_class;
+            if (path.empty()) continue;
+            furniture.Integer(i,4); furniture.Integer(path.size(),2);
+            furniture.bytes.insert(furniture.bytes.end(),path.begin(),path.end());
+        }
+        AppendSection(raw,Section::furniture,furniture);
+    }
+    const auto source_count = std::count_if(blueprint.items.begin(),blueprint.items.end(),[](const Item& item) { return !item.source_lights.empty(); });
+    if (source_count) {
+        // uint32 item count; each item has a uint32 index and uint8 source count.
+        // Each source stores two uint16-length UTF-8 paths, six binary64 local
+        // transform values, and one enabled byte (0 or 1).
+        Writer sources; sources.Integer(static_cast<std::uint64_t>(source_count),4);
+        for (std::size_t i = 0; i < blueprint.items.size(); ++i) {
+            const auto& lights = blueprint.items[i].source_lights;
+            if (lights.empty()) continue;
+            sources.Integer(i,4); sources.Integer(lights.size(),1);
+            for (const auto& light : lights) {
+                for (const auto* path : {&light.asset,&light.object}) {
+                    sources.Integer(path->size(),2); sources.bytes.insert(sources.bytes.end(),path->begin(),path->end());
+                }
+                for (const auto value : light.offset) sources.Double(value);
+                for (const auto value : light.rotation) sources.Double(value);
+                sources.Integer(light.enabled ? 1 : 0,1);
+            }
+        }
+        AppendSection(raw,Section::source_lights,sources);
+    }
+    const auto mesh_count = std::count_if(blueprint.items.begin(),blueprint.items.end(),[](const Item& item) { return item.source_mesh.has_value(); });
+    if (mesh_count) {
+        // uint32 count; each record has a uint32 item index and two
+        // uint16-length UTF-8 paths identifying the original mesh component.
+        Writer meshes; meshes.Integer(static_cast<std::uint64_t>(mesh_count),4);
+        for (std::size_t i = 0; i < blueprint.items.size(); ++i) if (const auto& mesh = blueprint.items[i].source_mesh) {
+            meshes.Integer(i,4);
+            for (const auto* path : {&mesh->asset,&mesh->object}) {
+                meshes.Integer(path->size(),2); meshes.bytes.insert(meshes.bytes.end(),path->begin(),path->end());
+            }
+        }
+        AppendSection(raw,Section::source_mesh,meshes);
+    }
     Require(raw.bytes.size() <= MaximumBytes);
     Compressor compressor; SIZE_T size{};
     static_cast<void>(Compress(compressor.handle,raw.bytes.data(),raw.bytes.size(),nullptr,0,&size));
@@ -183,7 +246,7 @@ inline Blueprint Decode(std::span<const std::uint8_t> file) {
         payload = unpacked;
     } else Require(payload.size() == raw_size);
     Require(Checksum(payload) == checksum);
-    std::array<std::span<const std::uint8_t>,8> sections; Reader directory{payload};
+    std::array<std::span<const std::uint8_t>,12> sections; Reader directory{payload};
     while (directory.offset < payload.size()) {
         const auto kind = directory.Integer(4),length = directory.Integer(4);
         Require(length <= payload.size()-directory.offset);
@@ -282,6 +345,74 @@ inline Blueprint Decode(std::span<const std::uint8_t> file) {
         const auto index = mirrors.Integer(4), axes = mirrors.Integer(1);
         Require(index < count && axes && axes <= 7 && !result.items[index].mirror_axes);
         result.items[index].mirror_axes = static_cast<std::uint8_t>(axes);
+    }
+    if (!sections[8].empty()) {
+        Reader lights{sections[8]}; const auto light_count = lights.Integer(4);
+        constexpr std::size_t LightRecordBytes = 4+8*8+1;
+        Require(light_count <= count && light_count <= (lights.bytes.size()-lights.offset)/LightRecordBytes);
+        for (std::size_t n = 0; n < light_count; ++n) {
+            const auto index = lights.Integer(4);
+            Require(index < count && !result.items[static_cast<std::size_t>(index)].light);
+            PointLightSettings light;
+            light.intensity = lights.Double(); light.radius = lights.Double();
+            for (auto& value : light.color) value = lights.Double();
+            for (auto& value : light.offset) value = lights.Double();
+            const auto flags = lights.Integer(1); Require(flags <= 3);
+            light.enabled = (flags&1) != 0; light.shadows = (flags&2) != 0;
+            Require(ValidPointLight(light)); result.items[static_cast<std::size_t>(index)].light = light;
+        }
+        Require(lights.offset == lights.bytes.size());
+    }
+    if (!sections[9].empty()) {
+        Reader furniture{sections[9]}; const auto furniture_count = furniture.Integer(4);
+        Require(furniture_count <= count && furniture_count <= (furniture.bytes.size()-furniture.offset)/7);
+        for (std::size_t n = 0; n < furniture_count; ++n) {
+            const auto index = furniture.Integer(4);
+            Require(index < count && result.items[static_cast<std::size_t>(index)].furniture_class.empty());
+            auto path = furniture.Path(); Require(FurnitureClassPath(path));
+            result.items[static_cast<std::size_t>(index)].furniture_class = std::move(path);
+        }
+        Require(furniture.offset == furniture.bytes.size());
+    }
+    if (!sections[10].empty()) {
+        Reader sources{sections[10]}; const auto source_count = sources.Integer(4);
+        constexpr std::size_t MinimumSourceBytes = 2+1+2+1+6*8+1;
+        Require(source_count && source_count <= count && source_count <= (sources.bytes.size()-sources.offset)/(4+1+MinimumSourceBytes));
+        for (std::size_t n = 0; n < source_count; ++n) {
+            const auto index = sources.Integer(4),light_count = sources.Integer(1);
+            Require(index < count && result.items[static_cast<std::size_t>(index)].source_lights.empty() &&
+                light_count && light_count <= MaxSourceLights && light_count <= (sources.bytes.size()-sources.offset)/MinimumSourceBytes);
+            auto& lights = result.items[static_cast<std::size_t>(index)].source_lights;
+            lights.reserve(static_cast<std::size_t>(light_count));
+            for (std::size_t i = 0; i < light_count; ++i) {
+                LightSource light; light.asset = sources.Path();
+                const auto length = sources.Integer(2);
+                Require(length && length <= 1024 && length <= sources.bytes.size()-sources.offset);
+                light.object.assign(reinterpret_cast<const char*>(sources.bytes.data()+sources.offset),static_cast<std::size_t>(length));
+                sources.offset += static_cast<std::size_t>(length);
+                for (auto& value : light.offset) value = sources.Double();
+                for (auto& value : light.rotation) value = sources.Double();
+                const auto enabled = sources.Integer(1); Require(enabled <= 1); light.enabled = enabled != 0;
+                Require(ValidLightSource(light)); lights.push_back(std::move(light));
+            }
+        }
+        Require(sources.offset == sources.bytes.size());
+    }
+    if (!sections[11].empty()) {
+        Reader meshes{sections[11]}; const auto mesh_count = meshes.Integer(4);
+        constexpr std::size_t MinimumMeshBytes = 4+2+1+2+1;
+        Require(mesh_count && mesh_count <= count && mesh_count <= (meshes.bytes.size()-meshes.offset)/MinimumMeshBytes);
+        for (std::size_t n = 0; n < mesh_count; ++n) {
+            const auto index = meshes.Integer(4);
+            Require(index < count && !result.items[static_cast<std::size_t>(index)].source_mesh);
+            MeshSource mesh; mesh.asset = meshes.Path();
+            const auto length = meshes.Integer(2);
+            Require(length && length <= 1024 && length <= meshes.bytes.size()-meshes.offset);
+            mesh.object.assign(reinterpret_cast<const char*>(meshes.bytes.data()+meshes.offset),static_cast<std::size_t>(length));
+            meshes.offset += static_cast<std::size_t>(length);
+            Require(ValidMeshSource(mesh)); result.items[static_cast<std::size_t>(index)].source_mesh = std::move(mesh);
+        }
+        Require(meshes.offset == meshes.bytes.size());
     }
     return result;
 }

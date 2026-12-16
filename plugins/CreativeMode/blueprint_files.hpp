@@ -34,6 +34,20 @@ public:
         std::vector<LibraryEntry> entries;
         std::unordered_map<std::string, LibraryEntry> extra_summaries;
     };
+    static bool LibraryEntryLess(const LibraryEntry& a,const LibraryEntry& b) {
+        const auto compare = [](std::string_view left,std::string_view right) {
+            for (std::size_t i = 0; i < std::min(left.size(),right.size()); ++i) {
+                auto l = static_cast<unsigned char>(left[i]),r = static_cast<unsigned char>(right[i]);
+                if (l >= 'A' && l <= 'Z') l += 'a'-'A';
+                if (r >= 'A' && r <= 'Z') r += 'a'-'A';
+                if (l != r) return l < r ? -1 : 1;
+            }
+            return left.size() == right.size() ? 0 : left.size() < right.size() ? -1 : 1;
+        };
+        if (const auto name = compare(a.name,b.name)) return name < 0;
+        if (const auto path = compare(a.path,b.path)) return path < 0;
+        return a.path < b.path;
+    }
     static std::string_view WorldShortName(std::string_view world) {
         if (world.empty()) return {};
         const auto dot = world.rfind('.');
@@ -260,9 +274,7 @@ private:
                     if (item.summary_valid || item.bytes > 0) result->extra_summaries.emplace(extra_path, std::move(item));
                 } catch (...) {}
             }
-            std::sort(result->entries.begin(), result->entries.end(), [](const LibraryEntry& a, const LibraryEntry& b) {
-                return a.name < b.name;
-            });
+            std::sort(result->entries.begin(), result->entries.end(), LibraryEntryLess);
         } catch (...) {
             result = std::make_shared<LibrarySnapshot>(*library_.load());
         }
