@@ -1,0 +1,32 @@
+{
+  "schemaVersion": 2,
+  "id": "nekoniko.godmode",
+  "name": "GodMode",
+  "description": "Keeps the local player invincible while the plugin is enabled, and restores the game's original values when it is disabled.",
+  "author": "NEKONIKO",
+  "license": "AGPL-3.0-only",
+  "version": "1.0.4",
+  "entry": "plugin.dll",
+  "api": {"major": 1, "minMinor": 0, "maxMinor": 0},
+  "games": ["nte"],
+  "builds": ["nte-*"],
+  "loadPhase": "game-ready",
+  "services": [
+    {"id": "anomaly.core", "minVersion": 1},
+    {"id": "anomaly.game-lifecycle", "minVersion": 1},
+    {"id": "anomaly.ue5.names", "minVersion": 1},
+    {"id": "anomaly.ue5.ahud", "minVersion": 1},
+    {"id": "anomaly.profile", "minVersion": 1},
+    {"id": "anomaly.json", "minVersion": 1},
+    {"id": "anomaly.interop.signature", "minVersion": 1}
+  ],
+  "capabilities": [
+    "memory-read",
+    "memory-write",
+    "game-events",
+    "ue5-names",
+    "ue5-ahud",
+    "interop-signature",
+    "json"
+  ]
+}

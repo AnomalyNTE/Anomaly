@@ -451,6 +451,14 @@ choose another key or use **Finish with full stars**.
 
 **Auto sell fish** shows the storage count and the locked count, and once the adjustable threshold is reached it calls the game's one-click fish selling flow and follows its retention rules. Selling only happens between fishing sessions, and fishing continues after the stock decreases. The configuration and the cast point are saved by a background task. The fish-catch display is sped up; the plugin does not offer experimental features such as instant bites or skipping the reeling minigame.
 
+## GodMode
+
+`GodMode` (`nekoniko.godmode`) takes effect as soon as it is enabled and restores the game's original values when it is disabled. The plugin has no window and no separate toggle: enabling the plugin is the switch.
+
+While enabled it keeps the local character's health at its maximum every frame, opens the game's own damage-limit switches (`LimitCanbeDamage`, `LimitReduceHP`, `LimitHitBack`, `LimitBeLinked`, `LimitSuppress`, `LimitFloating_HitDown`, `LimitFloating_Floating`, `LimitTraction`, `LimitHitPause`), closes `IgnoreLimitCanbeDamage`, and clears local fall damage with a raised fall-damage threshold.
+
+Every field it changes is recorded before the first write and restored on the game thread when the plugin is stopped or reloaded. The damage limits, fall-damage floats, and health fields are all resolved by reflected property names and verified by field type before use, while the engine globals and base layout come from the Profile; if any field fails verification, that part is skipped while the rest keeps working.
+
 ## Managing plugins
 
 On the **Plugins** page you can:
