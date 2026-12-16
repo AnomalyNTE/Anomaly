@@ -1914,12 +1914,13 @@ Json SearchObjects(BackendContext& c, const Json& query) {
         try { target_outer = e.ObjectAt(static_cast<std::uint32_t>(outer_idx), oser); } catch (...) {}
         if (!target_outer) return res;
     }
-    const std::size_t skip = page * SearchPageSize;
+    const std::int32_t start_idx = std::clamp<std::int32_t>(query.value("startIndex", std::int32_t{0}), 0, total);
+    const std::size_t skip = start_idx > 0 ? 0 : page * SearchPageSize;
     std::size_t matched{};
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(25);
-    std::int32_t i = 0;
+    std::int32_t i = start_idx;
     for (; i < total; ++i) {
-        if ((i & 255) == 0 && i > 0 && std::chrono::steady_clock::now() >= deadline) {
+        if ((i & 255) == 0 && i > start_idx && std::chrono::steady_clock::now() >= deadline) {
             res["hasMore"] = true;
             break;
         }
@@ -1954,19 +1955,27 @@ Json SearchObjects(BackendContext& c, const Json& query) {
         ++matched;
     }
     res["scanned"] = i;
+    res["totalObjects"] = total;
+    if (i < total) res["nextIndex"] = i;
     return res;
 }
 
-Json PickUiWidgetsJson(BackendContext& c) {
+Json PickUiWidgetsJson(BackendContext& c, const Json& query = Json::object()) {
     Json res{{"available", false}, {"mouseX", 0.0}, {"mouseY", 0.0}, {"scanned", 0}, {"visible", 0}, {"items", Json::array()}};
     if (!c.ready || !c.engine) return res;
-    const auto picked = c.engine->PickUiWidgets();
+    const bool all_visible = query.value("allVisible", false);
+    const auto filter = query.value("filter", std::string{});
+    const std::size_t limit = std::clamp<std::size_t>(query.value("limit", std::size_t{200}), 1, 512);
+    const auto picked = c.engine->PickUiWidgets(all_visible);
     res["available"] = picked.available;
     res["mouseX"] = picked.mouse_x;
     res["mouseY"] = picked.mouse_y;
     res["scanned"] = picked.scanned;
     res["visible"] = picked.visible;
     for (const auto& h : picked.hits) {
+        if (!filter.empty() && !ContainsAsciiICase(h.name, filter) &&
+            !ContainsAsciiICase(h.type, filter) && !ContainsAsciiICase(h.outer, filter)) continue;
+        if (res["items"].size() >= limit) { res["truncated"] = true; break; }
         res["items"].push_back({{"index", h.index}, {"name", h.name}, {"type", h.type}, {"outer", h.outer},
                                 {"w", static_cast<int>(std::llround(h.width))},
                                 {"h", static_cast<int>(std::llround(h.height))},
@@ -3441,7 +3450,7 @@ Json HandleRequest(BackendContext& c, const Json& query, const Json* bridge = nu
         return {{"state", "world_actors"}, {"worldActors", ListWorldActors(c, query)}};
     }
     if (action == "pick_ui") {
-        return {{"state", "ui_pick"}, {"uiPick", PickUiWidgetsJson(c)}};
+        return {{"state", "ui_pick"}, {"uiPick", PickUiWidgetsJson(c, query)}};
     }
     if (action == "pick_world") {
         return {{"state", "world_pick"}, {"worldPick", PickWorldJson(c, query)}};
