@@ -1,0 +1,119 @@
+{
+  "schemaVersion": 1,
+  "game": "nte",
+  "module": "HTGame.exe",
+  "section": ".text",
+  "contract": "object-inspector-v1",
+  "layout": {
+    "object.internalIndex": 12,
+    "object.class": 16,
+    "object.name": 24,
+    "object.outer": 32,
+    "objects.itemsOffset": 16,
+    "objects.countOffset": 36,
+    "objects.numChunksOffset": 44,
+    "objects.chunkSize": 65536,
+    "objects.itemStride": 24,
+    "objects.objectOffset": 0,
+    "objects.serialOffset": 16,
+    "struct.super": 64,
+    "struct.children": 72,
+    "struct.propertyLink": 112,
+    "struct.size": 88,
+    "ufield.next": 40,
+    "class.cdo": 272,
+    "level.actors": 160,
+    "field.class": 8,
+    "field.name": 32,
+    "fieldClass.name": 0,
+    "property.arrayDim": 48,
+    "property.size": 52,
+    "property.flags": 56,
+    "property.offset": 68,
+    "property.next": 72,
+    "property.struct": 112,
+    "objectProp.class": 112,
+    "classProp.metaClass": 120,
+    "byte.enum": 112,
+    "enumProp.enum": 120,
+    "enum.names": 64,
+    "enum.entryStride": 16,
+    "enum.entryValueOffset": 8,
+    "array.inner": 120,
+    "map.keyProp": 112,
+    "map.valueProp": 120,
+    "map.layoutValueOffset": 128,
+    "map.layoutHashNextOffset": 132,
+    "map.layoutHashIndexOffset": 136,
+    "map.layoutSize": 140,
+    "set.elementProp": 112,
+    "set.layoutHashNextOffset": 120,
+    "set.layoutHashIndexOffset": 124,
+    "set.layoutSize": 128,
+    "sparse.data": 0,
+    "sparse.num": 8,
+    "sparse.max": 12,
+    "sparse.inlineFlags": 16,
+    "sparse.flagsData": 32,
+    "sparse.flagsNum": 40,
+    "sparse.flagsMax": 44,
+    "sparse.numFree": 52,
+    "weak.index": 0,
+    "weak.serial": 4,
+    "bool.byteOffset": 113,
+    "bool.fieldMask": 115,
+    "function.flags": 176,
+    "function.count": 180,
+    "function.size": 182,
+    "function.return": 184,
+    "function.nativeFlag": 1024
+  },
+  "symbols": [
+    {
+      "name": "ue5.GObjects",
+      "candidates": [
+        {
+          "pattern": "48 8B 05 ?? ?? ?? ?? 48 8B 0C C8 48 8B 04 D1 C3 33 C0 48 8B 00 C3",
+          "entry": "48 8B 05",
+          "values": {
+            "displacementOffset": 3,
+            "instructionSize": 7,
+            "subtract": 16
+          }
+        }
+      ]
+    },
+    {
+      "name": "ue5.ProcessEvent.prologue",
+      "candidates": [
+        {
+          "pattern": "40 55 56 57 41 54 41 55 41 56 41 57 48 81 EC 00 01 00 00 48 8D 6C 24 30 48 89 9D 28 01 00 00 48 8B 05 ?? ?? ?? ?? 48 33 C5 48 89 85 C0 00 00 00 8B 41 08 4D 8B F0 C1 E8 1E 48 8B FA F6 D0 4C 8B F9 A8 01 0F 84 ?? ?? ?? ?? 33 F6 F7 82 B0 00 00 00 00 04 00 00",
+          "entry": "40 55 56 57 41 54 41 55 41 56 41 57 48 81 EC 00 01 00 00 48 8D 6C 24 30 48 89 9D 28 01 00 00",
+          "values": {}
+        }
+      ]
+    },
+    {
+      "name": "ue5.ProcessEvent",
+      "candidates": [
+        {
+          "pattern": "54 41 55 41 56 41 57 48 81 EC 00 01 00 00 48 8D 6C 24 30 48 89 9D 28 01 00 00 48 8B 05 ?? ?? ?? ?? 48 33 C5 48 89 85 C0 00 00 00 8B 41 08 4D 8B F0 C1 E8 1E 48 8B FA F6 D0 4C 8B F9 A8 01 0F 84 ?? ?? ?? ?? 33 F6 F7 82 B0 00 00 00 00 04 00 00",
+          "entry": "54 41 55 41 56 41 57 48 81 EC 00 01 00 00 48 8D 6C 24 30 48 89 9D 28 01 00 00 48 8B 05",
+          "values": {
+            "entryOffset": 5
+          }
+        }
+      ]
+    },
+    {
+      "name": "ue5.FMemory.Free",
+      "candidates": [
+        {
+          "pattern": "48 85 C9 74 2E 53 48 83 EC 20 48 8B D9 48 8B 0D ?? ?? ?? ?? 48 85 C9 75 0C E8 ?? ?? ?? ?? 48 8B 0D ?? ?? ?? ?? 48 8B 01 48 8B D3 FF 50 48 48 83 C4 20 5B C3",
+          "entry": "48 85 C9 74 2E 53 48 83 EC 20",
+          "values": {}
+        }
+      ]
+    }
+  ]
+}
