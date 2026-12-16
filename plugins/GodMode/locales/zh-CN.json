@@ -1,0 +1,8 @@
+{
+  "schemaVersion": 1,
+  "locale": "zh-CN",
+  "messages": {
+    "window.title": "无敌模式",
+    "plugin.description": "启用插件后本地角色持续无敌，停用后恢复游戏原始数值"
+  }
+}

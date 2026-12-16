@@ -703,6 +703,14 @@ Actor/Entity 快照。点击 **Export JSON** 会通过 Host storage 原子写出
 出售只在钓鱼间隙执行，库存减少后继续钓鱼。配置与抛竿点由后台任务保存。
 收鱼展示会加速；该插件不提供秒咬钩或跳过遛鱼的实验功能。
 
+## 无敌模式（GodMode）
+
+`GodMode`（`nekoniko.godmode`）在启用后立即生效，停用后恢复游戏原始数值。插件没有窗口，也没有单独的开关，启用即代表生效。
+
+启用期间它每帧把本地角色的生命值保持在最大值，并打开游戏自身的伤害限制开关（`LimitCanbeDamage`、`LimitReduceHP`、`LimitHitBack`、`LimitBeLinked`、`LimitSuppress`、`LimitFloating_HitDown`、`LimitFloating_Floating`、`LimitTraction`、`LimitHitPause`），关闭 `IgnoreLimitCanbeDamage`，同时清零本地角色的坠落伤害并抬高坠落伤害阈值。
+
+所有被改动的字段在第一次写入前都会被记录原值，停用或重载插件时按记录恢复。伤害限制与生命值字段通过反射按属性名解析，引擎全局地址来自 Profile 的签名；只有坠落伤害两个字段使用固定偏移，且写入前会用反射得到的属性偏移与字段类型校验，不匹配时跳过该项并保留其余功能。
+
 ## 管理插件
 
 在 **Plugins** 页你可以：
