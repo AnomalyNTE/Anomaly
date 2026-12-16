@@ -6,8 +6,8 @@
 > 坐标、实体 ESP 和 WalletCollector 等功能都依赖 [Profile](nte-profiles.md)。活动 Profile 缺少签名、偏移或校验未通过时，插件仍然可以加载，但对应功能会显示为不可用。
 
 > [!NOTE]
-> `Nearby Pickup`、`Movement Hold Probe`、`Map Spawn Exporter`、`Teleport Landmarks Probe` 与
-> Navmesh Demo 属于开发者测试包：默认构建与发布的运行包都不含它们，只有用 `build.cmd testplugins`
+> `Nearby Pickup`、`Movement Hold Probe`、`Map Spawn Exporter`、`ModNameExport`、`Teleport Landmarks Probe` 与
+> Navmesh Demo 属于开发者测试包。默认构建与发布的运行包都不含它们，只有用 `build.cmd testplugins`
 > 构建的运行包才会带上（见[从源码构建](../developer-guide/building.md)）。其余插件随发布运行包提供。
 
 ## Character Studio（角色模型工作室）
@@ -427,6 +427,12 @@ pickup 调用只存在于插件内；宿主提供签名扫描、Game 回调、AH
 插件本身支持热重载。运镜期间停用或重载会交还镜头并恢复界面。如果接管前游戏已暂停场景渲染，
 且原来的加载界面仍在使用，插件会在恢复界面后交还暂停状态。下一次符合条件的传送再触发运镜。
 
+## 自动日常（Auto Daily）
+
+在 **Plugins > 已安装** 中启用 `yu-1021.daily`。打开**总开关**，在**阶段开关**中选择打副本、领取一咖舍收益、领取每日活跃奖励或领取环期任务奖励。副本阶段调用「自动副本」，可指定副本、难度和次数。
+
+勾选**每次启动自动运行**后，插件会在游戏启动并进入世界后按顺序执行所选阶段。可随时在面板中停止。
+
 ## WalletCollector
 
 | | |
@@ -510,8 +516,10 @@ JSON Schema 校验、原子替换与版本迁移全部由宿主完成，插件�
 | --- | --- |
 | **ID** | `anomaly.creative-mode` |
 | **作用** | 以资产浏览器查看模型缩略图，在当前大世界拖放家具、道路、基础几何体与固定汽车模型，用世界内手柄编辑并保存布局。 |
-| **依赖服务** | `anomaly.ui/window/input/texture/texture.gpu/localization/core/config/storage/scheduler/profile/json`、`anomaly.interop.signature`、`anomaly.ue5.build/ahud/objects/framework`、`anomaly.nte.session/player`（V1），`anomaly.ue5.names`（V2） |
+| **依赖服务** | `anomaly.ui/window/input/texture/texture.gpu/localization/core/config/storage/scheduler/profile/json/mcp/game-lifecycle`、`anomaly.interop.signature`、`anomaly.ue5.build/ahud/objects/framework`、`anomaly.nte.session/player`（V1），`anomaly.ue5.names`（V2） |
 | **需要 Profile** | 是，随包 `profile/compatibility.profile.json`；调用前校验原生函数和反射参数契约。 |
+
+创造模式随标准运行包提供。在 **Plugins > 已安装** 中启用「创造模式」，即可打开资产浏览器和编辑工具条。
 
 **资产浏览器** 左侧按分类与资源文件夹筛选，中间显示模型卡片，右侧显示所选模型；缩略图与预览均由游戏引擎离屏渲染，直接共享 GPU 纹理显示，不回读到 CPU；只为当前页和所选模型逐件生成 256×256 图像，缓存最多 64 张
 
@@ -523,12 +531,14 @@ JSON Schema 校验、原子替换与版本迁移全部由宿主完成，插件�
 
 点击世界内自己摆放的物品即可选中，蓝色边框表示选中；也可在 **场景物体** 页选取。
 世界内默认同时显示平移箭头、旋转圆环和缩放方块，直接拖动对应手柄即可连续调整同一物品。工具条或 W / E / R 分别显示或隐藏对应的一组手柄，互不影响；拖动时 Shift 微调、Ctrl 吸附、右键或 Esc 取消本次拖动。
-数值输入默认折叠，仅用于坐标、角度和缩放微调；另有沿 X 轴复制、删除与网格吸附。插件最多同时管理 512 件物品，只修改自己创建的对象。
+数值输入默认折叠，可用于坐标、角度和缩放微调。场景物体上限默认为 100,000 件，可在**布局与偏好**中调整。
 汽车是固定的骨骼或静态模型，不具备驾驶和车辆交互。碰撞沿用原模型数据；缺少碰撞体或物理资源时会提示，制作实体平台可以使用缩放后的基础方块。
 
-**布局与偏好** 页可设置移动、旋转与网格步长。设置自动通过 `anomaly.config` 保存；**保存当前布局** 单独保存已固定的物品，替换上次保存的布局，不包含预览。
-恢复前需要清空本插件的摆放列表并回到保存时的同一世界；恢复逐件执行，可中途停止并保留已完成的部分。不会自动恢复，也不会修改游戏原有地图数据。
-停用或重载后，生成物由引擎在最多 5 秒未暂停的游戏时间内移除；请提前保存布局。可配合相机工具的自由相机调整观察位置。
+**家具与照明**　摆放已识别的家具时，插件会自动绑定原生交互。绑定失败时会提示并保留静态模型。请为座椅等家具留出接近空间，**禁止缩放交互家具或包含它们的编组**，以免坐姿、交互点或演奏镜头错位。支持原始照明的物体可在面板中开关光源。
+
+**布局与蓝图**　停用或重载前请保存布局或导出蓝图。**保存当前布局**会替换上次保存的布局，预览物体不参与保存。恢复时先回到原世界并清空摆放列表。要复用场景，在**蓝图**页将选中物体或全部摆放物体导出为 `.anobp`。导入时可选择在原世界还原到原位置，或放到玩家面前。
+
+**原生场景**　可移动、隐藏或还原支持编辑的原生物体。停用时插件会尝试还原已跟踪的原生物体。引擎会在游戏继续运行后移除插件生成的物体，大场景可能需要更长时间。
 
 ## 场景加载器
 

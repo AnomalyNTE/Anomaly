@@ -71,14 +71,14 @@ If Anomaly is useful to you, you can support the project's continued maintenance
 - 🪟 **In-game management UI**: press `Insert` to open the Chinese or English UI and manage plugin enablement, disabling, reload, and settings in one place.
 - 🌐 **Third-party plugin downloads**: browse and install community plugins under **Plugins > Available**, upgrade them under **Updates**, and add trusted plugin sources yourself.
 - 🔥 **Hot mod loading**: in hot mode, enabling, swapping, or removing a mod takes effect immediately — appearances are refreshed in place, resources that cannot be rebound fall back to the **Mod Manager** plugin's world reload, and the game never restarts.
-- 🔌 **Practical built-in plugins**: the package ships 43 user-facing plugins covering coordinates and health, world map markers, entity ESP, combat statistics, equipment management and remote shopping, camera tools, GTA-style fast travel, FPS unlocking, skins and model replacement, vehicles, world building, scene switching, audio replacement, and automation scripts — all disabled by default and enabled on demand.
+- 🔌 **Built-in plugins** cover map markers, combat statistics, equipment management, camera tools, vehicles, and automation. Build scenes with interactive furniture in CreativeMode, then adjust how far their lights remain visible with Light Draw Distance.
 - 🤖 **Automation tasks**: Resource Auto Pickup, Combat Resource Points, Clone Enter, WalletCollector, and 999 Nights Script can teleport, fight, or pick up automatically, and you can stop them at any time from the plugin window.
 - 🧩 **Open plugin framework**: a pure C ABI v1 SDK and unified V1 services, so a plugin project needs neither the runtime source nor the C++ ABI.
 - 🔍 **Memory analysis and developer tools**: inspect process modules, PE sections, and memory regions, with a byte signature scan, an offline TestHost, and other developer tools.
 
 ### 🔌 Built-in plugins
 
-The runtime package ships **43** user-facing built-in plugins, all disabled by default and enabled on demand. Each plugin is described in detail under [built-in plugins](docs/en/user-guide/built-in-plugins.md).
+The runtime package includes **45** user-facing built-in plugins, all disabled by default. Enable them under **Plugins > Installed**. See the [built-in plugin guide](docs/en/user-guide/built-in-plugins.md) for details.
 
 **UI and information**
 
@@ -97,6 +97,7 @@ The runtime package ships **43** user-facing built-in plugins, all disabled by d
 | Plugin | Purpose |
 | --- | --- |
 | **FPS Unlocker** | Removes the UE frame rate cap, remembers the toggle, and restores the original cap when switched off |
+| **Light Draw Distance** | Adjusts the draw distance of loaded lights in homes, CreativeMode, and city streets from 1× to 10×, with 3× as the default |
 | **Camera Blur Fix** | Removes camera fading for the player, NPCs, and crowds, including pitch-based fading and close-range hiding |
 | **Camera Tools** | View distance and FOV adjustment, forced camera rotation blocking, free camera, and optional scene loading around it |
 | **Teleport Camera** | Replaces the fast travel loading screen with a GTA-style transition. The camera rises in three stages, flies over the city and dives back behind your character |
@@ -124,7 +125,7 @@ The runtime package ships **43** user-facing built-in plugins, all disabled by d
 | Plugin | Purpose |
 | --- | --- |
 | **Vehicle Control** | Vehicle catalog, plain or customized summoning, speed/torque/wheel-friction tuning, and full durability for the current land vehicle |
-| **CreativeMode** | Browses model thumbnails, places furniture, shapes, roads and parked vehicles in the current world, and edits/saves layouts with transform handles |
+| **CreativeMode** | Browse model thumbnails, place and group objects, add interactive furniture and lighting, save layouts, and import or export `.anobp` blueprints |
 | **Scene Loader** | Lists the game's scenes and switches through the game's own entrances, including in-scene entrances, world return, and data layers |
 | **Deserted** | Stops crowd and traffic spawning without affecting stationary NPCs |
 | **HiFi Vehicle Music** | Replaces in-vehicle music with a local lossless library over WASAPI exclusive/shared, DirectSound, or ASIO |
@@ -144,10 +145,11 @@ The runtime package ships **43** user-facing built-in plugins, all disabled by d
 | **Resource Auto Pickup** | Reads the resource point table and picks up EXP books, gifts, furniture, food, wallets, Oracle stones, and more |
 | **Combat Resource Points** | Visits combat chests and Anomaly furniture material points one by one, fights, then marks and caches them locally |
 | **Clone Enter** | Enters a dungeon by dungeon and difficulty, fights, claims rewards, exits, and optionally loops |
+| **Auto Daily** | Runs selected dungeons with Clone Enter, collects café income, and claims daily and periodic rewards. Stop the routine at any time |
 | **WalletCollector** | Scans wallet spawn points, plans a route for the target count, and collects the wallets automatically |
 | **Night 999** | Loops enemy farming in Crimson Dragon Castle for the configured number of rounds: camp respawn plus automatic combat at two fight points |
 | **Haunted House** | One-click 18-step haunted-house main flow and boss-room shortcut, plus on-demand scans and auto-pickup for flyers, batteries, sanity spray, and gingerbread |
-| **AutoFish** | Automatic casting, hooking, and reeling with continuous fishing, bait restocking, and selling past a threshold |
+| **Auto Fish** | Automatic casting, hooking, and reeling with continuous fishing, bait restocking, and selling past a threshold |
 | **AutoTaxi** | Completes taxi orders automatically and shows the completion count the game confirms |
 | **AutoClaw** | Picks a doll in the active machine, auto-submits one capture after you pay a round, and shows the server's response |
 | **Volleyball Win** | Finish the current volleyball match with full-star objectives using a button or a configurable hotkey (default `X`) |

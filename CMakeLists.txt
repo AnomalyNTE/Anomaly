@@ -1597,11 +1597,22 @@ if(ANOMALY_BUILD_BUILTIN_PLUGINS)
         OUTPUT_DIRECTORY "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/builtin-plugins/SummonLab")
     target_link_libraries(anomaly_builtin_summon_lab PRIVATE nlohmann_json::nlohmann_json)
     target_compile_options(anomaly_builtin_summon_lab PRIVATE /utf-8)
-    anomaly_add_plugin(anomaly_builtin_creative_mode TEST_PLUGIN
+    anomaly_add_plugin(anomaly_builtin_creative_mode
         SOURCES plugins/CreativeMode/plugin.cpp
         MANIFEST plugins/CreativeMode/manifest.json
         PACKAGE_NAME CreativeMode
         OUTPUT_DIRECTORY "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/builtin-plugins/CreativeMode")
+    target_link_libraries(anomaly_builtin_creative_mode PRIVATE nlohmann_json::nlohmann_json Cabinet windowscodecs ole32)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+        "${CMAKE_SOURCE_DIR}/plugins/CreativeMode/assets/mcp-guide.md")
+    file(READ "${CMAKE_SOURCE_DIR}/plugins/CreativeMode/assets/mcp-guide.md" ANOMALY_CREATIVE_MCP_GUIDE)
+    # Split at section headings to stay below MSVC's 16 KiB per-literal limit.
+    string(REPLACE "\n## " "\n)ANO_MCP_GUIDE\"\nR\"ANO_MCP_GUIDE(## "
+        ANOMALY_CREATIVE_MCP_GUIDE "${ANOMALY_CREATIVE_MCP_GUIDE}")
+    configure_file("${CMAKE_SOURCE_DIR}/plugins/CreativeMode/mcp_guide.hpp.in"
+        "${CMAKE_CURRENT_BINARY_DIR}/creative_mcp_guide.hpp" @ONLY)
+    target_include_directories(anomaly_builtin_creative_mode PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+    target_compile_options(anomaly_builtin_creative_mode PRIVATE /utf-8)
     anomaly_add_plugin(anomaly_builtin_health_display
         SOURCES plugins/HealthDisplay/plugin.cpp
         MANIFEST plugins/HealthDisplay/manifest.json
@@ -2338,7 +2349,7 @@ if(ANOMALY_BUILD_BUILTIN_PLUGINS)
         anomaly_builtin_remote_shop
         anomaly_builtin_haunted_house anomaly_builtin_volleyball_win
         anomaly_builtin_wallet_collector anomaly_builtin_box_auto anomaly_builtin_combat_box
-        anomaly_builtin_clone_enter anomaly_builtin_auto_daily anomaly_builtin_scene_loader
+        anomaly_builtin_clone_enter anomaly_builtin_auto_daily anomaly_builtin_creative_mode anomaly_builtin_scene_loader
         anomaly_builtin_nte_quick_ultimate
         anomaly_builtin_nte_free_fly anomaly_builtin_vehicle_flight
         anomaly_builtin_skin_changer anomaly_builtin_ui_buttons
@@ -2352,23 +2363,11 @@ if(ANOMALY_BUILD_BUILTIN_PLUGINS)
 
     if(ANOMALY_BUILD_TEST_PLUGINS)
         list(APPEND ANOMALY_BUILTIN_PLUGIN_TARGETS
-            anomaly_builtin_creative_mode
             anomaly_builtin_nte_movement_hold
             anomaly_builtin_nte_navigation anomaly_builtin_nte_pickup_demo
             anomaly_builtin_teleport_landmarks_probe
             anomaly_builtin_map_spawn_exporter
             anomaly_builtin_mod_name_export)
-        target_link_libraries(anomaly_builtin_creative_mode PRIVATE nlohmann_json::nlohmann_json Cabinet windowscodecs ole32)
-        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-            "${CMAKE_SOURCE_DIR}/plugins/CreativeMode/assets/mcp-guide.md")
-        file(READ "${CMAKE_SOURCE_DIR}/plugins/CreativeMode/assets/mcp-guide.md" ANOMALY_CREATIVE_MCP_GUIDE)
-        # Split at section headings to stay below MSVC's 16 KiB per-literal limit.
-        string(REPLACE "\n## " "\n)ANO_MCP_GUIDE\"\nR\"ANO_MCP_GUIDE(## "
-            ANOMALY_CREATIVE_MCP_GUIDE "${ANOMALY_CREATIVE_MCP_GUIDE}")
-        configure_file("${CMAKE_SOURCE_DIR}/plugins/CreativeMode/mcp_guide.hpp.in"
-            "${CMAKE_CURRENT_BINARY_DIR}/creative_mcp_guide.hpp" @ONLY)
-        target_include_directories(anomaly_builtin_creative_mode PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
-        target_compile_options(anomaly_builtin_creative_mode PRIVATE /utf-8)
         target_link_libraries(anomaly_builtin_mod_name_export PRIVATE nlohmann_json::nlohmann_json)
         target_compile_options(anomaly_builtin_mod_name_export PRIVATE /utf-8)
     endif()
