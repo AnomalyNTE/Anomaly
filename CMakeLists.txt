@@ -1658,6 +1658,12 @@ if(ANOMALY_BUILD_BUILTIN_PLUGINS)
         PACKAGE_NAME FpsUnlocker
         OUTPUT_DIRECTORY "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/builtin-plugins/FpsUnlocker")
     target_compile_options(anomaly_builtin_fps_unlocker PRIVATE /utf-8)
+    anomaly_add_plugin(anomaly_builtin_light_distance
+        SOURCES plugins/LightDistance/plugin.cpp
+        MANIFEST plugins/LightDistance/manifest.json
+        PACKAGE_NAME LightDistance
+        OUTPUT_DIRECTORY "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/builtin-plugins/LightDistance")
+    target_compile_options(anomaly_builtin_light_distance PRIVATE /utf-8)
     anomaly_add_plugin(anomaly_builtin_remote_shop
         SOURCES plugins/RemoteShop/plugin.cpp
         MANIFEST plugins/RemoteShop/manifest.json
@@ -2328,6 +2334,7 @@ if(ANOMALY_BUILD_BUILTIN_PLUGINS)
         anomaly_builtin_entity_esp anomaly_builtin_pink_paw_heist_esp
         anomaly_builtin_fake_uid anomaly_builtin_camera_tools anomaly_builtin_teleport_camera
         anomaly_builtin_camera_blur_fix anomaly_builtin_better_pose anomaly_builtin_fps_unlocker
+        anomaly_builtin_light_distance
         anomaly_builtin_remote_shop
         anomaly_builtin_haunted_house anomaly_builtin_volleyball_win
         anomaly_builtin_wallet_collector anomaly_builtin_box_auto anomaly_builtin_combat_box

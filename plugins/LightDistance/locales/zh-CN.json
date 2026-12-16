@@ -1,0 +1,28 @@
+{
+  "schemaVersion": 1,
+  "locale": "zh-CN",
+  "messages": {
+    "window.title": "灯光渲染距离",
+    "plugin.description": "在 1～10 倍之间调整已加载灯光的渲染距离，适用于原生房产、创造模式和街景，远景可能增加显卡负载",
+    "settings.scale": "距离倍率",
+    "settings.original": "1×",
+    "settings.double": "2×",
+    "settings.default": "3×",
+    "settings.far": "5×",
+    "settings.applied": "已生效  {0} 倍",
+    "settings.applied_original": "已生效  {0} 倍（游戏原值）",
+    "settings.applied_default": "已生效  {0} 倍（默认）",
+    "settings.range": "上限示例  60 → {0} 米    80 → {1} 米",
+    "settings.failed": "游戏未确认全部设置，请重试",
+    "settings.retry": "重新应用",
+    "settings.pending": "正在等待游戏应用设置",
+    "settings.hint": "距离越远，显卡负载可能越高",
+    "settings.read_failed": "读取灯光距离配置失败，已使用默认 3 倍",
+    "settings.save_failed": "未能保存最新的灯光距离设置",
+    "settings.no_world": "游戏场景不可用，未能恢复灯光设置",
+    "settings.cleanup_failed": "停用时未能恢复全部灯光设置",
+    "distance.applied": "{0} 已从 {1} 调整为 {2}",
+    "distance.restore_failed": "未能确认 {0} 已恢复原值",
+    "distance.unconfirmed": "未能确认 {0} 的渲染设置"
+  }
+}
