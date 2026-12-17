@@ -3,6 +3,7 @@
 #include "creative_mcp_guide.hpp"
 class CreativeMcp {
     using Json = nlohmann::json;
+    static constexpr std::uint32_t CaptureTimeoutMs = 12000;
     struct SceneImage : std::enable_shared_from_this<SceneImage> {
         CreativeMcp* owner{};
         Handle request{},world{},target{},texture{};
@@ -152,6 +153,7 @@ public:
             add("native.set_variant","mcp.native_variant","Set native style variant","Modify CustomPrimitiveData style variant (variant integer 0-32 or custom_data float array) in place on tracked native world objects; supports undo and restore",{{"ids",ids},{"variant",variant_schema},{"custom_data",custom_data_schema},{"expand_group",{{"type","boolean"}}}},Json::array(),write);
             add("native.clone_to_placed","mcp.native_clone","Clone native objects as placed","Clone tracked native world objects into CreativeMode-owned placed objects preserving pose, style variant and group; optional offset shifts world XYZ in centimeters; poll status until complete",{{"ids",ids},{"expand_group",{{"type","boolean"}}},{"offset",array}},Json::array(),write);
             add("native.restore","mcp.native_restore","Restore native objects","Restore supplied, selected or all (all=true) tracked native world objects to their original world transforms and visibility; supports undo",{{"ids",ids},{"all",{{"type","boolean"}}}},Json::array(),remove);
+            StartCaptureDispatch(host);
             accepting_.store(true); return true;
         } catch (...) {
             for (auto& binding : bindings_) if (binding.handle.id) { static_cast<void>(service_->release_tool(service_->user,binding.handle)); binding.handle = {}; }
@@ -161,6 +163,9 @@ public:
     void ResetGuide() noexcept { guide_read_.Reset(); }
     void Stop() noexcept {
         accepting_.store(false);
+        if (render_subscription_.id) render_ipc_->unsubscribe(render_ipc_->user,render_subscription_);
+        if (render_endpoint_.id) render_ipc_->unregister_endpoint(render_ipc_->user,render_endpoint_);
+        render_subscription_ = {}; render_endpoint_ = {};
         ResetGuide();
         if (service_) for (const auto& binding : bindings_) if (binding.handle.id) static_cast<void>(service_->release_tool(service_->user,binding.handle));
         bindings_.clear(); service_ = nullptr;
@@ -233,6 +238,39 @@ public:
             }
         } catch (const std::exception& error) { End("failed",error.what()); }
     }
+    // Older hosts can omit the optional IPC service. Never count both Draw
+    // and the Render dispatcher as frames for the same capture.
+    void DrawCapture() {
+        if (!render_subscription_.id) RenderCapture();
+    }
+private:
+    void StartCaptureDispatch(const AnomalyHostApiV1* host) {
+        render_ipc_ = Query<AnomalyIpcServiceV1>(host,ANOMALY_IPC_SERVICE_V1_ID);
+        if (!render_ipc_ || !render_ipc_->register_endpoint || !render_ipc_->unregister_endpoint ||
+            !render_ipc_->subscribe || !render_ipc_->unsubscribe || !render_ipc_->publish) return;
+        // A self-published event runs on Render even when Hide All skips plugin Draw.
+        // Queue depth one coalesces Game ticks while a render tick is outstanding.
+        AnomalyIpcEndpointDescriptorV1 endpoint{sizeof(endpoint)};
+        endpoint.endpoint_id = StringView("anomaly.creative-mode.capture-render");
+        endpoint.major_version = 1;
+        endpoint.event_schema = {{0x43,0x4d,0x52,0x01}};
+        endpoint.modes = ANOMALY_IPC_MODE_V1_EVENT;
+        endpoint.affinity = ANOMALY_IPC_AFFINITY_V1_RENDER;
+        endpoint.timeout_milliseconds = CaptureTimeoutMs;
+        endpoint.maximum_queue_depth = 1;
+        if (render_ipc_->register_endpoint(render_ipc_->user,&endpoint,nullptr,nullptr,&render_endpoint_).code != 0) return;
+        AnomalyIpcEndpointSelectorV1 selector{sizeof(selector)};
+        selector.endpoint_id = endpoint.endpoint_id;
+        selector.major_version = endpoint.major_version;
+        selector.event_schema = endpoint.event_schema;
+        if (render_ipc_->subscribe(render_ipc_->user,&selector,OnCaptureRender,this,&render_subscription_).code != 0) {
+            render_ipc_->unregister_endpoint(render_ipc_->user,render_endpoint_);
+            render_endpoint_ = {};
+        }
+    }
+    static void ANOMALY_CALL OnCaptureRender(void* raw,AnomalyStringViewV1,AnomalyByteSpanV1) noexcept {
+        try { static_cast<CreativeMcp*>(raw)->RenderCapture(); } catch (...) {}
+    }
     void RenderCapture() {
         const auto frame = render_frame_.fetch_add(1)+1;
         if (const auto previous = encoding_image_.load(); previous && previous->finished) encoding_image_.store({});
@@ -255,9 +293,11 @@ public:
                 image->finished = true;
                 Check(false,"mcp.error_capture","Scene capture failed");
             }
-        } catch (const std::exception& error) { ReplyData(image->request,{{"error",{{"code","capture_failed"},{"message",error.what()}}}},true); image->done = true; }
+        } catch (const std::exception& error) { FailCapture(*image,{{"code","capture_failed"},{"message",error.what()}}); }
     }
-private:
+    void FailCapture(SceneImage& image,Json error) {
+        if (!image.done.exchange(true)) ReplyData(image.request,{{"error",std::move(error)}},true);
+    }
     void BeginCollisionReport(Handle request,const Json& args) {
         Check(c_.active && c_.ready && !Busy() && !collision_report_,"mcp.error_busy","Another scene operation is still running; poll status before editing again");
         auto report = std::make_unique<CollisionReport>(); report->request = request; report->world = c_.world; report->revision = c_.edit_revision;
@@ -321,20 +361,19 @@ private:
         Check(editor::geometry::Length(direction) >= 1,"mcp.error_arguments","Invalid tool arguments");
         const auto degrees = 180.0/std::numbers::pi;
         image->camera.rotation = {std::atan2(direction[2],std::hypot(direction[0],direction[1]))*degrees,std::atan2(direction[1],direction[0])*degrees,0};
-        image->deadline = GetTickCount64()+12000; scene_image_ = image; image_phase_ = 0;
+        image->deadline = GetTickCount64()+CaptureTimeoutMs; scene_image_ = image; image_phase_ = 0;
     }
     void AdvanceSceneImage() {
         const auto image = scene_image_; if (!image) return;
         const bool same_world = c_.ready && Same(image->world,c_.world);
-        if (!same_world) {
-            ReplyData(image->request,{{"error",{{"code","world_changed"},{"message",c_.localizer.Text("error.changed","The world changed; submit the action again")}}}},true);
-            image->done = true;
-        }
-        else if (!image->done) {
+        if (!image->done) {
             std::int32_t active{};
-            if (GetTickCount64() > image->deadline || service_->request_active(service_->user,image->request,&active).code != 0 || !active) {
-                if (active) ReplyData(image->request,{{"error",{{"code","capture_timeout"},{"message",c_.localizer.Text("mcp.error_capture_timeout","Scene capture timed out")}}}},true);
+            if (service_->request_active(service_->user,image->request,&active).code != 0 || !active) {
                 image->done = true;
+            } else if (!same_world) {
+                FailCapture(*image,{{"code","world_changed"},{"message",c_.localizer.Text("error.changed","The world changed; submit the action again")}});
+            } else if (GetTickCount64() >= image->deadline) {
+                FailCapture(*image,{{"code","capture_timeout"},{"message",c_.localizer.Text("mcp.error_capture_timeout","Scene capture timed out")}});
             } else try {
                 if (scene_camera_.actor.id) c_.engine->Renew(scene_camera_);
                 switch (image_phase_++) {
@@ -351,8 +390,12 @@ private:
                     c_.engine->CaptureDeferred(image_component_); image->ready_frame = render_frame_.load()+2; render_image_.store(image); break;
                 default: break;
                 }
+                if (render_subscription_.id && image->ready_frame && !image->queued) {
+                    const auto status = render_ipc_->publish(render_ipc_->user,render_endpoint_,{});
+                    Check(!status.code || status.reserved == ANOMALY_IPC_ERROR_V1_QUEUE_FULL,"mcp.error_capture","Scene capture failed");
+                }
             } catch (const std::exception& error) {
-                ReplyData(image->request,{{"error",{{"code","capture_failed"},{"message",error.what()},{"phase",image_phase_},{"camera_handle",scene_camera_.actor.id}}}},true); image->done = true;
+                FailCapture(*image,{{"code","capture_failed"},{"message",error.what()},{"phase",image_phase_},{"camera_handle",scene_camera_.actor.id}});
             }
         }
         if (image->done) {
@@ -378,9 +421,9 @@ private:
             const auto png = capture_image::Png(rgba,width,height); CheckImage(self,!png.empty());
             const auto meta = Json{{"width",width},{"height",height},{"position",image->camera.position},{"rotation",image->camera.rotation},{"look_at",image->look_at},{"fov",image->fov},{"ui_hidden",true},{"independent_camera",true},{"world",self.c_.view.load()->world_path}};
             const auto result = Json{{"content",Json::array({{{"type","image"},{"mimeType","image/png"},{"data",capture_image::Base64(png)}},{{"type","text"},{"text",meta.dump()}}})},{"structuredContent",meta}}.dump();
-            if (!image->done) static_cast<void>(self.service_->complete(self.service_->user,image->request,StringView(result)));
-        } catch (const std::exception& error) { if (!image->done) self.ReplyData(image->request,{{"error",{{"code","capture_failed"},{"message",error.what()}}}},true); }
-        catch (...) { try { if (!image->done) self.ReplyData(image->request,{{"error",{{"code","capture_failed"},{"message",self.c_.localizer.Text("mcp.error_capture","Scene capture failed")}}}},true); } catch (...) {} }
+            if (!image->done.exchange(true)) static_cast<void>(self.service_->complete(self.service_->user,image->request,StringView(result)));
+        } catch (const std::exception& error) { self.FailCapture(*image,{{"code","capture_failed"},{"message",error.what()}}); }
+        catch (...) { try { self.FailCapture(*image,{{"code","capture_failed"},{"message",self.c_.localizer.Text("mcp.error_capture","Scene capture failed")}}); } catch (...) {} }
     }
     static void CheckImage(CreativeMcp& self,bool value) { self.Check(value,"mcp.error_capture","Scene capture failed"); }
     void Check(bool condition,const char* key,const char* fallback) const { if (!condition) throw std::runtime_error(c_.localizer.Text(key,fallback)); }
@@ -1389,6 +1432,8 @@ private:
     const AnomalySchedulerServiceV1* scheduler_{};
     const AnomalyGpuTextureServiceV1* gpu_{};
     const AnomalyTextureServiceV1* texture_{};
+    const AnomalyIpcServiceV1* render_ipc_{};
+    Handle render_endpoint_{},render_subscription_{};
     std::shared_ptr<SceneImage> scene_image_;
     std::unique_ptr<CollisionReport> collision_report_;
     std::atomic<std::shared_ptr<SceneImage>> render_image_;

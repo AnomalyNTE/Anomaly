@@ -3684,7 +3684,7 @@ void ANOMALY_CALL Draw(void* raw, const AnomalyUiServiceV1* ui) noexcept {
             return;
         }
         c.render.textures.BeginFrame(GetTickCount64());
-        if (c.mcp) c.mcp->RenderCapture();
+        if (c.mcp) c.mcp->DrawCapture();
         struct PublishBrowser {
             Context& c;
             ~PublishBrowser() {
