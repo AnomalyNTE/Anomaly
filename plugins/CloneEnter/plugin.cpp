@@ -745,7 +745,8 @@ std::string RenderFName(Context& context, const FNamePair& f) {
 
 bool FindFunction(const AnomalyUe5NamesServiceV1* names, const std::uintptr_t cls,
                   const std::string_view target, const std::uint8_t num_parms,
-                  const std::uint16_t parms_size, std::uintptr_t& result) noexcept {
+                  const std::uint16_t parms_size, std::uintptr_t& result,
+                  const bool require_parameter_contract = true) noexcept {
     std::uintptr_t owner = cls;
     for (std::uint32_t depth{}; owner != 0 && depth < 64; ++depth) {
         std::uintptr_t field{};
@@ -763,7 +764,7 @@ bool FindFunction(const AnomalyUe5NamesServiceV1* names, const std::uintptr_t cl
                 std::uint16_t ps{};
                 Read(reinterpret_cast<const void*>(field + native_layout.kUFunctionNumParmsOffset), np);
                 Read(reinterpret_cast<const void*>(field + native_layout.kUFunctionParmsSizeOffset), ps);
-                if (np == num_parms && ps == parms_size) {
+                if (!require_parameter_contract || (np == num_parms && ps == parms_size)) {
                     result = field;
                     return true;
                 }
@@ -779,6 +780,12 @@ bool FindFunction(const AnomalyUe5NamesServiceV1* names, const std::uintptr_t cl
         owner = super;
     }
     return false;
+}
+
+// Metadata dumps do not dispatch: inspect functions whose parameter ABI may have changed.
+bool FindNamedFunction(const AnomalyUe5NamesServiceV1* names, const std::uintptr_t cls,
+                       const std::string_view target, std::uintptr_t& result) noexcept {
+    return FindFunction(names, cls, target, 0, 0, result, false);
 }
 
 bool Invoke(Context& context, void* object, void* function, void* parameters) noexcept {
@@ -5195,27 +5202,31 @@ void DumpRewardParams(Context& context) noexcept {
             std::fprintf(fp, "\n");
         }
     }
-    struct Target { const char* name; std::uint8_t np; std::uint16_t ps; std::uintptr_t cls; };
+    struct Target { const char* name; std::uintptr_t cls; };
     const Target targets[] = {
-        {"CloneReceiveFindAward", 1, 8, ps_cls},
-        {"ReceiveCombatAward", 2, 2, ps_cls},
-        {"ServerReceiveAllCombatAward", 0, 0, ps_cls},
-        {"CanReceiveNormalCombatAward", 2, 5, ps_cls},
-        {"CanReceiveAdvancedCombatAward", 2, 5, ps_cls},
-        {"IsNormalCombatAwardReceived", 2, 5, ps_cls},
-        {"IsAdvancedCombatAwardReceived", 2, 5, ps_cls},
-        {"ServerInteract", 2, 12, cc},
-        {"Server_UnLockTreasureBox", 1, 8, cc},
-        {"ServerSetUnderCursorActor", 1, 8, cc},
-        {"TriggerInteract", 3, 13, cc},
+        {"CloneReceiveFindAward", ps_cls},
+        {"ReceiveCombatAward", ps_cls},
+        {"ServerReceiveAllCombatAward", ps_cls},
+        {"CanReceiveNormalCombatAward", ps_cls},
+        {"CanReceiveAdvancedCombatAward", ps_cls},
+        {"IsNormalCombatAwardReceived", ps_cls},
+        {"IsAdvancedCombatAwardReceived", ps_cls},
+        {"ServerInteract", cc},
+        {"Server_UnLockTreasureBox", cc},
+        {"ServerSetUnderCursorActor", cc},
+        {"TriggerInteract", cc},
     };
     for (const auto& t : targets) {
         std::uintptr_t fn{};
-        if (!FindFunction(context.names, t.cls, t.name, t.np, t.ps, fn)) {
+        if (!FindNamedFunction(context.names, t.cls, t.name, fn)) {
             std::fprintf(fp, "\n=== %s not found ===\n", t.name);
             continue;
         }
-        std::fprintf(fp, "\n=== %s np=%u ps=%u ===\n", t.name, t.np, t.ps);
+        std::uint8_t count{};
+        std::uint16_t size{};
+        Read(reinterpret_cast<const void*>(fn + native_layout.kUFunctionNumParmsOffset), count);
+        Read(reinterpret_cast<const void*>(fn + native_layout.kUFunctionParmsSizeOffset), size);
+        std::fprintf(fp, "\n=== %s np=%u ps=%u ===\n", t.name, count, size);
         std::uintptr_t native{};
         Read(reinterpret_cast<const void*>(fn + native_layout.kFunctionNativeOffset), native);
         std::fprintf(fp, "  native=%p\n", reinterpret_cast<void*>(native));

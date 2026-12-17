@@ -331,6 +331,8 @@ struct Context final {
     std::atomic_bool stop_movement_pending{};
     double manual_teleport_x{}, manual_teleport_y{}, manual_teleport_z{};
     std::atomic<double> teleport_z_offset{kTeleportZOffset};
+    std::uint32_t teleport_status_code{ANOMALY_STATUS_V1_OK};
+    std::array<char, 256> teleport_status_message{};
     bool manual_landmark_pending{};
     double manual_landmark_target[3]{};
     bool manual_navigating{};
@@ -2527,16 +2529,35 @@ std::uintptr_t ScanForActor(Context& context, const Point& p,
 }
 
 bool Teleport(Context& context, const Point& p) noexcept {
+    // Optional game services may be published after this plugin's Load callback.
+    const anomaly::sdk::Host host(context.host);
+    context.session = host.Query<AnomalyNteSessionServiceV1>(
+        ANOMALY_NTE_SESSION_SERVICE_V1_ID).get();
+    context.player = host.Query<AnomalyNtePlayerServiceV1>(
+        ANOMALY_NTE_PLAYER_SERVICE_V1_ID).get();
+    context.teleport = host.Query<AnomalyNtePlayerTeleportServiceV1>(
+        ANOMALY_NTE_PLAYER_TELEPORT_SERVICE_V1_ID).get();
+    context.teleport_status_code = ANOMALY_STATUS_V1_UNAVAILABLE;
+    context.teleport_status_message.fill('\0');
     if (context.session == nullptr || context.player == nullptr ||
         context.teleport == nullptr || context.teleport->teleport == nullptr) {
         return false;
     }
+    const auto failed = [&](const AnomalyStatusV1 status) noexcept {
+        context.teleport_status_code = status.code;
+        if (status.message.data != nullptr) {
+            const auto length = std::min(status.message.size,
+                context.teleport_status_message.size() - 1);
+            std::memcpy(context.teleport_status_message.data(), status.message.data, length);
+        }
+        return false;
+    };
     AnomalyNteSessionSnapshotV1 ss{sizeof(ss)};
     AnomalyNtePlayerSnapshotV1 ps{sizeof(ps)};
-    if (context.session->snapshot(context.session->user, &ss).code != ANOMALY_STATUS_V1_OK ||
-        context.player->snapshot(context.player->user, &ps).code != ANOMALY_STATUS_V1_OK) {
-        return false;
-    }
+    const auto session_status = context.session->snapshot(context.session->user, &ss);
+    if (session_status.code != ANOMALY_STATUS_V1_OK) return failed(session_status);
+    const auto player_status = context.player->snapshot(context.player->user, &ps);
+    if (player_status.code != ANOMALY_STATUS_V1_OK) return failed(player_status);
     if (ss.world.id == 0 || ps.handle.id == 0) return false;
     AnomalyNtePlayerTeleportRequestV1 request{sizeof(request)};
     request.flags = 0;
@@ -2545,16 +2566,30 @@ bool Teleport(Context& context, const Point& p) noexcept {
     request.position[0] = p.x;
     request.position[1] = p.y;
     request.position[2] = p.z + context.teleport_z_offset.load(std::memory_order_relaxed);
-    const bool sent = context.teleport->teleport(context.teleport->user, &request).code ==
-        ANOMALY_STATUS_V1_OK;
+    const auto status = context.teleport->teleport(context.teleport->user, &request);
+    if (status.code != ANOMALY_STATUS_V1_OK) return failed(status);
+    context.teleport_status_code = ANOMALY_STATUS_V1_OK;
     // 传送后位置会变（安全点与点位高度不同），掉出世界的基准必须跟着重立，否则一到
     // 较低的安全点就会被判「掉下去了」，于是来回传（用户实测）。
-    if (sent) {
-        context.fallout_baseline_z = 0.0;
-        context.fallout_last_z = 0.0;
-        context.fallout_last_at = {};
-    }
-    return sent;
+    context.fallout_baseline_z = 0.0;
+    context.fallout_last_z = 0.0;
+    context.fallout_last_at = {};
+    return true;
+}
+
+void StopForTeleportFailure(Context& context, const Point& point) {
+    context.running = false;
+    const std::string code = std::to_string(context.teleport_status_code);
+    const std::string reason = context.teleport_status_message[0] != '\0'
+        ? std::string(context.teleport_status_message.data())
+        : context.localizer.Text("status.teleport_not_ready",
+            "Teleport service or player snapshot is not ready");
+    const std::array args{std::string_view(point.row_name), std::string_view(code),
+                          std::string_view(reason)};
+    context.status = context.localizer.Format("status.teleport_failed_stopped",
+        "Teleport failed [{0}] (code {1}): {2}; stopped without skipping", args);
+    LogBox(context, "teleport failed point=" + point.row_name + " code=" + code +
+        " reason=" + reason);
 }
 
 bool HasShopStealthSkill(Context& context);
@@ -2945,16 +2980,16 @@ bool PrepareShopStealth(Context& context, const Point& target, const std::chrono
 }
 
 bool ShopProperty(Context& context, std::uintptr_t cls, std::string_view name, std::int32_t size, std::uintptr_t& field, std::int32_t& offset) {
-    field = reinterpret_cast<std::uintptr_t>(ReadPointer(reinterpret_cast<void*>(cls + 112)));
+    field = reinterpret_cast<std::uintptr_t>(ReadPointer(reinterpret_cast<void*>(cls + native_layout.kUStructPropertyLinkOffset)));
     for (unsigned i = 0; field && i < 256; ++i) {
         std::uint32_t name_id{};
-        if (!Read(reinterpret_cast<void*>(field + 32), name_id)) return false;
+        if (!Read(reinterpret_cast<void*>(field + native_layout.kFFieldNameOffset), name_id)) return false;
         if (ResolveName(context.names, name_id) == name) {
             std::int32_t actual_size{};
-            return Read(reinterpret_cast<void*>(field + 52), actual_size) && actual_size == size &&
-                Read(reinterpret_cast<void*>(field + 68), offset) && offset >= 0;
+            return Read(reinterpret_cast<void*>(field + native_layout.kFPropertyElementSizeOffset), actual_size) && actual_size == size &&
+                Read(reinterpret_cast<void*>(field + native_layout.kFPropertyOffsetInternalOffset), offset) && offset >= 0;
         }
-        const auto next = reinterpret_cast<std::uintptr_t>(ReadPointer(reinterpret_cast<void*>(field + 72)));
+        const auto next = reinterpret_cast<std::uintptr_t>(ReadPointer(reinterpret_cast<void*>(field + native_layout.kFPropertyPropertyLinkNextOffset)));
         if (next == field) break;
         field = next;
     }
@@ -3482,13 +3517,7 @@ void TickFoodPickup(Context& context, const Point& p,
                             "status.too_far_teleport", "Too far, teleporting to the item {0}", too_far_args);
                         return;
                     }
-                    ++context.skipped;
-                    ++context.current_index;
-                    ResetPointState(context);
-                    context.due = now;
-                    const std::array too_far_failed_args{std::string_view(p.row_name)};
-                    context.status = context.localizer.Format(
-                        "status.too_far_skip", "Too far to teleport, skip {0}", too_far_failed_args);
+                    StopForTeleportFailure(context, p);
                     return;
                 }
             }
@@ -4227,14 +4256,7 @@ void Tick(Context& context) {
                 context.status = context.localizer.Format(
                     "status.teleporting", "Teleport [{0}]", teleport_args);
             } else {
-                const std::array teleport_failed_args{std::string_view(p.row_name)};
-                context.status = context.localizer.Format(
-                    "status.teleport_failed", "Teleport failed, skip [{0}]",
-                    teleport_failed_args);
-                ++context.skipped;
-                ++context.current_index;
-                ResetPointState(context);
-                context.due = now;
+                StopForTeleportFailure(context, p);
             }
         } else if (!NavigationReady(context.navigation)) {
             const std::array nav_unavailable_args{std::string_view(p.row_name)};
@@ -5032,8 +5054,7 @@ void ANOMALY_CALL Update(void* plugin_context, const double delta_seconds) {
         if (context.developer_mode.load(std::memory_order_acquire)) {
             if (!Teleport(context, p)) {
                 std::lock_guard<std::mutex> lock(context.mutex);
-                context.status = context.localizer.Text(
-                    "status.manual_teleport_failed", "Manual teleport failed");
+                StopForTeleportFailure(context, p);
             }
         } else if (NavigationReady(context.navigation)) {
             double player_position[3]{};

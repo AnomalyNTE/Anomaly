@@ -141,6 +141,8 @@
     "status.key_picked": "已拾取钥匙 {0}",
     "status.key_verifying": "正在确认钥匙 {0}",
     "status.key_reattempt": "钥匙仍在，重新接近 {0}",
-    "status.key_remained_skip": "钥匙仍在，跳过 {0}"
+    "status.key_remained_skip": "钥匙仍在，跳过 {0}",
+    "status.teleport_not_ready": "传送服务或玩家快照尚未就绪",
+    "status.teleport_failed_stopped": "传送失败 [{0}]（错误码 {1}）：{2}，已停止且未跳过当前点"
   }
 }
