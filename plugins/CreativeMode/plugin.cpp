@@ -614,23 +614,28 @@ bool EnsureWorldAsset(Context& c,std::string_view path) {
     if (c.engine->MeshLoaded(path)) return true;
     if (timed_out) throw std::runtime_error(c.localizer.Text("error.asset_timeout","The asset could not be loaded in time; select it again to retry"));
     if (!AssetPath(path)) throw std::runtime_error(c.localizer.Text("error.mesh","The engine did not accept this mesh"));
-    if (c.loading_path != path) {
+    const bool new_request = c.loading_path != path;
+    const auto now = GetTickCount64();
+    if (!new_request && now > c.loading_deadline)
+        throw std::runtime_error(c.localizer.Text("error.asset_timeout","The asset could not be loaded in time; select it again to retry"));
+    const bool anchor_alive = c.load_anchor.actor.id && c.engine->Alive(c.load_anchor);
+    if (new_request || !anchor_alive) {
         if (!c.asset_inspection_loading) c.asset_inspection_timeout.clear();
-        if (!c.load_anchor.actor.id || !c.engine->Alive(c.load_anchor))
+        if (!anchor_alive)
             c.load_anchor = c.engine->SpawnAuxiliary("/Script/Engine.StaticMeshActor",Pose{});
         c.engine->RequestMesh(path,c.load_anchor.actor,++c.load_uuid);
-        c.loading_path = path; c.loading_deadline = GetTickCount64()+30000;
+        c.loading_path = path;
+        // Replacing a collected callback target resumes the same bounded wait.
+        if (new_request) c.loading_deadline = now+30000;
         const std::array args{path}; Status(c,c.localizer.Format("status.asset_loading","Loading the selected asset asynchronously: {0}",args));
-    }
-    if (GetTickCount64() > c.loading_deadline) {
-        throw std::runtime_error(c.localizer.Text("error.asset_timeout","The asset could not be loaded in time; select it again to retry"));
     }
     return false;
 }
-bool EnsureMeshAssets(Context& c,const Item& item) {
+bool EnsureMeshAssets(Context& c,const Item& item,bool preview = false) {
     if (!EnsureWorldAsset(c,item.asset)) return false;
     if (item.source_mesh && !EnsureWorldAsset(c,item.source_mesh->asset)) return false;
-    for (const auto& source : item.source_lights) if (!EnsureWorldAsset(c,source.asset)) return false;
+    if (!preview || item.furniture_class.empty())
+        for (const auto& source : item.source_lights) if (!EnsureWorldAsset(c,source.asset)) return false;
     return true;
 }
 bool EnsureItemAssets(Context& c,const Item& item) {
@@ -3038,7 +3043,9 @@ bool AdvanceBlueprint(Context& c) {
             }
         } else if (group.items.size() < group.blueprint->items.size()) {
             const auto& local = group.blueprint->items[group.items.size()];
-            if (!EnsureItemAssets(c,local)) return false;
+            // Spawn(...,true) uses a plain mesh for furniture; its class and
+            // light rig are needed only when promotion creates the real actor.
+            if (!EnsureMeshAssets(c,local,true)) return false;
             auto item = local; item.pose = group.ItemPose(group.items.size());
             auto live = c.engine->Spawn(item,0,true);
             try { c.engine->Attach(live,group.root); group.Include(live); group.items.push_back(std::move(live)); }
