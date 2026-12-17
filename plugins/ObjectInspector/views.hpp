@@ -39,6 +39,14 @@ void DrawSearchView(Inspector& c, const AnomalyUiServiceV1& ui) {
         next();
         ui.checkbox(ui.user,StringView(localizer.Text("search.cdo_only","CDO only")),&c.search_cdo_only);
     }
+    if (button(localizer.Text("quick.player","Player") + "##q_player"))
+        SendQuery(c, Json{{"action","open_object"},{"quick","player"}});
+    next();
+    if (button(localizer.Text("quick.controller","Controller") + "##q_ctrl"))
+        SendQuery(c, Json{{"action","open_object"},{"quick","controller"}});
+    next();
+    if (button(localizer.Text("quick.world","World") + "##q_world"))
+        SendQuery(c, Json{{"action","open_object"},{"quick","world"}});
     ui.input_text(ui.user,StringView(localizer.Text("search.name_filter","Name or class")),c.search_query,sizeof(c.search_query),0);
     next();
     if (button(localizer.Text("search.run","Search") + "##srun")) run_search(0);
