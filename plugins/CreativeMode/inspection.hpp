@@ -13,7 +13,7 @@ Json Target(const Context& c) {
 }
 
 bool Busy(const Context& c) {
-    return c.history_replay || c.history.Current() || HistoryBatch(c) || c.preview || c.blueprint_preview ||
+    return c.camera_build.active || c.history_replay || c.history.Current() || HistoryBatch(c) || c.preview || c.blueprint_preview ||
            c.nearby_job || c.waiting_command || c.selection_assembly;
 }
 

@@ -2,6 +2,9 @@
   "schemaVersion": 1,
   "locale": "zh-CN",
   "messages": {
+    "camera.restore_failed": "{0} 个运镜采集物体的显隐状态未能恢复",
+    "camera.lease_required": "请先获取相机租约，再开始建造采集",
+    "camera.build_inactive": "建造采集未启动或正在恢复显隐状态",
     "window.title": "创造模式",
     "plugin.description": "当前大世界的资产浏览器与物品编辑器，支持 GPU 模型预览、中文分类、拖放摆放和移动旋转缩放手柄",
     "tab.place": "摆放物品",
@@ -697,6 +700,8 @@
     "native.clone_to_placed": "复制为摆件",
     "native.cloned_feedback": "已将原生物体复制为摆件",
     "native.cloned_multi_feedback": "已将 {0} 个原生物体复制为摆件",
-    "native.variant_unsupported": "该原生物体没有可写配色槽位，可先点击“复制为摆件”后修改配色"
+    "native.variant_unsupported": "该原生物体没有可写配色槽位，可先点击“复制为摆件”后修改配色",
+    "camera.capture_busy": "先结束建造录像，再编辑场景",
+    "camera.no_objects": "没有可录制的可见物体"
   }
 }

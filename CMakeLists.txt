@@ -1613,6 +1613,14 @@ if(ANOMALY_BUILD_BUILTIN_PLUGINS)
         "${CMAKE_CURRENT_BINARY_DIR}/creative_mcp_guide.hpp" @ONLY)
     target_include_directories(anomaly_builtin_creative_mode PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
     target_compile_options(anomaly_builtin_creative_mode PRIVATE /utf-8)
+
+    anomaly_add_plugin(anomaly_builtin_camera_director
+        SOURCES plugins/CameraDirector/plugin.cpp plugins/CameraDirector/native.cpp
+        MANIFEST plugins/CameraDirector/manifest.json
+        PACKAGE_NAME CameraDirector
+        OUTPUT_DIRECTORY "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/builtin-plugins/CameraDirector")
+    target_link_libraries(anomaly_builtin_camera_director PRIVATE nlohmann_json::nlohmann_json ole32 mfplat mfreadwrite mfuuid)
+    target_compile_options(anomaly_builtin_camera_director PRIVATE /utf-8)
     anomaly_add_plugin(anomaly_builtin_object_inspector TEST_PLUGIN
         SOURCES plugins/ObjectInspector/plugin.cpp
         MANIFEST plugins/ObjectInspector/manifest.json
@@ -2354,7 +2362,7 @@ if(ANOMALY_BUILD_BUILTIN_PLUGINS)
         anomaly_builtin_remote_shop
         anomaly_builtin_haunted_house anomaly_builtin_volleyball_win
         anomaly_builtin_wallet_collector anomaly_builtin_box_auto anomaly_builtin_combat_box
-        anomaly_builtin_clone_enter anomaly_builtin_auto_daily anomaly_builtin_creative_mode anomaly_builtin_scene_loader
+        anomaly_builtin_clone_enter anomaly_builtin_auto_daily anomaly_builtin_creative_mode anomaly_builtin_camera_director anomaly_builtin_scene_loader
         anomaly_builtin_nte_quick_ultimate
         anomaly_builtin_nte_free_fly anomaly_builtin_vehicle_flight
         anomaly_builtin_skin_changer anomaly_builtin_ui_buttons

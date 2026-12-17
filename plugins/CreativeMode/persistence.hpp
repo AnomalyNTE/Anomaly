@@ -216,6 +216,10 @@ class Persistence {
   }
 })");
         settings["properties"]["objectLimit"] = {{"type","integer"},{"minimum",1},{"maximum",Limits::MaximumSceneItems},{"default",Limits::DefaultSceneItems}};
+        // Accept settings saved before CameraDirector was split out. The camera
+        // document is transferred separately; the next editor save removes it.
+        settings["properties"]["cameraPath"] = {{"type","object"}};
+        settings["properties"]["cameraVideo"] = {{"type","object"}};
         const nlohmann::json layout = {{"type","object"},{"additionalProperties",false},{"required",{"generation","parts","bytes"}},
             {"properties",{{"generation",{{"type","integer"},{"minimum",1}}},
                 {"parts",{{"type","integer"},{"minimum",1},{"maximum",(Limits::LayoutBytes+blueprint_file::HeaderSize+LayoutStorage::ChunkBytes-1)/LayoutStorage::ChunkBytes}}},

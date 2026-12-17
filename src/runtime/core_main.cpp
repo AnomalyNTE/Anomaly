@@ -1497,6 +1497,10 @@ DWORD RunPlatform(const std::shared_ptr<CoreContext>& context, std::stop_token s
         const auto session = weak.lock();
         return session == nullptr ? 0 : session->Dispatchers().PumpGame();
     };
+    diagnostics.render_pump = [weak = context->session]() -> std::size_t {
+        const auto session = weak.lock();
+        return session == nullptr ? 0 : session->Dispatchers().PumpRender();
+    };
     diagnostics.lifecycle_invoke = [context](std::function<void()> operation) -> std::uint32_t {
         const auto session = context->session.lock();
         if (session == nullptr) return ERROR_NOT_READY;

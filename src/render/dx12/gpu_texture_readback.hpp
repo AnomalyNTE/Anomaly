@@ -48,7 +48,7 @@ struct TextureReadbackGpu {
         ID3D12Resource* texture,D3D12_RESOURCE_STATES before) noexcept {
         device = owner; source = texture;
         const auto desc = source->GetDesc();
-        if (desc.Width > 2048 || desc.Height > 2048 || desc.DepthOrArraySize != 1 || desc.MipLevels != 1 || desc.SampleDesc.Count != 1) return false;
+        if (desc.Width > 4096 || desc.Height > 4096 || desc.DepthOrArraySize != 1 || desc.MipLevels != 1 || desc.SampleDesc.Count != 1) return false;
         switch (desc.Format) {
         case DXGI_FORMAT_R8G8B8A8_UNORM: case DXGI_FORMAT_R8G8B8A8_TYPELESS:
         case DXGI_FORMAT_B8G8R8A8_UNORM: case DXGI_FORMAT_B8G8R8A8_TYPELESS: break;
@@ -56,7 +56,7 @@ struct TextureReadbackGpu {
         }
         UINT rows{}; UINT64 row_bytes{};
         device->GetCopyableFootprints(&desc,0,1,0,&footprint,&rows,&row_bytes,&bytes);
-        if (!bytes || bytes > 17*1024*1024 || rows != desc.Height || row_bytes != desc.Width*4) return false;
+        if (!bytes || bytes > 64ULL*1024*1024 || rows != desc.Height || row_bytes != desc.Width*4) return false;
         D3D12_HEAP_PROPERTIES heap{}; heap.Type = D3D12_HEAP_TYPE_READBACK;
         D3D12_RESOURCE_DESC staging{}; staging.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
         staging.Width = bytes; staging.Height = 1; staging.DepthOrArraySize = 1;

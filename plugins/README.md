@@ -8,6 +8,7 @@
 - `NteVehicle`
 - `FakeUID`
 - `CameraTools`
+- `CameraDirector`（镜头导演）
 - `TeleportCamera`
 - `CameraBlurFix`
 - `FpsUnlocker`

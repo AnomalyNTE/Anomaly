@@ -1,5 +1,6 @@
 #include "engine.hpp"
 #include "plugins/common/creative_selection.hpp"
+#include "plugins/common/camera_creative_ipc.hpp"
 #include "persistence.hpp"
 #include "model_preview.hpp"
 #include "asset_catalog.hpp"
@@ -415,6 +416,14 @@ struct QueuedSpawn {
         : item(std::move(value)), mode(m), align_surface(align), ignore_placed(ignore) {}
 };
 struct Context {
+    bool external_camera{};
+    ULONGLONG external_camera_deadline{};
+    Handle camera_endpoint{};
+    struct CameraBuild {
+        bool active{},restoring{};
+        std::size_t visible{},restore_cursor{},restore_failures{};
+        std::vector<std::pair<std::uint64_t,bool>> original;
+    } camera_build;
     const AnomalyHostApiV1* host{};
     anomaly::sdk::Localizer localizer;
     const AnomalyCoreServiceV1* core{};
@@ -551,6 +560,7 @@ struct Context {
     double renew_in{};
     bool active{}, prepared{}, bindings_valid{}, scanning{}, ready{}, camera_valid{}, preview_follow{};
 };
+namespace camera_bridge { void Stop(Context& c) noexcept; }
 bool RestoreTrackedNative(Context& c) noexcept {
     bool success = true;
     if (!c.engine) return true;
@@ -563,6 +573,7 @@ bool RestoreTrackedNative(Context& c) noexcept {
 AnomalyStatusV1 ANOMALY_CALL RestoreTrackedNativeOnStop(void* raw) noexcept {
     if (!raw) return {ANOMALY_STATUS_V1_INVALID_ARGUMENT, 0, {}};
     auto& c = *static_cast<Context*>(raw);
+    camera_bridge::Stop(c);
     return RestoreTrackedNative(c)
         ? anomaly::sdk::Ok()
         : AnomalyStatusV1{ANOMALY_STATUS_V1_FAILED, 0, StringView("CreativeMode native restoration failed")};
@@ -2946,6 +2957,7 @@ void ExecuteAction(Context& c, const Command& command) {
     }
 }
 void Execute(Context& c,const Command& command) {
+    if(c.camera_build.active) throw std::runtime_error(c.localizer.Text("camera.capture_busy","Finish construction capture before editing the scene"));
     if (!Same(command.world,c.world)) throw std::runtime_error(c.localizer.Text("error.changed","The world changed; submit the action again"));
     if (c.history_replay) return;
     if (command.action == Action::undo || command.action == Action::redo) { BeginHistoryReplay(c,command.action == Action::redo); return; }
@@ -2989,6 +3001,7 @@ void Execute(Context& c,const Command& command) {
 }
 #include "mcp_tools.hpp"
 #include "inspection.hpp"
+#include "camera_bridge.hpp"
 bool AdvanceBlueprint(Context& c) {
     if (!c.blueprint_preview) return false;
     auto& group = *c.blueprint_preview;
@@ -3146,7 +3159,7 @@ void SyncFreeCamera(Context& c, Handle controller, Handle pawn) {
         }
     };
     const auto intent = c.free_cam_intent.load();
-    const bool want = intent && intent->active && Same(intent->world, c.world) && c.editor_interactive.load() && intent->pose.Valid();
+    const bool want = !c.external_camera && intent && intent->active && Same(intent->world, c.world) && c.editor_interactive.load() && intent->pose.Valid();
     if (want) {
         if (c.free_cam_failed) { clear_streaming(); return; }
         try {
@@ -3239,7 +3252,8 @@ AnomalyStatusV1 ANOMALY_CALL Load(const AnomalyHostApiV1* host, void** output) n
         const auto* objects = Query<AnomalyUe5ObjectsServiceV1>(host, ANOMALY_UE5_OBJECTS_SERVICE_V1_ID);
         const auto* names = Query<AnomalyUe5NamesServiceV1>(host, ANOMALY_UE5_NAMES_SERVICE_V1_ID);
         c->render.textures.SetService(Query<AnomalyTextureServiceV1>(host,ANOMALY_TEXTURE_SERVICE_V1_ID),
-            Query<AnomalyGpuTextureServiceV1>(host,ANOMALY_GPU_TEXTURE_SERVICE_V1_ID),c->core);
+            Query<AnomalyGpuTextureServiceV1>(host,ANOMALY_GPU_TEXTURE_SERVICE_V1_ID,
+                offsetof(AnomalyGpuTextureServiceV1,request_shared_d3d12)+sizeof(AnomalyGpuTextureServiceV1::request_shared_d3d12)),c->core);
         try {
             if (!c->core || !c->core->read_memory || !c->framework || !c->framework->is_game_thread ||
                 !c->session || !c->session->snapshot || !objects || !objects->generation || !objects->count ||
@@ -3298,6 +3312,7 @@ AnomalyStatusV1 ANOMALY_CALL Start(void* raw) noexcept {
         }
         Publish(c); c.active = true;
         inspection::Register(c);
+        camera_bridge::Register(c);
         c.assets.Initialize(c.host,*c.names,c.localizer);
         try { c.mcp = std::make_unique<CreativeMcp>(c); static_cast<void>(c.mcp->Start(c.host)); } catch (...) {}
         return anomaly::sdk::Ok();
@@ -3368,7 +3383,7 @@ void ANOMALY_CALL Update(void* raw, double delta) noexcept {
         }
         const bool ready = world.id != 0;
         const bool world_changed = !Same(world, c.world);
-        if (world_changed) RestoreTrackedNative(c);
+        if (world_changed) { camera_bridge::Stop(c); RestoreTrackedNative(c); }
         c.engine->SetWorld(world,controller);
         if (world_changed) {
             if (c.mcp) c.mcp->ResetGuide();
@@ -3420,6 +3435,7 @@ void ANOMALY_CALL Update(void* raw, double delta) noexcept {
                 offsetof(AnomalyNtePlayerTeleportServiceV1, teleport) + sizeof(AnomalyNtePlayerTeleportServiceV1::teleport));
         }
         SyncFreeCamera(c, controller, pawn);
+        camera_bridge::Tick(c);
         c.engine->SetSceneSize(c.items.size()+c.restore_queue.size()+(c.blueprint_preview ? c.blueprint_preview->items.size()-c.blueprint_preview->committed : 0));
         if (c.mcp) c.mcp->Tick();
         if (c.assets.State()->phase == AssetCatalog::Phase::Prepare) c.assets.Prepare(*c.engine);

@@ -72,13 +72,14 @@ If Anomaly is useful to you, you can support the project's continued maintenance
 - 🌐 **Third-party plugin downloads**: browse and install community plugins under **Plugins > Available**, upgrade them under **Updates**, and add trusted plugin sources yourself.
 - 🔥 **Hot mod loading**: in hot mode, enabling, swapping, or removing a mod takes effect immediately — appearances are refreshed in place, resources that cannot be rebound fall back to the **Mod Manager** plugin's world reload, and the game never restarts.
 - 🔌 **Built-in plugins** cover map markers, combat statistics, equipment management, camera tools, vehicles, and automation. Build scenes with interactive furniture in CreativeMode, then adjust how far their lights remain visible with Light Draw Distance.
+- 🎬 **Camera Director**: set camera routes manually or through MCP, record regular shots, time-lapses, and progressive CreativeMode construction, and export complete 60 FPS MP4 videos with slow, high-quality capture and synchronized game time.
 - 🤖 **Automation tasks**: Resource Auto Pickup, Combat Resource Points, Clone Enter, WalletCollector, and 999 Nights Script can teleport, fight, or pick up automatically, and you can stop them at any time from the plugin window.
 - 🧩 **Open plugin framework**: a pure C ABI v1 SDK and unified V1 services, so a plugin project needs neither the runtime source nor the C++ ABI.
 - 🔍 **Memory analysis and developer tools**: inspect process modules, PE sections, and memory regions, with a byte signature scan, an offline TestHost, and other developer tools.
 
 ### 🔌 Built-in plugins
 
-The runtime package includes **45** user-facing built-in plugins, all disabled by default. Enable them under **Plugins > Installed**. See the [built-in plugin guide](docs/en/user-guide/built-in-plugins.md) for details.
+The runtime package includes **46** user-facing built-in plugins, all disabled by default. Enable them under **Plugins > Installed**. See the [built-in plugin guide](docs/en/user-guide/built-in-plugins.md) for details.
 
 **UI and information**
 
@@ -100,6 +101,7 @@ The runtime package includes **45** user-facing built-in plugins, all disabled b
 | **Light Draw Distance** | Adjusts the draw distance of loaded lights in homes, CreativeMode, and city streets from 1× to 10×, with 3× as the default |
 | **Camera Blur Fix** | Removes camera fading for the player, NPCs, and crowds, including pitch-based fading and close-range hiding |
 | **Camera Tools** | View distance and FOV adjustment, forced camera rotation blocking, free camera, and optional scene loading around it |
+| **[Camera Director](docs/en/user-guide/built-in-plugins.md#camera-director)** | Keyframe editing, JSON route import/export, relative and absolute coordinates, regular shots, time-lapses, and complete 60 FPS MP4 export |
 | **Teleport Camera** | Replaces the fast travel loading screen with a GTA-style transition. The camera rises in three stages, flies over the city and dives back behind your character |
 | **Model Scale** | Rescales the local character mesh without touching movement or collision |
 | **SkinChanger Lite** | Character accessories, glider, awakened appearance, custom license plates, and the current vehicle's appearance |

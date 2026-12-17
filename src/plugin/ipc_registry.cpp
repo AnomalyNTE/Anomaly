@@ -152,8 +152,9 @@ public:
     struct QueueReservation final {
         explicit QueueReservation(std::shared_ptr<Endpoint> value)
             : endpoint(std::move(value)) {}
-        ~QueueReservation() {
-            if (endpoint) endpoint->queued.fetch_sub(1, std::memory_order_acq_rel);
+        ~QueueReservation() { Release(); }
+        void Release() noexcept {
+            if (endpoint) {endpoint->queued.fetch_sub(1, std::memory_order_acq_rel);endpoint.reset();}
         }
 
         std::shared_ptr<Endpoint> endpoint;
@@ -659,9 +660,11 @@ AnomalyStatusV1 IpcRegistry::Invoke(
         endpoint->owner.scope->Generation(),
         [impl = impl_, owner, endpoint, request_id, bytes, response_bytes, produced_size, promise,
          reservation] {
-            promise->set_value(impl->RunRequest(
+            const auto result=impl->RunRequest(
                 owner, endpoint, request_id, {bytes.data(), bytes.size()},
-                {response_bytes->data(), response_bytes->size()}, produced_size.get()));
+                {response_bytes->data(), response_bytes->size()}, produced_size.get());
+            reservation->Release();
+            promise->set_value(result);
         });
     if (!posted) {
         return Status(ANOMALY_STATUS_V1_UNAVAILABLE,
@@ -730,7 +733,7 @@ AnomalyStatusV1 IpcRegistry::InvokeAsync(
             endpoint->affinity, endpoint->owner.scope->Owner(),
             endpoint->owner.scope->Generation(),
             [impl = impl_, pending, bytes, reservation] {
-                if (!pending->active.load(std::memory_order_acquire)) return;
+                if (!pending->active.load(std::memory_order_acquire)) {reservation->Release();return;}
                 std::vector<std::uint8_t> response;
                 std::size_t response_size{};
                 AnomalyStatusV1 status = Status(ANOMALY_STATUS_V1_FAILED);
@@ -747,6 +750,9 @@ AnomalyStatusV1 IpcRegistry::InvokeAsync(
                         ANOMALY_STATUS_V1_FAILED, ANOMALY_IPC_ERROR_V1_NONE,
                         "IPC request dispatch failed");
                 }
+                // Provider work has completed. A completion may immediately
+                // enqueue the next request, including at queue depth one.
+                reservation->Release();
                 auto consumer_lease = pending->owner.scope->AcquireCallback(
                     pending->owner.scope->Generation());
                 if (consumer_lease && pending->active.load(std::memory_order_acquire) &&

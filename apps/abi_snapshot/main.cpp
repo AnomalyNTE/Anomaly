@@ -1646,7 +1646,9 @@ std::string BuildSnapshot() {
          {"service_version", offsetof(AnomalyGpuTextureServiceV1, service_version)},
          {"user", offsetof(AnomalyGpuTextureServiceV1, user)},
          {"request_shared_d3d12", offsetof(AnomalyGpuTextureServiceV1, request_shared_d3d12)},
-         {"read_rgba8", offsetof(AnomalyGpuTextureServiceV1, read_rgba8)}},
+         {"read_rgba8", offsetof(AnomalyGpuTextureServiceV1, read_rgba8)},
+         {"maximum_readback_width", offsetof(AnomalyGpuTextureServiceV1, maximum_readback_width)},
+         {"maximum_readback_height", offsetof(AnomalyGpuTextureServiceV1, maximum_readback_height)}},
         false);
     AppendStruct(
         output,

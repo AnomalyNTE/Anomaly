@@ -407,6 +407,7 @@ bool InitializeGraphics(EmbeddedState& state, IDXGISwapChain* swap_chain, dx11::
 }
 
 void DrawUiFrame(EmbeddedState* state, std::uint64_t capture_generation, bool probing, bool sampled) {
+    if(state->diagnostics.render_pump) static_cast<void>(state->diagnostics.render_pump());
     const bool immediate_mode = state->render_api == EmbeddedRenderApi::D3D11;
     unsigned toggle_key = state->config.platform_toggle_key;
     unsigned hide_all_key = state->config.platform_hide_all_key;

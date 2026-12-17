@@ -42,7 +42,8 @@ public:
     bool Start(const AnomalyHostApiV1* host) {
         service_ = Query<AnomalyMcpServiceV1>(host,ANOMALY_MCP_SERVICE_V1_ID);
         scheduler_ = Query<AnomalySchedulerServiceV1>(host,ANOMALY_SCHEDULER_SERVICE_V1_ID);
-        gpu_ = Query<AnomalyGpuTextureServiceV1>(host,ANOMALY_GPU_TEXTURE_SERVICE_V1_ID);
+        gpu_ = Query<AnomalyGpuTextureServiceV1>(host,ANOMALY_GPU_TEXTURE_SERVICE_V1_ID,
+            offsetof(AnomalyGpuTextureServiceV1,read_rgba8)+sizeof(AnomalyGpuTextureServiceV1::read_rgba8));
         texture_ = Query<AnomalyTextureServiceV1>(host,ANOMALY_TEXTURE_SERVICE_V1_ID);
         if (!service_ || !service_->register_tool || !service_->release_tool || !service_->complete || !service_->request_active || !scheduler_ || !scheduler_->schedule) return false;
         using F = AnomalyMcpToolFlagsV1;
@@ -476,7 +477,7 @@ private:
             {"filter_basis","stored_bindings"},{"items",std::move(items)}};
     }
     Settings SettingsNow() const { const auto settings = c_.editor_settings.load(); return settings ? *settings : Settings{}; }
-    bool Busy() const { return job_.phase != Phase::idle || c_.nearby_job.has_value() || HistoryBatch(c_) || c_.history_replay.has_value() || c_.waiting_command.has_value() || c_.history.Current() != nullptr; }
+    bool Busy() const { return c_.camera_build.active || job_.phase != Phase::idle || c_.nearby_job.has_value() || HistoryBatch(c_) || c_.history_replay.has_value() || c_.waiting_command.has_value() || c_.history.Current() != nullptr; }
     Json JobInfo() const {
         return {{"id",job_.id},{"operation",job_.operation},{"state",job_.state},{"total",job_.total},
             {"placed",job_.phase == Phase::idle ? job_.completed : c_.items.size() >= job_.initial ? c_.items.size()-job_.initial : 0},{"created_ids",job_.created_ids},{"error",job_.error}};
@@ -632,7 +633,7 @@ private:
         for (std::size_t i = std::min(offset,objects.size()); i < objects.size() && items.size() < limit; ++i) {
             const auto& item = objects[i]; Json value = item.item; value["id"] = item.id; value["collision_available"] = item.has_collision_data;
             value["locked"] = view->locked_ids && view->locked_ids->contains(item.id);
-            value["hidden"] = view->hidden_ids && view->hidden_ids->contains(item.id);
+            value["hidden"] = c_.hidden_ids.contains(item.id);
             value["anchor"] = Finite(item.anchor) ? item.anchor : item.center;
             value["bounds"] = {{"center",item.center},{"extent",item.extent}}; items.push_back(std::move(value));
         }

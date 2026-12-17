@@ -3354,7 +3354,7 @@ AnomalyStatusV1 ANOMALY_CALL ReadGpuTextureV1(void* user,
         if (!ValidGenerationHandle(context,handle)) return StatusV1(ANOMALY_STATUS_V1_NOT_FOUND);
         const auto texture = context.ui_resources->ResourceState(context.scope,UiHandle(handle));
         if (!texture || texture->kind != anomaly::UiResourceKind::Texture || !texture->texture_width || !texture->texture_height ||
-            texture->texture_width > 2048 || texture->texture_height > 2048) return StatusV1(ANOMALY_STATUS_V1_INVALID_ARGUMENT);
+            texture->texture_width > 4096 || texture->texture_height > 4096) return StatusV1(ANOMALY_STATUS_V1_INVALID_ARGUMENT);
         *width = texture->texture_width; *height = texture->texture_height;
         const auto size = static_cast<std::size_t>(*width)* *height*4;
         if (!destination.data || destination.size < size) return StatusV1(ANOMALY_STATUS_V1_BUFFER_TOO_SMALL);
@@ -5036,7 +5036,7 @@ bool PluginManager::Activate(LoadedPlugin& plugin) {
         DrawTextureOverlayV1};
     plugin.service_context.gpu_texture = {
         sizeof(AnomalyGpuTextureServiceV1), ANOMALY_GPU_TEXTURE_SERVICE_V1_VERSION,
-        &plugin.service_context, RequestSharedGpuTextureV1, ReadGpuTextureV1};
+        &plugin.service_context, RequestSharedGpuTextureV1, ReadGpuTextureV1,4096,4096};
     plugin.service_context.input_service = {
         sizeof(AnomalyInputServiceV1), ANOMALY_INPUT_SERVICE_V1_VERSION,
         &plugin.service_context,

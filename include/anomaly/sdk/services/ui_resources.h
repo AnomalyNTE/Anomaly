@@ -245,10 +245,14 @@ typedef struct AnomalyGpuTextureServiceV1 {
     // Optional append-only. Worker only: read one scoped texture into tightly
     // packed RGBA8. GPU copying is submitted by Render; waits and pixel copying
     // occur on Worker. Cancellation follows the plugin scope. The destination
-    // must hold width * height * 4 bytes (maximum 2048 * 2048 * 4).
+    // must hold width * height * 4 bytes. Original V1 hosts limit each side to
+    // 2048; newer hosts advertise their limits in the optional tail below.
     AnomalyStatusV1 (ANOMALY_CALL *read_rgba8)(
         void* user, AnomalyGenerationHandleV1 handle, AnomalyMutableByteSpanV1 destination,
         uint32_t* width, uint32_t* height);
+    // Optional append-only limits; check struct_size before accessing them.
+    uint32_t maximum_readback_width;
+    uint32_t maximum_readback_height;
 } AnomalyGpuTextureServiceV1;
 typedef enum AnomalyGpuTextureFlagsV1 {
     ANOMALY_GPU_TEXTURE_V1_NONE = 0,

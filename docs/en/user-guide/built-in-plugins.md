@@ -311,6 +311,22 @@ Click a placed object in the world or select it in **Edit placements**. The sele
 
 **Native objects.** You can move, hide, and restore supported world objects. On shutdown, the plugin attempts to restore tracked native objects. The engine removes spawned objects as game time advances. Larger scenes can take longer.
 
+## Camera Director
+
+| | |
+| --- | --- |
+| **ID** | `anomaly.camera-director` |
+| **Purpose** | Edits and previews camera routes and exports complete H.264 MP4 videos |
+| **Requires Profile** | Yes; `profile/compatibility.profile.json` ships with the plugin |
+
+Enable CameraDirector under **Plugins > Installed**. Add the current camera pose as a keyframe, then edit its time, position, rotation, and field of view. Routes support regular motion and time-lapse capture, JSON import/export, and absolute or relative coordinates. Relative routes can be moved and rotated together using an anchor.
+
+Video export defaults to 1920×1080 at 60 FPS. Capture speed is independent of output frame rate: high-quality mode captures at up to 5 FPS, renders at twice the output resolution, and waits for four settling frames. A 10-second video still contains 600 frames. Game time synchronization is enabled by default, advancing simulation by 1/60 second per output frame at 60 FPS so slower capture preserves normal game speed. Exported videos contain no audio or game/editor UI.
+
+With CreativeMode enabled, progressive construction capture reveals objects by height or group order through IPC. Completion, cancellation, or plugin shutdown restores their original visibility. Ordinary shots and route editing work independently of CreativeMode.
+
+AI tools use the `anomaly.camera-director.*` prefix. See the [MCP and route format guide](../../../plugins/CameraDirector/assets/mcp-guide.md) for schemas, route examples, and export controls.
+
 ## Scene Loader
 
 | | |

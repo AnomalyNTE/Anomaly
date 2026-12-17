@@ -320,14 +320,24 @@ typedef struct AnomalyGpuTextureServiceV1 {
     AnomalyStatusV1 (ANOMALY_CALL *request_shared_d3d12)(
         void* user, uint64_t shared_nt_handle, uint32_t width, uint32_t height,
         uint32_t flags, AnomalyGenerationHandleV1* handle);
+    // 可选追加，Worker 域回读紧密排列的 RGBA8
+    AnomalyStatusV1 (ANOMALY_CALL *read_rgba8)(
+        void* user, AnomalyGenerationHandleV1 handle, AnomalyMutableByteSpanV1 destination,
+        uint32_t* width, uint32_t* height);
+    // 可选追加，先检查 struct_size
+    uint32_t maximum_readback_width;
+    uint32_t maximum_readback_height;
 } AnomalyGpuTextureServiceV1;
-// AnomalyGpuTextureFlagsV1: NONE=0, FORCE_OPAQUE=1<<0
+// AnomalyGpuTextureFlagsV1: NONE=0, FORCE_OPAQUE=1<<0, ALL_SHADER_STAGES=1<<1
 ```
 
 导入同一适配器上的 D3D12 共享 NT 纹理句柄，不传递 UE 对象、COM 指针或 CPU 像素缓冲。
+`read_rgba8` 仅在 Worker 调用，由 Render 提交 GPU 复制，等待与像素复制发生在 Worker，随插件 Scope 取消
+目标缓冲区至少为 `width * height * 4` 字节，当前宿主支持每边最大 4096 像素，总计最多 64 MiB
+先检查 `struct_size` 再读取限制字段；没有限制字段的旧 V1 宿主每边最多支持 2048 像素
 支持单层、单 mip、单采样的 RGBA8/BGRA8 UNORM 或 TYPELESS 二维纹理；尺寸必须与请求一致。
 调用会复制借用的 NT 句柄，返回后调用方可以关闭原句柄。宿主在 Render 域打开资源并建立 SRV，
-不回读像素，不等待 GPU 完成；D3D11 后端或不兼容资源通过纹理状态报告 `FAILED`。
+导入调用不回读像素、不等待 GPU 完成；D3D11 后端或不兼容资源通过纹理状态报告 `FAILED`。
 
 生产者必须在宿主图形队列中保证写入先于采样，并在每次更新后将资源恢复到像素着色器可读状态。
 同一资源可持续更新，已导入的纹理句柄和 SRV 可直接复用；跨队列同步由生产者负责。

@@ -98,6 +98,8 @@ struct PlatformDiagnostics {
     // Called by the validated game tick anchor before plugin Update callbacks.
     // This binds and drains the RuntimeDispatchers Game domain on that thread.
     std::function<std::size_t()> game_pump;
+    // Called on the selected game render thread regardless of UI visibility.
+    std::function<std::size_t()> render_pump;
     // Mutation work is routed to the lifecycle domain once the production
     // composition root publishes an invoker. Standalone fixtures may leave
     // this empty and use the local fallback executor.
