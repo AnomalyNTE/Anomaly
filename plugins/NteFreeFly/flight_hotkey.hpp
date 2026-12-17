@@ -26,10 +26,13 @@ class FlightHotkey {
 public:
     FlightHotkey(void* owner, Toggle toggle) : owner_(owner), toggle_(toggle) {}
 
-    void Start(const AnomalyInputServiceV1* input, Binding saved) {
+    void Configure(Binding saved) { binding_ = saved; }
+
+    AnomalyStatusV1 Start(const AnomalyInputServiceV1* input) {
         input_ = input;
-        binding_ = saved;
-        if (saved.key) Replace(saved);
+        if (binding_.key && !Replace(binding_) && !handle_.id)
+            return {uint32_t(result_ == Result::Conflict ? ANOMALY_STATUS_V1_CONFLICT : ANOMALY_STATUS_V1_UNAVAILABLE)};
+        return anomaly::sdk::Ok();
     }
 
     Binding Current() const { return binding_; }

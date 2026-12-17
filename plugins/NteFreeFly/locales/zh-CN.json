@@ -4,7 +4,7 @@
   "messages": {
     "hotkey.button": "飞行快捷键 · {0}",
     "hotkey.unbound": "未绑定",
-    "hotkey.capture": "请按下要绑定的键或组合键Esc 取消，退格清除",
+    "hotkey.capture": "请按下要绑定的键或组合键；Esc 取消，退格清除",
     "hotkey.conflict": "这个快捷键已被占用",
     "hotkey.unavailable": "暂时无法注册这个快捷键",
     "hotkey.movement_key": "请选择飞行方向键以外的字母键、数字键或功能键",
@@ -18,7 +18,7 @@
     "status.off": "飞行已关闭",
     "status.starting": "正在备份人物状态",
     "status.flying": "飞行中",
-    "status.restoring": "正在还原人物状态，请等待完成后再停用插件",
+    "status.restoring": "正在还原人物状态",
     "status.no_player": "请先进入游戏世界",
     "status.driving": "请先离开载具",
     "status.scene_changed": "人物或场景发生变化，飞行已停止",
@@ -27,7 +27,7 @@
     "status.failed": "飞行操作未完成，正在还原状态",
     "status.blocked": "位移受到碰撞或位置修正",
     "help.controls": "WASD 移动 · 空格上升 · Ctrl 下降 · Shift 三倍加速 · 松手悬停",
-    "help.stop": "停用或热更新插件前，请先关闭飞行并等待还原",
+    "help.stop": "停用或热更新插件时会自动还原人物状态",
     "status.focus": "飞行已开启，请切回游戏窗口后移动",
     "status.input_captured": "飞行已开启，菜单正在占用键盘，请收起 Anomaly 菜单后移动",
     "status.input_unavailable": "飞行已开启，但暂时无法获取按键输入"

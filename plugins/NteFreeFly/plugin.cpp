@@ -32,10 +32,11 @@ struct Context {
     SettingsStore store;
     const AnomalyInputServiceV1* input{};
     const AnomalyWindowServiceV1* windows{};
+    const AnomalyGameLifecycleServiceV1* lifecycle{};
     const AnomalyUe5FrameworkServiceV1* framework{};
     const AnomalyNtePlayerServiceV1* player{};
     const AnomalyNteSessionServiceV1* session{};
-    AnomalyGenerationHandleV1 window{},world{};
+    AnomalyGenerationHandleV1 window{},world{},cleanup{};
     Ref flight_input;
     Vector anchor{};
     bool anchored{};
@@ -95,6 +96,7 @@ AnomalyStatusV1 ANOMALY_CALL Load(const AnomalyHostApiV1* api,void** out) noexce
         ctx->input=Service<AnomalyInputServiceV1>(ctx->host,ANOMALY_INPUT_SERVICE_V1_ID);
         ctx->hooks=Service<AnomalyHookServiceV1>(ctx->host,ANOMALY_HOOK_SERVICE_V1_ID);
         ctx->windows=Service<AnomalyWindowServiceV1>(ctx->host,ANOMALY_WINDOW_SERVICE_V1_ID);
+        ctx->lifecycle=Service<AnomalyGameLifecycleServiceV1>(ctx->host,ANOMALY_GAME_LIFECYCLE_SERVICE_V1_ID);
         ctx->player=Service<AnomalyNtePlayerServiceV1>(ctx->host,ANOMALY_NTE_PLAYER_SERVICE_V1_ID);
         ctx->session=Service<AnomalyNteSessionServiceV1>(ctx->host,ANOMALY_NTE_SESSION_SERVICE_V1_ID);
         ctx->store.config=Service<AnomalyConfigServiceV1>(ctx->host,ANOMALY_CONFIG_SERVICE_V1_ID);
@@ -102,6 +104,8 @@ AnomalyStatusV1 ANOMALY_CALL Load(const AnomalyHostApiV1* api,void** out) noexce
         if (ctx->store.scheduler && ctx->store.scheduler->struct_size<offsetof(AnomalySchedulerServiceV1,schedule)+sizeof(ctx->store.scheduler->schedule)) ctx->store.scheduler=nullptr;
         if (!e.core || !e.core->read_memory || !e.core->write_memory || !e.names || !e.names->resolve_utf8 || !e.objects || !e.objects->find_exact ||
             !e.objects->snapshot_at || !e.objects->snapshot_by_handle || !e.events || !e.events->invoke || !ctx->input || !ctx->input->snapshot ||
+            !ctx->input->register_hotkey || !ctx->input->release_hotkey || !ctx->lifecycle ||
+            !ctx->lifecycle->register_stop_cleanup || !ctx->lifecycle->unregister_stop_cleanup ||
             !ctx->framework || !ctx->framework->is_game_thread || !ctx->windows || !ctx->windows->register_window || !ctx->windows->begin || !ctx->windows->end ||
             !ctx->windows->release_window || !ctx->player || !ctx->player->get_object_handles || !ctx->session || !ctx->session->snapshot ||
             !ctx->store.config || !ctx->store.scheduler || !ctx->store.scheduler->schedule)
@@ -114,38 +118,70 @@ AnomalyStatusV1 ANOMALY_CALL Load(const AnomalyHostApiV1* api,void** out) noexce
             !ctx->action_input.Resolve(signatures.get(),e.core,e.names,profile.value()))
             return {ANOMALY_STATUS_V1_UNAVAILABLE,0,StringView("CharacterFlight compatibility profile or action input service failed")};
         Settings settings;ctx->store.Load(settings);ctx->speed=settings.speed;ctx->noclip=settings.noclip;ctx->pitch=settings.pitch;
-        ctx->hotkey.Start(ctx->input,settings.toggle);
+        ctx->hotkey.Configure(settings.toggle);
         *out=ctx.release();return Ok();
     } catch (...) {return {ANOMALY_STATUS_V1_FAILED};}
 }
-AnomalyStatusV1 ANOMALY_CALL Start(void* raw) noexcept {
+AnomalyStatusV1 ANOMALY_CALL Cleanup(void* raw) noexcept {
+    if (!raw) return {ANOMALY_STATUS_V1_INVALID_ARGUMENT};
     try {
-        auto& ctx=*static_cast<Context*>(raw);AnomalyWindowSpecV1 spec{sizeof(spec)};
-        const auto hooked=ctx.action_input.Start(ctx.hooks);if (!Succeeded(hooked)) return hooked;
-        spec.id=StringView("character-flight-main");const auto title=ctx.localizer.Text("window.title","Free Flight");spec.title=StringView(title);
-        spec.initial_width=560;spec.initial_height=340;spec.minimum_width=430;spec.minimum_height=280;spec.default_open=1;
-        return ctx.windows->register_window(ctx.windows->user,&spec,&ctx.window);
+        auto& ctx=*static_cast<Context*>(raw);
+        ctx.stopping=true;ctx.request=0;
+        ctx.End(Status::Off);ctx.Publish();
+        return ctx.flight.Owned() ? AnomalyStatusV1{ANOMALY_STATUS_V1_FAILED} : Ok();
+    } catch (...) {return {ANOMALY_STATUS_V1_FAILED};}
+}
+AnomalyStatusV1 ReleaseResources(Context& ctx) {
+    auto result=ctx.hotkey.Stop();
+    const auto unhooked=ctx.action_input.Stop();if (Succeeded(result)) result=unhooked;
+    if (ctx.window.id) {
+        const auto status=ctx.windows->release_window(ctx.windows->user,ctx.window);
+        if (Succeeded(status) || status.code==ANOMALY_STATUS_V1_NOT_FOUND) ctx.window={};
+        else if (Succeeded(result)) result=status;
+    }
+    if (ctx.cleanup.id) {
+        const auto status=ctx.lifecycle->unregister_stop_cleanup(ctx.lifecycle->user,ctx.cleanup);
+        if (Succeeded(status) || status.code==ANOMALY_STATUS_V1_NOT_FOUND) ctx.cleanup={};
+        else if (Succeeded(result)) result=status;
+    }
+    return result;
+}
+AnomalyStatusV1 ANOMALY_CALL Start(void* raw) noexcept {
+    if (!raw) return {ANOMALY_STATUS_V1_INVALID_ARGUMENT};
+    auto& ctx=*static_cast<Context*>(raw);
+    AnomalyStatusV1 status{ANOMALY_STATUS_V1_FAILED};
+    try {
+        status=ctx.lifecycle->register_stop_cleanup(ctx.lifecycle->user,Cleanup,raw,&ctx.cleanup);
+        if (Succeeded(status)) status=ctx.action_input.Start(ctx.hooks);
+        if (Succeeded(status)) status=ctx.hotkey.Start(ctx.input);
+        if (Succeeded(status)) {
+            AnomalyWindowSpecV1 spec{sizeof(spec)};
+            spec.id=StringView("character-flight-main");const auto title=ctx.localizer.Text("window.title","Free Flight");spec.title=StringView(title);
+            spec.initial_width=560;spec.initial_height=340;spec.minimum_width=430;spec.minimum_height=280;spec.default_open=1;
+            status=ctx.windows->register_window(ctx.windows->user,&spec,&ctx.window);
+        }
+        if (Succeeded(status)) return status;
+    } catch (...) {status={ANOMALY_STATUS_V1_FAILED};}
+    try {
+        const auto cleanup=ReleaseResources(ctx);
+        return Succeeded(cleanup) ? status : cleanup;
     } catch (...) {return {ANOMALY_STATUS_V1_FAILED};}
 }
 AnomalyStatusV1 ANOMALY_CALL Stop(void* raw,uint32_t) noexcept {
-    auto& ctx=*static_cast<Context*>(raw);
+    if (!raw) return {ANOMALY_STATUS_V1_INVALID_ARGUMENT};
     try {
-        // The public scheduler dispatches Worker tasks only. Restoration must
-        // finish in Update on Game before Lifecycle may release this generation.
-        if (ctx.flight.Owned())
-            return {ANOMALY_STATUS_V1_CONFLICT,0,StringView("Turn flight off and wait for character restoration before stopping the plugin")};
-        ctx.stopping=true;ctx.store.Commit();const auto hotkey=ctx.hotkey.Stop();if (!Succeeded(hotkey)) return hotkey;
-        const auto unhooked=ctx.action_input.Stop();if (!Succeeded(unhooked)) return unhooked;
-        if (ctx.window.id) {const auto result=ctx.windows->release_window(ctx.windows->user,ctx.window);if (!Succeeded(result) && result.code!=ANOMALY_STATUS_V1_NOT_FOUND) return result;ctx.window={};}
-        return Ok();
+        auto& ctx=*static_cast<Context*>(raw);
+        ctx.stopping=true;ctx.store.Commit();
+        return ReleaseResources(ctx);
     } catch (...) {return {ANOMALY_STATUS_V1_FAILED};}
 }
 void ANOMALY_CALL Unload(void* raw) noexcept {delete static_cast<Context*>(raw);}
 void ANOMALY_CALL Update(void* raw,double seconds) noexcept {
-    auto& ctx=*static_cast<Context*>(raw);
-    if (ctx.stopping || !ctx.framework->is_game_thread(ctx.framework->user)) return;
-    FrameMeasurement measurement(ctx);
+    if (!raw) return;
     try {
+        auto& ctx=*static_cast<Context*>(raw);
+        if (ctx.stopping || !ctx.framework->is_game_thread(ctx.framework->user)) return;
+        FrameMeasurement measurement(ctx);
         ctx.store.Schedule();
         const int request=ctx.request.exchange(0);
         bool begin=request==1 || (request==2 && !ctx.flight.Owned());
@@ -207,9 +243,10 @@ void ANOMALY_CALL Update(void* raw,double seconds) noexcept {
             position=actual;ctx.anchor=actual;
         }
         ctx.Publish(position);
-    } catch (...) {try {ctx.End(Status::Failed);ctx.Publish();} catch (...) {}}
+    } catch (...) {try {auto& ctx=*static_cast<Context*>(raw);ctx.End(Status::Failed);ctx.Publish();} catch (...) {}}
 }
-void ANOMALY_CALL Draw(void* raw,const AnomalyUiServiceV1* ui) noexcept {
+void ANOMALY_CALL Draw(void* raw,const AnomalyUiServiceV1* ui) noexcept try {
+    if (!raw) return;
     auto& ctx=*static_cast<Context*>(raw);
     if (ctx.stopping || !ctx.window.id || !ui || ui->struct_size<offsetof(AnomalyUiServiceV1,button_enabled)+sizeof(ui->button_enabled) ||
         !ui->checkbox || !ui->slider_float || !ui->text || !ui->button || !ui->button_enabled) return;
@@ -246,13 +283,13 @@ void ANOMALY_CALL Draw(void* raw,const AnomalyUiServiceV1* ui) noexcept {
         }
         ui->text(ui->user,StringView(ctx.localizer.Text(key,fallback)));
         ui->text(ui->user,StringView(ctx.localizer.Text("help.controls","WASD: move · Space: up · Ctrl: down · Shift: 3x speed")));
-        ui->text(ui->user,StringView(ctx.localizer.Text("help.stop","Switch flight off before stopping or reloading the plugin.")));
+        ui->text(ui->user,StringView(ctx.localizer.Text("help.stop","Stopping or reloading the plugin restores character state automatically.")));
         if (!ctx.store.writable || ctx.store.Failed()) ui->text(ui->user,StringView(ctx.localizer.Text("settings.save_failed","Settings could not be saved; the original file is preserved.")));
     } catch (...) {}
     ctx.windows->end(ctx.windows->user,ctx.window);
-}
+} catch (...) {}
 } // namespace character_flight
-ANOMALY_SDK_EXPORT AnomalyStatusV1 ANOMALY_CALL AnomalyPluginEntryV1(AnomalyPluginDescriptorV1* descriptor) {
+ANOMALY_SDK_EXPORT AnomalyStatusV1 ANOMALY_CALL AnomalyPluginEntryV1(AnomalyPluginDescriptorV1* descriptor) noexcept {
     using namespace character_flight;
     if (!descriptor || descriptor->struct_size<sizeof(*descriptor)) return {ANOMALY_STATUS_V1_INVALID_ARGUMENT};
     *descriptor={sizeof(*descriptor),ANOMALY_PLUGIN_API_V1_MAJOR,ANOMALY_PLUGIN_API_V1_MINOR,StringView(Id),StringView("Free Flight"),StringView("b1ank"),StringView(Version),Load,Start,Stop,Unload,Update,Draw};

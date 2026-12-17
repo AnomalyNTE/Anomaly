@@ -72,6 +72,12 @@ class InputGate {
         static_cast<void>(self->hooks_->end_callback(self->hooks_->user,lease));return handled;
     }
 public:
+    ~InputGate() {
+        static_cast<void>(Stop());
+        // Failed Start can go straight to Unload; do not publish a destroyed
+        // gate while the host revokes any remaining scope-owned hooks.
+        auto* expected=this;owner_.compare_exchange_strong(expected,nullptr);
+    }
     void ConfigureKeys(std::array<uint32_t,2> names,uint32_t name_offset,uint32_t event_offset,uint32_t vtable_slot,const AnomalyUe5NamesServiceV1* name_service=nullptr) {
         for (size_t i=0;i<names.size();++i) shift_names_[i]=names[i];
         for (auto& name:other_names_) name=0;
@@ -89,8 +95,12 @@ public:
             slots_[i].target=result.address;
         }
         if (!name_service || !name_service->resolve_utf8) return fail("FName resolution service is unavailable");
-        ConfigureKeys({},profile.Value("InputKeyNameOffset",128),profile.Value("InputKeyEventOffset",128),profile.Value("InputKeyVtableSlot",65536,sizeof(uintptr_t)),name_service);
-        return key_name_offset_==16 && key_event_offset_==40 && key_vtable_slot_!=0;
+        constexpr uint32_t parameter_limit=128;
+        constexpr auto name_size=sizeof(std::array<uint32_t,2>),event_size=sizeof(uint32_t);
+        ConfigureKeys({},profile.Value("InputKeyNameOffset",parameter_limit-name_size,alignof(uint32_t)),
+            profile.Value("InputKeyEventOffset",parameter_limit-event_size,alignof(uint32_t)),
+            profile.Value("InputKeyVtableSlot",65536,sizeof(uintptr_t)),name_service);
+        return key_vtable_slot_!=0 && (key_name_offset_+name_size<=key_event_offset_ || key_event_offset_+event_size<=key_name_offset_);
     }
     bool MatchesPlayerInput(Engine& engine,Ref input) const {
         uintptr_t vtable{},function{};
@@ -129,13 +139,16 @@ public:
     void Release() noexcept {player_input_=0;pawn_=0;controller_=0;}
     AnomalyStatusV1 Stop() noexcept {
         Release();
+        auto result=anomaly::sdk::Ok();
         for (auto& slot:slots_) if (slot.handle.id) {
             const auto status=hooks_->release(hooks_->user,slot.handle);
-            if (!anomaly::sdk::Succeeded(status) && status.code!=ANOMALY_STATUS_V1_NOT_FOUND) return status;
-            slot.handle={};
+            if (anomaly::sdk::Succeeded(status) || status.code==ANOMALY_STATUS_V1_NOT_FOUND) slot.handle={};
+            else if (anomaly::sdk::Succeeded(result)) result=status;
         }
-        if (owner_.load()==this) owner_=nullptr;
-        return anomaly::sdk::Ok();
+        if (std::ranges::none_of(slots_,[](const auto& slot){return slot.handle.id!=0;})) {
+            auto* expected=this;owner_.compare_exchange_strong(expected,nullptr);
+        }
+        return result;
     }
 };
 }

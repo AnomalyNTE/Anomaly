@@ -5,12 +5,14 @@
 #include <nlohmann/json.hpp>
 #include "model.hpp"
 #include <atomic>
+#include <chrono>
 #include <mutex>
 #include <optional>
 
 namespace character_flight {
 class SettingsStore {
-    struct Job { std::string document; uint64_t revision{}; };
+    using Clock=std::chrono::steady_clock;
+    struct Job { std::string document; uint64_t revision{}; Clock::time_point ready_at; };
     std::mutex mutex,io_mutex;
     std::optional<Job> pending;
     uint64_t revision{},acknowledged{};
@@ -48,31 +50,44 @@ public:
     void Save(const Settings& value) {
         if (!writable || !Valid(value)) return;
         auto document=nlohmann::json{{"speed",value.speed},{"key",value.toggle.key},{"modifiers",value.toggle.modifiers},{"noclip",value.noclip},{"pitch",value.pitch}}.dump();
-        std::scoped_lock lock(mutex); pending = Job{std::move(document),++revision};
+        std::scoped_lock lock(mutex); pending = Job{std::move(document),++revision,Clock::now()+std::chrono::milliseconds(500)};
     }
-    void Commit() {
+    bool Commit(bool debounce=false) {
         std::scoped_lock io(io_mutex);
         std::optional<Job> job;
-        {std::scoped_lock lock(mutex); job = std::move(pending); pending.reset();}
-        if (!job) return;
-        const bool success = anomaly::sdk::Succeeded(config->write_atomic(config->user,anomaly::sdk::StringView("flight"),1,Bytes(job->document)));
+        {
+            std::scoped_lock lock(mutex);
+            if (!pending || (debounce && Clock::now()<pending->ready_at)) return true;
+            job = std::move(pending); pending.reset();
+        }
+        bool success{};
+        try {success=anomaly::sdk::Succeeded(config->write_atomic(config->user,anomaly::sdk::StringView("flight"),1,Bytes(job->document)));} catch (...) {}
         std::scoped_lock lock(mutex);
         if (job->revision == revision) {acknowledged = revision;last_success = success;}
+        if (!success && !pending) {
+            job->ready_at=Clock::now()+std::chrono::milliseconds(500);
+            pending=std::move(job);
+        }
+        return success;
     }
     bool Failed() {
         std::scoped_lock lock(mutex); return acknowledged == revision && !last_success;
     }
     void Schedule() {
-        {std::scoped_lock lock(mutex); if (!pending) return;}
-        if (scheduled.exchange(true)) return;
+        uint32_t delay{};
+        {
+            std::scoped_lock lock(mutex); if (!pending || scheduled.exchange(true)) return;
+            const auto remaining=pending->ready_at-Clock::now();
+            if (remaining>Clock::duration::zero()) delay=uint32_t(std::chrono::ceil<std::chrono::milliseconds>(remaining).count());
+        }
         AnomalyGenerationHandleV1 handle{};
-        const auto status = scheduler->schedule(scheduler->user,0,[](void* raw,AnomalyGenerationHandleV1) noexcept {
+        const auto status = scheduler->schedule(scheduler->user,delay,[](void* raw,AnomalyGenerationHandleV1) noexcept {
             auto& store = *static_cast<SettingsStore*>(raw);
-            try {store.Commit();} catch (...) {std::scoped_lock lock(store.mutex);store.acknowledged = store.revision;store.last_success = false;}
+            try {store.Commit(true);} catch (...) {std::scoped_lock lock(store.mutex);store.acknowledged = store.revision;store.last_success = false;}
             store.scheduled = false;
         },this,&handle);
-        if (!anomaly::sdk::Succeeded(status)) {
-            std::scoped_lock lock(mutex); acknowledged = revision;last_success = false;pending.reset();scheduled = false;
+        if (!anomaly::sdk::Succeeded(status) || !handle.id) {
+            std::scoped_lock lock(mutex); acknowledged = revision;last_success = false;scheduled = false;
         }
     }
 };
