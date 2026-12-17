@@ -79,8 +79,6 @@ function Get-AnomalySbomDependencies([string]$Component) {
     )
     switch ($Component) {
         'Runtime' { return $all }
-        'Tools' { return @($all | Where-Object { $_.Name -in @(
-            'JSON for Modern C++', 'Modern C++ JSON schema validator') }) }
         default { return @() }
     }
 }

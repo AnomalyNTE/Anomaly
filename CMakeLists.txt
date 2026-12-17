@@ -2540,9 +2540,7 @@ if(TARGET anomaly-platform-preview)
 endif()
 
 set(ANOMALY_RELEASE_PE_TARGETS
-    dwmapi anomaly_core anomaly_launcher
-    anomaly-plugin anomaly_abi_snapshot anomaly_test_host
-    anomaly-profile anomaly_cli anomaly_inspect anomaly_injector)
+    dwmapi anomaly_core anomaly_launcher anomaly_cli)
 get_property(ANOMALY_RELEASE_PLUGIN_TARGETS GLOBAL PROPERTY ANOMALY_RELEASE_PLUGIN_TARGETS)
 list(REMOVE_DUPLICATES ANOMALY_RELEASE_PLUGIN_TARGETS)
 foreach(runtime_plugin_target IN LISTS ANOMALY_RELEASE_PLUGIN_TARGETS)
@@ -2596,13 +2594,16 @@ install(CODE [[
 ]] COMPONENT GameRuntime)
 install(DIRECTORY profiles/
     DESTINATION Anomaly/profiles COMPONENT GameRuntime)
-install(TARGETS anomaly_cli anomaly_inspect anomaly-profile anomaly-plugin anomaly_abi_snapshot anomaly_test_host
-    anomaly_injector
+install(TARGETS anomaly_cli
     RUNTIME DESTINATION . COMPONENT Tools)
 # The layout editor is one offline HTML file: it needs no runtime, no network and
 # no build step, so it ships as data next to the command line tools.
 install(FILES tools/theme_layout_editor/index.html
     DESTINATION theme-editor COMPONENT Tools)
+# Ship the MCP adapter as a Python project; users provide Python and dependencies.
+install(FILES tools/anomaly_mcp/server.py tools/anomaly_mcp/pyproject.toml
+    tools/anomaly_mcp/README.md
+    DESTINATION anomaly-mcp COMPONENT Tools)
 install(TARGETS anomaly_sdk EXPORT AnomalySDKTargets COMPONENT SDK)
 install(EXPORT AnomalySDKTargets
     FILE AnomalySDKTargets.cmake
