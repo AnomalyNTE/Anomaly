@@ -1,5 +1,7 @@
 # NTE 服务
 
+> **简体中文** · [English](../en/api-reference/nte-services.md)
+
 对应头文件：`services/nte.h`。这些是**高层 NTE 语义服务**：会话事件、玩家 / 相机、实体 / Actor、角色战斗、技能与快照指标。它们只在活动 [Profile](../user-guide/nte-profiles.md) 的相应符号和运行时反射形状验证通过后发布，否则按 Feature 保持 `UNAVAILABLE`。通用约定见 [API 参考总览](README.md)。
 
 > [!IMPORTANT]

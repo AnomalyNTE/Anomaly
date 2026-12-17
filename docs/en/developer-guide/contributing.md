@@ -1,18 +1,19 @@
 # Contributing guide
 
-Contributions are welcome. This page summarizes the workflow and the boundaries that cannot be crossed. **The authoritative source for the collaboration conventions is [`AGENTS.md`](../../../AGENTS.md) in the repository root**; read it in full before you submit a change.
+> [简体中文](../../developer-guide/contributing.md) · **English**
+
+Contributions are welcome. This page summarizes the day-to-day workflow and the architecture rules that cannot be bent. **The authoritative collaboration guide is [`AGENTS.md`](../../../AGENTS.md) in the repository root** — read it before making changes.
 
 ## Delivery workflow
 
-1. Run `git status --short --branch` before you start, and keep modified and untracked files that are unrelated to the current task.
-2. Before editing, determine the **module and public boundary** the feature belongs to. Meet the requirement with the smallest change; do not carry unrelated refactoring or formatting.
-3. A behavior change must add or update validation in the **layer it belongs to**; run the narrowest relevant validation first, then widen the scope according to the impact.
-4. Run `git diff --check` before you finish, review the staged diff, and state which validation you actually ran or why you did not run it.
-5. Every source / build / CI / Profile / Schema / runtime behavior / tooling script change needs a corresponding **atomic Git commit**. Documentation-only changes should also be committed unless you are explicitly asked not to.
+1. Run `git status --short --branch` before starting, and leave unrelated modified or untracked files untouched.
+2. Identify the **module and public boundary** before editing. Keep changes minimal — do not mix in unrelated refactoring or reformatting.
+3. Add or update validation in the **layer you changed**. Start with the narrowest relevant check, and widen scope only when crossing shared boundaries or changing the build graph, public ABI, or release packaging.
+4. Run `git diff --check` before finishing, review your diff, and clearly state what validation you ran (or why it was skipped).
 
 ## Commit conventions
 
-Use the **Conventional Commit** style:
+**Creating a Git commit is not required for every change** — only commit when explicitly requested by the user or task workflow. When committing, use **Conventional Commits**:
 
 ```text
 fix(plugin): drain callbacks before unload
@@ -20,37 +21,38 @@ build(cmake): unify the local preset entry point
 docs(sdk): document the config schema migration flow
 ```
 
-- Stage explicit files only; **`git add -A` is forbidden**.
-- Do not rewrite other people's commits, and do not use `reset --hard` or a forced checkout to hide work.
-- A commit may only contain files from the current task. When you cannot create the expected commit, you must state the blocking reason explicitly.
+- Stage explicit files only — **`git add -A` is forbidden**.
+- Never rewrite others' commits, and never use `reset --hard` or a forced checkout to hide work.
+- `.local/` is for local temporary fixtures only; never stage, commit, or force-add (`git add -f`) anything from `.local/`.
 
 ## Code boundaries that cannot be crossed
 
-The following rules come from [`AGENTS.md`](../../../AGENTS.md) and are the floor for architectural integrity:
+These rules come from [`AGENTS.md`](../../../AGENTS.md) and protect architectural integrity:
 
-- `src/bootstrap/dwmapi/` must work **outside the loader lock**: it only forwards system exports and starts Core asynchronously, and it holds no configuration, hooks, UI, scanning, or plugin loading.
-- `src/runtime/` owns session state, stop propagation, service lifecycle, and Dispatcher ownership. When part of startup fails, services that already started must still stop in **reverse** dependency order.
-- `src/platform/`, `src/services/`, and `src/diagnostics/` stay **game-agnostic** and do not depend on the NTE layout.
-- `src/game/ue5/` owns validated generic UE symbols; `src/game/nte/` selects the active Profile and Feature Gate by source priority. New offsets / signatures require a **Profile, a validator, and degrade behavior**, and cannot be hardcoded in a plugin or the UI.
-- `src/plugin/` owns the Catalog, packages, generation, Scope, hot reload, and fault isolation. Every resource visible to a plugin is recorded in `PluginScope`, and a callback never runs past its generation lease.
-- Render callbacks in `src/render/` and `src/ui/` **must not** scan packages, load DLLs, wait on lifecycle tasks, or perform synchronous I/O.
-- `include/anomaly/sdk/` is the public DLL boundary: pure C ABI only, with fixed-width types, opaque handles, clear ownership, and version / `struct_size` validation. Do not expose STL, exceptions, RTTI, raw UE objects, `ImGuiContext*`, or internal headers.
+- **`src/bootstrap/dwmapi/`**: Must run **outside the loader lock**. Forward system exports and start Core asynchronously only — no configuration, hooks, UI, scanning, or plugin loading.
+- **`src/runtime/`**: Owns session state, stop propagation, service lifecycle, and Dispatcher ownership. If startup fails partway through, services that already started must still stop in **reverse** dependency order.
+- **`src/platform/`, `src/services/`, `src/diagnostics/`**: Stay **game-agnostic** — no dependency on NTE layouts or game-specific policy.
+- **`src/game/ue5/` and `src/game/nte/`**: `ue5/` owns validated generic UE symbols; `nte/` selects the active Profile and Feature Gate by source priority. New offsets or signatures require a **Profile, validator, and degrade path** — never hardcode them in plugins or UI.
+- **`src/plugin/`**: Owns the Catalog, packages, generations, Scope, hot reload, and fault isolation. Every plugin-visible resource must register in `PluginScope`, and callbacks must never outlive their generation lease.
+- **`src/render/` and `src/ui/`**: Render callbacks **must not** scan packages, load DLLs, wait on lifecycle tasks, or perform synchronous file or network I/O.
+- **`include/anomaly/sdk/`**: Public DLL boundary — pure C ABI only, with fixed-width types, opaque handles, clear ownership, and version / `struct_size` checks. Never expose STL, exceptions, RTTI, raw UE objects, `ImGuiContext*`, or internal headers.
+- **Manual-map TLS-free Core rule**: `anomaly_core` runs via manual mapping and cannot carry loader-managed static TLS. Code linked into `anomaly_core` **must not** use `thread_local` or function-local dynamic-initialized statics (which pull in `_Init_thread_epoch`); use the FLS wrapper in [`include/anomaly/thread_local_value.hpp`](../../../include/anomaly/thread_local_value.hpp) instead. Register any new target linked into Core in `ANOMALY_MANUAL_MAP_TLS_FREE_TARGETS` in the root `CMakeLists.txt`, and verify the built core image has no `.tls` section and an empty TLS directory.
 
-For the complete module, threading, and change-impact map, see the [architecture overview](architecture.md) and `.agents/architecture.md`.
+See the [architecture overview](architecture.md) and `.agents/architecture.md` for the full module, thread, and impact map.
 
 ## Build and validation
 
-The main repository uses the `windows-vs2022` configure preset and the `windows-relwithdebinfo` build preset. `build.cmd` is only a convenience wrapper around the same command sequence CI runs. Creating a temporary NMake / Ninja / `build/` or phase-named main build tree is **forbidden**. For commands, see [Building from source](building.md).
+The main repository uses the `windows-vs2022` (configure) and `windows-relwithdebinfo` (build) presets; `build.cmd` wraps the exact same CI command sequence. Creating temporary NMake, Ninja, `build/`, or phase-named main build trees is **forbidden**. See [Building from source](building.md) for commands.
 
 ## Live targets and data safety
 
 > [!CAUTION]
-> Live process tools are for explicit diagnostic tasks only and cannot be used as everyday validation. `write` / `patch` / `protect` / `alloc` / `free` in `anomaly-cli` modify other processes, require explicit authorization, and the target **must be a test process you own**. Profile rescans and entity scans are mostly reads, but they still need an explicit request and an active Profile context.
+> Live process tools are for explicitly authorized diagnostics only — never use them for routine validation. `anomaly-cli` `write` / `patch` / `protect` / `alloc` / `free` modify other processes, require explicit authorization, and must target **only a test process you own**. Profile rescans and entity scans are mostly reads, but still require an explicit request and an active Profile context.
 
-Logs, dumps, Profile data, and diagnostic bundles may contain sensitive information; review and redact them before sharing.
+Logs, dumps, Profile data, and diagnostic bundles can contain sensitive data; review and redact before sharing.
 
-## Documentation
+## Keeping docs in sync
 
-- User-visible behavior changes should update the [user documentation](../user-guide/README.md).
-- Public interface changes should update the [API reference](../api-reference/README.md).
-- Documentation describes stable interfaces and workflows; volatile numbers (fingerprints, release manifests) stay in the code and build output and are not written into documentation, to avoid drift.
+- Update the [user guide](../user-guide/README.md) for user-visible behavior changes.
+- Update the [API reference](../api-reference/README.md) for public interface changes.
+- Document stable contracts and workflows; leave volatile values (fingerprints, release manifests) in code and build outputs so docs do not drift.

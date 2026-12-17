@@ -1,7 +1,8 @@
 # 插件配置迁移 / Plugin config migration
 
-插件 id 改版了。双击 `Migrate-Plugin-Ids.cmd`，把旧的启用状态和配置搬到新版本上，不用一个个重新设置。
-Plugin ids were changed. Double-click `Migrate-Plugin-Ids.cmd` to move your existing enablement state and settings onto the new ids.
+插件 id 改版了。双击 `Migrate-Plugin-Ids.cmd`，即可把旧的启用状态和配置搬到新版本上，不用一个个重新设置。
+
+Plugin IDs were changed. Double-click `Migrate-Plugin-Ids.cmd` to move your existing enablement state and settings onto the new IDs.
 
 [中文](#中文) · [English](#english)
 
@@ -13,7 +14,7 @@ Plugin ids were changed. Double-click `Migrate-Plugin-Ids.cmd` to move your exis
 
 把这三个文件放到**与 `AnomalyLauncher.exe` 同一个目录**：
 
-```
+```text
 AnomalyLauncher.exe
 Migrate-Plugin-Ids.cmd      ← 双击这个
 migrate_plugin_ids.ps1
@@ -78,7 +79,7 @@ Windows 自带的 PowerShell 5.1 和 PowerShell 7 都能跑。
 
 Put these three files **in the same folder as `AnomalyLauncher.exe`**:
 
-```
+```text
 AnomalyLauncher.exe
 Migrate-Plugin-Ids.cmd      ← double-click this
 migrate_plugin_ids.ps1

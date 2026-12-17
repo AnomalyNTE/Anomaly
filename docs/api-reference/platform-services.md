@@ -1,5 +1,7 @@
 # 平台作用域服务
 
+> **简体中文** · [English](../en/api-reference/platform-services.md)
+
 对应头文件：`services/platform.h`。这些服务是彼此独立版本化的作用域服务表，各自需要对应 capability。通用约定见 [API 参考总览](README.md)。
 
 ## 通用类型

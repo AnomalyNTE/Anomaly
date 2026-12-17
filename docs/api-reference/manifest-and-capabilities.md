@@ -1,5 +1,7 @@
 # Manifest 与 capability
 
+> **简体中文** · [English](../en/api-reference/manifest-and-capabilities.md)
+
 对应 schema：[`schemas/plugin-manifest.schema.json`](../../schemas/plugin-manifest.schema.json)；capability 策略源：`src/plugin/plugin_capability_policy.cpp`。流程见[插件开发](../developer-guide/plugin-development.md)。
 
 ## Manifest v2
@@ -90,6 +92,8 @@ capability 约束**服务可见性与资源归属**（不是 native 代码沙箱
 | --- | --- |
 | `anomaly.core` | （无需；`read_memory` / `write_memory` 另见下方内存 grant） |
 | `anomaly.plugin-state` | `configuration` |
+| `anomaly.mods` | `mods` |
+| `anomaly.game-lifecycle` | `game-events` |
 | `anomaly.config` | `configuration` |
 | `anomaly.storage` | `storage` |
 | `anomaly.json` | `json` |
@@ -110,6 +114,7 @@ capability 约束**服务可见性与资源归属**（不是 native 代码沙箱
 | `anomaly.window` | `ui-window` |
 | `anomaly.font` | `ui-font` |
 | `anomaly.texture` | `ui-texture` |
+| `anomaly.texture.gpu` | `ui-texture` |
 | `anomaly.input` | `input` |
 | `anomaly.ue5.build` | `ue5-build` |
 | `anomaly.ue5.ahud` | `ue5-ahud` |
@@ -155,5 +160,3 @@ capability 约束**服务可见性与资源归属**（不是 native 代码沙箱
 
 - `ANOMALY_STATUS_V1_PERMISSION_DENIED` — 未声明所需 capability / grant。
 - `ANOMALY_STATUS_V1_UNAVAILABLE` — 服务 / Feature 尚未发布或已降级。
-
-`anomaly.mods` v1 需要 `mods` capability；线程与开关语义见[生命周期与 Core 服务](lifecycle-and-core.md)。

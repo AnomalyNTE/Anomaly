@@ -1,5 +1,7 @@
 # Interop 与内存
 
+> **简体中文** · [English](../en/api-reference/interop-and-memory.md)
+
 对应头文件：`services/interop.h`（签名 / Hook / Patch）与 `services/core.h`（原始内存）。通用约定见 [API 参考总览](README.md)。
 
 > [!CAUTION]

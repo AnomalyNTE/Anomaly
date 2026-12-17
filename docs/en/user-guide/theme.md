@@ -1,126 +1,123 @@
 # Themes and backgrounds
 
-The look of the Anomaly interface comes from two parts, and both apply to the **in-game main window** (`Anomaly.Core.dll`) and to **Anomaly Launcher**, but **each surface picks its own palette**: the game under **Settings > Interface**, the launcher on its own **Settings** page. The layout files are shared:
+> [简体中文](../../user-guide/theme.md) · **English**
 
-| Part | What it decides | Where it lives |
+Anomaly's look has two parts: **palettes** control colors, and **layouts** control wallpapers, stickers, and panel opacity. The **in-game main window** (`Anomaly.Core.dll`) and **Anomaly Launcher** each pick their own palette, while sharing layout files in `Anomaly\config\themes\`:
+
+| Part | Controls | Saved in |
 | --- | --- | --- |
-| **Palette** | Window base color, button accent color, text and border colors | `Anomaly\config\platform-settings.json` |
+| **Palette** | Window base color, accent color, text and border colors | In-game: `Anomaly\config\platform-settings.json`<br>Launcher: `<launcher>\AnomalyLauncher.json` (`theme` field) |
 | **Layout** | Background image, stickers, panel opacity | `Anomaly\config\themes\` |
 
-You pick the palette in the interface and build the layout in the web editor.
-
-**The layout file name decides its scope**: `config/themes/` has two levels — `<scheme-name>.json` (for example `naiwa.json`) is a **theme-specific layout** that applies only under that palette and holds this theme's stickers and its bundled wallpaper; `layout.json` is the **shared layout** and applies to every palette.
-
-**The background image is global**: once you enable and pick an image in Settings, it is written into the shared layout and applies to all palettes — **including themes that ship their own wallpaper** (picking an image overrides the theme's own wallpaper). After you uncheck it, the shared layout no longer keeps a background and each theme's own wallpaper comes back automatically. **Background transparency (the veil, `surfaceOpacity`) is global as well**: the slider in Settings is written into the shared layout, so it applies to every palette and also overrides the value a theme file carries.
-
-**Only the Naiwa preset ships**: `config/themes/naiwa.json` and its three stickers are packaged, because Milk Frog is the default palette and that is what the main window looks like out of the box. Nothing else is preinstalled; the layout is generated the **first time you change the background or a sticker**, so rebuilding and redeploying never overwrite what you picked yourself.
+Only the **Naiwa (Milk Frog)** preset (`naiwa.json`, `naiwa.launcher.json`, and its stickers) ships out of the box. Other layout files are created only the **first time you customize a background or sticker**, so updates and redeployments never overwrite your setup.
 
 ## Built-in palettes
 
-Available under **Settings > Interface > Color palette**:
+Pick a palette in-game under **Settings > Interface > Color palette**, or on the launcher's **Settings** page. Changes take effect immediately:
 
-| Palette | Base color | Accent color | Notes |
-| --- | --- | --- | --- |
-| Anomaly Hub | Dark | Cyan | Default |
-| Naiwa / Milk Frog | `#ffeeba` | `#fcce44` | Cream base color plus a warm yellow accent, a good fit for light background images |
-| Other built-in palettes | — | — | See the live preview in the interface |
-| Custom | Any | Any | Pick each color individually |
-
-A selection takes effect immediately and is written to `platform-settings.json`. The launcher does not read that file: it carries its own palette choice (below), so the two surfaces can wear different palettes.
-
-### The launcher's palette
-
-The launcher's **Settings** page lists the same palettes (Naiwa / Moss / Aurora / Ember / Paper / AnomalyHub), with **Naiwa** as the default. A selection applies to the launcher window at once and is written to the `theme` field of `<launcher>\AnomalyLauncher.json`; an unknown or missing value falls back to Naiwa.
-
-The launcher resolves its layout for the palette it wears: `config/themes/<palette>.launcher.json` first (the launcher's own file), then `config/themes/<palette>.json`, then the shared `config/themes/layout.json`. The light presets (Naiwa / Paper) get dark ink and the dark ones (Moss / Aurora / Ember / AnomalyHub) switch to light ink.
-
-**The mod placeholder follows the palette too**: a card on the mods page with no cover (`icon.png`) draws a placeholder — the Naiwa palette keeps its own character, while every other palette (custom included) draws just the interface's own picture icon in the middle of the cover slot: muted ink at about 1.25× the body type size, so it hints at the missing picture instead of competing with the page, and no theme ever shows another theme's character.
-
-**The two surfaces have different shapes, so they keep separate layouts**: the launcher window is 1100 × 860 and the in-game main window is 1180 × 700, and the same normalized sticker lands on different controls in each. The launcher therefore reads `<palette>.launcher.json` while the in-game shell keeps reading `<palette>.json` — with both `naiwa.json` and `naiwa.launcher.json` in place, each surface gets stickers placed for its own proportions. If only one file exists, the other surface falls back to it and the artwork drifts.
-
-## Launcher language
-
-The launcher's interface language is chosen on its own **Settings** page (Automatic / Simplified Chinese / English) and written to the `language` field of `<launcher>\AnomalyLauncher.json`; it takes effect at once, without a restart. The in-game interface follows its own language setting, so the two are independent.
-
-## Launcher frame rate
-
-Under **Settings → Performance**, select 15, 30, 60, 120, or 240 FPS from the drop-down. The default is 120 FPS. The selection takes effect immediately and is saved in `AnomalyLauncher.json` under `view.frameRateLimit`. Values saved by the former slider use the closest preset, with ties going to the lower rate.
-
-The limit applies during interaction. The launcher reuses the last frame when the picture is unchanged. After half a second without input it checks for visual changes eight times per second. Minimizing the window suspends drawing.
-
-## Three ways to fill a background image
-
-`background.mode` in the layout file decides how the image covers the interface:
-
-| Mode | Behavior | Use it for |
+| Palette | Style | Notes |
 | --- | --- | --- |
-| `center` | **Center**: scales proportionally until fully visible, with padding around the edges and no cropping | When you want the whole image visible |
-| `crop` | **Crop**: scales proportionally until it covers, then crops the overflow from the center | The most common "wallpaper" effect |
-| `stretch` | **Stretch**: stretches straight to the interface size without keeping the aspect ratio | Solid colors, gradients, or images that tolerate distortion |
-| `disabled` | Draws no background | Off |
+| **Naiwa / Milk Frog** | Light (`#ffeeba` base + `#fcce44` warm yellow accent) | **Default palette** (for both in-game UI and launcher); pairs well with light wallpapers |
+| Paper | Light | Clean paper-light theme with dark ink |
+| Anomaly Hub | Dark + cyan | Classic dark theme |
+| Moss, Aurora, Ember | Dark | Additional dark themes with light ink |
+| Custom (in-game) | Any | Pick each color individually with live preview |
 
-Images support PNG / JPEG / BMP / GIF first frame. **The PNG alpha channel is preserved in full**, so you can use background images with transparent regions; images without an alpha channel are treated as opaque.
+- The launcher stores its choice in the `theme` field of `<launcher>\AnomalyLauncher.json`. Missing or unknown values fall back to **Naiwa**.
+- **Mod cover placeholders follow the palette**: cards without an `icon.png` show Naiwa's artwork under the Naiwa palette, and a clean muted picture icon (about 1.25× body text size in the current secondary ink color) under every other palette, including Custom.
 
-### Panel opacity
+## How layout files are resolved
 
-`surfaceOpacity` controls the opacity of the interface base color layer drawn over the background image (`0`–`1.0`, matching the Background visibility slider in Settings, which runs `0%`–`100%`). `1.0` means the base color is fully opaque and the background image is hidden; `0` means no dimming at all and the image shows at full strength; around `0.6` the background image shows through clearly. Text, borders and accent colors always stay opaque, so readability does not suffer. Stickers are drawn **above** this base color layer, so lowering it never fades them.
+Because the in-game window (`1180×700`) and the launcher (`1100×860`) have different aspect ratios, each surface resolves files in `Anomaly\config\themes\` in its own priority order:
 
-The interface stacks from bottom to top in a fixed order:
+| Surface | Lookup order (first match wins) | Notes |
+| --- | --- | --- |
+| **In-game main window** | `<palette>.json` → `layout.json` | Lets each palette carry its own stickers and bundled wallpaper |
+| **Anomaly Launcher** | `<palette>.launcher.json` → `<palette>.json` → `layout.json` | Keeps launcher stickers aligned to its own proportions |
+
+**How global overrides (`layout.json`) work**:
+- When you pick a background image or move the **Background visibility (`surfaceOpacity`)** slider in Settings, it is saved to the shared `layout.json` and applies to **every palette** — overriding any theme-bundled wallpaper or opacity.
+- Unchecking the background image removes it from `layout.json`, automatically bringing back each theme's own wallpaper.
+
+## Launcher settings (language and frame rate)
+
+On the launcher's own **Settings** page you can also configure:
+
+- **Language**: Automatic / Simplified Chinese / English, saved to the `language` field in `<launcher>\AnomalyLauncher.json`. Takes effect immediately with no restart, independently of the in-game language.
+- **Frame rate limit**: Under **Settings → Performance**, pick `15`, `30`, `60`, `120` (default), or `240` FPS. Saved in `view.frameRateLimit`. Any value saved by the older slider snaps to the closest preset (ties go lower). The limit applies during interaction; unchanged frames are reused, idle polling drops to 8 Hz after 0.5 s without input, and drawing pauses when minimized.
+
+## Background image and panel opacity
+
+### Background fill modes
+
+`background.mode` in a layout file controls how the wallpaper fits the window:
+
+| Mode | Behavior | Best for |
+| --- | --- | --- |
+| `crop` | **Crop**: scales proportionally to fill the window and crops overflow from the center | Standard wallpaper look |
+| `center` | **Center**: scales proportionally so the entire image stays visible, with edge padding | Keeping the full image uncropped |
+| `stretch` | **Stretch**: stretches to the exact window size without keeping aspect ratio | Gradients or distortion-tolerant art |
+| `disabled` | Draws no background image | Solid-color UI |
+
+Supported formats: PNG, JPEG, BMP, and GIF (first frame). **PNG alpha channels are preserved in full**; images without alpha are treated as opaque.
+
+### Panel opacity (`surfaceOpacity`) and layer order
+
+`surfaceOpacity` ranges from `0` to `1.0` (matching the `0%`–`100%` slider in Settings) and controls the tinted veil drawn over the background image:
+
+- `1.0`: solid base color, background hidden.
+- Around `0.6`: background shows through clearly while keeping text easy to read.
+- `0`: no dimming at all, background at full strength.
+
+The interface always draws from bottom to top in this order:
 
 ```
 Window base color  →  Background image  →  Veil (surfaceOpacity)  →  Stickers  →  Panels / buttons / text
 ```
 
-So a solid panel does **not** hide stickers (the opacity of the panel base color is governed by `surfaceOpacity` across the board), and stickers **do not** hide any text or buttons — those are always drawn above the stickers.
+Text, borders, and accents always stay opaque, and stickers sit above the veil so lowering `surfaceOpacity` never fades them.
 
-### Beyond the window
+## Stickers (`stickers`)
 
-Stickers are not clipped by the main window: put `x`/`y` outside `0` or `1` and the sticker **spills outside the window**, producing a "naked-eye 3D" pop-out effect. `x`/`y` accept `-4`–`5`, so you can push a sticker up to 4 interface widths off screen.
+Each entry in the `stickers` array places one image on the UI. Limits: **up to 64 stickers**, total layout file **under 256 KB** (duplicate image paths are loaded only once):
 
-In in-game overlay mode the overlay covers the whole game window and the overflow is fully visible; in standalone window mode the window hugs the main interface, so how much of the overflow you see depends on the margin around the window.
-
-## Stickers
-
-`stickers` is an array where each entry describes one image placed on the interface:
-
-| Field | Type | Meaning |
+| Field | Type | Description |
 | --- | --- | --- |
-| `path` | string | Image path relative to `Anomaly\`, which cannot point outside the root directory |
-| `x` / `y` | 0–1 | Normalized position of the anchor within the interface (`0.5` is dead center) |
-| `width` / `height` | 0–1 | Normalized size; give only one and the other is computed from the image aspect ratio, give both as `0` to use the image's native pixels |
-| `anchor` | enum | `center` / `top_left` / `top_right` / `bottom_left` / `bottom_right`, deciding which corner of the sticker `x`/`y` aligns to |
-| `rotation` | degrees | Clockwise is positive, rotation is around the sticker's center |
-| `opacity` | 0–1 | Opacity of the whole sticker |
-| `tint` | `#RRGGBB` | Color modulation, where `#ffffff` means original colors |
-| `layer` | enum | `behind` (default, recommended) draws above the veil and below text and buttons, so it is neither opaque nor covers controls; `front` draws **above all content**, and the sticker covers the text and buttons beneath it |
+| `path` | string | Image path relative to `Anomaly\` (cannot escape the root directory) |
+| `x` / `y` | number (`0`–`1` typical) | Normalized anchor position (`0.5` is dead center). Accepts `-4`–`5` so stickers can **spill outside the window** for a "pop-out 3D" effect |
+| `width` / `height` | `0`–`1` | Normalized size; provide only one to preserve aspect ratio, or set both to `0` for native pixel size |
+| `anchor` | enum | `center` / `top_left` / `top_right` / `bottom_left` / `bottom_right` — which point of the sticker aligns to `x`/`y` |
+| `rotation` | degrees | Clockwise positive, around the sticker's center |
+| `opacity` | `0`–`1` | Overall sticker opacity |
+| `tint` | `#RRGGBB` | Color modulation (`#ffffff` = original colors) |
+| `layer` | enum | `behind` (default, recommended) draws above the veil and below controls; `front` draws **above everything**, covering text and buttons |
 | `flipX` / `flipY` | boolean | Horizontal / vertical mirror |
 
-Up to 64 stickers, and the whole file stays under 256 KB. An image with the same path is read only once.
+> [!TIP]
+> **Overflowing stickers**: In in-game overlay mode the overlay covers the full game window, so overflowing stickers show completely. In standalone window mode, visibility depends on the margin around the window.
 
-## Building a layout with the web editor
+## Building a layout with the offline web editor
 
-`tools/theme_layout_editor/index.html` is a **fully offline** single-file editor: double-click it to open it in a browser, with nothing to install and no network access.
+You do not have to write JSON by hand. Open the single-file, **fully offline** editor in any browser (nothing to install, no internet needed):
 
-1. Open the editor and pick the surface you are dressing with **Design target** in the top bar (launcher / in-game main window). Each target owns its own document, so switching swaps the canvas, the background and the stickers as a set. **A background image is not required**: you can edit without importing one, because the canvas draws a reference skeleton at real proportions — a title band / mode band / body card for the launcher, and title bar / side navigation / content area / status bar for the in-game window — so you can judge whether a sticker will cover a control.
-2. Drag to place, pull a corner to scale, use the rotation handle to turn; the property panel on the right lets you type exact `x`/`y`/size/rotation/opacity/tint and switch `anchor`, `layer` and mirroring. A ring of "outside the window" area surrounds the canvas, so dragging a sticker out there shows the overflow effect directly instead of clipping it; for the launcher the editor also marks the real visible width of the two transparent side bands (108 / 76 px) with orange dashed lines.
-3. Switch the background fill mode at the top (center / crop / stretch) and adjust `surfaceOpacity`; what you see is what you get.
-4. Click **Export JSON** to get the current target's layout file — the launcher exports `anomaly-theme-layout.launcher.json` and the in-game window exports `anomaly-theme-layout.json`; rename it to the file name the export panel names (`<palette>.launcher.json` / `<palette>.json`) when you drop it into `Anomaly\config\themes\`. Or click **Export ImGui** to get equivalent ImGui drawing code (`AddImage` / `AddImageQuad`) you can embed directly in your own interface code.
+- **Tools package path**: `theme-editor/index.html`
+- **Source repo path**: `tools/theme_layout_editor/index.html`
 
-The canvas size follows the design target (launcher `1100×860`, in-game main window `1180×700`) and stays editable; stickers use normalized coordinates, so positions stay correct after the interface is moved or scaled.
+Steps:
 
-Put the exported file into `Anomaly\config\themes\`; once saved, the in-game interface reloads automatically without a restart. The Settings page also shows the current layout status: background mode, sticker count and panel opacity; when a file has a problem it shows the reason it was rejected.
-
-The launcher resolves the layout for the palette it selected: `config/themes/<palette>.launcher.json` first, then `<palette>.json`, then the shared `layout.json`.
+1. **Pick the design target**: Choose **Launcher** (`1100×860`) or **In-game main window** (`1180×700`) in the top bar. Each target keeps its own document. You do not even need to import a background — the canvas shows a true-to-scale reference skeleton (title band / mode band / body card for the launcher; title bar / side nav / content area / status bar for the in-game window) so you can place stickers around controls.
+2. **Place and tweak stickers**: Drag to move, pull corners to scale, use the rotation handle to turn, or type exact values (`x`/`y`, size, rotation, opacity, `tint`, `anchor`, `layer`, flip) in the right panel. The canvas includes an outside-the-window preview ring, and the launcher canvas marks the real visible widths of its transparent side bands (`108` / `76 px`) with orange dashed lines.
+3. **Preview background & veil**: Switch `center` / `crop` / `stretch` and drag `surfaceOpacity` live.
+4. **Export and drop in**: Click **Export JSON** (exports `anomaly-theme-layout.launcher.json` or `anomaly-theme-layout.json`), rename it to `<palette>.launcher.json` or `<palette>.json` as prompted, and place it in `Anomaly\config\themes\`. The in-game UI **reloads automatically on save** without a restart, and the Settings page shows the active mode, sticker count, opacity, and any rejection reason. Developers can also click **Export ImGui** for equivalent `AddImage` / `AddImageQuad` code.
 
 ## Troubleshooting
 
-| Symptom | Cause |
+| Symptom | What to check |
 | --- | --- |
-| Stickers or the background do not appear | First check that the file is under `Anomaly\config\themes\`, then confirm the file name (`layout.json` or `<scheme-name>.json`) and that the image paths in `assets/images/` all match |
-| The Settings page says "Layout rejected: …" | JSON syntax error, `schemaVersion` is not `1`, more than 64 stickers, or a path that escapes the root directory |
-| The background image does not show | `background.mode` is `disabled`, or `path` points to a file that does not exist |
-| A sticker does not show | Wrong `path`; `width`/`height` are both `0` and the image failed to load; or a sticker on a higher layer covers it |
-| The overflowing part of a sticker is not visible | In standalone window mode the window hugs the main interface and the margin around it is too small; in-game overlay mode has no such limit |
-| The background image is distorted | `mode` uses `stretch`; change it to `crop` |
-| Interface text is hard to read | `surfaceOpacity` is too low or the background image is too busy; raise it, or switch the text to a palette with stronger contrast |
-| A sticker is invisible | With `layer: "front"` the sticker draws on the top layer together with its transparent regions; check `path` and `width`/`height`, and make sure another `front` sticker does not cover it entirely |
+| Stickers or background do not appear | Confirm the file is in `Anomaly\config\themes\`, the filename (`layout.json` / `<palette>.json` / `<palette>.launcher.json`) is right, and image paths under `assets/images/` match |
+| Settings shows "Layout rejected: …" | Invalid JSON syntax, `schemaVersion` is not `1`, over 64 stickers, file over 256 KB, or a path escaping `Anomaly\` |
+| Background image does not show | `background.mode` is `disabled`, or `path` points to a missing file |
+| A sticker does not show | Wrong `path`; both `width` and `height` are `0` and the image failed to load; or another sticker (such as a `front` sticker) covers it completely |
+| Overflowing part of a sticker is cut off | In standalone window mode the window margin is too small; in-game overlay mode has no such limit |
+| Background image looks stretched | `background.mode` is `stretch`; switch to `crop` or `center` |
+| Text is hard to read | `surfaceOpacity` is too low or the wallpaper is too busy; raise `surfaceOpacity` or pick a higher-contrast palette |

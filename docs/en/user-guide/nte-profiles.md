@@ -1,83 +1,65 @@
 # NTE Build Profile
 
-Player position, entity snapshots and teleport all depend on in-game signatures and structure offsets. That data lives in a **Build Profile**, not in `anomaly.ini`.
+> [简体中文](../../user-guide/nte-profiles.md) · **English**
 
-## What a Profile is
+## What is a Profile, and why do features gray out after a game update?
 
-A Profile records signatures, sections, structure offsets, and which symbols each Feature depends on. The Runtime uses it to locate `GWorld`, `GObjects`, `FNamePool` and the Game Tick, then serves UE5 / NTE services to plugins according to validated Features.
+Features like reading player coordinates, listing world entities, or teleporting need to know where key game data lives in memory (signatures and structure offsets). Anomaly keeps all of that in a **Build Profile** instead of hardcoding it in code or `anomaly.ini`.
 
-Profile directories (relative to `Anomaly\`, see the [`[Profiles]` configuration](configuration.md#profiles)):
+After a major game update, some of those memory locations can shift. Every time Anomaly starts, it validates every symbol and layout declared in the active Profile. **Anything that fails validation safely grays out** (Feature degradation) rather than reading bad memory and crashing your game:
+
+- Core, UI, Diagnostics, and plugins that do not depend on NTE **keep working normally**.
+- Only the specific Adapter services backed by failed symbols stay `unavailable`.
+- Plugins that mark those services as `optional` still load; only the affected actions are disabled.
+- Mutation services (such as player teleport) have the strictest gate: engine ABI/reflection, dependent signatures, and the Game-thread check must all pass together (no unsafe Pawn-vtable fallback).
+
+## How to check compatibility status
+
+You can inspect the active Profile, symbol results, and Feature Matrix in two ways:
+
+1. **In-game UI**: open **Diagnostics > Developer > NTE Compatibility**.
+2. **Command line**: run the `ue` command with `anomaly-cli.exe` (see [Diagnostics CLI · `ue` command](diagnostics-cli.md#ue--profile-status-read-only)).
+
+## Where Profiles are loaded from
+
+Profile directories live under `Anomaly\` (configurable under [`[Profiles]`](configuration.md#profiles)). The Runtime selects **one** active Profile using this priority order:
 
 | Directory | Priority | Source |
 | --- | --- | --- |
-| `profiles-local\` | Highest | Local override (placed by you) |
-| `state\profiles\managed\` | Middle | Repository-released, signed Profiles |
-| `profiles\` | Lowest | Profile bundled with the runtime package |
-
-The Runtime selects **one** active Profile by the priority `local override > repository > bundled`. It selects only by game ID and source priority; it does not compute the fingerprint of the current EXE first and then match a version.
-
-## How the Runtime uses a Profile
+| `profiles-local\` | Highest | Local override (placed manually by you) |
+| `state\profiles\managed\` | Middle | Signed Profile delivered by an update source |
+| `profiles\` | Lowest | Profile bundled with the runtime package (`profiles\nte\nte-current.json`) |
 
 > [!IMPORTANT]
-> At startup the Runtime does not compute a game PE fingerprint, and it does not use Build identity to select a Profile. When a signature scan is needed, however, it still reads the sections such as `.text` that the Profile specifies.
+> The Runtime picks a Profile solely by game ID and source priority — it does **not** compute a game PE fingerprint or match by version string at startup. The bundled `nte-current.json` carries both `1.5` and `1.6` layout candidates and automatically picks the right one through unique signature and entry-byte validation.
 
-- The Resolver scans symbols against the active Profile on every startup and runs the validator declared by the Profile on each resolution result.
-- After symbols are assembled, a Feature must still satisfy the dependencies, layout validators, ABI and thread conditions declared by the Profile.
+## Automatic recovery across minor patches
 
-`layoutCandidates[].comment` can record a verified game version (such as `1.6`) for maintainers; it does not affect selection.
-The bundled Profile provides 1.5 and 1.6 candidates; the 1.4-specific candidate has been removed.
-Keep old candidates when adding a version, place differing values in candidate `values`, and select layouts through unique signatures and exact entry bytes.
+Whenever a symbol resolves cleanly, the Runtime caches learned instruction signatures in `state/signatures/<game>/signatures.json` (and per-plugin signatures in each plugin's `signature-knowledge/signatures.json`). If a minor game patch breaks an original pattern, the Runtime automatically tries to recover using that cache and re-runs every safety validator on the recovered target; if there are multiple matches, insufficient evidence, or a validation failure, the feature stays safely degraded instead of guessing. Recovered symbols are flagged with `signatureRecovered` and `activePattern` in the CLI `ue` output. This cannot cover major function rewrites or structural changes, which still require an updated Profile.
 
-### Automatic learning and signature recovery
+## For developers: validating and maintaining a Profile
 
-After a symbol resolves successfully, the Runtime reads up to 128 bytes of x64 instructions and automatically generates an instruction signature for the next recovery, so you do not need to write fallback patterns. Instruction decoding keeps opcodes, register selection, member and stack displacements and ordinary immediates, and wildcards only RIP-relative addresses and relative branch operands. At least 4 complete instructions and 24 fixed bytes are required; a generated signature is written to `state/signatures/<game>/signatures.json` only if it matches the original location uniquely inside the declared executable section.
+> [!NOTE]
+> `anomaly-profile.exe` is a **source-built developer tool** and is **not** included in `Tools.zip`. Regular users do not need to run these commands.
 
-When the original signature cannot find its target or all candidates fail validation, the Resolver tries the learned records; when there are no records or the learning window matches nothing, it tries to regenerate a signature from the fully decodable instructions in the original pattern, keeping the wildcards the original declaration already had. Recovery candidates must still pass the original symbol validator and the Feature layout and ABI validation. Multiple matches, insufficient evidence or fixed instruction bytes that cannot be matched keep the Feature degraded — it never guesses by similarity; when it meets an unsupported instruction it uses only the evidence decoded completely so far. RIP-relative target addresses are recomputed from the new instructions and old RVAs are not reused. The symbol result of the CLI `ue` command gains `signatureRecovered` and `activePattern` to distinguish a successful recovery from an original signature hit.
-
-Learned records are isolated by module, section, original pattern and active Profile content hash / symbol ID; they do not take part in Profile selection and do not modify the Profile source or the original files. A corrupted cache is ignored, and a failed write is reported as a diagnostic and does not affect resolution results that passed validation. Learning and recovery run during startup resolution, and a stop request aborts the remaining work; a single low-level section scan is still a synchronous call.
-
-Plugin signatures stay where the plugin already keeps them. The existing `anomaly.interop.signature` v1 interface uses the same recoverer, and learned records live in each plugin's state directory under `signature-knowledge/signatures.json`. No plugin, manifest or SDK change is needed, and nothing has to migrate into the overall Profile. Game/Render callbacks do not perform learning, recovery or state-file I/O.
-
-Plugins that also need to learn field offsets can opt into signature v2: declare field seeds and function evidence inside the plugin and the framework resolves the whole group of addresses and the field snapshot, without putting plugin signatures into the overall Profile. HiFi is already wired to PlayingID, Paused, PlayerType, CurrentID and OwnedIDs, keeping the separate degradation boundaries for core playback and the optional album. Older v1 plugins keep their original contract.
-
-This is recovery based on existing instruction evidence and cannot cover arbitrary function rewrites. v1 cannot modify offset constants inside a compiled plugin; v2 updates only fields that are explicitly declared and pass the object-source, access-width, alignment and consistency validation, while other layouts may still need manual adaptation.
-
-## Feature degradation
-
-If there is no active Profile, or some symbol, layout or ABI validation fails:
-
-- Core, UI, Diagnostics and plugins that do not depend on NTE **keep working**.
-- Adapter services that depend on failed symbols stay `unavailable` per **Feature**.
-- Plugins that declare those services as `optional` still load; only the corresponding function is unavailable.
-
-In **Diagnostics > Developer > NTE Compatibility** in the management UI, or with the CLI `ue` command, you can view the active Profile, symbol resolution results and the Feature Matrix.
-
-## Validate a Profile
-
-`anomaly-profile.exe` can check the Profile format and also generate a PE fingerprint offline. `fingerprint` is used to record validation evidence; the Runtime does not call it at startup.
+When maintaining Profiles from source, `anomaly-profile.exe` validates JSON syntax/schema and can generate an offline PE fingerprint for documentation (`fingerprint` is for validation records only; the Runtime never calls it at startup):
 
 ```powershell
-# 1. (Optional) generate the PE / .text diagnostic identity offline
+# 1. (Optional) generate an offline PE / .text diagnostic fingerprint
 .\anomaly-profile.exe fingerprint C:\path\to\HTGame.exe nte
 
-# 2. Copy the current Profile from the template
+# 2. Copy a Profile from the template
 Copy-Item .\Anomaly\profiles\nte\nte-build-profile.json.example `
           .\Anomaly\profiles\nte\nte-current.json
 
-# 3. Validate after filling in validated signatures
+# 3. Validate after filling in verified signatures
 .\anomaly-profile.exe validate .\Anomaly\profiles\nte\nte-current.json
 ```
 
-The bundled `nte-current.json` holds the current active declaration.
-
-## Compatibility notes
-
-- **A Profile does not match Build identity automatically.** On-machine validation can record the fingerprint at that moment, but that marker is not a runtime compatibility gate.
-- **Mutation services are stricter.** Mutation services (such as player teleport) are published only when their engine ABI / reflection, dependent signatures and the Game-thread gate all pass at the same time, and the Pawn-vtable fallback is forbidden. A single on-machine validation does not constitute cross-version support.
-- **When Profile or Feature validation fails**, Core, UI, Diagnostics and plugins that do not depend on NTE remain usable.
+When adding a new game version, keep still-supported older candidates and place differing offsets in each candidate's `values` (`layoutCandidates[].comment` is for human reference only and does not affect selection).
 
 > [!NOTE]
-> For the current NTE layout (camera, player, teleport point offsets and more), see the bundled [`profiles/nte/nte-current.json`](../../../profiles/nte/nte-current.json); start a new Profile by copying [`profiles/nte/nte-build-profile.json.example`](../../../profiles/nte/nte-build-profile.json.example). For the concrete format of Profiles and signatures, see [`schemas/build-profile.schema.json`](../../../schemas/build-profile.schema.json).
+> See the bundled [`profiles/nte/nte-current.json`](../../../profiles/nte/nte-current.json) for current NTE layouts, [`profiles/nte/nte-build-profile.json.example`](../../../profiles/nte/nte-build-profile.json.example) as a starting template, and [`schemas/build-profile.schema.json`](../../../schemas/build-profile.schema.json) for the full schema.
 
 ## Related
 

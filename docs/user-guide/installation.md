@@ -1,27 +1,36 @@
 # 安装与更新
 
-普通用户不用编译源码。下载 Runtime 压缩包，完整解压后运行启动器即可。接入方式推荐 **启动 → 注入模式**（启动器里默认选中的那一项）：它把 Core 直接映射进 `HTGame.exe`，不往游戏目录写任何文件；**代理模式** 适合想让游戏目录自带 Anomaly、以后从快捷方式启动就生效的场景。
+> **简体中文** · [English](../en/user-guide/installation.md)
+
+普通用户不需要自己编译源码，下载 Runtime 压缩包、完整解压，再用启动器接入游戏即可。
+
+Anomaly 提供两种接入方式：
+
+- **注入模式（推荐，默认）**：直接把 Core 注入 `HTGame.exe`，**不往游戏目录写任何文件**，干净且不和游戏目录里的其他工具冲突。
+- **代理模式（可选）**：把 `dwmapi.dll` 和 `Anomaly\` 放进游戏目录，以后直接从游戏快捷方式启动就能自动生效。
 
 > [!CAUTION]
-> Anomaly 会进入游戏进程并读取或修改运行状态。使用前请先阅读根目录 [README](../../README.md) 中的免责声明。
+> Anomaly 会进入游戏进程并读取或修改运行状态。使用前请先阅读仓库根目录 [README](../../README.md) 中的免责声明。
 
-## 下载哪个包
+## 1. 下载并解压 Runtime 包
 
-发布页通常会同时提供几个压缩包。日常使用只需要：
+发布页通常会提供多个压缩包，日常使用只需要这一个：
 
 ```text
 Anomaly-<版本号>-runtime.zip
 ```
 
-`sdk.zip` 给插件开发者使用，`tools.zip` 是命令行工具，都不能代替 Runtime。
+> `sdk.zip` 给插件开发者使用，`tools.zip` 包含诊断 CLI、离线主题编辑器和 MCP 桥接程序，都不能代替 Runtime。
+>
+> 如果需要接入 Anomaly MCP，请额外下载 `Anomaly-<版本号>-tools.zip`，按里面的 `anomaly-mcp/README.md` 配置桥接程序（Python 和依赖需自行准备，发布包不附带；源码说明见 [Anomaly MCP](../../tools/anomaly_mcp/README.md)）。
 
-把 Runtime ZIP **完整解压**到一个普通文件夹，不要直接在压缩包里运行，也不要只拿出 `AnomalyLauncher.exe`。启动器安装时还要读取同级的 `dwmapi.dll` 和 `Anomaly\` 目录。
+将 Runtime ZIP **完整解压**到一个普通文件夹中。不要直接在压缩包里双击运行，也不要只把 `AnomalyLauncher.exe` 单独拷出来——启动器运行时需要同级的 `dwmapi.dll` 和 `Anomaly\` 目录。
 
 解压后的主要文件如下：
 
 ```text
-AnomalyLauncher.exe          安装、注入与更新
-dwmapi.dll                   游戏启动时使用的代理入口
+AnomalyLauncher.exe          启动器（负责注入、安装与更新）
+dwmapi.dll                   代理模式使用的入口 DLL
 Anomaly\
   Anomaly.Core.dll           Runtime 主程序
   anomaly.ini
@@ -30,44 +39,45 @@ Anomaly\
   assets\
   locales\
   profiles\
-  plugins\                   随包提供的内建插件包
+  plugins\                   随包提供的内建插件
 ```
 
-从源码构建时，等价的目录位于 `.build\windows-vs2022\game-package`。具体步骤见[从源码构建](../developer-guide/building.md)。
+从源码构建时，等价目录在 `.build\windows-vs2022\game-package`，详见[从源码构建](../developer-guide/building.md)。
 
-## 推荐：注入模式接入
+## 2. 接入游戏
 
-注入模式把 Core 直接映射进 `HTGame.exe`，不往游戏目录写 `dwmapi.dll` 或 `Anomaly\`，因此也不会和游戏目录里已有的文件混在一起。
+### 方式 A：注入模式（推荐）
 
-1. 关闭仍在运行的 `AnomalyLauncher.exe`（更新旧版本时尤其要关）。
-2. 运行刚解压出来的 `AnomalyLauncher.exe`。弹出 UAC 提示时允许即可。
-3. 打开顶部的 **启动** 页面，确认 **启动器目录** 指向官方 `NTELauncher.exe`；自动找不到时点右侧的按钮重选。
-4. 确认 **游戏目录** 指向**直接包含 `HTGame.exe` 的文件夹**，不要选游戏安装根目录。路径不对同样点右侧的按钮重选。
-5. 页面下方保持默认的 **注入模式**，按游戏当前状态选一个按钮：
-   - 游戏还没启动：点 **启动并附加**，启动器会拉起官方启动器，等待这次新起的 `HTGame.exe` 并映射 Core。
-   - 游戏已经在运行：点 **注入到运行中的进程**，只映射 Core，不重启游戏。
-6. 按平时的方式启动游戏，进入后按 `Insert` 呼出 Anomaly 界面。
+注入模式不会改动游戏目录，平时也无需把 `AnomalyLauncher.exe` 复制到游戏目录里；但请保持解压文件夹完整，注入时会直接读取其中的 Core 和 Profile。
 
-两个按钮互补：页面里已经列出了正在运行的 `HTGame.exe` 时“启动并附加”不可用（它会另起一个进程），此时用“注入到运行中的进程”；反过来，没有正在运行的游戏时“注入到运行中的进程”不可用。
+1. 如果旧版 `AnomalyLauncher.exe` 还在运行，先关闭它。
+2. 运行解压出来的 `AnomalyLauncher.exe`（弹出 UAC 提示时点允许）。
+3. 在顶部的 **启动** 页面检查两个路径（自动识别不对时，点右侧按钮重选）：
+   - **启动器目录**：指向官方 `NTELauncher.exe`。
+   - **游戏目录**：指向**直接包含 `HTGame.exe` 的文件夹**，不要选游戏安装根目录。常见路径如下：
+     ```text
+     Neverness To Everness\Client\WindowsNoEditor\HT\Binaries\Win64\
+     ```
+4. 保持默认的 **注入模式**，按游戏当前状态点击对应按钮：
+   - **游戏还没开**：点 **启动并附加**，启动器会拉起官方启动器并自动附加到这次新启动的 `HTGame.exe`。
+   - **游戏已经在运行**：点 **注入到运行中的进程**，直接注入而不重启游戏（就算注入失败，游戏也会继续正常运行）。
+5. 进入游戏后，按 **`Insert`** 呼出 Anomaly 界面。
 
-游戏目录通常是：
+> [!TIP]
+> - **启动并附加** 和 **注入到运行中的进程** 互斥：检测到正在运行的 `HTGame.exe` 时，前者不可点；游戏未运行时，后者不可点。
+> - **注入模式** 和 **代理模式** 也互斥：如果之前装过代理，注入按钮会被禁用，请先到 **启动 → 代理模式** 点 **禁用**。
+> - 如果游戏从启动起就限制进程句柄导致注入失败，请改用下面的**代理模式**。
 
-```text
-Neverness To Everness\Client\WindowsNoEditor\HT\Binaries\Win64\
-```
+### 方式 B：代理模式（可选）
 
-`AnomalyLauncher.exe` 不需要复制到游戏目录，游戏启动也不依赖解压出来的原始文件夹；可以保留它以后更新，也可以在需要时重新解压新版 Runtime。
+如果你希望以后直接从游戏快捷方式启动就自动加载 Anomaly，可以使用代理模式。缺点是会在游戏目录写入 `dwmapi.dll` 和 `Anomaly\`，且无法与 RE-UE4SS 等同名 `dwmapi.dll` 代理共存。
 
-## 代理模式安装（可选）
+1. 先退出游戏和官方启动器。
+2. 打开 `AnomalyLauncher.exe` 的 **启动** 页面，确认游戏目录指向 `HTGame.exe` 所在文件夹，然后切到 **代理模式**。
+3. 等状态显示“未安装”后点击 **安装**，看到状态变为“已启用”再关闭启动器。
+4. 像平时一样启动游戏，进入后按 **`Insert`** 呼出界面。
 
-想让游戏目录自带 Anomaly、以后从快捷方式启动游戏就自动生效时，用代理模式。代价是游戏目录里会多出 `dwmapi.dll` 与 `Anomaly\`，也不能和别的同名代理（例如 RE-UE4SS）共存。
-
-1. 先退出游戏和启动器。
-2. 打开 **启动** 页面，在分段控件里切到 **代理模式**。
-3. 状态显示“未安装”后点击 **安装**，等状态变成“已启用”再关闭启动器。
-4. 像平时一样启动游戏，进入后按 `Insert` 呼出界面。
-
-安装完成后，游戏目录里至少会有：
+安装完成后，`Win64\` 目录下至少会多出：
 
 ```text
 Win64\
@@ -77,135 +87,93 @@ Win64\
     Anomaly.Core.dll
 ```
 
-成功启动后会生成两份日志：
+#### 暂时停用与卸载（代理模式）
 
-- `Anomaly\logs\anomaly-runtime.log`：Core 是否启动、游戏 PID 和诊断管道信息。
-- `Anomaly\anomaly-platform.log`：界面、插件和平台服务日志。
+- **暂时停用**：退出游戏，在 **启动 → 代理模式** 点 **禁用**，启动器会把 `dwmapi.dll` 改名为 `dwmapi.dll.disabled`；想恢复时点 **启用**。改动只对**下一次**启动生效，不会卸载当前游戏里的 Runtime。
+- **彻底卸载**：退出游戏，在 **启动 → 代理模式** 点 **卸载** 并确认删除范围。这会删掉游戏目录里的 `dwmapi.dll`（或 `dwmapi.dll.disabled`）以及整个 `Anomaly\` 目录（包括配置、插件和运行数据）。只想临时关掉请用 **禁用**。
 
-`Anomaly\logs\` 下的结构化日志会按体积滚动，旧的日志文件也会被自动删除（最后写入超过 3 天，
-或让目录超出 48 MiB），所以不需要手动清理。顺带一提：需要保留的日志请及时复制走。
-
-如果按 `Insert` 没反应，先看这两个文件有没有生成，再按[故障排查](troubleshooting.md)继续检查。
-
-## 自动检查更新
-
-启动器会自己去 GitHub 看有没有新版，不需要手动找 ZIP：
-
-1. 打开 `AnomalyLauncher.exe`，它会读取本仓库在 GitHub 上的最新 release，并与当前构建的版本比较。第一次成功后，启动器会记住是哪个加速入口答的（记在 `AnomalyLauncher.json` 的 `update.endpoint`），下次启动直接问它，不会先卡在连不上的地址上。
-2. 有新版本时，启动器会弹出一个窗口：上面是当前版本，中间是这个版本的**更新说明**，下面左边是 **跳过此版本**、右边是 **更新到 x.y.z**。
-3. 只有点了 **更新到 x.y.z** 才会开始：下载该版本的 `Anomaly-<版本号>-runtime.zip`（窗口里有进度条：已下载/总量、百分比、耗时，旁边还有 **取消**），解压后覆盖这个解压目录，然后自动重启到新版本。点 **跳过此版本** 就不再为这**一个**版本弹窗（记在 `AnomalyLauncher.json` 里，重启后也不再问），需要时仍然可以在 **设置 → 更新** 里更新。取消下载不算失败，版本还在，可以再来一次。
-
-已经跳过或关掉弹窗后，模式栏（启动 / 模组 / 设置 那一行）会显示“发现新版本 x.y.z”，点它重新打开同一个窗口。
-
-**设置 → 更新** 里随时可以手动点 **检查更新**；如果 GitHub 返回限流（HTTP 403），页面会直接说明，并给出去发布页的入口。
-
-### 镜像与校验
-
-**检查更新**（读取 release 信息）先直连 GitHub，失败或限流时依次换 gh-proxy 镜像重试：
-
-```text
-https://v4.gh-proxy.org/<原始地址>
-https://gh-proxy.org/<原始地址>
-https://v6.gh-proxy.org/<原始地址>
-https://cdn.gh-proxy.org/<原始地址>
-https://axisnow.gh-proxy.org/<原始地址>
-```
-
-**安装包本身不走镜像**：只从 release 自己公布的 `github.com` 地址下载，下载完先校验文件大小和 **SHA-256**（GitHub 的 asset digest），通过才解压。校验值会写进 `Anomaly\logs\launcher-update.log`。
-
-自动更新只接受本仓库对应版本的 Runtime 包；缺少文件大小或有效 SHA-256 的包不能自动安装，可从发布页手动下载。
-
-如果这个网络根本连不上 `github.com`，更新弹窗下面还有 **夸克网盘** 和 **百度网盘** 两个按钮，指向同一版本的国内下载源（夸克 `https://pan.quark.cn/s/81a25f50de52?pwd=gGdV`，百度 `https://pan.baidu.com/s/1x5PpiYT8GM2z0_axmcAJ9w?pwd=hfs5`）；从网盘下到的 Runtime ZIP 按[更新版本](#更新版本)的步骤手动解压即可。
-
-更新只替换新版包里的文件，你写的东西会保留：
-
-- `AnomalyLauncher.json`（启动器自己的设置）；
-- `Anomaly\anomaly.ini`、`repository.json`、`plugin-repositories.json`；
-- `Anomaly\config\`、`state\`、`logs\`、`crashes\`。
-
-旧版本会先被改名成 `AnomalyLauncher.exe.old-<编号>`；新进程等待旧进程保存设置并退出后，再读取配置和清理旧文件。
-
-不想让它自己联网，就把 **自动检查更新** 关掉。
-
-> [!NOTE]
-> 更新只作用于当前这个解压目录。已经装到游戏目录里的 `dwmapi.dll` 和 `Anomaly\` 不会跟着换，需要在 **启动 → 代理模式** 再点一次 **更新**。
-
-## 更新版本
-
-更新时不要把新 ZIP 直接覆盖到旧的解压目录里。把新版 Runtime 完整解压到一个新文件夹，然后：
-
-1. 退出游戏。
-2. 运行新版 `AnomalyLauncher.exe`，确认它选中了正确的 `HTGame.exe` 所在目录。
-3. 状态显示“可更新”后，点击 **更新**。
-
-启动器会比较新旧 `Anomaly.Core.dll` 的 SHA-256。Core 不同时才会显示“可更新”。更新过程中会保留：
-
-- `anomaly.ini`、仓库配置和 `config\` 下的用户设置；
-- `state\`、`logs\`、`crashes\` 中的运行数据；
-- 自己添加的插件和其他不属于新版运行包的文件；
-- 代理的启用或禁用状态。
-
-新版自带的 Core、Profile 和内建插件会换成新包里的版本。也就是说，自己修改过的内建文件可能会被更新覆盖；需要长期保留的改动应放在自定义插件或本地配置中。
-
-> [!NOTE]
-> 安装和更新使用临时目录与备份目录完成切换。操作失败时，启动器会尽量恢复原安装，不需要先手工删除旧版。
-
-## 暂时停用代理
-
-在 **启动 → 代理模式** 页面点击 **禁用**，启动器会把：
-
-```text
-dwmapi.dll
-```
-
-改名为：
-
-```text
-dwmapi.dll.disabled
-```
-
-需要恢复时点击 **启用**。这个操作只影响**下一次**启动，不会把已经进入当前游戏进程的 Runtime 卸掉。建议先退出游戏再切换。
-
-## 卸载
-
-退出游戏，在 **启动 → 代理模式** 点击 **卸载**，核对弹窗中的目录与删除范围后确认。这会删除游戏目录中的 `dwmapi.dll`（或 `dwmapi.dll.disabled`）和整个 `Anomaly\` 目录，包括配置、插件与运行数据。只想暂时停用时使用 **禁用**。
-
-## 不用启动器，手动复制
+#### 不用启动器，手动复制
 
 干净安装也可以手动完成：退出游戏，把 Runtime 包里的 `dwmapi.dll` 和整个 `Anomaly\` 目录复制到 `HTGame.exe` 旁边即可。
 
-如果目标目录已经有 `dwmapi.dll`，先确认它属于谁。Anomaly 不会和另一个同名代理共用这个位置，也不应该直接覆盖来历不明的文件。已有安装的更新建议交给启动器处理，这样用户配置和自定义插件不会被普通文件覆盖误伤。
+如果游戏目录里本来就有 `dwmapi.dll`，请先确认它属于哪个工具，不要直接覆盖来历不明的文件。升级已有安装时建议交给启动器处理，避免覆盖你的配置和自定义插件。
 
-## 注入模式细节
+#### 与 RE-UE4SS 冲突或手动清理
 
-注入模式不会把 `dwmapi.dll` 或 `Anomaly\` 复制到游戏目录。它把当前 Runtime 包中的 Core 手工映射进 `HTGame.exe`，两种时机都可以：
+Anomaly 和 RE-UE4SS 都占用游戏目录下的 `dwmapi.dll`，不能同时存在。如果目录里有不认识的 `dwmapi.dll`，或者 `dwmapi.dll` 与 `dwmapi.dll.disabled` 同时存在，启动器会提示“存在冲突”且不会替你覆盖。
 
-- **启动并附加**：由启动器启动官方 `NTELauncher.exe`，等待这次新建的 `HTGame.exe`，然后映射 Core。
-- **注入到运行中的进程**：游戏已经在跑（自己从快捷方式启动的、或者启动器上次没接管的）也可以补挂。启动器只映射 Core，不重启游戏；失败时游戏保持原样继续运行。
-
-注意两点：
-
-- 保持整个 Runtime 包结构不变，注入时读的就是这个解压目录里的 Core 与 Profile。
-- 注入和代理互斥。代理已启用时两个注入按钮都会禁用，需要先在 **启动 → 代理模式** 点 **禁用**。
-
-补挂一个已经运行的游戏时，进入进程的方式由启动器自己按顺序尝试：先重定向停在系统调用里的线程（不改游戏代码、也不新建线程），再退回到新建线程。两条路都不创建配置文件、也不改游戏目录，因此游戏下次正常启动不受影响。
-
-如果游戏从创建开始就限制进程句柄，注入会失败。这种情况请改用 **代理模式** 安装。
-
-## 冲突与卸载
-
-Anomaly 与 RE-UE4SS 都使用游戏目录下的 `dwmapi.dll`，两者不能同时放在这里。启动器遇到不认识的 `dwmapi.dll` 时会显示“存在冲突”，并且不会覆盖它。如果 `dwmapi.dll` 和 `dwmapi.dll.disabled` 同时存在，也会按冲突处理。
-
-推荐使用 **启动 → 代理模式 → 卸载**，在确认弹窗中确认后即可删除游戏目录中的代理与整个 `Anomaly\`。发生冲突或需要手动移除时：
+需要手动清理时：
 
 1. 退出游戏和启动器。
-2. 删除游戏目录中的 Anomaly 代理：`dwmapi.dll` 或 `dwmapi.dll.disabled`。只删除确认由 Anomaly 安装的那一个，不要误删其他工具的同名文件。
-3. 删除游戏目录中的 `Anomaly\`。需要保留设置或自定义插件时，先备份对应文件。
-4. 如需一并清除启动器记住的路径，删除解压目录里的 `AnomalyLauncher.json`。
+2. 删除确认属于 Anomaly 的 `dwmapi.dll` 或 `dwmapi.dll.disabled`（不要误删其他工具的文件）。
+3. 删除游戏目录里的 `Anomaly\`（需要保留配置或自装插件请先备份）。
+4. 如果想把启动器记住的路径也一起清掉，删除解压目录里的 `AnomalyLauncher.json`。
+
+### 确认已成功接入
+
+游戏启动后，如果下面两份日志正常生成并记录了游戏 PID，就说明 Runtime 已经成功加载：
+
+- `Anomaly\logs\anomaly-runtime.log`：Core 启动状态、游戏 PID、诊断管道信息。
+- `Anomaly\anomaly-platform.log`：界面、插件和平台服务日志。
+
+`Anomaly\logs\` 下的结构化日志会按体积滚动，最后写入超过 3 天或让目录超过 48 MiB 的旧日志会被自动清理，平时无需手动删除；如果需要留存排查证据，请尽早复制出来。
+
+如果按 `Insert` 没反应，先看这两份日志有没有生成，再按[故障排查与 FAQ](troubleshooting.md)逐项排查。
+
+## 3. 更新版本
+
+### 方式 A：启动器自动更新（推荐）
+
+打开 `AnomalyLauncher.exe` 时，启动器会自动检查 GitHub 最新版本，无需手动找包：
+
+1. 发现新版本时会弹出更新窗口，显示当前版本、新版**更新说明**，以及 **跳过此版本** 和 **更新到 x.y.z** 两个按钮。
+2. 只有点击 **更新到 x.y.z** 才会开始下载 `Anomaly-<版本号>-runtime.zip`（可随时点 **取消**，取消不算失败），下载完成后自动解压覆盖当前目录并重启启动器。
+3. 点 **跳过此版本** 后不会再为这一版弹窗（记录在 `AnomalyLauncher.json` 中），但顶部模式栏（启动 / 模组 / 设置）仍会显示“发现新版本 x.y.z”，点击可随时重新打开更新窗口；也可以在 **设置 → 更新** 里手动点 **检查更新**（遇到 GitHub HTTP 403 限流时，页面会直接提示并给出发布页链接）。
+4. 不想让启动器自动联网，在 **设置 → 更新** 关掉 **自动检查更新** 即可。
+
+自动更新只替换新版自带的文件，你的个人文件会原样保留：
+
+- `AnomalyLauncher.json`
+- `Anomaly\anomaly.ini`、`repository.json`、`plugin-repositories.json`
+- `Anomaly\config\`、`state\`、`logs\`、`crashes\`
+
+> [!NOTE]
+> 自动更新**只更新当前解压目录**。如果你用**代理模式**把 Anomaly 装进了游戏目录，重启新版启动器后，还需要去 **启动 → 代理模式** 再点一次 **更新**。
+
+#### 加速镜像、校验与网盘备选
+
+- **检查更新**会先直连 GitHub，失败或限流时依次尝试以下 gh-proxy 镜像，并把成功地址记到 `AnomalyLauncher.json` 的 `update.endpoint` 供下次优先使用：
+  ```text
+  https://v4.gh-proxy.org/<原始地址>
+  https://gh-proxy.org/<原始地址>
+  https://v6.gh-proxy.org/<原始地址>
+  https://cdn.gh-proxy.org/<原始地址>
+  https://axisnow.gh-proxy.org/<原始地址>
+  ```
+- **安装包下载不走镜像**：直接从本仓库 release 公布的 `github.com` 地址下载，校验文件大小和 **SHA-256**（GitHub asset digest）通过后才解压，校验结果记入 `Anomaly\logs\launcher-update.log`。缺少大小或有效 SHA-256 的包不会自动安装，需从发布页手动下载。
+- **连不上 `github.com` 怎么办**：更新弹窗下方提供 **夸克网盘**（`https://pan.quark.cn/s/81a25f50de52?pwd=gGdV`）和 **百度网盘**（`https://pan.baidu.com/s/1x5PpiYT8GM2z0_axmcAJ9w?pwd=hfs5`）两个国内源按钮，下载同一版本的 Runtime ZIP 后按下面的手动更新步骤操作即可。
+
+### 方式 B：手动更新 / 更新代理模式安装
+
+如果是从网盘或发布页手动下载了新版 ZIP，或者需要更新游戏目录里的代理安装：
+
+1. **不要直接覆盖旧的解压目录**，把新版 Runtime ZIP 完整解压到一个新文件夹。
+2. 退出游戏。
+3. 运行新版 `AnomalyLauncher.exe`，确认已选中正确的 `HTGame.exe` 所在目录。
+4. 如果使用注入模式，直接从这个新目录接入游戏即可；如果使用代理模式，等状态显示“可更新”后点击 **更新**。
+
+启动器会比对新旧 `Anomaly.Core.dll` 的 SHA-256，Core 有变化时才会显示“可更新”。更新代理安装时会自动保留：
+
+- `anomaly.ini`、仓库配置和 `config\` 下的用户设置；
+- `state\`、`logs\`、`crashes\` 中的运行数据；
+- 你自己添加的插件和其他非官方自带文件；
+- 代理当前的启用/禁用状态。
+
+新版自带的 Core、Profile 和内建插件会被替换成新版本（如果你手动改过内建文件，会被覆盖；长期改动请放在自定义插件或本地配置中）。安装和更新通过临时目录与备份目录切换，万一失败会自动尽量恢复原状，不需要先手工卸载旧版。
 
 ## 下一步
 
-- [快速上手](quickstart.md)：第一次启动与呼出界面
-- [第三方插件](third-party-plugins.md)：在游戏内下载、更新和卸载插件
-- [配置参考](configuration.md)：调整切换键、语言和 Profile 目录
-- [NTE Build Profile](nte-profiles.md)：了解依赖游戏结构的功能为什么可能不可用
+- [快速上手](quickstart.md)：第一次进入游戏与呼出界面
+- [第三方插件](third-party-plugins.md)：在游戏内下载、更新和卸载社区插件
+- [配置参考](configuration.md)：修改切换键、语言和 Profile 目录
+- [NTE Build Profile](nte-profiles.md)：了解为什么部分依赖游戏结构的功能可能暂不可用

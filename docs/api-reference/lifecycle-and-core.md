@@ -1,5 +1,7 @@
 # 生命周期与 Core 服务
 
+> **简体中文** · [English](../en/api-reference/lifecycle-and-core.md)
+
 对应头文件：`plugin.h`、`services/core.h`、`services/plugin_state.h`、`services/localization.h`。通用约定见 [API 参考总览](README.md)。
 
 ## 插件入口
@@ -171,9 +173,13 @@ typedef struct AnomalyLocalizationServiceV1 {
 C++ 侧直接用 SDK 的 `anomaly::sdk::Localizer`（`include/anomaly/sdk/localization.hpp`），它封装 `Text` / `Format` / `Label` 与超长消息的两段式重试；`Locale()` 从同一个已保存的服务表读取当前语言，可用于网页的 `lang` 和日期／数字格式。用法见 [插件开发 · 文本本地化](../developer-guide/plugin-development.md#文本本地化)。
 
 
-## `anomaly.mods`（v1）
+---
 
-头文件：`anomaly/sdk/services/mods.h`，capability：`mods`。由当前进程的 Pak Runtime 发布。
+## `anomaly.mods`
+
+- **ID**：`"anomaly.mods"` · **版本** 1 · **capability** `mods`
+
+头文件：`anomaly/sdk/services/mods.h`，由当前进程的 Pak Runtime 发布。
 所有服务表与行结构都带 `struct_size`，调用前检查所需尾字段。服务受插件 generation lease 约束。
 
 | 方法 | 线程 | 语义 |
@@ -220,8 +226,12 @@ C++ 侧直接用 SDK 的 `anomaly::sdk::Localizer`（`include/anomaly/sdk/locali
 非载具分组不能用于车辆清理。
 兼容模式拒绝 `set_enabled` 与 `synchronize`。完整资源索引仅描述覆盖路径，不代表已加载对象或所有依赖关系。
 
-## anomaly.game-lifecycle
+---
 
-Version 1 provides scope-owned `register_stop_cleanup` and `unregister_stop_cleanup` callbacks for restoring game state before Stop/Unload. Register during Load/Start; the callback user must remain valid until unregister succeeds or Unload. Game state is accessed only on Game.
+## `anomaly.game-lifecycle`
 
-The host freezes and drains ordinary callbacks, then invokes cleanups in reverse registration order on the Game dispatcher under a lifecycle lease. Cleanup must not perform file or network I/O. Failure or timeout quarantines the generation and retains its context and DLL until process teardown. A callback may still be finishing after a dispatcher timeout.
+- **ID**：`"anomaly.game-lifecycle"` · **版本** 1 · **capability** `game-events`
+
+版本 1 提供由插件 Scope 拥有的 `register_stop_cleanup` 与 `unregister_stop_cleanup` 回调，用于在 Stop / Unload 之前恢复游戏状态。插件应在 Load / Start 阶段注册；传入的 `user` 上下文指针必须在 `unregister_stop_cleanup` 成功返回或进入 Unload 之前保持有效。游戏状态只允许在 Game 线程访问。
+
+宿主会先冻结并排空普通回调，随后在生命周期租约保护下，于 Game dispatcher 上按**注册反序**调用已注册的清理回调。清理回调不得执行文件或网络 I/O。若清理失败或超时，宿主会将该插件 generation 置入 quarantine，并将其上下文与 DLL 保留至进程退出。Dispatcher 超时返回后，正在运行的回调仍可能尚未完全结束。

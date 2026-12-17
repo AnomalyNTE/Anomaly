@@ -1,5 +1,7 @@
 # Platform-scoped services
 
+> [简体中文](../../api-reference/platform-services.md) · **English**
+
 Corresponding header: `services/platform.h`. These services are independently versioned scoped service tables, and each one requires its own capability. For general conventions see [API reference overview](README.md).
 
 ## Common types
@@ -173,6 +175,16 @@ typedef struct AnomalyProfileServiceV1 {
 `load("my-plugin.profile.json")` reads `profile/my-plugin.profile.json` from the current DLL generation's package snapshot, not user state/config. Call only from Lifecycle/Worker; Game/Render returns `UNAVAILABLE`. The UTF-8 relative `.json` path is limited to 512 bytes. Absolute paths, parent traversal, reparse points and files over 1 MiB are rejected. A missing file returns `NOT_FOUND`, invalid paths/documents/schema return `INVALID_ARGUMENT`, and I/O errors return `FAILED`. The output handle is zero on failure.
 
 The result is a read-only `anomaly.json` document handle, queried and released through that service. Each child independently retains its document; releasing the root leaves existing children valid. All handles belong to the generation's PluginScope. C++ `LoadProfile` returns an owned `Profile` snapshot of strings, layout values and candidates, releasing temporary host handles before returning. Plugins need no third-party JSON parser. `Profile::symbol(name)` throws `std::out_of_range` for undeclared names; check required fields before installing hooks.
+
+The same public header also provides plugin-side C++ helpers, installed with the standalone SDK without changing the C ABI:
+
+- `ProfileContract{game, module, section, contract}` and `LoadProfile(host, filename, expected)`: validates the caller-declared semantic contract; `Profile::Matches` validates an existing snapshot.
+- `Profile::Value(key, maximum, alignment=1)`: checks required fields, upper bounds, and alignment; throws on failure and must not propagate exceptions across DLL callback boundaries.
+- `MatchesProfileEntry(core, profile, symbol, address, observer_detour=false)`: validates entry bytes at a controlled address. The last parameter is only for host 5-byte E9 observer detours; even when enabled, the remaining entry bytes must still match.
+- `ProfileScanCache::Prepare(host, profile, symbols, prefer_batch=true)` / `Resolve(core, profile, name)`: shares deduplicated scan results for specified symbols of the same Profile; `Resolve` still verifies a unique candidate, call target, and entry bytes. Use the cache only within a single initialization pass.
+- `ProfileSnapshot::Load(api, filename, expected, known_entries={}, batch_signatures=false, layout_symbol={})`: loads and resolves into a plugin-owned snapshot exposing `Address`, `Selected`, `Pattern`, `Value`, `MatchesEntry`, and `Document`. The designated layout symbol must resolve uniquely; other unresolved symbols receive address `0` so the plugin can disable dependent features. Failures leave any previous snapshot untouched, so callers must check the return value; a successful load, assignment, or destruction invalidates earlier borrowed references. Initialization and reads must not run concurrently.
+
+These helpers impose no NTE defaults, and layout candidate symbols are specified explicitly by the plugin. The existing `LoadProfile` and `ResolveProfileSymbol` remain available. See the [Profile example in Plugin development](../developer-guide/plugin-development.md).
 
 All plugins use `schemas/plugin-profile.schema.json`, installed with the SDK under `share/anomaly/schemas/`. `schemaVersion` is 1. Unknown root fields, duplicate keys and duplicate symbol names are rejected:
 

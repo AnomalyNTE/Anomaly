@@ -1,5 +1,7 @@
 # UI 服务
 
+> **简体中文** · [English](../en/api-reference/ui-services.md)
+
 对应头文件：`services/ui.h`（`anomaly.ui`）与 `services/ui_resources.h`（`window` / `font` / `texture` / `input`）。这些是宿主拥有的 C facade——**没有任何 ImGui 类型、context、allocator 或 draw-list 指针跨越 ABI**。通用约定见 [API 参考总览](README.md)。
 
 ## `anomaly.ui`

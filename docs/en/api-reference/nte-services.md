@@ -1,5 +1,7 @@
 # NTE services
 
+> [简体中文](../../api-reference/nte-services.md) · **English**
+
 Corresponding header: `services/nte.h`. These are the **high-level NTE semantic services**: session events, player / camera, entity / Actor, character combat, skills, and snapshot metrics. They are published only after the corresponding symbols and runtime reflection shapes of the active [Profile](../user-guide/nte-profiles.md) pass validation; otherwise they stay `UNAVAILABLE` per Feature. For the general conventions, see the [API reference overview](README.md).
 
 > [!IMPORTANT]

@@ -1,39 +1,26 @@
-# Developer documentation
+# Developer Guide
 
-> 🌐 English · [简体中文](../../developer-guide/README.md)
+> [简体中文](../../developer-guide/README.md) · **English**
 
-This documentation set is for **contributors and plugin authors**. If you only want to use Anomaly, see the [user guide](../user-guide/README.md).
+This section is for **plugin authors** and **contributors**. If you just want to use Anomaly in game, head to the [User guide](../user-guide/README.md).
 
-## Reading order
+## Suggested reading order
 
-1. [Building from source](building.md) — requirements, the only supported build path, validation, and release packaging.
-2. [Architecture overview](architecture.md) — design principles, component model, thread domains, ownership, and ABI boundaries.
-3. [Plugin development](plugin-development.md) — write a plugin from scratch with the SDK: manifest, capability, lifecycle, hot reload, packaging.
-4. [Publishing third-party plugins](plugin-distribution.md) — produce the download ZIP, configure the online plugin source JSON, publish, and validate.
-5. [Contributing guide](contributing.md) — workflow, commit conventions, inviolable code boundaries, and validation gates.
+1. [Building from source](building.md) — prerequisites, building with `build.cmd`, running checks, and release packaging.
+2. [Architecture overview](architecture.md) — thread domains, service ownership, and hard module boundaries.
+3. [Plugin development](plugin-development.md) — write a plugin from scratch with the pure-C ABI v1 SDK (Manifest, capabilities, lifecycle, Profiles, hot reload).
+4. [Distributing third-party plugins](plugin-distribution.md) — build a valid ZIP package, host a `pluginmaster.json` catalog, and verify installation.
+5. [Contributing guide](contributing.md) — workflow, architectural guardrails, and verification rules.
 
-For interface details while writing a plugin, see the [API reference](../api-reference/README.md).
+For exact structs, function signatures, and status codes, see the [API reference](../api-reference/README.md).
 
-## Authoritative sources
+## Quick links
 
-The documentation describes stable interfaces and workflows. The following volatile facts defer to the sources inside the repository:
-
-| Topic | Authoritative source |
+| What you want to do | Start here |
 | --- | --- |
-| Module boundaries and dependency direction | [Architecture overview](architecture.md) · `.agents/architecture.md` |
-| Collaboration conventions, delivery workflow, code boundaries | [`AGENTS.md`](../../../AGENTS.md) |
-| Build configuration | [`CMakePresets.json`](../../../CMakePresets.json) |
-| Command and permission rules | `.agents/tooling.md` |
-| Public ABI | `include/anomaly/sdk/` |
-| Schema | `schemas/` |
-
-## Quick navigation
-
-| You want to… | Read first |
-| --- | --- |
-| Build and deploy | [Building from source](building.md) |
-| Understand module boundaries | [Architecture overview](architecture.md) |
-| Write a plugin | [Plugin development](plugin-development.md), [Plugin template](https://github.com/AnomalyNTE/Anomaly-Plugin-Template), [`examples/`](../../../examples/README.md) |
-| Get a plugin onto the "Available" page | [Publishing third-party plugins](plugin-distribution.md) |
-| Look up an interface signature | [API reference](../api-reference/README.md), `include/anomaly/sdk/` |
-| Submit a change | [Contributing guide](contributing.md), [`AGENTS.md`](../../../AGENTS.md) |
+| Build a runnable package from source | [Building from source](building.md) |
+| Understand module ownership and boundaries | [Architecture overview](architecture.md) · `.agents/architecture.md` |
+| Write a new plugin | [Plugin development](plugin-development.md) · [Plugin Template](https://github.com/AnomalyNTE/Anomaly-Plugin-Template) · [5 SDK examples](../../../examples/README.md) |
+| Publish your plugin to the **Available** tab | [Distributing third-party plugins](plugin-distribution.md) |
+| Look up C ABI headers or JSON Schemas | [API reference](../api-reference/README.md) · `include/anomaly/sdk/` · `schemas/` |
+| Contribute to the main repo | [Contributing guide](contributing.md) · [`AGENTS.md`](../../../AGENTS.md) |

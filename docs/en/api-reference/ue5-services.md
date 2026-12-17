@@ -1,5 +1,7 @@
 # UE5 services
 
+> [简体中文](../../api-reference/ue5-services.md) · **English**
+
 Header: `services/ue5.h`. These are **engine-generic** adaptation services and carry no NTE-specific fields. They are published only after the corresponding symbols of the active [Profile](../user-guide/nte-profiles.md) pass validation; otherwise they stay `UNAVAILABLE` as a Feature. See [API reference overview](README.md) for the shared conventions.
 
 > [!IMPORTANT]

@@ -1,5 +1,7 @@
 # Manifest and capabilities
 
+> [简体中文](../../api-reference/manifest-and-capabilities.md) · **English**
+
 Schema: [`schemas/plugin-manifest.schema.json`](../../../schemas/plugin-manifest.schema.json); capability policy source: `src/plugin/plugin_capability_policy.cpp`. For the workflow, see [Plugin development](../developer-guide/plugin-development.md).
 
 ## Manifest v2
@@ -90,6 +92,8 @@ Every required (non-optional) service needs the capability listed in the table b
 | --- | --- |
 | `anomaly.core` | (none; for `read_memory` / `write_memory` see the memory grants below) |
 | `anomaly.plugin-state` | `configuration` |
+| `anomaly.mods` | `mods` |
+| `anomaly.game-lifecycle` | `game-events` |
 | `anomaly.config` | `configuration` |
 | `anomaly.storage` | `storage` |
 | `anomaly.json` | `json` |
@@ -110,6 +114,7 @@ Every required (non-optional) service needs the capability listed in the table b
 | `anomaly.window` | `ui-window` |
 | `anomaly.font` | `ui-font` |
 | `anomaly.texture` | `ui-texture` |
+| `anomaly.texture.gpu` | `ui-texture` |
 | `anomaly.input` | `input` |
 | `anomaly.ue5.build` | `ue5-build` |
 | `anomaly.ue5.ahud` | `ue5-ahud` |
@@ -144,9 +149,10 @@ Every required (non-optional) service needs the capability listed in the table b
 | --- | --- |
 | `memory-read` | `read_memory` on `anomaly.core` |
 | `memory-write` | `write_memory` on `anomaly.core` |
+| `ui-overlay` | Continues invoking `on_draw` every frame even after the plugin window is closed or hidden in the plugin list, strictly for drawing `overlay_*` foreground overlays (HUDs, status bars); `begin_window` returns 0 and opens no window |
 | `entity-esp` | ABI v1 compatible `anomaly.ui` ESP draw calls (`draw_entity_bbox` / `draw_entity_box3d` / `draw_entity_label`); new plugins should declare `ue5-ahud` and subscribe to `anomaly.ue5.ahud` |
 
-These three capabilities are known capabilities, but they are not derived automatically from the service mapping — a plugin declares them explicitly in `capabilities` when it needs them.
+These four capabilities are known capabilities, but they are not derived automatically from the service mapping — a plugin declares them explicitly in `capabilities` when it needs them.
 
 ## Status codes
 

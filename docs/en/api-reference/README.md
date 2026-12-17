@@ -1,6 +1,6 @@
 # API reference
 
-> 🌐 English · [简体中文](../../api-reference/README.md)
+> [简体中文](../../api-reference/README.md) · **English**
 
 This is the complete reference for the Anomaly plugin **pure C ABI v1**. The authoritative definition is always the headers under `include/anomaly/sdk/`; this reference mirrors them and adds semantic notes.
 
@@ -10,15 +10,15 @@ For a workflow-oriented walkthrough, see [Plugin development](../developer-guide
 
 | Page | Contents |
 | --- | --- |
-| [Lifecycle and Core services](lifecycle-and-core.md) | Plugin entry, Host API, descriptors, `anomaly.core`, `plugin-state`, `localization` |
-| [Platform scoped services](platform-services.md) | `config`, `storage`, `runtime-info`, `diagnostics`, `scheduler`, `commands`, `notifications` |
+| [Lifecycle and Core services](lifecycle-and-core.md) | Plugin entry, Host API, descriptors, `anomaly.core`, `plugin-state`, `localization`, `mods`, `game-lifecycle` |
+| [Platform scoped services](platform-services.md) | `config`, `storage`, `json`, `profile`, `runtime-info`, `diagnostics`, `scheduler`, `commands`, `notifications` |
 | [Interop and memory](interop-and-memory.md) | `interop.signature`, `interop.hook`, `interop.patch`, memory grants |
 | [Inter-plugin IPC](ipc.md) | `anomaly.ipc` |
 | [WebSocket broadcast](websocket.md) | `anomaly.websocket` |
 | [Loopback web applications](web.md) | `anomaly.web` |
-| [UI services](ui-services.md) | `anomaly.ui`, `window`, `font`, `texture`, `input` |
-| [UE5 services](ue5-services.md) | `ue5.build`, `ahud`, `framework`, `process-event`, `names`, `objects`, `world` |
-| [NTE services](nte-services.md) | `nte.build`, `session`, `player`, `player-teleport`, `map-landmarks`, `navigation`, `pickup`, `ui-buttons`, `combat`, `skills`, `skill-invocation`, `entities`, `actors`, `metrics` |
+| [UI services](ui-services.md) | `anomaly.ui`, `window`, `font`, `texture`, `texture.gpu`, `input` |
+| [UE5 services](ue5-services.md) | `ue5.build`, `ahud`, `framework`, `process-event`, `names`, `objects`, `world`, `streaming-source`, `assets` |
+| [NTE services](nte-services.md) | `nte.build`, `esc-menu-button`, `session`, `player`, `player-teleport`, `player-hold`, `map-landmarks`, `navigation`, `pickup`, `ui-buttons`, `combat`, `account`, `skills`, `skill-invocation`, `entities`, `actors`, `metrics` |
 | [Manifest and capabilities](manifest-and-capabilities.md) | Manifest v2 schema, capability mapping, status codes |
 
 ## ABI conventions
@@ -108,6 +108,8 @@ Many functions that return variable-length data use a signature of the form `(..
 | `anomaly.core` | 1 | (memory operations also require `memory-read` / `memory-write`) | [Core](lifecycle-and-core.md#anomalycore) |
 | `anomaly.plugin-state` | 1 | `configuration` | [plugin-state](lifecycle-and-core.md#anomalyplugin-state) |
 | `anomaly.localization` | 1 | `ui` | [localization](lifecycle-and-core.md#anomalylocalization) |
+| `anomaly.mods` | 1 | `mods` | [mods](lifecycle-and-core.md#anomalymods) |
+| `anomaly.game-lifecycle` | 1 | `game-events` | [game-lifecycle](lifecycle-and-core.md#anomalygame-lifecycle) |
 | `anomaly.config` | 1 | `configuration` | [config](platform-services.md#anomalyconfig) |
 | `anomaly.storage` | 1 | `storage` | [storage](platform-services.md#anomalystorage) |
 | `anomaly.json` | 1 | `json` | [json](platform-services.md#anomalyjson) |
@@ -127,6 +129,7 @@ Many functions that return variable-length data use a signature of the form `(..
 | `anomaly.window` | 1 | `ui-window` | [window](ui-services.md#anomalywindow) |
 | `anomaly.font` | 1 | `ui-font` | [font](ui-services.md#anomalyfont) |
 | `anomaly.texture` | 1 | `ui-texture` | [texture](ui-services.md#anomalytexture) |
+| `anomaly.texture.gpu` | 1 | `ui-texture` | [texture.gpu](ui-services.md#anomalytexturegpu) |
 | `anomaly.input` | 1 | `input` | [input](ui-services.md#anomalyinput) |
 | `anomaly.ue5.build` | 1 | `ue5-build` | [ue5.build](ue5-services.md#anomalyue5build) |
 | `anomaly.ue5.ahud` | 1 | `ue5-ahud` | [ue5.ahud](ue5-services.md#anomalyue5ahud) |
@@ -155,4 +158,4 @@ Many functions that return variable-length data use a signature of the form `(..
 | `anomaly.nte.skill-invocation` | 1 | `nte-skill-invocation` | [nte.skill-invocation](nte-services.md#anomalynteskill-invocation) |
 | `anomaly.nte.metrics` | 1 | `nte-snapshot-metrics` | [nte.metrics](nte-services.md#anomalyntemetrics) |
 
-All public services use version 1. An optional service may still be unavailable because of capabilities, the active Profile or a Feature gate, and plugins must degrade per service.
+Most public services use version 1, while `anomaly.interop.signature` supports versions 1 / 2 / 3. An optional service may still be unavailable because of capabilities, the active Profile, or a Feature gate, and plugins must degrade per service.

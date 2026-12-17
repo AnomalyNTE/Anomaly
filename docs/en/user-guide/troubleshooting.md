@@ -1,141 +1,162 @@
 # Troubleshooting and FAQ
 
-Find the section that matches the symptom. The logs are the most important entry point for diagnosis:
+> [简体中文](../../user-guide/troubleshooting.md) · **English**
 
-- `Anomaly\logs\anomaly-runtime.log` — Runtime and pipe service log (PID, state, pipe name).
-- `Anomaly\logs\anomaly-runtime.jsonl` — structured log, rotated by size, where `anomaly-runtime.jsonl.1`…`.3` are the historical files.
-- `Anomaly\anomaly-platform.log` — platform and plugin log.
+Jump straight to the symptom you're seeing. When in doubt, these three log files are your best starting point:
 
-Logs do not need manual cleanup: logs whose last write is older than 3 days, and the oldest logs that push their directory beyond 48 MiB, are deleted automatically (once when the Runtime starts, then once per hour while it runs). When you hit a problem and need to keep the evidence, copy the logs out early; do not count on them staying in place.
+- `Anomaly\logs\anomaly-runtime.log` — Runtime startup status, game PID, and diagnostic pipe name.
+- `Anomaly\logs\anomaly-runtime.jsonl` — structured log, auto-rotated by size (`.1`…`.3` are older files).
+- `Anomaly\anomaly-platform.log` — UI, plugin, and platform service log.
 
-## Install / launcher
+> [!NOTE]
+> Old logs are deleted automatically (older than 3 days or pushing the folder over 48 MiB, checked at startup and every hour). Copy logs out early if you want to keep them for a bug report.
 
-### Install still fails after you select a directory
+## Install and launcher
 
-- You selected the **folder that directly contains `HTGame.exe`**, not the `Neverness To Everness` install root.
-- `AnomalyLauncher.exe`, `dwmapi.dll` and `Anomaly\Anomaly.Core.dll` must come from the same fully extracted runtime package. Moving only the launcher makes the install source unavailable.
-- Exit the game before updating so that the old files are not still held by a process.
+### Install still fails after picking a folder
 
-### The launcher reports "Conflict"
+Check three things:
 
-The game directory may already contain another tool's `dwmapi.dll`, or `dwmapi.dll` and `dwmapi.dll.disabled` may exist at the same time. The launcher does not overwrite or delete these files for you. First work out which tool the file belongs to, then decide which one to keep; Anomaly and RE-UE4SS cannot share a proxy of the same name.
+- **Game directory** must be the **folder that directly contains `HTGame.exe`**, not the top-level `Neverness To Everness` folder.
+- `AnomalyLauncher.exe`, `dwmapi.dll`, and `Anomaly\Anomaly.Core.dll` must all stay together from the same extracted Runtime ZIP — don't move the launcher EXE by itself.
+- Exit the game before updating a Proxy install so the old files aren't locked.
 
-### "Start and attach" is grayed out
+### Launcher says "Conflict"
 
-The **Start and attach** option under **Launch → Injection mode** only handles the game process that the launcher creates this time: it stays disabled while the page already lists a running `HTGame.exe`. In that case use **Inject into running process** instead; if you want to go through the startup flow again, exit the game first.
+The game directory already has another tool's `dwmapi.dll`, or both `dwmapi.dll` and `dwmapi.dll.disabled` exist at the same time. The launcher won't overwrite or delete them for you — check which tool owns the file and keep only one (Anomaly and RE-UE4SS cannot share `dwmapi.dll`).
+
+### "Launch and attach" is grayed out
+
+**Launch and attach** under **Launch → Inject mode** only attaches to a freshly launched game. If a running `HTGame.exe` is already listed, click **Inject into running process** instead — or close the game first to start fresh.
 
 ### "Inject into running process" is grayed out
 
-It requires the page to actually list an attachable `HTGame.exe` and to be able to resolve the Runtime. First click the refresh button next to the status row to scan again; if the listed process is marked as not attachable, it is usually a privilege mismatch (the game was launched as administrator) or the process is not x64.
+Click the refresh button next to the status row to rescan. If `HTGame.exe` shows up as unattachable, it's usually a privilege mismatch (the game was launched as administrator — run `AnomalyLauncher.exe` as administrator too) or the process is not x64.
 
-### Injection into the running process fails
+### Injection into running process fails
 
-The failure message includes the Win32 error code and the specific stage. The game is not restarted or terminated, so you can try again, or switch to **Start and attach** to go through the new-process path. Common causes are the game running with higher privileges (run the launcher as administrator), or the game side never letting a new or existing thread reach an insertable state.
+Check the Win32 error code and stage in the error message. Your running game won't be closed or restarted, so you can:
 
-## Interface / injection
+- Run `AnomalyLauncher.exe` as **administrator** and try again (most common fix when the game runs elevated);
+- Retry once, or exit the game and use **Launch and attach** instead;
+- Switch to **Proxy mode** if the game blocks process handles from startup.
 
-### Pressing `Insert` does nothing and the interface does not appear
+## Interface and rendering
 
-1. Confirm that the Runtime is injected: were the log files above created and do they record a PID?
-2. Confirm the toggle key: check **Anomaly Launcher > Startup settings** first; when configured manually it is `[Platform] ToggleKey` in `anomaly.ini` (a Win32 virtual-key code, default `45` = `Insert`).
-3. Confirm the platform is enabled: `[Platform]` should have `Enabled=1` and `Embedded=1`. `Visible=0` is a normal default and only means the interface starts hidden.
-4. Confirm that `dwmapi.dll` sits in the **directory of the main game EXE** and has not been renamed to `dwmapi.dll.disabled`.
-5. Check for a conflict with RE-UE4SS (see below).
+### Pressing `Insert` does nothing
 
-### D3D12 Present errors after enabling DLSS / frame generation
+Check in order:
 
-The embedded backend converts the Streamline proxy device and command queue to native D3D12 interfaces before submitting its own commands, and preserves the swap chain's own buffer access. A submission queue observable when the swap chain was created takes precedence over the global queue capture; when attaching live to an already created swap chain, the direct queue observed by the current Present thread takes priority so that a background frame-generation thread does not override it. Nested `Present` / `Present1` draws the platform interface only once.
+1. **Confirm Runtime loaded**: check whether `Anomaly\logs\anomaly-runtime.log` was created and shows the game PID. If not, see "No logs are generated" below.
+2. **Confirm the toggle key**: check **Anomaly Launcher > Startup settings**, or `[Platform] ToggleKey` in `Anomaly\anomaly.ini` (Win32 virtual-key code; default `45` = `Insert`).
+3. **Confirm the platform is enabled**: in `anomaly.ini`, `[Platform]` should have `Enabled=1` and `Embedded=1` (`Visible=0` is normal — it just means the menu starts hidden).
+4. **Proxy mode users**: make sure `dwmapi.dll` is right next to `HTGame.exe`, is not renamed to `dwmapi.dll.disabled`, and doesn't conflict with RE-UE4SS.
 
-These handling paths do not mean that every DLSS / driver combination has been tested. When investigating, verify DLSS super resolution and frame generation separately, as well as the behavior after toggling features or changing resolution at runtime. `E_ABORT` only means that the present chain returned an aborted operation; it does not identify the failing component on its own. Combine it with `Anomaly\\logs`, `Anomaly\\crashes` and the game crash report.
+### Black screen, crash, or D3D12 Present error with DLSS / Frame Generation
 
-To temporarily bypass the embedded present chain, set `[Platform] Embedded` in `Anomaly\\anomaly.ini` to `0`, keep `AttachToProcessWindow=1`, exit the game and start it again. This uses the separate-window overlay backend; its input and fullscreen coverage behavior differ from swap chain embedded mode.
+**Quick workaround**: exit the game, open `Anomaly\anomaly.ini`, and set the following under `[Platform]`:
 
-### No logs are generated / the Runtime is not injected
+```ini
+Embedded=0
+AttachToProcessWindow=1
+```
 
-- Confirm that you are using Anomaly's `dwmapi.dll` (not the system one).
-- In proxy mode, the game must actually load `dwmapi.dll`.
-- Live attach: **if the game restricts process handles from creation time, use proxy install instead**.
+Save and restart the game. This switches Anomaly to its separate-window overlay backend, bypassing the embedded swap-chain present path (note: mouse input and exclusive-fullscreen coverage behave a little differently in this mode).
+
+**If you're diagnosing or reporting the issue**:
+
+- Test DLSS Super Resolution and Frame Generation separately, as well as toggling settings or changing resolution in-game.
+- `E_ABORT` alone only means the present call was aborted — it doesn't pinpoint the failing component. Include `Anomaly\logs`, `Anomaly\crashes`, and the game's crash report when investigating.
+
+### No logs are generated / Runtime didn't load
+
+- **Proxy mode**: make sure the `dwmapi.dll` in your game folder is Anomaly's (not the Windows system DLL) and that the game actually loads `dwmapi.dll` from its directory.
+- **Inject mode**: if the game restricts process handles from the moment it starts, switch to **Proxy mode**.
 
 ### Conflict with RE-UE4SS
 
-Anomaly's proxy and RE-UE4SS's bootstrap DLL **have the same name** (both are `dwmapi.dll`), so they cannot share one directory. Only one of them can be present. Anomaly does not load `UE4SS.dll`.
+Both Anomaly and RE-UE4SS use `dwmapi.dll` in the game folder, so only one can live there (Anomaly does not load `UE4SS.dll`). If you want to keep RE-UE4SS in the game folder, use Anomaly's **Inject mode** instead.
 
 ## Third-party plugin download and updates
 
 ### The "Available" page is empty
 
-- Open **Plugins > Third-party plugins** and confirm that the master switch and at least one plugin source are enabled, and that the address uses HTTPS.
-- Click **Apply**, return to **Available**, then click refresh in the top-right corner.
-- When the plugin source is offline only the last cached list may remain; on first use with no cache, the page stays unavailable.
-- A plugin may also be missing because it lacks a required field in `pluginmaster.json`, or because its ID / SemVer format is invalid.
+1. Open **Plugins > Third-party plugins** and verify the master switch, at least one source, and its HTTPS URL are enabled.
+2. Click **Apply**, go back to **Available**, and click refresh in the top-right corner.
+3. If a source is offline, you may only see the last cached list (or an empty page on first use).
+4. A single missing plugin usually means its entry in `pluginmaster.json` is missing a required field or has an invalid ID / SemVer format.
 
 ### Installation or update fails
 
-- Read the failure reason under the plugin row first, then `Anomaly\anomaly-platform.log`.
-- `plugin package URL must use HTTPS`: the download address is not HTTPS, or the plugin source returned an invalid address.
-- `manifest id/version does not match`: the plugin catalog and the manifest inside the ZIP were not updated together.
-- `package has no manifest.json at its root`: the ZIP has an extra directory level.
-- `manifest plugin API does not match` / `not published for this game`: the plugin does not support the current Runtime or game.
-- When a missing dependency is reported, install the dependency plugin separately from **Available**; the installer does not download dependencies automatically.
+Read the error line right under the plugin first, then check `Anomaly\anomaly-platform.log`. Common errors:
 
-For full usage see [third-party plugins](third-party-plugins.md).
+- `plugin package URL must use HTTPS` — the download URL isn't HTTPS or is invalid.
+- `manifest id/version does not match` — the catalog and the ZIP's `manifest.json` are out of sync.
+- `package has no manifest.json at its root` — the ZIP has an extra wrapper folder around `manifest.json`.
+- `manifest plugin API does not match` / `not published for this game` — the plugin doesn't support your Runtime version or game.
+- **Missing dependency** — the installer doesn't auto-download dependencies; install the required plugin from **Available** first.
+
+See [Third-party plugins](third-party-plugins.md) for the full guide.
 
 ## Plugins
 
-### A plugin does not load
+### A plugin won't load
 
-- A plugin must be a **directory package containing `manifest.json`**. Root-level DLLs and directories without a manifest are not loaded.
-- Check whether the manifest passes schema validation, and confirm that the required services and capability declarations are complete.
-- Check the **status reason** for the plugin on the **Plugins** page; common rejection reasons are:
-  - **unknown capability** — the manifest declares an unknown capability.
-  - **required service missing mapping / capability** — a non-optional required service has no matching capability declaration.
-  - **DLL preflight conflict** — a module with the same name is already loaded, or there is a native dependency conflict that cannot be isolated.
+- A plugin must be a **folder package containing `manifest.json`** (loose DLLs and folders without a manifest are ignored).
+- Check the plugin's **status reason** on the **Plugins** page. Common rejection reasons:
+  - **unknown capability** — the manifest declares a capability Anomaly doesn't recognize.
+  - **required service missing mapping / capability** — a required service is missing its matching capability.
+  - **DLL preflight conflict** — a module with the same name is already loaded, or a native dependency conflict can't be isolated.
 
-For the mapping between capabilities and services see [plugin development](../developer-guide/plugin-development.md) and [Manifest and capabilities](../api-reference/manifest-and-capabilities.md).
+For capability-to-service mappings, see [Plugin development](../developer-guide/plugin-development.md) and [Manifest and capabilities](../api-reference/manifest-and-capabilities.md).
 
-### The plugin loaded, but some features are unavailable / grayed out
+### Plugin loaded, but some features are grayed out / unavailable
 
-This is usually a [Feature degradation](nte-profiles.md#feature-degradation): the active Profile lacks a required declaration, or symbol, layout or ABI validation did not pass. The plugin still loads; only the affected features stay `unavailable`.
+This is usually [Feature degradation](nte-profiles.md#feature-degradation): the active Profile is missing a declaration, or symbol/layout/ABI validation didn't pass for this game build. The plugin still loads, while affected features stay `unavailable`.
 
-Use the CLI `ue` command or **Diagnostics > Developer > NTE Compatibility** to inspect the Feature Matrix.
+Check which features are affected under **Diagnostics > Developer > NTE Compatibility** or by running the CLI `ue` command.
 
-### Behavior is wrong after reloading plugins
+### Strange behavior after reloading plugins
 
-- When one package changes, only that package **and the downstream packages that depend on it** are reloaded; for a full reload use **Reload all**.
-- If a generation times out during drain and is quarantined, its DLL stays mapped until the process exits. This is intentional safety design (executing code that has already been unmapped is more dangerous).
+- Updating one plugin reloads only that plugin **and any plugins that depend on it**; use **Reload all** to reload everything.
+- If an older version of a plugin doesn't finish shutting down in time during a reload, Anomaly safely leaves its DLL in memory until you exit the game rather than forcibly unloading it (which could crash the game). Restart the game to clear it out completely.
 
-## CLI / diagnostics
+## CLI and diagnostics
 
-### `anomaly-cli` cannot connect
+### `anomaly-cli` can't connect
 
-- Confirm that `--pid` is the PID of the **game process** (see `anomaly-runtime.log`).
-- The pipe is restricted by the current user's ACL: the CLI must run as the **same Windows user**.
-- An ordinary console is enough; when the game runs elevated, the Runtime publishes the diagnostics pipe with a medium integrity label, so an administrator console is no longer required.
-- With `pipe connection failed: 5` and a correct PID: confirm the CLI and the pipe belong to the same Windows user, then check the executable's own integrity label — an exe carrying a low integrity label runs at low integrity and is refused by a medium-integrity pipe. Normalise it with `icacls <path>\anomaly-cli.exe /setintegritylevel Medium` and retry.
-- Confirm that `[Analyzer] PipePrefix` matches expectations.
+- Make sure `--pid` is the **game process** PID (check `anomaly-runtime.log`).
+- The pipe is restricted to the **same Windows user** (ACL). A normal non-admin terminal works even if the game is running as administrator (the Runtime exposes the pipe at medium integrity).
+- Getting `pipe connection failed: 5` even with the right PID? Confirm you're on the same Windows user, then check whether `anomaly-cli.exe` was marked low integrity (common for freshly downloaded EXEs). Fix it with:
+  ```powershell
+  icacls <path>\anomaly-cli.exe /setintegritylevel Medium
+  ```
+- Confirm `[Analyzer] PipePrefix` in `anomaly.ini` matches what you expect.
 
-### A command returns error
+### A command returns an error
 
-`error.code` / `error.message` in the response are stable error identifiers. Memory write commands require the target address page to be writable / present.
+`error.code` and `error.message` in the response are stable error identifiers. Memory write commands require the target memory page to be present and writable.
 
 ## Configuration
 
-### `Language` changed but nothing happened
+### Changed `Language` but nothing changed
 
-A `Language` change takes effect only after you **restart the corresponding process**. The only valid values are `auto`, `en-US`, `zh-CN`.
+`Language` changes take effect only after you **restart the process**. Valid values are `auto`, `en-US`, and `zh-CN`.
 
-### Persistent plugin settings are missing
+### Where are saved plugin settings?
 
-JSON settings saved by plugins through `anomaly.config` live in `Anomaly\config\plugins\`; global enablement state lives in `Anomaly\config\plugin-enablement.json`.
+- Per-plugin JSON settings saved via `anomaly.config`: `Anomaly\config\plugins\`
+- Global plugin enable/disable state: `Anomaly\config\plugin-enablement.json`
 
 ## Crashes
 
-- An unhandled exception produces a `MiniDumpNormal` plus sidecar metadata.
+- When the crash reporter is active, unhandled exceptions write a `MiniDumpNormal` plus sidecar metadata.
+- If the system `DbgHelp` / `DbgCore` libraries are unavailable, Anomaly disables crash dumps only and still starts normally; `crash_reporter.disabled` in the log records the load error code.
 
 > [!CAUTION]
-> Diagnostic bundles, crash dumps and Profile data may contain sensitive information; review and redact them before sharing.
+> Diagnostic bundles, crash dumps, and Profile data may contain sensitive information. Review and redact them before sharing.
 
 ## Still stuck?
 
-- Review [installation and updates](installation.md), [third-party plugins](third-party-plugins.md) and [configuration reference](configuration.md).
-- For development / build questions see the [developer documentation](../developer-guide/README.md).
+- Double-check [Installation and updates](installation.md), [Third-party plugins](third-party-plugins.md), and [Configuration reference](configuration.md).
+- For build or development issues, see the [developer documentation](../developer-guide/README.md).

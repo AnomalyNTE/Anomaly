@@ -1,5 +1,7 @@
 # 插件间 IPC
 
+> **简体中文** · [English](../en/api-reference/ipc.md)
+
 对应头文件：`services/ipc.h`。这是插件之间通信的**唯一**机制；它不是[诊断管道协议](../user-guide/diagnostics-cli.md)。所有端点、订阅与 pending call 资源绑定到插件 ID 与 generation。载荷是有界、调用方所有的字节。通用约定见 [API 参考总览](README.md)。
 
 - **ID**：`"anomaly.ipc"` · **版本** 1 · **capability** `ipc`

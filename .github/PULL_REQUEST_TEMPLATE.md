@@ -1,26 +1,22 @@
-## Change
+## Summary
 
-Describe the behavior, ownership boundary, and evidence.
+Briefly describe what changed, why, and which module owns the change.
 
 ## Validation
 
-List the exact configure, build, test, sanitizer, packaging, or external commands run.
+List the exact configure, build, test, or check commands you ran (or why a check was skipped):
 
-## Public API review
+- [ ] Built affected target(s)
+- [ ] Ran unit / contract / i18n checks as applicable
+- [ ] Checked `git diff --check`
 
-Complete this section when the change touches public SDK headers, service behavior, Manifest/IPC/
-Repository schemas, capabilities, or documented plugin contracts. Otherwise write `Not applicable`.
+## Public API / Contract Checklist
 
-- RFC and target release:
-- API Steward / Service Owner / Release Owner approvals:
-- ABI snapshot and C/C++ contract result:
-- Layout, enum, service ID/version, calling convention, allocation:
-- Thread, ordering, reentrancy, blocking, stop deadline:
-- Owner, generation, handle/table/buffer lifetime:
-- Status codes, partial writes, retry and fail-closed behavior:
-- Capability, schema negotiation, Profile/Feature availability:
-- Old SDK/new Host and new SDK/old Host compatibility:
-- API reference, ownership docs, examples, limitations, migration:
+Complete when touching `include/anomaly/sdk/`, service behavior, Manifest/IPC/Profile schemas, capabilities, or documented plugin contracts. Otherwise mark `N/A`.
 
-Unexplained binary or semantic API differences block merge and release. See
-`docs/sdk/api-governance.md`.
+- [ ] ABI & layout: struct sizes/versions, enums, service IDs/versions, calling convention, and C/C++ contract tests updated
+- [ ] Threading & lifetime: thread affinity, reentrancy, stop/unload ordering, and handle/buffer ownership verified
+- [ ] Compatibility & failure modes: status codes, fail-closed checks, capability/schema negotiation, and old/new host–SDK compatibility checked
+- [ ] Docs & examples: updated `docs/api-reference/README.md` (and relevant reference pages) and affected examples
+
+See `AGENTS.md` and `docs/api-reference/README.md` for module boundaries and ABI v1 contract rules.

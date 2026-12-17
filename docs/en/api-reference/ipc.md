@@ -1,5 +1,7 @@
 # Inter-plugin IPC
 
+> [简体中文](../../api-reference/ipc.md) · **English**
+
 Corresponding header: `services/ipc.h`. This is the **only** mechanism for communication between plugins; it is not the [diagnostics CLI protocol](../user-guide/diagnostics-cli.md). All endpoints, subscriptions and pending call resources are bound to the plugin ID and generation. Payloads are bounded bytes owned by the caller. For general conventions see the [API reference overview](README.md).
 
 - **ID**: `"anomaly.ipc"` · **version** 1 · **capability** `ipc`

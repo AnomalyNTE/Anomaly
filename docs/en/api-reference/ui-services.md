@@ -1,5 +1,7 @@
 # UI services
 
+> [简体中文](../../api-reference/ui-services.md) · **English**
+
 Headers: `services/ui.h` (`anomaly.ui`) and `services/ui_resources.h` (`window` / `font` / `texture` / `input`). These are host-owned C facades — **no ImGui type, context, allocator or draw-list pointer ever crosses the ABI**. For the shared conventions, see the [API reference overview](README.md).
 
 ## `anomaly.ui`
@@ -97,8 +99,20 @@ typedef struct AnomalyUiServiceV1 {
     int  (ANOMALY_CALL *begin_child_auto_fit_y)(void* user, AnomalyStringViewV1 id, float width, float max_height);
     int  (ANOMALY_CALL *slider_float_enabled)(void* user, AnomalyStringViewV1 label, float* value, float minimum, float maximum, int enabled);
     void (ANOMALY_CALL *set_next_item_width)(void* user, float width);
+
+    // Optional appended fields: foreground overlay
+    void (ANOMALY_CALL *overlay_viewport_size)(void* user, float* width, float* height);
+    int  (ANOMALY_CALL *overlay_glass)(void* user, float x, float y, float width, float height, const AnomalyUiGlassStyleV1* style);
+    void (ANOMALY_CALL *overlay_rect_filled)(void* user, float x, float y, float width, float height, uint32_t color_rgba, float rounding);
+    void (ANOMALY_CALL *overlay_line)(void* user, float x0, float y0, float x1, float y1, uint32_t color_rgba, float thickness);
+    void (ANOMALY_CALL *overlay_circle)(void* user, float center_x, float center_y, float radius, uint32_t color_rgba, float thickness);
+    void (ANOMALY_CALL *overlay_ring_sector)(void* user, float center_x, float center_y, float inner_radius, float outer_radius, float angle_start, float angle_end, uint32_t color_rgba);
+    void (ANOMALY_CALL *overlay_measure_text)(void* user, AnomalyStringViewV1 text, float font_size, float* width, float* height);
+    void (ANOMALY_CALL *overlay_text)(void* user, float x, float y, AnomalyStringViewV1 text, uint32_t color_rgba, float font_size);
+    int  (ANOMALY_CALL *overlay_glass_ring_sector)(void* user, float center_x, float center_y, float inner_radius, float outer_radius, float angle_start, float angle_end, const AnomalyUiGlassStyleV1* style);
     int  (ANOMALY_CALL *draw_screen_primitives)(void* user, const AnomalyUiScreenPrimitiveV1* primitives, size_t count);
     int  (ANOMALY_CALL *checkbox_square)(void* user, AnomalyStringViewV1 label, int* value);
+    int  (ANOMALY_CALL *button_selected)(void* user, AnomalyStringViewV1 label, float width, float height, int selected, int enabled);
 } AnomalyUiServiceV1;
 ```
 
@@ -108,6 +122,7 @@ typedef struct AnomalyUiServiceV1 {
 | `begin_window(title, open, flags)` / `end_window()` | Begins / ends a window, returns whether it is expanded |
 | `text` / `button` / `button_enabled` / `checkbox` / `slider_float` / `color_edit4` / `input_*` | Basic widgets and bounded input |
 | `checkbox_square` | Optional square check box. Sets `*value` to 1 when checked or 0 when cleared and returns 1 when the value changes. Check `struct_size` and the function pointer before calling |
+| `button_selected` | Optional selectable button; uses the host accent color and contrasting text when `selected` is non-zero, and disables input when `enabled` is zero. Labels wrap within the button width and auto-fit height when height is 0; returns 1 on click while selection state stays caller-owned. Check `struct_size` and the function pointer before calling |
 | `button_over_last_item` | Optional `on_draw` hot spot over the preceding non-interactive item, such as a texture. Does not draw or advance layout; returns 1 on mouse press. Supply a stable ID unique in the current window, including distinct IDs for repeated uses of one texture. Check `struct_size` and the function pointer. Ordinary texture draws remain non-interactive |
 | `same_line` / `set_cursor_pos_x` | Compact inline widgets and local horizontal positioning |
 | `text_link(label, url)` | Shows a left-clickable text link; accepts only `http://` or `https://`, and after the click the host requests the default browser once drawing has finished |
@@ -171,6 +186,27 @@ An overlay that must remain visible after its plugin window closes should submit
 `AnomalyPluginDescriptorV1::on_overlay`, not `on_draw`. `on_overlay` is independent of catalog-window
 visibility and is intended for persistent skeletons, trails, and debug markers.
 
+### Foreground overlay and liquid glass
+
+`overlay_*` are optional appended fields; verify that `struct_size` covers through `overlay_text` before calling. The host publishes this tail only when all eight base functions are present. They are valid only inside `on_draw`, do not require an open window, and draw on the main viewport foreground layer (above all windows) using viewport pixels with the origin at the top-left. Angles are in radians, where `0` points right and clockwise is positive (screen Y points downward).
+
+```c
+typedef struct AnomalyUiGlassStyleV1 {
+    uint32_t struct_size; uint32_t flags;   // AnomalyUiGlassFlagsV1: NONE=0, NO_SHADOW=1<<0, NO_RIM=1<<1 (omits highlight rim and contact hairline)
+    uint32_t variant;                        // AnomalyUiGlassVariantV1: REGULAR=0, CLEAR=1, MATERIAL=2, THUMB=3
+    uint32_t tint_rgba;                      // alpha == 0 uses the variant's built-in tint
+    float rounding; float scale;             // scale <= 0 is treated as 1
+    float opacity;                           // optional, 0..1 overall fade; defaults to 1 when excluded by struct_size
+    float refraction_scale;                  // optional, edge refraction multiplier; <= 0 or omitted defaults to 1, capped at 4
+} AnomalyUiGlassStyleV1;
+```
+
+`overlay_glass` renders the same liquid-glass material used by the management UI: it captures the frame content rendered up to that point (including earlier overlay calls) and draws a rounded rectangle with refraction, highlight rim, and shadow (`rounding` equal to half the shorter edge forms a circle or pill). When the glass renderer is unavailable or "Reduce transparency" is enabled, it draws the host's solid fallback and returns `0`. `THUMB` is an unblurred magnifying droplet; draw it before drawing text on top. Each call captures the background once, so keep the number of glass surfaces per frame small.
+
+`overlay_glass_ring_sector` draws a ring sector with the same liquid-glass material and return semantics as `overlay_glass`. The angular span `angle_end - angle_start` must be greater than `0` and less than `π`; `style->rounding` rounds all four corners, capped at half the ring width. It is appended separately after `overlay_text`, so check `struct_size` again before calling it.
+
+`overlay_ring_sector` fills a ring sector between `inner_radius` and `outer_radius` from `angle_start` to `angle_end`. Passing `font_size = 0` to `overlay_text` or `overlay_measure_text` uses the current Anomaly UI font size.
+
 ---
 
 ## UI resource services (`ui_resources.h`)
@@ -224,7 +260,8 @@ typedef struct AnomalyFontStateV1 {
     float effective_size_pixels; float scale;
     uint64_t device_generation; int32_t ready; uint32_t reserved;
 } AnomalyFontStateV1;
-// AnomalyGlyphRangeV1: DEFAULT=0, LATIN=1, CYRILLIC=2, JAPANESE=3, CHINESE_FULL=4
+// AnomalyGlyphRangeV1: DEFAULT=0, LATIN=1, CYRILLIC=2, JAPANESE=3, CHINESE_FULL=4,
+//                      PRIVATE_USE=5 (U+E000..U+F8FF, icon fonts such as Material Symbols)
 // AnomalyFontStateFlagsV1: NONE=0, QUEUED=1<<0, READY=1<<1, FAILED=1<<2, STALE_DEVICE=1<<3
 
 typedef struct AnomalyFontServiceV1 {
@@ -263,10 +300,39 @@ typedef struct AnomalyTextureServiceV1 {
     AnomalyStatusV1 (ANOMALY_CALL *release)(void* user, AnomalyGenerationHandleV1);
     AnomalyStatusV1 (ANOMALY_CALL *state)(void* user, AnomalyGenerationHandleV1, AnomalyTextureStateV1*);
     AnomalyStatusV1 (ANOMALY_CALL *draw)(void* user, AnomalyGenerationHandleV1, float width, float height, uint32_t tint_rgba);
+    // Optional appended field: draws at (x, y) on the main viewport foreground layer (same coordinates as anomaly.ui overlay_*)
+    AnomalyStatusV1 (ANOMALY_CALL *draw_overlay)(void* user, AnomalyGenerationHandleV1, float x, float y, float width, float height, uint32_t tint_rgba);
 } AnomalyTextureServiceV1;
 ```
 
-You can request a texture from a relative path or from embedded `encoded_bytes`; `draw` draws it in the current window at the given size and tint.
+You can request a texture from a relative path or from embedded `encoded_bytes`; `draw` draws it in the current window at the given size and tint. `draw_overlay` is an optional appended field (check `struct_size` first) that draws above all windows without needing an open window, making it suitable for HUDs paired with `overlay_*`.
+
+### `anomaly.texture.gpu`
+
+- **ID**: `"anomaly.texture.gpu"` · **Version** 1 · **capability** `ui-texture`
+
+```c
+typedef struct AnomalyGpuTextureServiceV1 {
+    uint32_t struct_size; uint32_t service_version; void* user;
+    AnomalyStatusV1 (ANOMALY_CALL *request_shared_d3d12)(
+        void* user, uint64_t shared_nt_handle, uint32_t width, uint32_t height,
+        uint32_t flags, AnomalyGenerationHandleV1* handle);
+    // Optional appended field: reads back tightly packed RGBA8 on the Worker domain
+    AnomalyStatusV1 (ANOMALY_CALL *read_rgba8)(
+        void* user, AnomalyGenerationHandleV1 handle, AnomalyMutableByteSpanV1 destination,
+        uint32_t* width, uint32_t* height);
+    // Optional appended fields: check struct_size first
+    uint32_t maximum_readback_width;
+    uint32_t maximum_readback_height;
+} AnomalyGpuTextureServiceV1;
+// AnomalyGpuTextureFlagsV1: NONE=0, FORCE_OPAQUE=1<<0, ALL_SHADER_STAGES=1<<1
+```
+
+Imports a shared D3D12 NT texture handle on the same adapter without passing UE objects, COM pointers, or CPU pixel buffers. `read_rgba8` may only be called from Worker: Render submits the GPU copy while waiting and pixel copy occur on Worker, and cancellation follows the plugin Scope. The destination buffer must be at least `width * height * 4` bytes. Current hosts support up to 4096 pixels per side and 64 MiB total; check `struct_size` before reading the limit fields (older V1 hosts without those fields support up to 2048 pixels per side).
+
+Supported resources are single-array, single-mip, single-sampled 2D textures in RGBA8/BGRA8 UNORM or TYPELESS format whose dimensions match the request. The call duplicates the borrowed NT handle so the caller can close its original handle upon return. The host opens the resource and creates an SRV on the Render domain without reading back pixels or waiting for GPU completion; D3D11 backends or incompatible resources report `FAILED` via texture state.
+
+The producer must guarantee on the host graphics queue that writes precede sampling, and must transition the resource back to a pixel-shader-readable state after each update. The same resource can be updated continuously while reusing the imported texture handle and SRV; cross-queue synchronization is the producer's responsibility. `FORCE_OPAQUE` maps the SRV alpha channel to `1`, which is useful for model previews whose engine output has alpha `0`. The returned handle belongs to the `anomaly.texture` domain and is operated via its `state` / `draw` / `release` functions (reporting `QUEUED` until ready). Resources count toward the shared cache budget, descriptors and resources are deferred-destroyed by submission fence, and Scope revokes them on stop or hot reload. Because this is an independent versioned service, `AnomalyTextureServiceV1` keeps its original layout; consumers must declare `anomaly.texture.gpu` in their manifest.
 
 ### `anomaly.input`
 

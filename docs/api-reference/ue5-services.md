@@ -1,5 +1,7 @@
 # UE5 服务
 
+> **简体中文** · [English](../en/api-reference/ue5-services.md)
+
 对应头文件：`services/ue5.h`。这些是**引擎通用**的适配服务，不含 NTE 专用字段。它们只在活动 [Profile](../user-guide/nte-profiles.md) 的相应符号验证通过后发布，否则按 Feature 保持 `UNAVAILABLE`。通用约定见 [API 参考总览](README.md)。
 
 > [!IMPORTANT]

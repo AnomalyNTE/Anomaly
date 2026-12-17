@@ -13,11 +13,12 @@
 </p>
 
 <p align="center">
+  <a href="docs/en/user-guide/quickstart.md">Quickstart</a> ·
   <a href="docs/en/user-guide/README.md">User guide</a> ·
+  <a href="docs/en/user-guide/built-in-plugins.md">Built-in plugins</a> ·
   <a href="docs/en/user-guide/third-party-plugins.md">Third-party plugins</a> ·
   <a href="docs/en/developer-guide/README.md">Developer guide</a> ·
-  <a href="docs/en/api-reference/README.md">API reference</a> ·
-  <a href="docs/en/user-guide/quickstart.md">Quickstart</a>
+  <a href="docs/en/api-reference/README.md">API reference</a>
 </p>
 
 <p align="center">
@@ -30,7 +31,7 @@
 <img src="docs/images/launcher-launch-page.en-US.png" alt="Anomaly Launcher: inject mode on the Launch page" width="100%" />
 
 <p align="center">
-  <sub>Launcher interface</sub>
+  <sub>Anomaly Launcher interface</sub>
 </p>
 
 </div>
@@ -40,9 +41,9 @@
 ## ⚠️ Disclaimer and risk notice
 
 > [!NOTE]
-> Anomaly is a tool **for research, diagnostics, and plugin development**, and it must not be used for cheating.
-> Memory reads and writes, hooks, patches, and entity scans modify or read the runtime state of other processes, which may crash the game, corrupt data, or get an account banned.
-> Logs, crash dumps, Profile data, and diagnostic bundles **may contain sensitive information**; review and redact them before sharing.
+> Anomaly is built **for research, diagnostics, and plugin development**, not for cheating.
+> Reading or writing memory, hooking functions, patching code, and scanning entities interact directly with another process and can cause crashes, data corruption, or account bans.
+> Logs, crash dumps, Profile files, and diagnostic bundles **may contain sensitive information** — review and redact them before sharing.
 
 > [!CAUTION]
 >
@@ -50,224 +51,190 @@
 >
 > Using any third-party tool to undermine fair play is strictly prohibited. We will crack down on the use of cheats, speed hacks, cheat software, macro scripts, and other prohibited tools, including but not limited to unattended automation, skill acceleration, invincibility, teleportation, and modifying game data. Once verified, depending on the severity and number of violations, we will take measures including but not limited to reclaiming ill-gotten gains, freezing game accounts, and permanently banning game accounts.
 >
-> **You should fully understand and voluntarily accept all risks that may arise from using this tool.**
+> **Make sure you understand and voluntarily accept all risks before using this tool.**
 
-## 🧾 Open-source license
+## ✨ What Anomaly does
 
-This project is distributed under the [**GNU Affero General Public License v3.0 (AGPL-3.0-only)**](LICENSE). Third-party components and their respective licenses are listed in [`NOTICE`](NOTICE) and `third_party/licenses/`.
+- 🚀 **Zero-footprint launch with built-in updates**: the default **Inject mode** attaches to the game without writing a single file into the game directory (and **Proxy mode** is still there if you prefer installing into the game folder). Updates happen right inside the launcher.
+- 🪟 **In-game control panel**: press `Insert` to open the English or Chinese menu, where you can toggle, reload, and configure plugins without leaving the game.
+- 🔥 **Hot mod loading**: enable, swap, or remove mods without restarting the game. Visual mods refresh in place, and anything that cannot be rebound cleanly can fall back to **Mod Manager**'s world reload.
+- 🌐 **Built-in third-party plugin catalog**: browse and install community plugins under **Plugins > Available**, upgrade under **Updates**, or add your own trusted HTTPS plugin sources.
+- 🔌 **49 built-in plugins ready to toggle**: map markers, DPS meter, web-based equipment optimizer, keyframe camera director with 60 FPS MP4 export, CreativeMode scene building, lossless in-vehicle music, custom residential TV videos, and automation helpers — all disabled by default until you turn them on.
+- 🧩 **Open pure-C plugin SDK**: plugin projects target the C ABI v1 SDK directly, with no dependency on the Anomaly runtime source or matching C++ compilers.
 
-## ☕ Support us
+## 🚀 Three-step quickstart
 
-If Anomaly is useful to you, you can support the project's continued maintenance:
+> [!NOTE]
+> Regular users **do not need to build from source**. Download `Anomaly-<version>-runtime.zip` from the Releases page.
+
+1. **Extract the entire** `Anomaly-<version>-runtime.zip` into a normal folder (do not run it from inside the ZIP, and do not pull out `AnomalyLauncher.exe` by itself).
+2. Open `AnomalyLauncher.exe`, verify the official launcher and game directory (the folder directly containing `HTGame.exe`) on the **Launch** page, and keep the default **Inject mode**:
+   - Game not running yet → click **Launch and attach**.
+   - Game already running → click **Inject into running process** (no restart needed).
+3. Press **`Insert`** in game to open the panel, accept the first-run notice, and enable the plugins you want under **Plugins > Installed**.
+
+For proxy mode, auto-updates, and folder details, see [Installation and updates](docs/en/user-guide/installation.md) and [Quickstart](docs/en/user-guide/quickstart.md).
+
+## 🔌 Built-in plugins at a glance
+
+The runtime package ships **49** user-facing plugins (all off by default) plus **6** developer-only plugins visible in developer mode. Full instructions live in the [Built-in plugins guide](docs/en/user-guide/built-in-plugins.md).
+
+| Category | Highlights |
+| --- | --- |
+| **UI & info** (7) | Better Map, NTE Combat Tracker, Health Display, Entity ESP, Status Bar, Coordinate Display, UI Buttons |
+| **Visuals & appearance** (15) | Camera Director, Camera Tools, Better Pose, FPS Unlocker, Camera Blur Fix, Time of Day, SkinChanger Lite, Teleport Camera, Character Studio, Mod Manager, Custom UID, and more |
+| **Combat & summoning** (7) | Summon Lab, NPC Summon, Training Dummy, Pink Paw Heist ESP, Quick Ultimate, GodMode, Infinite Stamina |
+| **Vehicles & scenes** (6) | CreativeMode, Vehicle Control, HiFi Vehicle Music, Better TV, Scene Loader, Deserted |
+| **Equipment & utilities** (2) | Equipment Manager (local web optimizer), Remote Shop |
+| **Automation & movement** (12) | Auto Daily, Clone Enter, Resource Auto Pickup, Combat Resource Points, WalletCollector, Auto Fish, AutoTaxi, AutoClaw, Free Fly, Volleyball Win, Night 999, Haunted House |
+
+<details>
+<summary>Expand full list of all 49 built-in plugins</summary>
+
+**UI & information**
+
+| Plugin | What it does |
+| --- | --- |
+| **Coordinate Display** | Shows player/camera coordinates, session state, and sampling stats |
+| **Better Map** | Marks Oracle Stones, Twenty-One's Gifts, enemy spawns, and city crime spots on the world map, with filters, hide-completed, and click-to-teleport |
+| **Entity ESP** | Draws configurable 2D/3D bounding boxes and labels for entities |
+| **Health Display** | Draws monster and character HP bars with current/max values, customizable range and size |
+| **NTE Combat Tracker** | FF14-style DPS meter rendered by a bundled standalone overlay window |
+| **Status Bar** | Liquid-glass performance bar: FPS, 1% low, clock, CPU/RAM/GPU usage, clocks, temps, and power |
+| **UI Buttons** | Lists clickable in-game UI buttons and lets you trigger them directly |
+
+**Visuals & appearance**
+
+| Plugin | What it does |
+| --- | --- |
+| **FPS Unlocker** | Removes the frame-rate cap, remembers your toggle, and restores the original cap when turned off |
+| **Light Draw Distance** | Scales loaded light draw distance (homes, CreativeMode, streets) from 1× to 10× (default 3×) |
+| **Camera Blur Fix** | Removes character/NPC/crowd camera fading and close-range hiding |
+| **Camera Tools** | Distance/FOV sliders, blocks forced camera turns, free camera, and optional world loading around the free cam |
+| **Camera Director** | Keyframe camera routes (also via MCP), normal/time-lapse/construction capture, and 60 FPS MP4 export |
+| **Teleport Camera** | Replaces fast-travel loading screens with a GTA-style three-stage aerial transition |
+| **Time of Day** | Jumps and locks local world time and weather |
+| **Model Scale** | Scales your character mesh without changing movement or collision |
+| **SkinChanger Lite** | Swaps character accessories, glider, awakened look, custom license plate, and vehicle appearance |
+| **NaiLong** | Replaces player and nearby NPC models with a 36-bone NaiLong mesh, auto-restoring out of range |
+| **Jelly** | Squashes and stretches nearby characters, vehicles, and dynamic models with tunable bounce |
+| **Better Pose** | Animation speed/pause, joint posing, MMD motion & camera import, and live Blender rig sync |
+| **Character Studio** | Spawns local character models from the full catalog with duplicates, idle loops, and follow mode |
+| **Mod Manager** | Toggle and organize mods in game, refresh appearances in place, or reload the world |
+| **Custom UID** | Customizes the displayed UID text, color, RGB cycle, and typewriter effect without touching account data |
+
+**Combat & summoning**
+
+| Plugin | What it does |
+| --- | --- |
+| **Pink Paw Heist ESP** | Marks heist loot and extraction points with value filters, bank loop pickup, and intro skip |
+| **Quick Ultimate** | Hold `Alt+1..4` to switch characters and keep sending `Q`; release to stop |
+| **Summon Lab** | Spawns monsters or playable characters with custom stats, hostile/pet modes, and group fights |
+| **NPC Summon** | Searches live NPC classes in the world, spawns them in front of you, and clears your spawns |
+| **Training Dummy** | Spawns and controls test dummies from a panel |
+| **GodMode** | Local invincibility while enabled (full HP + blocks damage checks); no separate window |
+| **Infinite Stamina** | Continuously refills movement stamina while enabled; no separate window |
+
+**Vehicles & scenes**
+
+| Plugin | What it does |
+| --- | --- |
+| **Vehicle Control** | Browse and summon vehicles, tune speed/torque/grip, and keep land vehicles at full durability |
+| **CreativeMode** | Place and group scene objects, interactive furniture, and lights; save layouts or share `.anobp` blueprints |
+| **Scene Loader** | Lists game scenes, switches entrances, returns to the open world, and toggles data layers |
+| **Deserted** | Stops crowds and traffic from spawning while leaving stationary NPCs untouched |
+| **HiFi Vehicle Music** | Plays local lossless audio or NetEase Cloud playlists in vehicles via WASAPI exclusive/shared, DirectSound, or ASIO |
+| **Better TV** | Replaces residential TV video with local MP4s or Bilibili links in memory only |
+
+**Equipment & utilities**
+
+| Plugin | What it does |
+| --- | --- |
+| **Equipment Manager** | Local web UI synced to live inventory for equipping, transfers, single/multi-character optimization, appraisal, rewind, and planning |
+| **Remote Shop** | Browse, search, and favorite merchant items, pick branches, and batch-buy quantities |
+
+**Automation & movement**
+
+| Plugin | What it does |
+| --- | --- |
+| **Resource Auto Pickup** | Auto-collects EXP books, gifts, furniture, food, wallets, Oracle Stones, and more |
+| **Combat Resource Points** | Visits combat chests and Anomaly furniture material spots, fights automatically, and tracks completion |
+| **Clone Enter** | Enters chosen dungeons/difficulties, fights, claims rewards, exits, and optionally loops |
+| **Auto Daily** | Chains Clone Enter, café income, daily activity rewards, and periodic quests; stop anytime |
+| **WalletCollector** | Scans wallet spawns, plans a route for your target count, and collects them |
+| **Night 999** | Loops enemy farming in Crimson Dragon Castle for a set number of rounds |
+| **Haunted House** | One-click 18-step event main flow, boss-room shortcut, and auto-pickup for event supplies |
+| **Auto Fish** | Casts, hooks, and reels automatically, with bait restocking and threshold selling |
+| **AutoTaxi** | Runs taxi orders automatically, including a multi-character encounter queue |
+| **AutoClaw** | Picks a doll in the current claw machine and auto-grabs after you insert a coin |
+| **Volleyball Win** | Finishes the current volleyball match with full stars via button or hotkey (default `X`) |
+| **Free Fly** | `WASD` noclip flight, `Space` up, `Ctrl` down, customizable toggle hotkey |
+
+</details>
+
+## 📚 Documentation
+
+| Section | Who it's for | What's inside |
+| --- | --- | --- |
+| [📘 User guide](docs/en/user-guide/README.md) | Players & everyday users | Installation, quickstart, built-in & third-party plugins, mods, themes, troubleshooting |
+| [🛠️ Developer guide](docs/en/developer-guide/README.md) | Plugin authors & contributors | Building from source, architecture, plugin development & distribution, contributing |
+| [📑 API reference](docs/en/api-reference/README.md) | Plugin authors | Full pure-C ABI v1: lifecycle, service tables, Manifest, and capabilities |
+
+## ❓ Common questions
+
+> [!TIP]
+> See [Troubleshooting and FAQ](docs/en/user-guide/troubleshooting.md) for the full list.
+
+- **`Insert` does nothing?** Rebind the hotkey in the launcher under **Settings → Startup settings**, or edit `[Platform] ToggleKey` in `Anomaly\anomaly.ini` (default `45` = `Insert`).
+- **Inject buttons are grayed out?** Inject mode is disabled while proxy mode is active — go to **Launch → Proxy mode**, click **Disable**, and close the game first. If the game is already running, use **Inject into running process** instead of **Launch and attach**.
+- **Nothing shows under Available?** Check **Plugins > Third-party plugins** to make sure both the master switch and the plugin source are enabled, then refresh **Available**. See [Third-party plugins](docs/en/user-guide/third-party-plugins.md).
+- **Coordinates, ESP, or teleport are grayed out?** Usually the active Profile needs updating after a game patch. Check [NTE Build Profile](docs/en/user-guide/nte-profiles.md).
+
+## 💬 Community
+
+**Discord:** [https://discord.gg/tfeh8QQ9Vy](https://discord.gg/tfeh8QQ9Vy)
+
+Releases land on Discord first, and it's the fastest place to get help with setup or plugin issues.
+
+> [!TIP]
+> When asking for help, include your **Anomaly version**, the **plugin name**, and the relevant lines from `Anomaly\anomaly-platform.log` or `Anomaly\logs\anomaly-runtime.log` (redacted if needed) — that usually solves things in one round instead of five.
+
+## 💻 For developers
+
+Build from source on Windows x64:
+
+```powershell
+.\build.cmd
+```
+
+- [Building from source](docs/en/developer-guide/building.md) — prerequisites, `build.cmd`, verification, and release packaging
+- [Architecture overview](docs/en/developer-guide/architecture.md) — thread domains, service ownership, and the ABI boundary
+- [Plugin development](docs/en/developer-guide/plugin-development.md) — writing a C/C++ plugin with the SDK
+- [Distributing third-party plugins](docs/en/developer-guide/plugin-distribution.md) — packaging ZIPs and publishing a plugin source
+- [Contributing guide](docs/en/developer-guide/contributing.md) — boundaries, checks, and conventions (also see [`AGENTS.md`](AGENTS.md))
+
+Starting a standalone plugin? Use the [Anomaly Plugin Template](https://github.com/AnomalyNTE/Anomaly-Plugin-Template) or inspect the [5 standalone SDK examples](examples/README.md).
+
+> [!NOTE]
+> - **Windows x64** only.
+> - Live memory write/patch commands in `anomaly-cli` are strictly for your own test processes, not everyday use.
+
+## 🧾 License and support
+
+Distributed under [**GNU Affero General Public License v3.0 (AGPL-3.0-only)**](LICENSE). Third-party licenses are in [`NOTICE`](NOTICE) and `third_party/licenses/`.
+
+If Anomaly helps you out, you can support ongoing development here:
 
 <p>
   <a href="https://afdian.com/a/bananachicken"><img height="40" style="height:40px;border:0;" src="https://pic1.afdiancdn.com/static/img/welcome/button-sponsorme.png" alt="Support me on Afdian"></a>
   <a href='https://ko-fi.com/L1F621P7S2' target='_blank'><img height='40' style='border:0;height:40px;' src='https://storage.ko-fi.com/cdn/kofi6.png?v=6' alt='Buy Me a Coffee at ko-fi.com' /></a>
 </p>
 
-## ✨ Features
-
-- 🚀 **Installation and updates**: extract the runtime package and attach the launcher to the game with inject mode, which writes nothing into the game directory; proxy mode is still available, and later versions update from inside the launcher.
-- 🪟 **In-game management UI**: press `Insert` to open the Chinese or English UI and manage plugin enablement, disabling, reload, and settings in one place.
-- 🌐 **Third-party plugin downloads**: browse and install community plugins under **Plugins > Available**, upgrade them under **Updates**, and add trusted plugin sources yourself.
-- 🔥 **Hot mod loading**: in hot mode, enabling, swapping, or removing a mod takes effect immediately — appearances are refreshed in place, resources that cannot be rebound fall back to the **Mod Manager** plugin's world reload, and the game never restarts.
-- 🔌 **Built-in plugins** cover map markers, combat statistics, equipment management, camera tools, vehicles, and automation. Enable GodMode to make the local character immune to damage while the plugin is on. Build scenes with interactive furniture in CreativeMode, then adjust how far their lights remain visible with Light Draw Distance, or adjust the local time and weather with Time of Day.
-- 🎬 **Camera Director**: set camera routes manually or through MCP, record regular shots, time-lapses, and progressive CreativeMode construction, and export complete 60 FPS MP4 videos with slow, high-quality capture and synchronized game time.
-- 🤖 **Automation tasks**: Resource Auto Pickup, Combat Resource Points, Clone Enter, WalletCollector, and 999 Nights Script can teleport, fight, or pick up automatically, and you can stop them at any time from the plugin window.
-- 🧩 **Open plugin framework**: a pure C ABI v1 SDK and unified V1 services, so a plugin project needs neither the runtime source nor the C++ ABI.
-- 🔍 **Memory analysis and developer tools**: inspect process modules, PE sections, and memory regions, with a byte signature scan, an offline TestHost, and other developer tools.
-
-### 🔌 Built-in plugins
-
-The runtime package includes **49** user-facing built-in plugins, all disabled by default, plus **6** plugins visible only in developer mode. Enable them under **Plugins > Installed**. See the [built-in plugin guide](docs/en/user-guide/built-in-plugins.md) for details.
-
-**UI and information**
-
-| Plugin | Purpose |
-| --- | --- |
-| **Coordinate Display** | Player and camera coordinates, session state, and snapshot sampling metrics |
-| **Better Map** | Marks Oracle Stones, Twenty-One's Gifts, enemy spawn points, and city crime locations on the world map, with monster filters, hide-completed, and click-to-teleport |
-| **Entity ESP** | Configurable 2D/3D bounding boxes and labels for NTE entities |
-| **Health Display** | Independent health bars with current/max HP for monsters and characters, adjustable range, size, and text |
-| **NTE Combat Tracker** | FF14-style DPS panel: capture runs inside the plugin, rendering in a bundled standalone overlay process |
-| **Status Bar** | Liquid-glass status bar: frame rate, 1% low, time, CPU/memory/GPU load, clocks, temperature, and power |
-| **UI Buttons** | Lists in-game UI buttons by clickability and clicks them through the UI service |
-
-**Visuals and appearance**
-
-| Plugin | Purpose |
-| --- | --- |
-| **FPS Unlocker** | Removes the UE frame rate cap, remembers the toggle, and restores the original cap when switched off |
-| **Light Draw Distance** | Adjusts the draw distance of loaded lights in homes, CreativeMode, and city streets from 1× to 10×, with 3× as the default |
-| **Camera Blur Fix** | Removes camera fading for the player, NPCs, and crowds, including pitch-based fading and close-range hiding |
-| **Camera Tools** | View distance and FOV adjustment, forced camera rotation blocking, free camera, and optional scene loading around it |
-| **[Camera Director](docs/en/user-guide/built-in-plugins.md#camera-director)** | Keyframe editing, JSON route import/export, relative and absolute coordinates, regular shots, time-lapses, and complete 60 FPS MP4 export |
-| **Teleport Camera** | Replaces the fast travel loading screen with a GTA-style transition. The camera rises in three stages, flies over the city and dives back behind your character |
-| **Time of Day** | Jumps the local world time to a chosen hour, locks it, and switches or locks the weather |
-| **Model Scale** | Rescales the local character mesh without touching movement or collision |
-| **SkinChanger Lite** | Character accessories, glider, awakened appearance, custom license plates, and the current vehicle's appearance |
-| **NaiLong** | Engine-native model replacement for the player and nearby NPCs with 36-bone source-rig skinning, restored when out of range |
-| **Jelly** | Keeps characters, vehicles, and dynamic models in view squashing and stretching, with adjustable strength, frequency, rest interval, and spin |
-| **Better Pose** | Animation rate, pause, and displacement scale, joint pose editing, MMD motion and camera import, and Blender skeleton linking |
-| **Character Studio** | Spawns local character models from a complete catalog with names in the game language, unlimited duplicates, idle loops, and per-model move/destroy |
-| **Mod Manager** | Mod toggles, classification, in-place appearance refresh, and world reload |
-| **Custom UID** | Custom UID, colors, and dynamic effects on the client UI, without touching account data |
-
-**Combat and summoning**
-
-| Plugin | Purpose |
-| --- | --- |
-| **Pink Paw Heist ESP** | Loot and extraction points with value filters, bank loop pickup, run limits, and entry animation skip |
-| **Quick Ultimate** | Hold Alt+1..4 to switch characters and keep sending Q; release to stop |
-| **Summon Lab** | Spawns monsters and playable characters with custom attributes, hostile/pet modes, group battles, and unified management |
-| **NPC Summon** | Lists the NPC classes actually running in the world, filters them by keyword, spawns one in front of you, and clears your own spawns |
-| **Training Dummy** | Spawns dummies through the character's own summon path, driven entirely from a panel |
-| **GodMode** | Local invincibility as soon as it is enabled: keeps HP full and blocks the game's damage checks, restoring the original values when disabled |
-| **Infinite Stamina** | Continuously refills the local character's movement stamina and updates the stamina bar while enabled; stops refilling when disabled, with no separate window |
-
-**Vehicles and scenes**
-
-| Plugin | Purpose |
-| --- | --- |
-| **Vehicle Control** | Vehicle catalog, plain or customized summoning, speed/torque/wheel-friction tuning, and full durability for the current land vehicle |
-| **CreativeMode** | Browse model thumbnails, place and group objects, add interactive furniture and lighting, save layouts, and import or export `.anobp` blueprints |
-| **Scene Loader** | Lists the game's scenes and switches through the game's own entrances, including in-scene entrances, world return, and data layers |
-| **Deserted** | Stops crowd and traffic spawning without affecting stationary NPCs |
-| **HiFi Vehicle Music** | Replaces in-vehicle music with a local lossless library over WASAPI exclusive/shared, DirectSound, or ASIO |
-| **Better TV** | Replaces the residence TV video with a local clip or a Bilibili link; memory only, no game files written |
-
-**Equipment and utilities**
-
-| Plugin | Purpose |
-| --- | --- |
-| **Equipment Manager** | Local web UI synced with live inventory for equipping, transfers, single/multi-character loadout optimization, presets, item appraisal, rewind, and build planning |
-| **Remote Shop** | Browse merchants, search and favorite products, choose a branch, and batch-buy custom quantities |
-
-**Automation**
-
-| Plugin | Purpose |
-| --- | --- |
-| **Resource Auto Pickup** | Reads the resource point table and picks up EXP books, gifts, furniture, food, wallets, Oracle stones, and more |
-| **Combat Resource Points** | Visits combat chests and Anomaly furniture material points one by one, fights, then marks and caches them locally |
-| **Clone Enter** | Enters a dungeon by dungeon and difficulty, fights, claims rewards, exits, and optionally loops |
-| **Auto Daily** | Runs selected dungeons with Clone Enter, collects café income, and claims daily and periodic rewards. Stop the routine at any time |
-| **WalletCollector** | Scans wallet spawn points, plans a route for the target count, and collects the wallets automatically |
-| **Night 999** | Loops enemy farming in Crimson Dragon Castle for the configured number of rounds: camp respawn plus automatic combat at two fight points |
-| **Haunted House** | One-click 18-step haunted-house main flow and boss-room shortcut, plus on-demand scans and auto-pickup for flyers, batteries, sanity spray, and gingerbread |
-| **Auto Fish** | Automatic casting, hooking, and reeling with continuous fishing, bait restocking, and selling past a threshold |
-| **AutoTaxi** | Completes taxi orders automatically and shows the completion count the game confirms |
-| **AutoClaw** | Picks a doll in the active machine, auto-submits one capture after you pay a round, and shows the server's response |
-| **Volleyball Win** | Finish the current volleyball match with full-star objectives using a button or a configurable hotkey (default `X`) |
-| **Free Fly** | WASD flight and noclip with Space to ascend and Ctrl to descend; the toggle hotkey is configurable |
-
-### 🌐 Third-party plugins
-
-Press `Insert` to open **Plugins**, and you can handle day-to-day third-party plugin management:
-
-| Page | What it is for |
-| --- | --- |
-| **Available** | Search for plugins and download and install them |
-| **Updates** | See new versions of installed plugins |
-| **Installed** | Enable, disable, reload, or uninstall plugins |
-| **Third-party plugins** | Add, disable, or remove plugin sources |
-
-The runtime package ships one enabled plugin source; the actual address is defined by `Anomaly\plugin-repositories.json`. You can also add your own trusted HTTPS plugin sources in the UI. See [third-party plugins](docs/en/user-guide/third-party-plugins.md) for the full steps.
-
-> [!WARNING]
-> Third-party plugins are native DLLs that run inside the game process, not sandboxed scripts. The plugin catalog and plugin packages currently carry no publisher signature; Anomaly validates the download address, ZIP paths, Manifest, version, and game and API match, but these checks cannot prove that a plugin is safe. Install only plugins from sources and authors you trust.
-
-## 🚀 Quickstart
-
-> [!NOTE]
-> Regular users do not need to build from source. Download `Anomaly-<version>-runtime.zip`, extract it completely, run the bundled `AnomalyLauncher.exe`, then confirm the paths on the **Launch** page and attach to the game with **Inject mode** — the default recommendation, which writes nothing into the game directory.
-
-1. Download and **fully extract** the runtime package (do not run it from inside the archive, and do not take only `AnomalyLauncher.exe`); see [installation and updates](docs/en/user-guide/installation.md).
-2. On the launcher's **Launch** page, confirm the two paths at the top: **Launcher directory** points at the official `NTELauncher.exe`, and **Game directory** points at the folder that directly contains `HTGame.exe`. Use the button on the right to repick either one.
-3. Keep the default **Inject mode** and pick the button that matches the game's current state:
-   - Game not running: click **Launch and attach**; the launcher starts the official launcher, waits for the `HTGame.exe` it just created, then maps the core in.
-   - Game already running: click **Inject into running process**, which maps the core only and does not restart the game.
-   - Want the proxy inside the game directory so a shortcut always brings Anomaly along: switch to **Proxy mode** and click **Install**. The two modes are exclusive — while the proxy is enabled the inject actions are disabled, so disable it on the proxy page first.
-4. Start the game as usual and press `Insert` to open the management UI.
-5. Plugins: enable built-in plugins under **Plugins > Installed**; install community plugins from **Plugins > Available** and enable them under **Installed**; upgrade under **Plugins > Updates**.
-
-
-Building from source (developers):
-
-```powershell
-.\build.cmd
-```
-
-`build.cmd` is a thin wrapper around the only supported build path (CMake preset `windows-vs2022` plus `windows-relwithdebinfo`); configuring then building produces a directly deployable runtime package. By default it builds only Runtime, Tools, and SDK; enable developer fixtures and PDBs on demand with `build.cmd fixtures|symbols`. See [building from source](docs/en/developer-guide/building.md) for details.
-
-## 📚 Documentation
-
-| Documentation set | Audience | Contents |
-| --- | --- | --- |
-| [📘 User guide](docs/en/user-guide/README.md) | Users | Installation, built-in and third-party plugins, updates, configuration, and troubleshooting |
-| [🛠️ Developer guide](docs/en/developer-guide/README.md) | Plugin authors and framework contributors | Plugin development and distribution, building from source, architecture, and the contribution workflow |
-| [📑 API reference](docs/en/api-reference/README.md) | Plugin authors | The complete pure C ABI v1: lifecycle, all service tables, Manifest, and capability |
-
-Project-level references: [architecture overview](docs/en/developer-guide/architecture.md) (module boundaries and dependency direction) and [`AGENTS.md`](AGENTS.md) (collaboration conventions).
-
-## ❓ FAQ
-
-> [!TIP]
-> For more questions, see [troubleshooting and FAQ](docs/en/user-guide/troubleshooting.md).
-
-- **`Insert` does nothing?** Change the main window hotkey under the launcher's **Settings → Startup settings** by pressing a key; you can also edit `[Platform] ToggleKey` in `anomaly.ini` (a Win32 virtual-key code, default `45` = `VK_INSERT`).
-- **Inject mode buttons stay disabled?** The inject actions are disabled while the proxy is enabled: go to **Launch → Proxy mode**, click **Disable**, and exit the game first. **Launch and attach** only works when no `HTGame.exe` is running; if the game is already running, use **Inject into running process**.
-- **No plugins under Available?** Go to **Plugins > Third-party plugins** and confirm that both the master switch and the plugin source are enabled, then return to **Available** and click refresh. See [third-party plugins](docs/en/user-guide/third-party-plugins.md) for details.
-- **Third-party plugin installation failed?** The usual causes are an unavailable download address, a wrong ZIP structure, or a plugin ID, version, game, or API that does not match the catalog. The UI shows the failure reason, and the detailed record is in `Anomaly\anomaly-platform.log`.
-- **Plugin failed to load?** Confirm that it is a directory package containing `manifest.json`; root-level DLLs and directories without a Manifest are not loaded.
-- **Coordinates, entities, or another feature shows as unavailable?** This usually means the active Profile lacks the required signature, or symbol or layout validation did not pass. See [NTE Build Profile](docs/en/user-guide/nte-profiles.md).
-
-## 💬 Community
-
-**Discord:** [https://discord.gg/tfeh8QQ9Vy](https://discord.gg/tfeh8QQ9Vy)
-
-The Discord server is where releases land first and where install problems actually get solved, usually faster than a GitHub issue because someone can read your log in real time.
-
-> [!TIP]
-> When you ask for help, post the runtime version, the plugin (or "built-in"), your NTE Build Profile, and the relevant log lines. A report with the log attached usually gets an answer in one round instead of five.
-
-## 💡 Notes
-
-- Only **Windows x64** is supported. Running plugins needs only the installed SDK, not the runtime source.
-- Real-time process tools (`write` / `patch` / `protect` / `alloc` / `free`) modify the target process and are not part of normal use; use them **only on your own test processes**.
-- The main repository has exactly **one** supported build path; do not create temporary CMake / NMake build trees.
-
-## 💻 Development guide
-
-- [Building from source](docs/en/developer-guide/building.md) — environment, `build.cmd`, validation, and release packaging
-- [Architecture overview](docs/en/developer-guide/architecture.md) — thread domains, ServiceGraph, ownership, and the ABI boundary
-- [Plugin development](docs/en/developer-guide/plugin-development.md) — SDK, Manifest, capability, lifecycle, and hot reload
-- [Distributing third-party plugins](docs/en/developer-guide/plugin-distribution.md) — packaging a ZIP, configuring the online plugin source JSON, publishing, and validation
-- [Contributing guide](docs/en/developer-guide/contributing.md) — workflow, commit conventions, code boundaries, and validation gates
-
-To start a standalone plugin repository, use the [Anomaly Plugin Template](https://github.com/AnomalyNTE/Anomaly-Plugin-Template); the repository also contains four standalone SDK examples in [`examples/`](examples/README.md).
-
 ## ❤️ Credits
 
-Anomaly uses the following open-source components at runtime or in its distribution packages (full license texts in [`NOTICE`](NOTICE) and `third_party/licenses/`):
+Anomaly builds on these open-source projects (full license texts in [`NOTICE`](NOTICE) and `third_party/licenses/`):
 
-**Runtime and UI**
-
-- [Dear ImGui](https://github.com/ocornut/imgui) — embedded graphical UI
-- [MinHook](https://github.com/TsudaKageyu/minhook), including Hacker Disassembler Engine 32/64 — function hooking and instruction-length decoding
-- [nlohmann/json](https://github.com/nlohmann/json) and [JSON schema validator](https://github.com/pboettch/json-schema-validator) — JSON parsing and Profile / Manifest Schema validation
-- [BLAKE3](https://github.com/BLAKE3-team/BLAKE3) — content hashing for mod compatibility containers and mod fingerprints
-- [miniz](https://github.com/richgel999/miniz) — plugin package ZIP parsing
-- [Noto Sans CJK](https://github.com/notofonts/noto-cjk) — Chinese and English UI font
-
-**Audio and decoding**
-
-- [miniaudio](https://github.com/mackron/miniaudio) and [RtAudio](https://github.com/thestk/rtaudio), including the ASIO SDK — format decoding and WASAPI / DirectSound / ASIO output for in-vehicle music
-- [Monkey's Audio SDK](https://www.monkeysaudio.com/) and [dsd2pcm](https://github.com/GiangLH/dsd2pcm) — APE and DSD decoding
-
-**Launcher**
-
-- [libarchive](https://github.com/libarchive/libarchive), [XZ Utils liblzma](https://github.com/tukaani-project/xz), and [zlib](https://zlib.net/) — mod and plugin archive extraction
-
-**Inspiration**
-
-- [Dalamud](https://github.com/goatcorp/Dalamud) — source of inspiration
+- **UI & core**: [Dear ImGui](https://github.com/ocornut/imgui), [MinHook](https://github.com/TsudaKageyu/minhook) (with HDE32/64), [nlohmann/json](https://github.com/nlohmann/json), [JSON schema validator](https://github.com/pboettch/json-schema-validator), [BLAKE3](https://github.com/BLAKE3-team/BLAKE3), [miniz](https://github.com/richgel999/miniz), [Noto Sans CJK](https://github.com/notofonts/noto-cjk)
+- **Audio & decoding**: [miniaudio](https://github.com/mackron/miniaudio), [RtAudio](https://github.com/thestk/rtaudio) (with ASIO SDK), [Monkey's Audio SDK](https://www.monkeysaudio.com/), [dsd2pcm](https://github.com/GiangLH/dsd2pcm)
+- **Archives**: [libarchive](https://github.com/libarchive/libarchive), [XZ Utils liblzma](https://github.com/tukaani-project/xz), [zlib](https://zlib.net/)
+- **Inspiration**: [Dalamud](https://github.com/goatcorp/Dalamud)

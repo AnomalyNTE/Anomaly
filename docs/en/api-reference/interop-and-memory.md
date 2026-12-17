@@ -1,5 +1,7 @@
 # Interop and memory
 
+> [简体中文](../../api-reference/interop-and-memory.md) · **English**
+
 Corresponding headers: `services/interop.h` (signatures / hooks / patches) and `services/core.h` (raw memory). For general conventions, see [API reference overview](README.md).
 
 > [!CAUTION]

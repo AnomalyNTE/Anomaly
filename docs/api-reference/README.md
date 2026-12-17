@@ -1,6 +1,6 @@
 # API 参考
 
-> 🌐 [English](../en/api-reference/README.md) · 简体中文
+> **简体中文** · [English](../en/api-reference/README.md)
 
 这是 Anomaly 插件 **纯 C ABI v1** 的完整参考。权威定义始终以 `include/anomaly/sdk/` 下的头文件为准；本参考与之对应并补充语义说明。
 
@@ -10,15 +10,15 @@
 
 | 页面 | 内容 |
 | --- | --- |
-| [生命周期与 Core 服务](lifecycle-and-core.md) | 插件入口、Host API、描述符、`anomaly.core`、`plugin-state`、`localization` |
-| [平台作用域服务](platform-services.md) | `config`、`storage`、`runtime-info`、`diagnostics`、`scheduler`、`commands`、`notifications` |
+| [生命周期与 Core 服务](lifecycle-and-core.md) | 插件入口、Host API、描述符、`anomaly.core`、`plugin-state`、`localization`、`mods`、`game-lifecycle` |
+| [平台作用域服务](platform-services.md) | `config`、`storage`、`json`、`profile`、`runtime-info`、`diagnostics`、`scheduler`、`commands`、`notifications` |
 | [Interop 与内存](interop-and-memory.md) | `interop.signature`、`interop.hook`、`interop.patch`、内存 grant |
 | [插件间 IPC](ipc.md) | `anomaly.ipc` |
 | [WebSocket 广播](websocket.md) | `anomaly.websocket` |
 | [本机网页](web.md) | `anomaly.web` |
-| [UI 服务](ui-services.md) | `anomaly.ui`、`window`、`font`、`texture`、`input` |
-| [UE5 服务](ue5-services.md) | `ue5.build`、`ahud`、`framework`、`process-event`、`names`、`objects`、`world` |
-| [NTE 服务](nte-services.md) | `nte.build`、`session`、`player`、`player-teleport`、`map-landmarks`、`navigation`、`pickup`、`ui-buttons`、`combat`、`skills`、`skill-invocation`、`entities`、`actors`、`metrics` |
+| [UI 服务](ui-services.md) | `anomaly.ui`、`window`、`font`、`texture`、`texture.gpu`、`input` |
+| [UE5 服务](ue5-services.md) | `ue5.build`、`ahud`、`framework`、`process-event`、`names`、`objects`、`world`、`streaming-source`、`assets` |
+| [NTE 服务](nte-services.md) | `nte.build`、`esc-menu-button`、`session`、`player`、`player-teleport`、`player-hold`、`map-landmarks`、`navigation`、`pickup`、`ui-buttons`、`combat`、`account`、`skills`、`skill-invocation`、`entities`、`actors`、`metrics` |
 | [Manifest 与 capability](manifest-and-capabilities.md) | Manifest v2 schema、capability 映射、状态码 |
 
 ## ABI 约定
@@ -108,6 +108,8 @@ void*    user;             // 调用每个函数时作为第一个参数回传
 | `anomaly.core` | 1 | （内存操作另需 `memory-read` / `memory-write`） | [Core](lifecycle-and-core.md#anomalycore) |
 | `anomaly.plugin-state` | 1 | `configuration` | [plugin-state](lifecycle-and-core.md#anomalyplugin-state) |
 | `anomaly.localization` | 1 | `ui` | [localization](lifecycle-and-core.md#anomalylocalization) |
+| `anomaly.mods` | 1 | `mods` | [mods](lifecycle-and-core.md#anomalymods) |
+| `anomaly.game-lifecycle` | 1 | `game-events` | [game-lifecycle](lifecycle-and-core.md#anomalygame-lifecycle) |
 | `anomaly.config` | 1 | `configuration` | [config](platform-services.md#anomalyconfig) |
 | `anomaly.storage` | 1 | `storage` | [storage](platform-services.md#anomalystorage) |
 | `anomaly.json` | 1 | `json` | [json](platform-services.md#anomalyjson) |
@@ -156,4 +158,4 @@ void*    user;             // 调用每个函数时作为第一个参数回传
 | `anomaly.nte.skill-invocation` | 1 | `nte-skill-invocation` | [nte.skill-invocation](nte-services.md#anomalynteskill-invocation) |
 | `anomaly.nte.metrics` | 1 | `nte-snapshot-metrics` | [nte.metrics](nte-services.md#anomalyntemetrics) |
 
-所有公开服务均使用版本 1。可选服务仍可能因 capability、活动 Profile 或 Feature gate 而不可用，插件必须按服务粒度降级。
+大多数公开服务使用版本 1，其中 `anomaly.interop.signature` 支持版本 1 / 2 / 3。可选服务仍可能因 capability、活动 Profile 或 Feature gate 而不可用，插件必须按服务粒度降级。

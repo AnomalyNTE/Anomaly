@@ -1,74 +1,63 @@
 # Quickstart
 
-This page assumes you have already attached through **inject mode** as described in [Installation and updates](installation.md), or that the proxy is installed in the game directory. It starts at your first time entering the game.
+> [简体中文](../../user-guide/quickstart.md) · **English**
+
+Once you've set up Anomaly via [Installation and updates](installation.md), it takes five quick steps to get going in-game.
 
 ## 1. Start the game
 
-In inject mode, if the game is not running yet click **Launch and attach** on the **Launch → Inject mode** page of `AnomalyLauncher`; if it is already running click **Inject into running process** instead, which needs no restart. With the proxy, just start the game as usual. Once Runtime enters the game process it writes two logs:
+- **Inject mode**: open `AnomalyLauncher.exe` → **Launch → Inject mode**. Click **Launch and attach** if the game isn't running yet, or **Inject into running process** if it's already open (no restart needed).
+- **Proxy mode**: just start the game normally.
 
-- `Anomaly\logs\anomaly-runtime.log` — Runtime state, PID, named pipe name.
-- `Anomaly\anomaly-platform.log` — platform and plugin logs.
+If `Anomaly\logs\anomaly-runtime.log` and `Anomaly\anomaly-platform.log` appear with the game PID, the Runtime is loaded and ready.
 
-If these logs appear after the game starts and record the PID, Runtime injected successfully.
+## 2. Press `Insert` to open the menu
 
-## 2. Bring up the management interface
+Press **`Insert`** to show or collapse the Anomaly management window (opens centered at `1040×700` the first time; position and size are saved in `Anomaly\anomaly-imgui.ini`).
 
-Press **`Insert`** to show or collapse the management interface. It is a draggable, resizable ImGui floating window, centered at `1040×700` on first display; its position and size are saved in `Anomaly\anomaly-imgui.ini`.
+The window has three main pages:
 
-The main management interface always has three main navigation entries:
-
-| Page | Content |
+| Page | What it's for |
 | --- | --- |
-| **Plugins** | Manage installed plugins, browse and update third-party plugins, and maintain plugin sources. |
-| **Diagnostics** | View Runtime state; the **Developer** area also has service, Hook, memory and NTE compatibility information. |
-| **Settings** | Platform and plugin settings (language, toggle key, and so on). |
-
-> [!NOTE]
-> The main management window has no close button, so you cannot lose the entry point for opening the platform again. `Insert` collapses or expands unlocked menus and also recovers a main window that closed abnormally; the lock button in the title bar keeps a single window expanded.
+| **Plugins** | Enable, disable, or reload plugins; install and update third-party plugins; manage plugin sources. |
+| **Diagnostics** | View Runtime status; the **Developer** section shows services, hooks, memory, and NTE compatibility. |
+| **Settings** | Change language, toggle key, and other platform/plugin settings. |
 
 > [!IMPORTANT]
-> The first time the interface appears it shows a **Before you start** card. Plugin features unlock only after you tick **I have read and accept these notes** and press **Accept and continue**; **Not now** closes the interface and the card returns on the next open. The acceptance is written to `interface.notice_accepted_version` in `Anomaly\config\platform-settings.json`.
->
-> The text lives in `Anomaly\notices\first-run.en-US.md` (`first-run.zh-CN.md` for Chinese) and supports `#`/`##` headings, `-` lists, `**bold**`, `[label](link)` and `---`; `{version}` is replaced with the notice version.
+> The first time you open the menu, a **Before you start** card appears. Tick **I have read and accept these notes** and click **Accept and continue** to unlock plugins (saved to `interface.notice_accepted_version` in `Anomaly\config\platform-settings.json`). Clicking **Not now** closes the menu and asks again next time.
+
+> [!NOTE]
+> The main window has no close button so you can't lose your way back in — just press `Insert` to collapse or expand it (this also recovers the main window if it closed unexpectedly). Click the lock icon in a window's title bar to keep that window open while collapsing the rest.
 
 ## 3. Enable built-in plugins
 
-The **Plugins** page shows the built-in plugins installed with the runtime package. Select a plugin to enable or disable it, reload it, or inspect its status reason.
+Open **Plugins** to see the built-in plugins shipped with Anomaly. All plugins start off on a fresh install so you can turn on only what you want; required dependencies are enabled automatically.
 
-On a fresh install all plugins are off and do not load automatically with Runtime; enable them one by one as needed. When you enable a plugin that has required dependencies, Runtime enables its dependencies too.
+- Use **Open / Hide** in the management window to show or reopen a plugin window after closing it with its X button.
+- Each plugin must be a folder package with a `manifest.json` — loose DLLs or folders without a manifest are ignored.
 
-- Plugin windows are controlled through **Open / Hide** in the management interface; after you close a plugin window with its X, you can reopen it from here.
-- Each plugin is a separate directory package; root-level DLLs and directories without a manifest are not loaded.
-
-See [Built-in plugins](built-in-plugins.md) for what each built-in plugin does.
+See [Built-in plugins](built-in-plugins.md) for what each plugin does.
 
 > [!TIP]
-> Coordinates, Entity ESP and teleport all depend on a Profile. If they show as unavailable or degraded, first check the symbol and Feature state in [NTE Build Profile](nte-profiles.md).
+> Coordinates, Entity ESP, and teleport rely on a matching game Profile. If they appear unavailable or degraded, check the symbol and Feature status in [NTE Build Profile](nte-profiles.md).
 
-## 4. Install third-party plugins
+## 4. Install third-party plugins (optional)
 
-Open **Plugins > Available**, find the plugin, and click **Install**. When the install finishes it appears under **Installed** and stays off; enable it manually after you have read its description and status.
+Go to **Plugins > Available**, pick a plugin, and click **Install**. It lands in **Installed** turned off so you can review its description and status before enabling it.
 
-When a plugin has a new version it appears under **Updates**. To add or disable a plugin source, open **Third-party plugins**. See [Third-party plugins](third-party-plugins.md) for detailed steps and security reminders.
+Updates show up under **Updates**, and you can add or toggle plugin sources under **Third-party plugins**. See [Third-party plugins](third-party-plugins.md) for details.
 
-## 5. Switch back to the game
+## 5. Press `Insert` to return to the game
 
-After you switch back to the game (hiding or collapsing the interface), no Anomaly window receives mouse input, and collapsing the menu does not affect a plugin's foreground drawing (an ESP overlay still renders, for example).
+Press **`Insert`** again to collapse the menu and hand mouse control back to the game. Plugin overlays (such as ESP) keep rendering even while the menu is collapsed.
 
-## 6. (Optional) Diagnose with the CLI
+---
 
-Runtime exposes a named pipe diagnostic protocol. The control client `anomaly-cli.exe` can live in any directory and connects through the PID:
-
-```powershell
-.\anomaly-cli.exe --pid <PID> status
-.\anomaly-cli.exe --pid <PID> modules
-```
-
-See [Diagnostics CLI](diagnostics-cli.md) for the full command set.
+**Need CLI diagnostics?** `anomaly-cli.exe` (in `tools.zip`) connects to the game's diagnostic pipe by PID to inspect status and modules — see [Diagnostics CLI](diagnostics-cli.md).
 
 ## Next steps
 
-- [Configuration reference](configuration.md) — change the toggle key, language, performance items
+- [Configuration reference](configuration.md) — change the toggle key, language, and performance options
 - [Built-in plugins](built-in-plugins.md) — what each built-in plugin does
-- [Third-party plugins](third-party-plugins.md) — download, update and manage plugin sources
-- [Troubleshooting and FAQ](troubleshooting.md) — common issues with the interface, plugins and Features
+- [Third-party plugins](third-party-plugins.md) — download, update, and manage community plugin sources
+- [Troubleshooting and FAQ](troubleshooting.md) — fixes for common UI, plugin, and Feature issues

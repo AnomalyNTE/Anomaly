@@ -1,32 +1,34 @@
 # 用户文档
 
-> 🌐 [English](../en/user-guide/README.md) · 简体中文
+> **简体中文** · [English](../en/user-guide/README.md)
 
-这里写的是 Anomaly 的日常用法：怎么安装、去哪找插件、怎样更新，以及出问题时先看什么。如果你要从源码构建或自己写插件，请转到[开发者文档](../developer-guide/README.md)。
+这里面向日常使用 Anomaly 的玩家：怎么装、怎么开插件、怎么热加载 Mod、怎么换皮肤，以及出问题时先看哪儿。想自己写插件或从源码编译，请看 [开发者文档](../developer-guide/README.md)。
 
-## 阅读顺序
+## 推荐阅读顺序
 
-1. [安装与更新](installation.md) — 下载正确的运行包，用启动器完成首次接入（注入或代理模式）、更新或停用代理。
-2. [快速上手](quickstart.md) — 第一次启动、打开界面并启用插件。
-3. [内建插件](built-in-plugins.md) — 随运行包安装的插件分别做什么。
-4. [第三方插件](third-party-plugins.md) — 在游戏内下载、更新、卸载插件，以及管理插件源。
-5. [故障排查与 FAQ](troubleshooting.md) — 界面不出现、下载失败、插件不加载等常见问题。
-6. [配置参考](configuration.md) — 修改切换键、语言、Profile 目录和插件源。
-7. [主题与背景](theme.md) — 换配色（含奶蛙主题）、贴背景图和贴纸，以及用网页编辑器做布局。
-8. [诊断 CLI](diagnostics-cli.md) — 用 `anomaly-cli` 查看 Runtime、Profile 和内存状态。
-9. [NTE Build Profile](nte-profiles.md) — 了解依赖游戏结构的功能为什么可能暂时不可用。
-10. [模组](mods.md) — 用启动器的模组页管理 `Paks/~mods`，并了解「启用模组加载」开关。
+1. [安装与更新](installation.md) — 下载正确的压缩包，用启动器接入游戏和升级版本。
+2. [快速上手](quickstart.md) — 进游戏按 `Insert`、同意须知、启用第一个插件。
+3. [内建插件](built-in-plugins.md) — 随包自带的 49 个插件分别能干什么、怎么操作。
+4. [BetterPose × Blender 联动](better-pose-blender.md) — 把游戏角色骨架和镜头实时连进 Blender 编辑。
+5. [第三方插件](third-party-plugins.md) — 在游戏内下载、更新、卸载社区插件，管理插件源。
+6. [模组管理](mods.md) — 在启动器和游戏里管理 Mod，无需重启即可生效。
+7. [主题与背景](theme.md) — 切换配色（默认奶娃主题）、加背景图和贴纸、用网页编辑器排版。
+8. [配置参考](configuration.md) — 修改菜单快捷键、界面语言，以及各类配置文件的位置。
+9. [故障排查与 FAQ](troubleshooting.md) — 按 `Insert` 没反应、下载失败、游戏闪退等常见问题的解决办法。
+10. [NTE Build Profile](nte-profiles.md) — 为什么游戏更新后部分功能会变灰，以及怎么看适配状态。
+11. [诊断 CLI](diagnostics-cli.md) — 需要给开发者提供详细诊断信息时用的命令行工具。
 
-## 术语速查
+## 常见词大白话解释
 
-| 术语 | 含义 |
+看文档或报错信息时，可能会碰到这几个词：
+
+| 词 | 大白话意思 |
 | --- | --- |
-| **Runtime / Core** | 注入到游戏进程内的 `Anomaly.Core.dll`，承载全部平台能力。 |
-| **代理** | 根目录的 `dwmapi.dll`，转发系统导出并引导启动 Core。 |
-| **平台 / Platform** | Runtime 内的宿主 UI 与插件管理层。 |
-| **Profile** | 游戏符号、结构偏移和 Feature 依赖的集合。 |
-| **Feature** | 依赖已验证符号的能力（如玩家坐标、实体快照）；不满足时按 Feature 降级为不可用。 |
-| **插件（plugin）** | 一个目录包，含 `manifest.json` 与 `plugin.dll`，由 Runtime 加载并可热重载。 |
-| **插件源** | 一个 `pluginmaster.json` 地址，提供可下载的第三方插件列表。 |
+| **Runtime / Core** | 真正跑在游戏里的核心模块（`Anomaly.Core.dll`），管着菜单和所有插件。 |
+| **注入模式** | 默认推荐方式：点一下按钮把 Core 挂进游戏，**不往游戏目录里放任何文件**。 |
+| **代理模式** | 传统方式：把 `dwmapi.dll` 放进游戏目录，以后直接点游戏图标也会自动带起 Anomaly。 |
+| **插件（Plugin）** | 一个装有 `manifest.json` 和 `plugin.dll` 的文件夹，能在游戏里直接开关和热重载。 |
+| **插件源** | 一个在线列表地址（`pluginmaster.json`），告诉 Anomaly「可用」页面里有哪些第三方插件能下。 |
+| **Profile** | 给 Anomaly 用的“游戏版本地图”，告诉它坐标、血量、实体这些数据在当前游戏版本里藏在哪儿。 |
 
-> 使用前请阅读根目录 [README](../../README.md) 中的免责声明。
+> 使用前请先阅读根目录 [README](../../README.md) 里的免责声明。

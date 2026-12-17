@@ -1,5 +1,7 @@
 # Lifecycle and Core services
 
+> [简体中文](../../api-reference/lifecycle-and-core.md) · **English**
+
 Related headers: `plugin.h`, `services/core.h`, `services/plugin_state.h`, `services/localization.h`. For common conventions see [API reference overview](README.md).
 
 ## Plugin entry
@@ -201,3 +203,13 @@ The host also reads two fixed keys from the same file for the management UI: `wi
 The active language is fixed for the lifetime of the process and changing it requires a game restart, so text can be resolved wherever it is produced instead of at draw time.
 
 On the C++ side use the SDK's `anomaly::sdk::Localizer` (`include/anomaly/sdk/localization.hpp`); it wraps `Text` / `Format` / `Label` and the two-phase retry for long messages. `Locale()` reads the active language from the same retained service table for web `lang` attributes and date/number formatting. See [Plugin development · Localized text](../developer-guide/plugin-development.md#localized-text).
+
+---
+
+## `anomaly.game-lifecycle`
+
+- **ID**: `"anomaly.game-lifecycle"` · **Version** 1 · **capability** `game-events`
+
+Version 1 provides scope-owned `register_stop_cleanup` and `unregister_stop_cleanup` callbacks for restoring game state before Stop/Unload. Register during Load/Start; the callback `user` pointer must remain valid until unregister succeeds or Unload begins. Game state may be accessed only on the Game thread.
+
+The host freezes and drains ordinary callbacks, then invokes cleanups in reverse registration order on the Game dispatcher under a lifecycle lease. Cleanup callbacks must not perform file or network I/O. Failure or timeout quarantines the plugin generation and retains its context and DLL until process teardown. A callback may still be finishing after a dispatcher timeout.
