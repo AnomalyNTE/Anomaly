@@ -1558,6 +1558,11 @@ if(ANOMALY_BUILD_BUILTIN_PLUGINS)
         MANIFEST plugins/Night999/manifest.json
         PACKAGE_NAME Night999
         OUTPUT_DIRECTORY "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/builtin-plugins/Night999")
+    anomaly_add_plugin(anomaly_builtin_godmode
+        SOURCES plugins/GodMode/plugin.cpp
+        MANIFEST plugins/GodMode/manifest.json
+        PACKAGE_NAME GodMode
+        OUTPUT_DIRECTORY "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/builtin-plugins/GodMode")
     anomaly_add_plugin(anomaly_builtin_nte_movement_hold TEST_PLUGIN
         SOURCES plugins/NteMovementHold/plugin.cpp
         MANIFEST plugins/NteMovementHold/manifest.json
@@ -2179,6 +2184,11 @@ if(ANOMALY_BUILD_BUILTIN_PLUGINS)
         MANIFEST plugins/TimeAccel/manifest.json
         PACKAGE_NAME TimeAccel
         OUTPUT_DIRECTORY "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/builtin-plugins/TimeAccel")
+    anomaly_add_plugin(anomaly_builtin_time_of_day
+        SOURCES plugins/TimeOfDay/plugin.cpp
+        MANIFEST plugins/TimeOfDay/manifest.json
+        PACKAGE_NAME TimeOfDay
+        OUTPUT_DIRECTORY "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/builtin-plugins/TimeOfDay")
     # 插件源码把中文直接写在字符串字面量里（非 locale），MSVC 需按 UTF-8 读源码并编码窄字符串。
     target_compile_options(anomaly_builtin_time_accel PRIVATE /utf-8)
     target_link_libraries(anomaly_builtin_fake_uid PRIVATE nlohmann_json::nlohmann_json)
@@ -2372,7 +2382,7 @@ if(ANOMALY_BUILD_BUILTIN_PLUGINS)
         anomaly_builtin_deserted anomaly_builtin_jelly anomaly_builtin_night999
         anomaly_builtin_npc_summon anomaly_builtin_training_dummy
         anomaly_builtin_summon_lab anomaly_builtin_health_display anomaly_builtin_memory_dump anomaly_builtin_nailong
-        anomaly_builtin_better_tv anomaly_builtin_nte_combat_tracker)
+        anomaly_builtin_better_tv anomaly_builtin_nte_combat_tracker anomaly_builtin_godmode anomaly_builtin_time_of_day)
 
     if(ANOMALY_BUILD_TEST_PLUGINS)
         list(APPEND ANOMALY_BUILTIN_PLUGIN_TARGETS

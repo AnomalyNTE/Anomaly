@@ -71,7 +71,7 @@ If Anomaly is useful to you, you can support the project's continued maintenance
 - 🪟 **In-game management UI**: press `Insert` to open the Chinese or English UI and manage plugin enablement, disabling, reload, and settings in one place.
 - 🌐 **Third-party plugin downloads**: browse and install community plugins under **Plugins > Available**, upgrade them under **Updates**, and add trusted plugin sources yourself.
 - 🔥 **Hot mod loading**: in hot mode, enabling, swapping, or removing a mod takes effect immediately — appearances are refreshed in place, resources that cannot be rebound fall back to the **Mod Manager** plugin's world reload, and the game never restarts.
-- 🔌 **Built-in plugins** cover map markers, combat statistics, equipment management, camera tools, vehicles, and automation. Build scenes with interactive furniture in CreativeMode, then adjust how far their lights remain visible with Light Draw Distance.
+- 🔌 **Built-in plugins** cover map markers, combat statistics, equipment management, camera tools, vehicles, and automation. Enable GodMode to make the local character immune to damage while the plugin is on. Build scenes with interactive furniture in CreativeMode, then adjust how far their lights remain visible with Light Draw Distance, or adjust the local time and weather with Time of Day.
 - 🎬 **Camera Director**: set camera routes manually or through MCP, record regular shots, time-lapses, and progressive CreativeMode construction, and export complete 60 FPS MP4 videos with slow, high-quality capture and synchronized game time.
 - 🤖 **Automation tasks**: Resource Auto Pickup, Combat Resource Points, Clone Enter, WalletCollector, and 999 Nights Script can teleport, fight, or pick up automatically, and you can stop them at any time from the plugin window.
 - 🧩 **Open plugin framework**: a pure C ABI v1 SDK and unified V1 services, so a plugin project needs neither the runtime source nor the C++ ABI.
@@ -79,7 +79,7 @@ If Anomaly is useful to you, you can support the project's continued maintenance
 
 ### 🔌 Built-in plugins
 
-The runtime package includes **46** user-facing built-in plugins, all disabled by default. Enable them under **Plugins > Installed**. See the [built-in plugin guide](docs/en/user-guide/built-in-plugins.md) for details.
+The runtime package includes **48** user-facing built-in plugins, all disabled by default, plus **5** plugins visible only in developer mode. Enable them under **Plugins > Installed**. See the [built-in plugin guide](docs/en/user-guide/built-in-plugins.md) for details.
 
 **UI and information**
 
@@ -103,6 +103,7 @@ The runtime package includes **46** user-facing built-in plugins, all disabled b
 | **Camera Tools** | View distance and FOV adjustment, forced camera rotation blocking, free camera, and optional scene loading around it |
 | **[Camera Director](docs/en/user-guide/built-in-plugins.md#camera-director)** | Keyframe editing, JSON route import/export, relative and absolute coordinates, regular shots, time-lapses, and complete 60 FPS MP4 export |
 | **Teleport Camera** | Replaces the fast travel loading screen with a GTA-style transition. The camera rises in three stages, flies over the city and dives back behind your character |
+| **Time of Day** | Jumps the local world time to a chosen hour, locks it, and switches or locks the weather |
 | **Model Scale** | Rescales the local character mesh without touching movement or collision |
 | **SkinChanger Lite** | Character accessories, glider, awakened appearance, custom license plates, and the current vehicle's appearance |
 | **NaiLong** | Engine-native model replacement for the player and nearby NPCs with 36-bone source-rig skinning, restored when out of range |
@@ -121,6 +122,7 @@ The runtime package includes **46** user-facing built-in plugins, all disabled b
 | **Summon Lab** | Spawns monsters and playable characters with custom attributes, hostile/pet modes, group battles, and unified management |
 | **NPC Summon** | Lists the NPC classes actually running in the world, filters them by keyword, spawns one in front of you, and clears your own spawns |
 | **Training Dummy** | Spawns dummies through the character's own summon path, driven entirely from a panel |
+| **GodMode** | Local invincibility as soon as it is enabled: keeps HP full and blocks the game's damage checks, restoring the original values when disabled |
 
 **Vehicles and scenes**
 

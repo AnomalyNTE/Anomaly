@@ -459,6 +459,16 @@ final star rating and rewards.
 Click **Hotkey** and press a new key to save it, or press `Esc` to cancel. If the key is already in use,
 choose another key or use **Finish with full stars**.
 
+## Time of Day
+
+`Time of Day` (`tpwalk1145.time-of-day`) jumps the local world time to a chosen hour and can lock it there.
+
+Once in the world the window shows the current game time. Pick the target with the **Hour** and **Minute** fields and click **Apply** to jump; **Sync now** fills the fields with the current time, and the **Dawn 06:00 / Noon 12:00 / Dusk 18:00 / Midnight 00:00** presets jump immediately. **Lock time** keeps re-applying the locked moment; the button turns into **Unlock time**, and clicking it again lets time flow again.
+
+The bottom of the window also controls the weather: it shows the current weather index, the **Default / Sunny / Rain / Snow** buttons call the game's own weather switch, and **Lock weather** keeps re-applying the selected value until you unlock it.
+
+Both time and weather writes go through the game's world sky object (`UltraDynamicSkyBase`, live instance `Ultra_Dynamic_Sky_HT_C`). The plugin validates the reflected function signatures before binding and degrades the affected feature with a reason when one does not match; the `ParmsSize` values and call counters at the bottom of the window are there for diagnosis. These features only change local visuals and never touch server state; time and weather are replicated by the server, so an online session may correct them. Disabling or reloading the plugin releases the locks.
+
 ## autofish
 
 `autofish` (`b1ank.autofish`) supports automatic casting at ordinary fishing spots, reeling in after a bite, following the green bar while reeling, and continuous fishing. Open the fishing interface and aim at the water first; after changing fishing spots, cast once manually, then turn on **Enable autofish**.
@@ -466,6 +476,14 @@ choose another key or use **Finish with full stars**.
 **Auto-buy bait when empty** lets you pick the bait type and the amount per purchase, and shows the unit price, total cost and stock. When the currently equipped bait runs out, it equips existing stock of the selected bait first and only buys when there is no stock, waiting for the purchase to arrive before continuing. This feature spends in-game currency, and it pauses when the balance is insufficient or a request does not complete, to avoid duplicate purchases.
 
 **Auto sell fish** shows the storage count and the locked count, and once the adjustable threshold is reached it calls the game's one-click fish selling flow and follows its retention rules. Selling only happens between fishing sessions, and fishing continues after the stock decreases. The configuration and the cast point are saved by a background task. The fish-catch display is sped up; the plugin does not offer experimental features such as instant bites or skipping the reeling minigame.
+
+## GodMode
+
+`GodMode` (`nekoniko.godmode`) takes effect as soon as it is enabled and restores the game's original values when it is disabled. The plugin has no window and no separate toggle: enabling the plugin is the switch.
+
+While enabled it keeps the local character's health at its maximum every frame, opens the game's own damage-limit switches (`LimitCanbeDamage`, `LimitReduceHP`, `LimitHitBack`, `LimitBeLinked`, `LimitSuppress`, `LimitFloating_HitDown`, `LimitFloating_Floating`, `LimitTraction`, `LimitHitPause`), closes `IgnoreLimitCanbeDamage`, and clears local fall damage with a raised fall-damage threshold.
+
+Every field it changes is recorded before the first write and restored on the game thread when the plugin is stopped or reloaded. The damage limits, fall-damage floats, and health fields are all resolved by reflected property names and verified by field type before use, while the engine globals and base layout come from the Profile; if any field fails verification, that part is skipped while the rest keeps working.
 
 ## Managing plugins
 

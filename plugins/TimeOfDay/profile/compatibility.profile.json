@@ -1,0 +1,41 @@
+{
+  "schemaVersion": 1,
+  "game": "nte",
+  "module": "HTGame.exe",
+  "section": ".text",
+  "contract": "time-of-day-v1",
+  "layout": {
+    "kUeObjectClassOffset": 16,
+    "kUeObjectNameOffset": 24,
+    "kUeObjectOuterOffset": 32,
+    "kUeStructSuperOffset": 64,
+    "kUeStructPropertyLinkOffset": 112,
+    "kUeFieldNextOffset": 72,
+    "kUeFieldNameOffset": 32,
+    "kUeFieldOffsetOffset": 68,
+    "kUeFieldClassOffset": 8,
+    "kUeFieldClassNameOffset": 0,
+    "kFPropertyElementSizeOffset": 52,
+    "kUeFunctionParmsSizeOffset": 182,
+    "RegistryCount": 36,
+    "RegistryChunks": 16,
+    "RegistrySerial": 16,
+    "ObjectIndex": 12,
+    "ObjectsPerChunk": 65536,
+    "ObjectStride": 24,
+    "RipDisplacement": 3,
+    "RipSize": 7
+  },
+  "symbols": [
+    {
+      "name": "Objects",
+      "candidates": [
+        {
+          "pattern": "48 8B 05 ?? ?? ?? ?? 48 8B 0C C8 48 8B 04 D1 C3 33 C0 48 8B 00 C3",
+          "entry": "48 8B 05",
+          "values": {}
+        }
+      ]
+    }
+  ]
+}
