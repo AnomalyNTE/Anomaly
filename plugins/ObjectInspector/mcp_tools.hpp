@@ -223,7 +223,24 @@ public:
             accepting_.store(true);
             return true;
         } catch (...) {
-            Stop();
+            accepting_.store(false);
+            const AnomalyMcpServiceV1* s{};
+            {
+                std::scoped_lock lock(replies_mutex_);
+                s = service_;
+                service_ = nullptr;
+                scheduler_ = nullptr;
+                replies_.clear();
+                reply_scheduled_ = false;
+            }
+            if (s && s->release_tool) {
+                for (auto& binding : bindings_) {
+                    if (binding.handle.id) {
+                        static_cast<void>(s->release_tool(s->user, binding.handle));
+                        binding.handle = {};
+                    }
+                }
+            }
             return false;
         }
     }
@@ -563,7 +580,7 @@ private:
         if (name == "hooks.watch") {
             const auto method = args.at("method").get<std::string>();
             const bool has_target = args.contains("object_token") || args.contains("index") || args.contains("path");
-            Json q = BuildTargetQuery(args, method == "*");
+            Json q = BuildTargetQuery(args, method == "*" || args.value("object_only", false));
             q["action"] = "hook_add";
             q["method"] = method;
             if (args.contains("owner")) q["owner"] = args.at("owner");
@@ -625,8 +642,10 @@ private:
 
         if (name == "properties.restore") {
             RequireWriteEnabled();
+            const bool restore_all = args.value("all", false);
+            if (!restore_all && !args.contains("prop"))
+                throw std::invalid_argument(c_.localizer.Text("mcp.error_restore_target", "Specify 'prop' or set 'all' to true"));
             Json q = BuildTargetQuery(args, true);
-            const bool restore_all = args.value("all", false) || !args.contains("prop");
             std::string focus_prop;
             if (restore_all) {
                 q["action"] = "restore_all_props";

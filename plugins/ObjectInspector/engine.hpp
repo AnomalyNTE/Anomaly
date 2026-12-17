@@ -789,7 +789,7 @@ public:
             if (a.hovered != b.hovered) return a.hovered;
             return a.index < b.index;
         });
-        if (res.hits.size() > 64) res.hits.resize(64);
+        if (!all_visible && res.hits.size() > 64) res.hits.resize(64);
         return res;
     }
 

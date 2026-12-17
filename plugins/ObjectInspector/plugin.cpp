@@ -1734,7 +1734,7 @@ void Contents(Inspector& c, const AnomalyUiServiceV1& ui) {
         const auto jump_mcp = [&](const McpActivityItem& item) {
             if (!item.token) return;
             OpenOrFocusTab(c, item.token, item.object_name, item.object_type, {}, false, false);
-            if (!item.node.empty()) c.selected = item.node;
+            c.selected = item.node;
             c.ref_path = item.ref_path;
             c.array_page = 0;
             c.prop_page = 0;

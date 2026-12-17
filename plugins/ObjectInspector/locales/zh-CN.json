@@ -241,6 +241,7 @@
     "mcp.error_write_disabled": "MCP 写入与调用工具已禁用，请先在对象检查器界面勾选「允许 MCP 写入/调用」",
     "mcp.error_target": "目标对象无效或已失效",
     "mcp.error_missing_target": "请提供 object_token、index 或 path",
+    "mcp.error_restore_target": "请提供 prop 或将 all 设为 true",
     "mcp.error_hook": "添加 ProcessEvent 调用监视失败",
     "mcp.error_hook_remove": "未找到对应的调用监视规则",
     "mcp.error_unknown": "未知的 MCP 工具",
