@@ -1,0 +1,24 @@
+{
+  "schemaVersion": 1,
+  "locale": "zh-CN",
+  "messages": {
+    "window.title": "无限耐力",
+    "plugin.description": "启用后持续补满本地角色的移动耐力条",
+    "status.unavailable": "无法补充耐力：玩家布局、数值或内存访问未通过校验",
+    "status.player": "等待本地玩家（状态 {0}）",
+    "status.lookup": "无法找到耐力玩家查询函数（状态 {0}）",
+    "status.invoke": "无法查询当前受控角色（状态 {0}）",
+    "status.no_pawn": "等待受控角色",
+    "status.pawn_class": "无法读取受控角色类型",
+    "status.no_state": "等待角色的玩家状态",
+    "status.state_class": "无法读取玩家状态类型",
+    "status.write": "无法补充耐力（状态 {0}）",
+    "status.readback": "耐力补充值未能回读确认",
+    "status.refilled": "已确认补充耐力：{0} -> {1}",
+    "status.active": "耐力补充已运行",
+    "status.updating": "耐力 Game 更新已开始",
+    "status.notify_layout": "耐力变更通知的参数布局未通过校验",
+    "status.state_handle": "本地玩家状态已不在对象注册表中",
+    "status.notify": "无法发布耐力变更通知（状态 {0}）"
+  }
+}

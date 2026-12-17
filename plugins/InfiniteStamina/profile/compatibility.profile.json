@@ -1,0 +1,29 @@
+{
+  "schemaVersion": 1,
+  "game": "nte",
+  "module": "HTGame.exe",
+  "section": ".text",
+  "contract": "infinite-stamina-v1",
+  "layout": {
+    "objectClass": 16,
+    "objectName": 24,
+    "structSuper": 64,
+    "structProperties": 80,
+    "structSize": 88,
+    "fieldClass": 8,
+    "fieldClassName": 0,
+    "fieldNext": 24,
+    "fieldName": 32,
+    "propertyArrayDim": 48,
+    "propertyElementSize": 52,
+    "propertyOffset": 68,
+    "objectInternalIndex": 12,
+    "objectOuter": 32,
+    "structChildren": 72,
+    "ufieldNext": 40,
+    "functionNumParms": 180,
+    "functionParmsSize": 182,
+    "functionReturnOffset": 184
+  },
+  "symbols": []
+}

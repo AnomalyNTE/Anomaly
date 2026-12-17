@@ -79,7 +79,7 @@ If Anomaly is useful to you, you can support the project's continued maintenance
 
 ### 🔌 Built-in plugins
 
-The runtime package includes **48** user-facing built-in plugins, all disabled by default, plus **5** plugins visible only in developer mode. Enable them under **Plugins > Installed**. See the [built-in plugin guide](docs/en/user-guide/built-in-plugins.md) for details.
+The runtime package includes **49** user-facing built-in plugins, all disabled by default, plus **5** plugins visible only in developer mode. Enable them under **Plugins > Installed**. See the [built-in plugin guide](docs/en/user-guide/built-in-plugins.md) for details.
 
 **UI and information**
 
@@ -123,6 +123,7 @@ The runtime package includes **48** user-facing built-in plugins, all disabled b
 | **NPC Summon** | Lists the NPC classes actually running in the world, filters them by keyword, spawns one in front of you, and clears your own spawns |
 | **Training Dummy** | Spawns dummies through the character's own summon path, driven entirely from a panel |
 | **GodMode** | Local invincibility as soon as it is enabled: keeps HP full and blocks the game's damage checks, restoring the original values when disabled |
+| **Infinite Stamina** | Continuously refills the local character's movement stamina and updates the stamina bar while enabled; stops refilling when disabled, with no separate window |
 
 **Vehicles and scenes**
 
