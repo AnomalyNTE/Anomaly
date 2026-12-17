@@ -1,9 +1,9 @@
 // 时间控制：把本地世界时间跳到指定时刻，并在需要时把时间锁定在该时刻。
 //
 // 实现要点：
-//  * 写入走游戏自己的 UFunction `SetTimeOfDayNormalized(float)`，读取走
+//  * 写入走游戏自己的 UFunction `SetTimeOfDayEx(float, bool)`，读取走
 //    `GetTimeOfDayNormalized()`；两者都通过宿主的 anomaly.ue5.process-event 调用。
-//  * 天气对象（UltraDynamicWeatherBase 的活实例）通过对象注册表扫描定位，类/函数身份与
+//  * 天空/天气对象通过对象注册表扫描定位，类/函数身份与
 //    参数表都由反射校验；所有偏移来自 profile/compatibility.profile.json。
 //  * 锁定 = 周期性重放锁定值，不调用游戏的暂停接口：插件停用后写入自然停止，时间恢复流逝。
 //  * 只有 on_update（Game 域）会调用 UFunction；on_draw 只读快照、只置请求标志。
@@ -43,7 +43,7 @@ using Clock = std::chrono::steady_clock;
 
 // 语义合同：函数名是不变的身份；对象路径只是快速通道，路径失效时按名字在对象注册表里
 // 扫描 UFunction，再从它的 Outer 读出真正所属的类。
-constexpr std::string_view kWriteFunctionName = "SetTimeOfDayNormalized";
+constexpr std::string_view kWriteFunctionName = "SetTimeOfDayEx";
 constexpr std::string_view kReadFunctionName = "GetTimeOfDayNormalized";
 constexpr std::string_view kWeatherSetName = "ChangeWeather";
 constexpr std::string_view kWeatherGetName = "GetCurrentWeatherIndex";
@@ -52,9 +52,9 @@ constexpr std::string_view kWeatherGetUnlockedName = "GetCurrentWeatherIndexWith
 constexpr int kWeatherCount = 4;
 constexpr int kWeatherDefaultTarget = 1;
 constexpr std::string_view kWritePath =
-    "/Script/HTGame.UltraDynamicWeatherBase.SetTimeOfDayNormalized";
+    "/Script/HTGame.UltraDynamicSkyBase.SetTimeOfDayEx";
 constexpr std::string_view kReadPath =
-    "/Script/HTGame.UltraDynamicWeatherBase.GetTimeOfDayNormalized";
+    "/Script/HTGame.UltraDynamicSkyBase.GetTimeOfDayNormalized";
 
 constexpr std::string_view kFunctionClassPath = "/Script/CoreUObject.Function";
 
@@ -587,7 +587,7 @@ bool ResolveFunctionsByPath() {
 
     bool can_write = false;
     if (time_of_day_ue::LoadFunction(kWritePath, writer, detail) &&
-        time_of_day_ue::IsFloatWriter(writer)) {
+        time_of_day_ue::IsTimeWriter(writer)) {
         can_write = true;
     } else {
         Log(ANOMALY_CORE_LOG_LEVEL_V1_INFO, "time-of-day path lookup (write): " + detail);
@@ -685,7 +685,7 @@ SearchStep StepFunctionSearch() {
         if (!g_function_search.write_found && name == kWriteFunctionName) {
             time_of_day_ue::FunctionInfo info;
             if (!time_of_day_ue::AdoptFunction(snapshot.handle, object, info, detail)) continue;
-            if (!time_of_day_ue::IsFloatWriter(info)) {
+            if (!time_of_day_ue::IsTimeWriter(info)) {
                 Log(ANOMALY_CORE_LOG_LEVEL_V1_WARNING,
                     "time-of-day writer candidate rejected: " +
                         time_of_day_ue::DescribeFunction(info));
@@ -895,13 +895,20 @@ bool ApplyNormalized(const float normalized, const Clock::time_point now) {
         return false;
     std::array<std::uint8_t, time_of_day_ue::kMaximumParmsSize> buffer{};
     const float value = (std::min)((std::max)(normalized, 0.0F), 0.999999F);
-    std::memcpy(buffer.data(), &value, sizeof(value));
-    if (!time_of_day_ue::Invoke(g_binding.actor, g_binding.writer.handle, buffer.data(),
-                                g_binding.writer.parms_size)) {
+    const float game_time = value * time_of_day_profile::native_layout.timeOfDayUnitsPerDay;
+    std::memcpy(buffer.data(), &game_time, sizeof(game_time));
+    const bool invoked = time_of_day_ue::Invoke(g_binding.actor, g_binding.writer.handle,
+                                               buffer.data(), g_binding.writer.parms_size);
+    const bool accepted = invoked && buffer[g_binding.writer.return_offset] != 0;
+    if (!accepted) {
         ++g_binding.faults;
         ++g_binding.failures;
-        Log(ANOMALY_CORE_LOG_LEVEL_V1_WARNING,
-            "time-of-day setter call failed (fault " + std::to_string(g_binding.faults) + ")");
+        if (now >= g_setter_log_at) {
+            g_setter_log_at = now + std::chrono::seconds(2);
+            Log(ANOMALY_CORE_LOG_LEVEL_V1_WARNING, invoked
+                ? "time-of-day setter returned false; the game refused the request"
+                : "time-of-day setter call failed (fault " + std::to_string(g_binding.faults) + ")");
+        }
         if (g_binding.failures >= kFailureLimit) {
             g_binding.phase = Phase::failed;
             g_binding.failed_status = Status::invoke_failed;
@@ -912,16 +919,6 @@ bool ApplyNormalized(const float normalized, const Clock::time_point now) {
         return false;
     }
     g_binding.failures = 0;
-    if (g_binding.writer.return_offset >= 0 &&
-        static_cast<std::uint32_t>(g_binding.writer.return_offset) <
-            g_binding.writer.parms_size) {
-        const auto offset = static_cast<std::size_t>(g_binding.writer.return_offset);
-        if (buffer[offset] == 0 && now >= g_setter_log_at) {
-            g_setter_log_at = now + std::chrono::seconds(2);
-            Log(ANOMALY_CORE_LOG_LEVEL_V1_WARNING,
-                "time-of-day setter returned false; the game refused the request");
-        }
-    }
     ++g_binding.applies;
     g_binding.current = static_cast<double>(value);
     g_binding.have_time = true;
@@ -1281,18 +1278,17 @@ void DrawMain(const AnomalyUiServiceV1* ui) {
     std::uint32_t minute = g_state.draft_minute.load(std::memory_order_relaxed) % 60u;
     bool dirty = false;
     if (has_input) {
-        // 时间只有两位数字，用宿主的 next-item 宽度把输入框压窄，避免占满整行。
+        // 步进按钮也计入输入控件宽度；分两行保留数字区，避免按钮把数值挤成竖条。
         const bool can_size_next = HasUiNextItemWidth(ui);
         const std::string hour_label = g_state.localizer.Text("label.hour", "Hour");
-        if (can_size_next) ui->set_next_item_width(ui->user, 110.0F);
+        if (can_size_next) ui->set_next_item_width(ui->user, 220.0F);
         if (ui->input_uint32(ui->user, StringView(hour_label), &hour, 1, 5) != 0) dirty = true;
         if (hour > 23) {
             hour = 23;
             dirty = true;
         }
-        if (has_same_line) ui->same_line(ui->user, 0.0F, 12.0F);
         const std::string minute_label = g_state.localizer.Text("label.minute", "Minute");
-        if (can_size_next) ui->set_next_item_width(ui->user, 110.0F);
+        if (can_size_next) ui->set_next_item_width(ui->user, 220.0F);
         if (ui->input_uint32(ui->user, StringView(minute_label), &minute, 1, 5) != 0) dirty = true;
         if (minute > 59) {
             minute = 59;

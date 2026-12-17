@@ -6,7 +6,6 @@
   "contract": "skin-changer-v1",
   "layout": {
     "GliderSpawnCall": 342,
-    "CopyNamesCall": 355,
     "WorldGameInstance": 560,
     "LocalPlayers": 56,
     "Controller": 48,
@@ -47,7 +46,6 @@
     "MapInlineBits": 16,
     "MapEntryStride": 24,
     "MapValue": 8,
-    "RefreshGetterCall": 164,
     "PaintScalarThunkCall": 178,
     "PaintArrayThunkCall": 197,
     "PaintScalarBodyCall": 44,
@@ -121,7 +119,9 @@
             "awakening.ActorAppearance": 10824,
             "awakening.ActorDisplayedFashion": 10948,
             "awakening.InventoryContainers": 288,
-            "DecorationMeshDatas": 144
+            "DecorationMeshDatas": 144,
+            "CopyNamesCall": 355,
+            "RefreshGetterCall": 164
           },
           "comment": "1.5"
         },
@@ -140,7 +140,9 @@
             "awakening.ActorAppearance": 10920,
             "awakening.ActorDisplayedFashion": 11060,
             "awakening.InventoryContainers": 304,
-            "DecorationMeshDatas": 184
+            "DecorationMeshDatas": 184,
+            "CopyNamesCall": 369,
+            "RefreshGetterCall": 171
           },
           "comment": "1.6"
         }

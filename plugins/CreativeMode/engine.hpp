@@ -198,7 +198,8 @@ public:
                             "fastgeo.SM.CreatePhysicsState.entry","fastgeo.SM.FinalizeCreatePhysicsState.entry",
                             "fastgeo.SM.DestroyPhysicsState.entry","fastgeo.FinalizeDestroyPhysicsState.entry",
                             "fastgeo.ISM.CreatePhysicsState.entry","fastgeo.ISM.FinalizeCreatePhysicsState.entry",
-                            "fastgeo.ISM.DestroyPhysicsState.entry","fastgeo.SM.GetDynProps.entry","fastgeo.ISM.GetDynProps.entry"}))
+                            "fastgeo.ISM.DestroyPhysicsState.entry","fastgeo.SM.GetDynProps.entry","fastgeo.ISM.GetDynProps.entry"},
+                           true, "layout", nullptr, false))
             LocalizedStatus("error.profile", "The compatibility profile could not be loaded");
         registry_ = Rip("ue5.GObjects");
         const auto* selected = profile_.Selected("ue5.ProcessEvent");

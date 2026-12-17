@@ -364,28 +364,27 @@ inline bool LoadFunction(const std::string_view path, FunctionInfo& function,
     return AdoptFunction(handle, object, function, detail);
 }
 
-// SetTimeOfDayNormalized(float Time) -> bool：偏移 0 处恰好一个 float 入参，可选一个
-// bool ReturnValue。游戏接受请求时返回 true，因此返回槽也必须包含在参数缓冲里，
-// 即使本插件不读取它。
-inline bool IsFloatWriter(const FunctionInfo& function) {
-    if (function.parms_size < sizeof(float) || function.parms_size > kMaximumParmsSize) return false;
-    const ParameterInfo* value = nullptr;
-    const ParameterInfo* result = nullptr;
+// SetTimeOfDayEx(float Time, bool bNeedBroadcast) -> bool：本地设置使用游戏时间单位，
+// 不接管任务的时间锁，也不请求广播。参数大小来自反射，不能用 C++ 尾部对齐后的 sizeof。
+inline bool IsTimeWriter(const FunctionInfo& function) {
+    if (function.parms_size != 6 || function.return_offset != 5 ||
+        function.parameters.size() != 3) return false;
+    bool value = false;
+    bool broadcast = false;
+    bool result = false;
     for (const ParameterInfo& parameter : function.parameters) {
-        if (parameter.name == "ReturnValue") {
-            if (result != nullptr) return false;
-            result = &parameter;
-            continue;
-        }
-        if (value != nullptr) return false;
-        value = &parameter;
+        if (parameter.name == "Time" && parameter.type == "FloatProperty" &&
+            parameter.offset == 0 && parameter.size == sizeof(float) && !value) {
+            value = true;
+        } else if (parameter.name == "bNeedBroadcast" && parameter.type == "BoolProperty" &&
+                   parameter.offset == 4 && parameter.size == 1 && !broadcast) {
+            broadcast = true;
+        } else if (parameter.name == "ReturnValue" && parameter.type == "BoolProperty" &&
+                   parameter.offset == 5 && parameter.size == 1 && !result) {
+            result = true;
+        } else return false;
     }
-    if (value == nullptr || value->type != "FloatProperty" ||
-        value->size != sizeof(float) || value->offset != 0) {
-        return false;
-    }
-    if (result != nullptr && (result->type != "BoolProperty" || result->size != 1)) return false;
-    return true;
+    return value && broadcast && result;
 }
 
 // GetTimeOfDayNormalized()：无入参，偏移 0 处一个 float ReturnValue。

@@ -64,7 +64,7 @@ constexpr std::string_view kSettingsSchema = R"json(
 )json";
 
 using CameraViewPointFn = void(ANOMALY_CALL *)(void *, double *, double *);
-using PlayerInputKeyFn = bool(ANOMALY_CALL *)(void *, const void *);
+using ControllerInputKeyFn = bool(ANOMALY_CALL *)(void *, const void *);
 // AHTPlayerCameraManager::ProcessViewRotation(float, FRotator&, FRotator&).
 // Both SDKs use three doubles for FRotator; the second argument is in XMM1.
 using ProcessViewRotationFn = void(ANOMALY_CALL *)(void *, float, double *, double *);
@@ -132,7 +132,7 @@ struct Context final {
   std::uintptr_t input_key_target{};
   std::atomic<std::uintptr_t> camera_manager{};
   std::atomic<std::uintptr_t> camera_pov{};
-  std::atomic<std::uintptr_t> player_input{};
+  std::atomic<std::uintptr_t> input_controller{};
   std::array<std::atomic<double>, 3> position{};
   std::array<std::atomic<double>, 3> rotation{};
   std::array<std::atomic<double>, 3> observed_rotation{};
@@ -429,17 +429,14 @@ bool ResolveActiveCameraManager(Context &context,
          view_point == context.view_point_target;
 }
 
-bool ResolveActivePlayerInput(Context &context,
-                              std::uintptr_t &player_input) noexcept {
-  player_input = 0;
-  std::uintptr_t controller{};
+bool ResolveInputController(Context &context,
+                            std::uintptr_t &input_controller) noexcept {
+  input_controller = 0;
   std::uintptr_t vtable{};
   std::uintptr_t input_key{};
-  return ResolveLocalPlayerController(context, controller) &&
-         ReadPointerAtOffset(context, controller, native_layout.kControllerPlayerInputOffset,
-                             player_input) &&
-         Read(context, player_input, vtable) && vtable != 0 &&
-         ReadPointerAtOffset(context, vtable, native_layout.kPlayerInputKeyVtableOffset,
+  return ResolveLocalPlayerController(context, input_controller) &&
+         Read(context, input_controller, vtable) && vtable != 0 &&
+         ReadPointerAtOffset(context, vtable, native_layout.kControllerInputKeyVtableOffset,
                              input_key) &&
          input_key == context.input_key_target;
 }
@@ -575,17 +572,17 @@ void RefreshCameraManager(Context &context) noexcept {
   }
 }
 
-void RefreshPlayerInput(Context &context) noexcept {
-  std::uintptr_t player_input{};
-  if (!ResolveActivePlayerInput(context, player_input)) {
-    context.player_input.store(0, std::memory_order_release);
+void RefreshInputController(Context &context) noexcept {
+  std::uintptr_t input_controller{};
+  if (!ResolveInputController(context, input_controller)) {
+    context.input_controller.store(0, std::memory_order_release);
     return;
   }
   const auto previous =
-      context.player_input.exchange(player_input, std::memory_order_acq_rel);
-  if (previous != player_input) {
+      context.input_controller.exchange(input_controller, std::memory_order_acq_rel);
+  if (previous != input_controller) {
     Log(context, ANOMALY_CORE_LOG_LEVEL_V1_INFO,
-        "camera tools active EnhancedPlayerInput validated");
+        "camera tools active PlayerController input validated");
   }
 }
 
@@ -1301,12 +1298,12 @@ void ANOMALY_CALL CameraViewPointDetour(void *object, double *location,
   }
 }
 
-bool ANOMALY_CALL PlayerInputKeyDetour(void *object,
+bool ANOMALY_CALL ControllerInputKeyDetour(void *object,
                                        const void *parameters) noexcept {
   Context *context = g_active.load(std::memory_order_acquire);
   AnomalyGenerationHandleV1 lease{};
   bool leased = false;
-  PlayerInputKeyFn original = nullptr;
+  ControllerInputKeyFn original = nullptr;
   try {
     if (context != nullptr && context->input_key_hook.id != 0 &&
         HookReady(context->hook)) {
@@ -1315,13 +1312,13 @@ bool ANOMALY_CALL PlayerInputKeyDetour(void *object,
                                     context->input_key_hook, &lease)
                    .code == ANOMALY_STATUS_V1_OK;
       original =
-          reinterpret_cast<PlayerInputKeyFn>(context->input_key_original);
+          reinterpret_cast<ControllerInputKeyFn>(context->input_key_original);
     }
   } catch (...) {
     original =
         context == nullptr
             ? nullptr
-            : reinterpret_cast<PlayerInputKeyFn>(context->input_key_original);
+            : reinterpret_cast<ControllerInputKeyFn>(context->input_key_original);
   }
 
   bool handled = false;
@@ -1329,7 +1326,7 @@ bool ANOMALY_CALL PlayerInputKeyDetour(void *object,
     const bool mouse_axis = IsMouseAxisInput(parameters);
     if (context != nullptr &&
         object == reinterpret_cast<void *>(
-                      context->player_input.load(std::memory_order_acquire)) &&
+                      context->input_controller.load(std::memory_order_acquire)) &&
         context->enabled.load(std::memory_order_acquire) && !mouse_axis) {
       handled = true;
     } else if (original != nullptr) {
@@ -1567,7 +1564,7 @@ AnomalyStatusV1 ANOMALY_CALL Start(void *plugin_context) {
       !MouseAxisNamesValid(*context) ||
       !ResolveSignature(*context, kCameraViewPointPattern,
                         context->view_point_target) ||
-      !ResolveSignature(*context, kPlayerInputKeyPattern,
+      !ResolveSignature(*context, kControllerInputKeyPattern,
                         context->input_key_target)) {
     return Status(ANOMALY_STATUS_V1_UNAVAILABLE,
                   "camera tools discovery signatures are unavailable");
@@ -1575,7 +1572,7 @@ AnomalyStatusV1 ANOMALY_CALL Start(void *plugin_context) {
   context->process_rotation_target = process_view_rotation_slot != 0
       ? compatibility.Address(kProcessViewRotation) : 0;
   RefreshCameraManager(*context);
-  RefreshPlayerInput(*context);
+  RefreshInputController(*context);
   AnomalyHookRequestV1 view_point_request{sizeof(view_point_request)};
   view_point_request.kind = ANOMALY_HOOK_V1_FUNCTION;
   view_point_request.target = context->view_point_target;
@@ -1597,9 +1594,9 @@ AnomalyStatusV1 ANOMALY_CALL Start(void *plugin_context) {
   AnomalyHookRequestV1 input_key_request{sizeof(input_key_request)};
   input_key_request.kind = ANOMALY_HOOK_V1_FUNCTION;
   input_key_request.target = context->input_key_target;
-  input_key_request.detour = reinterpret_cast<void *>(&PlayerInputKeyDetour);
+  input_key_request.detour = reinterpret_cast<void *>(&ControllerInputKeyDetour);
   input_key_request.label =
-      anomaly::sdk::StringView("camera-tools-player-input-key");
+      anomaly::sdk::StringView("camera-tools-controller-input-key");
   const auto input_hook_status = context->hook->create(
       context->hook->user, &input_key_request, &context->input_key_original,
       &context->input_key_hook);
@@ -1612,7 +1609,7 @@ AnomalyStatusV1 ANOMALY_CALL Start(void *plugin_context) {
     context->view_point_original = 0;
     context->input_key_hook = {};
     return Status(ANOMALY_STATUS_V1_FAILED,
-                  "PlayerInput InputKey hook creation failed");
+                  "PlayerController InputKey hook creation failed");
   }
 
   if (!RegisterToggleHotkey(
@@ -1735,7 +1732,7 @@ AnomalyStatusV1 ANOMALY_CALL Stop(void *plugin_context, std::uint32_t) {
     if (task.id != 0 && SchedulerReady(context->scheduler))
       static_cast<void>(context->scheduler->cancel(context->scheduler->user, task));
   }
-  context->player_input.store(0, std::memory_order_release);
+  context->input_controller.store(0, std::memory_order_release);
   if (context->settings_revision.load(std::memory_order_acquire) !=
           context->persisted_settings_revision.load(
               std::memory_order_acquire) &&
@@ -1762,7 +1759,7 @@ void ANOMALY_CALL Update(void *plugin_context, const double delta_seconds) {
     return;
   try {
     RefreshCameraManager(*context);
-    RefreshPlayerInput(*context);
+    RefreshInputController(*context);
     SyncStreamingSourceOverride(*context);
     UpdateFreeCamera(*context, delta_seconds);
     context->developer_mode.store(DeveloperModeEnabled(context->ui),

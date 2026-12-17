@@ -9,7 +9,6 @@
     "kGameInstanceLocalPlayersOffset": 56,
     "kLocalPlayerControllerOffset": 48,
     "kControllerCameraManagerOffset": 896,
-    "kControllerPlayerInputOffset": 1088,
     "kCameraManagerViewPitchMinOffset": 13964,
     "kCameraManagerViewPitchMaxOffset": 13968,
     "kCameraManagerViewYawMinOffset": 13972,
@@ -17,7 +16,6 @@
     "kCameraViewPointVtableOffset": 2128,
     "kCameraPovAccessorVtableOffset": 1952,
     "kCameraPovFovOffset": 48,
-    "kPlayerInputKeyVtableOffset": 696,
     "kInputKeyEventArgsKeyOffset": 16,
     "kNamePoolBlocksOffset": 16,
     "kNameBlockBits": 16,
@@ -25,7 +23,8 @@
     "kNameLengthShift": 6,
     "kMouseXNameId": 4815,
     "kMouseYNameId": 4819,
-    "kMouse2DNameId": 4823
+    "kMouse2DNameId": 4823,
+    "kControllerInputKeyVtableOffset": 3528
   },
   "symbols": [
     {
@@ -80,11 +79,11 @@
       ]
     },
     {
-      "name": "kPlayerInputKeyPattern",
+      "name": "kControllerInputKeyPattern",
       "candidates": [
         {
-          "pattern": "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 48 89 7C 24 20 41 54 41 56 41 57 48 83 EC 30 48 8B 01 4C 8B FA 4C 8B E1 FF 90 80 01 00 00 48 85 C0",
-          "entry": "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 48 89 7C 24 20 41 54 41 56 41 57 48 83 EC 30 48 8B 01 4C 8B FA 4C 8B E1 FF 90 80 01 00 00 48 85 C0",
+          "pattern": "48 89 6C 24 18 57 48 83 EC 40 48 8B EA 48 8B F9 48 8B 4A 10 48 8B 52 18 48 89 4C 24 20 4C 8B 45 20 48 89 54 24 28 4C 89 44 24 30 4D 85 C0",
+          "entry": "48 89 6C 24 18 57 48 83 EC 40 48 8B EA 48 8B F9",
           "values": {}
         }
       ]

@@ -1681,7 +1681,7 @@ static int run_call_test(void) {
 static int run_softclassref_test(void) {
     static wchar_t path_buffer[600];
     static const wchar_t* kPath =
-        L"/Game/Blueprints/Character/Monster/NPC_Sub_fs_Simple_think.NPC_Sub_fs_Simple_think_C";
+        L"/Game/Blueprints/Character/Npc/NPC_Sub/NPC_Sub_fs/NPC_Sub_fs_Simple/NPC_Sub_fs_Simple_think.NPC_Sub_fs_Simple_think_C";
     AnomalyGenerationHandleV1 handle = {0u, 0u};
     AnomalyGenerationHandleV1 lib_handle = {0u, 0u};
     uintptr_t lib_class = 0u;
@@ -1952,7 +1952,7 @@ static uintptr_t find_class_from_world(const char* class_name_substring) {
 // 用 GameplayStatics 两步生成 NPC;do_call=0 只打印参数表(安全)
 static int run_spawn(int do_call) {
     static const wchar_t* kTarget =
-        L"/Game/Blueprints/Character/Monster/NPC_Sub_fs_Simple_think.NPC_Sub_fs_Simple_think_C";
+        L"/Game/Blueprints/Character/Npc/NPC_Sub/NPC_Sub_fs/NPC_Sub_fs_Simple/NPC_Sub_fs_Simple_think.NPC_Sub_fs_Simple_think_C";
     AnomalyGenerationHandleV1 cls_handle = {0u, 0u};
     uintptr_t lib_cdo = 0u;
     uintptr_t pawn = 0u;
@@ -1998,7 +1998,7 @@ static int run_spawn(int do_call) {
     if (npc_class == 0u) {
         AnomalyGenerationHandleV1 fallback_handle = {0u, 0u};
         if (ok(g_objects->find_exact(g_objects->user, sv(
-                "/Game/Blueprints/Character/Monster/NPC_Sub_fs_Simple_think.NPC_Sub_fs_Simple_think_C"),
+                "/Game/Blueprints/Character/Npc/NPC_Sub/NPC_Sub_fs/NPC_Sub_fs_Simple/NPC_Sub_fs_Simple_think.NPC_Sub_fs_Simple_think_C"),
                 &fallback_handle))) {
             npc_class = object_by_handle(fallback_handle);
         }
@@ -2946,7 +2946,7 @@ static int build_soft_class_ref(uintptr_t lib_cdo, const wchar_t* path, uint8_t*
 // do_call=0 只组装并打印(安全);do_call=1 真正调用 SummonAI
 static int run_summon(int do_call) {
     static const wchar_t* kTarget =
-        L"/Game/Blueprints/Character/Monster/NPC_Sub_fs_Simple_think.NPC_Sub_fs_Simple_think_C";
+        L"/Game/Blueprints/Character/Npc/NPC_Sub/NPC_Sub_fs/NPC_Sub_fs_Simple/NPC_Sub_fs_Simple_think.NPC_Sub_fs_Simple_think_C";
     // transform 取值的候选路径,逐个尝试:很多 native getter 并没有反射成 UFUNCTION
     static const char* kTransformPaths[] = {
         "/Script/Engine.Actor:GetActorTransform",
@@ -3083,7 +3083,7 @@ static int run_summon(int do_call) {
 static int run_softclass_test(void) {
     static wchar_t path_buffer[600];
     static const wchar_t* kPath =
-        L"/Game/Blueprints/Character/Monster/NPC_Sub_fs_Simple_think.NPC_Sub_fs_Simple_think_C";
+        L"/Game/Blueprints/Character/Npc/NPC_Sub/NPC_Sub_fs/NPC_Sub_fs_Simple/NPC_Sub_fs_Simple_think.NPC_Sub_fs_Simple_think_C";
     AnomalyGenerationHandleV1 handle = {0u, 0u};
     AnomalyGenerationHandleV1 lib_handle = {0u, 0u};
     uintptr_t func = 0u;

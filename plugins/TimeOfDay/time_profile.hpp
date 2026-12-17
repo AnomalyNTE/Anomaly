@@ -30,6 +30,7 @@ struct Layout final {
     std::uint32_t ObjectStride{};
     std::uint32_t RipDisplacement{};
     std::uint32_t RipSize{};
+    std::uint32_t timeOfDayUnitsPerDay{};
 };
 
 inline Layout native_layout;
@@ -72,7 +73,8 @@ inline bool LoadCompatibility(const AnomalyHostApiV1* host) noexcept {
         parsed.ObjectStride = compatibility.Value("ObjectStride", 4096, 1);
         parsed.RipDisplacement = compatibility.Value("RipDisplacement", 64, 1);
         parsed.RipSize = compatibility.Value("RipSize", 64, 1);
-        if (parsed.ObjectsPerChunk == 0 ||
+        parsed.timeOfDayUnitsPerDay = compatibility.Value("timeOfDayUnitsPerDay", 1000000);
+        if (parsed.timeOfDayUnitsPerDay == 0 || parsed.ObjectsPerChunk == 0 ||
             parsed.RipSize < parsed.RipDisplacement + sizeof(std::int32_t) ||
             parsed.ObjectStride < parsed.RegistrySerial + sizeof(std::uint32_t) ||
             parsed.ObjectStride % alignof(std::uintptr_t) != 0) {

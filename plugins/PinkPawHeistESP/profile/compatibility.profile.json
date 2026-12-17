@@ -10,7 +10,6 @@
     "kLocalPlayerControllerOffset": 48,
     "kControllerPlayerStateOffset": 720,
     "kActorRootComponentOffset": 456,
-    "kRobBankContainerInterfaceOffset": 872,
     "kRobBankPickupVtableSlot": 24,
     "kObjectInternalIndexOffset": 12,
     "kObjectClassOffset": 16,
@@ -143,6 +142,7 @@
           "pattern": "48 89 6C 24 10 48 89 74 24 18 48 89 7C 24 20 41 56 48 83 EC 20 80 B9 48 2B 00 00 00 48 8B F2 48 8B F9 0F 84 A4 00 00 00",
           "entry": "48 89 6C 24 10 48 89 74 24 18 48 89 7C 24 20 41 56 48 83 EC 20",
           "values": {
+            "kRobBankContainerInterfaceOffset": 872,
             "kRobBankCanInteractOffset": 3104,
             "kRobBankPointUidOffset": 2984,
             "kRobBankAwardDropIdOffset": 3088,
@@ -154,6 +154,7 @@
           "pattern": "48 89 6C 24 10 48 89 74 24 18 48 89 7C 24 20 41 56 48 83 EC 20 80 B9 C8 2B 00 00 00 4C 8B F2 48 8B F9 0F 84 ?? ?? ?? ?? 48 81 C1 C0 2B 00 00 E8 ?? ?? ?? ?? 84 C0 0F 84 ?? ?? ?? ?? 48 8D 8F C0 2B 00 00 E8 ?? ?? ?? ?? 48 8B 8F A8 2A 00 00",
           "entry": "48 89 6C 24 10 48 89 74 24 18 48 89 7C 24 20 41 56 48 83 EC 20 80 B9 C8 2B 00 00 00 4C 8B F2 48 8B F9 0F 84",
           "values": {
+            "kRobBankContainerInterfaceOffset": 952,
             "kRobBankCanInteractOffset": 3208,
             "kRobBankPointUidOffset": 3088,
             "kRobBankAwardDropIdOffset": 3192,

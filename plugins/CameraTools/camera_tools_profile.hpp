@@ -10,11 +10,10 @@ struct Layout {
     std::uint32_t kGameInstanceLocalPlayersOffset{};
     std::uint32_t kLocalPlayerControllerOffset{};
     std::uint32_t kControllerCameraManagerOffset{};
-    std::uint32_t kControllerPlayerInputOffset{};
     std::uint32_t kCameraViewPointVtableOffset{};
     std::uint32_t kCameraPovAccessorVtableOffset{};
     std::uint32_t kCameraPovFovOffset{};
-    std::uint32_t kPlayerInputKeyVtableOffset{};
+    std::uint32_t kControllerInputKeyVtableOffset{};
     std::uint32_t kInputKeyEventArgsKeyOffset{};
     std::uint32_t kCameraManagerViewPitchMinOffset{};
     std::uint32_t kCameraManagerViewPitchMaxOffset{};
@@ -41,11 +40,10 @@ inline bool LoadCompatibility(const AnomalyHostApiV1* host) noexcept {
         parsed.kGameInstanceLocalPlayersOffset = compatibility.Value("kGameInstanceLocalPlayersOffset", 16384);
         parsed.kLocalPlayerControllerOffset = compatibility.Value("kLocalPlayerControllerOffset", 16384);
         parsed.kControllerCameraManagerOffset = compatibility.Value("kControllerCameraManagerOffset", 16384);
-        parsed.kControllerPlayerInputOffset = compatibility.Value("kControllerPlayerInputOffset", 16384);
         parsed.kCameraViewPointVtableOffset = compatibility.Value("kCameraViewPointVtableOffset", 16384);
         parsed.kCameraPovAccessorVtableOffset = compatibility.Value("kCameraPovAccessorVtableOffset", 16384);
         parsed.kCameraPovFovOffset = compatibility.Value("kCameraPovFovOffset", 16384);
-        parsed.kPlayerInputKeyVtableOffset = compatibility.Value("kPlayerInputKeyVtableOffset", 16384);
+        parsed.kControllerInputKeyVtableOffset = compatibility.Value("kControllerInputKeyVtableOffset", 16384);
         parsed.kInputKeyEventArgsKeyOffset = compatibility.Value("kInputKeyEventArgsKeyOffset", 16384);
         parsed.kCameraManagerViewPitchMinOffset = compatibility.Value("kCameraManagerViewPitchMinOffset", 262144, 4);
         parsed.kCameraManagerViewPitchMaxOffset = compatibility.Value("kCameraManagerViewPitchMaxOffset", 262144, 4);
@@ -80,13 +78,10 @@ inline constexpr std::string_view kCameraViewPointPattern = "kCameraViewPointPat
 
 inline constexpr std::string_view kFNamePoolPattern = "kFNamePoolPattern";
 
-// One 48-byte signature written across three source lines; the compiler concatenates
-// the literals, so the host always resolves the whole instruction run. Do not read the
-// trailing `FF 90 80 01 00 00 48 85 C0` as an anchor on its own: that fragment alone
-// hits the scanner's match cap (it is just `call [rax+0x180]; test rax, rax`), which is
-// why a per-line extraction reports it as ambiguous while the joined pattern resolves
-// to exactly one site.
-inline constexpr std::string_view kPlayerInputKeyPattern = "kPlayerInputKeyPattern";
+// Intercept the controller before it forwards the same FInputKeyParams to PlayerInput.
+// FreeFly owns the PlayerInput hook; keeping distinct targets allows either plugin to
+// start or unload independently without sharing trampolines.
+inline constexpr std::string_view kControllerInputKeyPattern = "kControllerInputKeyPattern";
 
 inline constexpr std::uint32_t kGWorldResolveOffset = 3;
 inline constexpr std::uint32_t kGWorldInstructionSize = 7;

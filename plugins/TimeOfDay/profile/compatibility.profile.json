@@ -24,7 +24,8 @@
     "ObjectsPerChunk": 65536,
     "ObjectStride": 24,
     "RipDisplacement": 3,
-    "RipSize": 7
+    "RipSize": 7,
+    "timeOfDayUnitsPerDay": 2400
   },
   "symbols": [
     {

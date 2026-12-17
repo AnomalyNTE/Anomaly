@@ -453,7 +453,16 @@ struct GameBridge::Impl {
             expected = sizeof(NotifyParameters);
             Parameter(pointer, "pInventory", "ObjectProperty", offsetof(NotifyParameters, inventory), sizeof(std::uintptr_t));
             Parameter(pointer, "NotifyType", "EnumProperty", offsetof(NotifyParameters, type), sizeof(std::uint8_t));
-            Parameter(pointer, "Items", "ArrayProperty", offsetof(NotifyParameters, items), sizeof(Array), "HTItemNetInfo");
+            if (V("notificationItemPayload")) {
+                const auto payload = Property(pointer, "ItemPayload", "ArrayProperty", offsetof(NotifyParameters, items), sizeof(Array));
+                const auto inner = Field<std::uintptr_t>(payload, "arrayInner");
+                const auto inner_class = Field<std::uintptr_t>(inner, "fieldClass");
+                if (Name(Field<std::uint32_t>(inner_class, "fieldClassName")) != "ByteProperty" ||
+                    Field<std::int32_t>(inner, "propertyElementSize") != sizeof(std::uint8_t))
+                    Fail("Inventory notification payload must contain bytes");
+            } else {
+                Parameter(pointer, "Items", "ArrayProperty", offsetof(NotifyParameters, items), sizeof(Array), "HTItemNetInfo");
+            }
             Parameter(pointer, "Parameters", "StructProperty", offsetof(NotifyParameters, parameters), sizeof(NotifyParameters::parameters), "ParameterWrapperArray");
         } else if (symbol == "set-locked" || symbol == "set-discarded") {
             // UFunction ParmsSize ends at the bool, before C++ tail padding.
@@ -2137,7 +2146,7 @@ bool GameBridge::Load(const AnomalyHostApiV1* api, std::string& error) {
         const auto instruction = self.profile.Address("object-registry");
         const auto displacement = self.ReadValue<std::int32_t>(instruction + self.V("registryRipOffset"));
         self.registry = instruction + self.V("registryInstructionSize") + displacement - self.V("registrySubtract");
-        if (self.V("registryChunkSize") == 0 || self.V("mapSize") < sizeof(Array) ||
+        if (self.V("notificationItemPayload") > 1 || self.V("registryChunkSize") == 0 || self.V("mapSize") < sizeof(Array) ||
             self.V("gridMaximum") != 5 || self.V("gridMinimum") != 1)
             Fail("Unsupported equipment Profile contract");
         self.running.store(true, std::memory_order_release);
