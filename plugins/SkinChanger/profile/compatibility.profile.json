@@ -140,7 +140,9 @@
             "awakening.ActorAppearance": 10920,
             "awakening.ActorDisplayedFashion": 11060,
             "awakening.InventoryContainers": 304,
-            "DecorationMeshDatas": 184
+            "DecorationMeshDatas": 184,
+            "CopyNamesCall": 369,
+            "RefreshGetterCall": 171
           },
           "comment": "1.6"
         }
