@@ -2208,6 +2208,56 @@ bool RefreshPickedUpCatalog(Context& context) noexcept {
     return true;
 }
 
+// The reflected parameter size excludes the C++ structure's tail padding.
+// 1.5 ends after index; 1.6 also receives bInConfirmRequest, left false.
+struct ServerInteractParameters final {
+    std::uintptr_t actor{};
+    std::int32_t index{};
+    std::uint8_t confirm_request{};
+};
+static_assert(offsetof(ServerInteractParameters, index) == sizeof(std::uintptr_t));
+static_assert(offsetof(ServerInteractParameters, confirm_request) ==
+              sizeof(std::uintptr_t) + sizeof(std::int32_t));
+
+bool ServerInteractParametersMatch(Context& context, const std::uintptr_t function) noexcept {
+    struct Parameter final {
+        std::string_view name;
+        std::string_view type;
+        std::int32_t offset;
+        std::int32_t size;
+    };
+    const std::array<Parameter, 3> expected{{
+        {"InteractActor", "ObjectProperty", offsetof(ServerInteractParameters, actor), sizeof(std::uintptr_t)},
+        {"InteractIndex", "IntProperty", offsetof(ServerInteractParameters, index), sizeof(std::int32_t)},
+        {"bInConfirmRequest", "BoolProperty", offsetof(ServerInteractParameters, confirm_request), sizeof(std::uint8_t)}}};
+    const auto count = 2U + native_layout.serverInteractConfirmRequest;
+    std::uintptr_t property{};
+    if (!Read(reinterpret_cast<const void*>(function + native_layout.kUStructPropertyLinkOffset), property)) return false;
+    std::uint32_t seen{};
+    for (std::uint32_t i{}; i != count; ++i) {
+        if (property == 0) return false;
+        std::uint32_t name_id{};
+        std::uintptr_t field_class{};
+        std::uint32_t type_id{};
+        std::int32_t offset{}, size{};
+        if (!Read(reinterpret_cast<const void*>(property + native_layout.kFFieldNameOffset), name_id) ||
+            !Read(reinterpret_cast<const void*>(property + native_layout.kFFieldClassOffset), field_class) ||
+            !Read(reinterpret_cast<const void*>(field_class + native_layout.kFFieldClassNameOffset), type_id) ||
+            !Read(reinterpret_cast<const void*>(property + native_layout.kFPropertyOffsetInternalOffset), offset) ||
+            !Read(reinterpret_cast<const void*>(property + native_layout.kFPropertyElementSizeOffset), size)) return false;
+        const auto name = ResolveName(context.names, name_id);
+        std::uint32_t match{};
+        for (std::uint32_t p{}; p != count; ++p) {
+            if (name == expected[p].name && ResolveName(context.names, type_id) == expected[p].type &&
+                offset == expected[p].offset && size == expected[p].size) match = 1U << p;
+        }
+        if (match == 0 || (seen & match) != 0) return false;
+        seen |= match;
+        if (!Read(reinterpret_cast<const void*>(property + native_layout.kFPropertyLinkNextOffset), property)) return false;
+    }
+    return property == 0;
+}
+
 bool GetPlayerController(Context& context) noexcept {
     if (context.controller != 0) return true;
     if (context.g_world_address == 0 &&
@@ -2252,7 +2302,10 @@ bool GetPlayerController(Context& context) noexcept {
     }
     std::uintptr_t fn{};
     if (!FindFunction(context.names, controller_class, "ServerInteract",
-                      2, 12, fn)) {
+                      static_cast<std::uint8_t>(2U + native_layout.serverInteractConfirmRequest),
+                      static_cast<std::uint16_t>(offsetof(ServerInteractParameters, confirm_request) +
+                                                 native_layout.serverInteractConfirmRequest), fn) ||
+        !ServerInteractParametersMatch(context, fn)) {
         return false;
     }
     context.controller = controller;
@@ -4539,8 +4592,7 @@ void Tick(Context& context) {
                  context.target_actor + InteractFinishOffset(context, context.target_actor)),
              baseline);
         context.interact_baseline = baseline;
-        std::uint8_t params[12]{};
-        std::memcpy(params, &context.target_actor, sizeof(context.target_actor));
+        ServerInteractParameters params{context.target_actor};
         ShopTakeResult shop_result = ShopTakeResult::retry;
         InteractProbe shop_probe{};
         const bool triggered = p.category == "shop_steal"
@@ -4548,7 +4600,7 @@ void Tick(Context& context) {
                                           &shop_probe),
                shop_result == ShopTakeResult::triggered)
             : Invoke(context, reinterpret_cast<void*>(context.controller),
-                     reinterpret_cast<void*>(context.server_interact_fn), params);
+                     reinterpret_cast<void*>(context.server_interact_fn), &params);
         if (triggered) {
             context.interacted = true;
             if (p.category == "shop_steal") {

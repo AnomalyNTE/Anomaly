@@ -2,6 +2,7 @@
 #include <anomaly/sdk/profile.hpp>
 namespace box_auto_compat {
 struct Layout {
+    std::uint32_t serverInteractConfirmRequest{};
     std::uint32_t kInteractEntryStride{};
     std::ptrdiff_t kGObjectsAddend{};
     std::uintptr_t kObjectItemsOffset{};
@@ -21,6 +22,7 @@ struct Layout {
     std::int64_t kUFieldNextOffset{};
     std::int64_t kFFieldNameOffset{};
     std::int64_t kFFieldClassOffset{};
+    std::int64_t kFFieldClassNameOffset{};
     std::int64_t kFPropertyArrayDimOffset{};
     std::int64_t kFPropertyElementSizeOffset{};
     std::int64_t kFPropertyOffsetInternalOffset{};
@@ -126,6 +128,7 @@ inline bool LoadCompatibility(const AnomalyHostApiV1* host) noexcept {
     try {
         if (!compatibility.Load(host,"compatibility.profile.json",{"nte", "HTGame.exe", ".text", "box-auto-v1"}, {"ProcessEvent.entry"}, true, "layout")) return false;
         Layout parsed;
+        parsed.serverInteractConfirmRequest = compatibility.Value("serverInteractConfirmRequest", 1);
         parsed.kGObjectsAddend = -static_cast<std::ptrdiff_t>(compatibility.Value("kGObjectsAddendMagnitude",65536));
         parsed.kObjectItemsOffset = compatibility.Value("kObjectItemsOffset",65536);
         parsed.kObjectMaxCountOffset = compatibility.Value("kObjectMaxCountOffset",65536);
@@ -144,6 +147,7 @@ inline bool LoadCompatibility(const AnomalyHostApiV1* host) noexcept {
         parsed.kUFieldNextOffset = compatibility.Value("kUFieldNextOffset",65536);
         parsed.kFFieldNameOffset = compatibility.Value("kFFieldNameOffset",65536);
         parsed.kFFieldClassOffset = compatibility.Value("kFFieldClassOffset",65536);
+        parsed.kFFieldClassNameOffset = compatibility.Value("kFFieldClassNameOffset",65536);
         parsed.kFPropertyArrayDimOffset = compatibility.Value("kFPropertyArrayDimOffset",65536);
         parsed.kFPropertyElementSizeOffset = compatibility.Value("kFPropertyElementSizeOffset",65536);
         parsed.kFPropertyOffsetInternalOffset = compatibility.Value("kFPropertyOffsetInternalOffset",65536);
