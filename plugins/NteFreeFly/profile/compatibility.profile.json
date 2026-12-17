@@ -1,0 +1,92 @@
+{
+  "schemaVersion": 1,
+  "game": "nte",
+  "module": "HTGame.exe",
+  "section": ".text",
+  "contract": "b1ank-character-flight-v1",
+  "layout": {
+    "ObjectIndex": 12,
+    "ObjectClass": 16,
+    "ObjectName": 24,
+    "Super": 64,
+    "PropertyLink": 112,
+    "FieldClass": 8,
+    "FieldClassName": 0,
+    "FieldName": 32,
+    "PropertySize": 52,
+    "PropertyOffset": 68,
+    "PropertyNext": 72,
+    "FunctionFlags": 176,
+    "FunctionCount": 180,
+    "FunctionSize": 182,
+    "RegistryCount": 36,
+    "RegistryItems": 16,
+    "ItemStride": 24,
+    "Serial": 16,
+    "ChunkSize": 65536,
+    "RegistryLoad": 0,
+    "RegistrySubtract": 16,
+    "ObjectFlags": 8,
+    "BoolMetadata": 112,
+    "InputKeyNameOffset": 16,
+    "InputKeyEventOffset": 40,
+    "InputKeyVtableSlot": 696
+  },
+  "symbols": [
+    {
+      "name": "Objects",
+      "candidates": [
+        {
+          "pattern": "48 8B 05 ?? ?? ?? ?? 48 8B 0C C8 48 8B 04 D1 C3 33 C0 48 8B 00 C3",
+          "entry": "48 8B 05",
+          "values": {}
+        }
+      ]
+    },
+    {
+      "name": "InputJump",
+      "candidates": [
+        {
+          "pattern": "48 89 5C 24 18 55 48 83 EC 20 48 8B 01 48 8B EA 48 8B D9 FF 90 ?? ?? ?? ?? 48 85 C0 74 ?? BA 42 00 00 00 48 8B C8 E8 ?? ?? ?? ?? 84 C0 0F 85 ?? ?? ?? ?? 48 8B CB E8 ?? ?? ?? ?? 84 C0 0F 84",
+          "entry": "48 89 5C 24 18 55 48 83 EC 20",
+          "values": {}
+        },
+        {
+          "pattern": "48 89 5C 24 18 55 48 83 EC 20 48 8B EA 48 8B D9 E8 ?? ?? ?? ?? 84 C0 0F 84 ?? ?? ?? ?? 48 8B CB E8 ?? ?? ?? ?? 84 C0 0F 84",
+          "entry": "48 89 5C 24 18 55 48 83 EC 20",
+          "values": {}
+        }
+      ]
+    },
+    {
+      "name": "StartSprint",
+      "candidates": [
+        {
+          "pattern": "40 53 48 83 EC 40 80 B9 ?? ?? ?? ?? 00 48 8B D9 0F 84 ?? ?? ?? ?? 80 B9 ?? ?? ?? ?? 00 0F 85 ?? ?? ?? ?? F6 81 ?? ?? ?? ?? 02",
+          "entry": "40 53 48 83 EC 40",
+          "values": {}
+        }
+      ]
+    },
+    {
+      "name": "PlayerJump",
+      "candidates": [
+        {
+          "pattern": "48 89 74 24 20 55 57 41 57 48 8D 6C 24 B9 48 81 EC A0 00 00 00 33 F6 44 0F B6 FA 89 75 77 48 8B F9 E8 ?? ?? ?? ?? 84 C0 0F 84",
+          "entry": "48 89 74 24 20 55 57 41 57",
+          "values": {}
+        }
+      ]
+    },
+    {
+      "name": "PlayerInputKey",
+      "candidates": [
+        {
+          "pattern": "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 48 89 7C 24 20 41 54 41 56 41 57 48 83 EC 30 48 8B 01 4C 8B FA 4C 8B E1 FF 90 80 01 00 00 48 85 C0",
+          "entry": "48 89 5C 24 08 48 89 6C 24 10",
+          "values": {}
+        }
+      ]
+    }
+  ]
+}

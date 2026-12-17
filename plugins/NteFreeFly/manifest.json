@@ -1,39 +1,114 @@
 {
   "schemaVersion": 2,
   "id": "mou-mou-sama.nte-free-fly",
-  "name": "Free Fly",
-  "description": "Hold WASD to move horizontally, Space to ascend and Ctrl to descend: the character flies freely and passes through walls.",
-  "author": "Mou-Mou-SaMa",
-  "license": "MIT",
+  "name": "Free Flight",
+  "description": "View-relative character flight using Walking-mode movement, root-motion control and reversible character state.",
+  "author": "b1ank",
+  "license": "AGPL-3.0-only",
   "audience": "user",
-  "version": "1.6.0",
+  "version": "1.7.0",
   "entry": "plugin.dll",
-  "api": {"major": 1, "minMinor": 0, "maxMinor": 0},
-  "games": ["nte"],
-  "builds": ["nte-*"],
+  "api": {
+    "major": 1,
+    "minMinor": 0,
+    "maxMinor": 0
+  },
+  "games": [
+    "nte"
+  ],
+  "builds": [
+    "nte-*"
+  ],
   "loadPhase": "game-ready",
   "services": [
-    {"id": "anomaly.scheduler", "minVersion": 1},
-    {"id": "anomaly.core", "minVersion": 1},
-    {"id": "anomaly.ui", "minVersion": 1},
-    {"id": "anomaly.localization", "minVersion": 1},
-    {"id": "anomaly.input", "minVersion": 1},
-    {"id": "anomaly.config", "minVersion": 1, "optional": true},
-    {"id": "anomaly.json", "minVersion": 1, "optional": true},
-    {"id": "anomaly.nte.session", "minVersion": 1, "optional": true},
-    {"id": "anomaly.nte.player", "minVersion": 1, "optional": true},
-    {"id": "anomaly.nte.player-teleport", "minVersion": 1, "optional": true},
-    {"id": "anomaly.nte.player-hold", "minVersion": 1, "optional": true}
+    {
+      "id": "anomaly.ui",
+      "minVersion": 1
+    },
+    {
+      "id": "anomaly.window",
+      "minVersion": 1
+    },
+    {
+      "id": "anomaly.localization",
+      "minVersion": 1
+    },
+    {
+      "id": "anomaly.core",
+      "minVersion": 1
+    },
+    {
+      "id": "anomaly.input",
+      "minVersion": 1
+    },
+    {
+      "id": "anomaly.config",
+      "minVersion": 1
+    },
+    {
+      "id": "anomaly.scheduler",
+      "minVersion": 1
+    },
+    {
+      "id": "anomaly.game-lifecycle",
+      "minVersion": 1
+    },
+    {
+      "id": "anomaly.profile",
+      "minVersion": 1
+    },
+    {
+      "id": "anomaly.json",
+      "minVersion": 1
+    },
+    {
+      "id": "anomaly.interop.signature",
+      "minVersion": 1
+    },
+    {
+      "id": "anomaly.ue5.objects",
+      "minVersion": 1
+    },
+    {
+      "id": "anomaly.ue5.names",
+      "minVersion": 1
+    },
+    {
+      "id": "anomaly.ue5.framework",
+      "minVersion": 1
+    },
+    {
+      "id": "anomaly.ue5.process-event",
+      "minVersion": 1
+    },
+    {
+      "id": "anomaly.nte.player",
+      "minVersion": 1
+    },
+    {
+      "id": "anomaly.nte.session",
+      "minVersion": 1
+    },
+    {
+      "id": "anomaly.interop.hook",
+      "minVersion": 1
+    }
   ],
   "capabilities": [
-    "scheduler",
     "ui",
+    "ui-window",
     "input",
+    "memory-read",
+    "memory-write",
     "configuration",
+    "scheduler",
     "json",
-    "nte-session-snapshot",
+    "interop-signature",
+    "ue5-objects",
+    "ue5-names",
+    "game-events",
     "nte-player-snapshot",
-    "nte-player-teleport",
-    "nte-player-hold"
+    "nte-session-snapshot",
+    "interop-hook"
   ]
 }

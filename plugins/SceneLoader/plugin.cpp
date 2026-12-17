@@ -12,6 +12,7 @@
 #include <memory>
 #include <string>
 #include <vector>
+#include "anomaly/sdk/config_save_queue.hpp"
 #include "anomaly/sdk/localization.hpp"
 #include "access.hpp"
 #include "model.hpp"
@@ -35,7 +36,11 @@ std::atomic_uint64_t return_entrance{},return_ack{};
 std::atomic_bool force_return{},dismiss_error{};
 std::string big_world;
 std::array<double,3> last_world_position{};
-bool have_world_position{},only_verified{true};
+bool have_world_position{},only_verified{true},filter_unusable{true};
+std::unique_ptr<anomaly::sdk::ConfigSaveQueue> config_queue;
+constexpr std::string_view kConfigId = "settings";
+constexpr std::string_view kConfigSchema =
+    R"({"type":"object","additionalProperties":false,"properties":{"onlyAvailable":{"type":"boolean"},"onlyVerified":{"type":"boolean"},"filterUnusable":{"type":"boolean"}}})";
 uint64_t return_queued_at{};
 struct ReturnPoint {FName id;std::array<double,3> position;};
 std::vector<ReturnPoint> return_points;
@@ -514,6 +519,54 @@ bool EnsureWindow() {
     spec.initial_width=560;spec.initial_height=570;spec.minimum_width=360;spec.minimum_height=350;spec.maximum_width=950;spec.maximum_height=950;spec.default_open=1;
     return windows->register_window(windows->user,&spec,&window).code==0 && window.id;
 }
+void QueueFilterSettings() noexcept {
+    if(!config_queue) return;
+    try {
+        const std::string doc = std::string(R"({"onlyAvailable":)") + (only_available ? "true" : "false") +
+            R"(,"onlyVerified":)" + (only_verified ? "true" : "false") +
+            R"(,"filterUnusable":)" + (filter_unusable ? "true" : "false") + "}";
+        static_cast<void>(config_queue->Queue(doc));
+    } catch(...) {}
+}
+void LoadFilterSettings(const AnomalyHostApiV1* host) noexcept {
+    only_available = true;
+    only_verified = true;
+    filter_unusable = true;
+    try {
+        config_queue = std::make_unique<anomaly::sdk::ConfigSaveQueue>();
+        const auto* config = Host(host).Query<AnomalyConfigServiceV1>(ANOMALY_CONFIG_SERVICE_V1_ID).get();
+        if(!config || config->struct_size < sizeof(*config) || !config->register_schema || !config->read || !config->write_atomic) return;
+        AnomalyGenerationHandleV1 schema{};
+        if(!Succeeded(config->register_schema(config->user, StringView(kConfigId), 1,
+                {reinterpret_cast<const uint8_t*>(kConfigSchema.data()), kConfigSchema.size()}, &schema))) return;
+        config_queue->Bind(host, config, kConfigId, 1);
+        std::array<uint8_t, 512> buf{};
+        size_t size = buf.size();
+        uint32_t version{};
+        const auto st = config->read(config->user, StringView(kConfigId), &version, {buf.data(), buf.size()}, &size);
+        if(!Succeeded(st) || version != 1 || size == 0 || size > buf.size()) return;
+        const auto* json = Host(host).Query<AnomalyJsonServiceV1>(ANOMALY_JSON_SERVICE_V1_ID).get();
+        if(!json || json->struct_size < sizeof(*json) || !json->parse || !json->release || !json->object_find || !json->boolean_value) return;
+        AnomalyGenerationHandleV1 root{};
+        if(!Succeeded(json->parse(json->user, {reinterpret_cast<const char*>(buf.data()), size}, &root)) || !root.id) return;
+        const auto read_bool = [&](std::string_view key, bool& target) {
+            AnomalyGenerationHandleV1 child{};
+            if(Succeeded(json->object_find(json->user, root, StringView(key), &child)) && child.id) {
+                int32_t value{};
+                if(Succeeded(json->boolean_value(json->user, child, &value))) target = value != 0;
+                static_cast<void>(json->release(json->user, child));
+            }
+        };
+        read_bool("onlyAvailable", only_available);
+        read_bool("onlyVerified", only_verified);
+        read_bool("filterUnusable", filter_unusable);
+        static_cast<void>(json->release(json->user, root));
+    } catch(...) {
+        only_available = true;
+        only_verified = true;
+        filter_unusable = true;
+    }
+}
 AnomalyStatusV1 ANOMALY_CALL Load(const AnomalyHostApiV1* host,void** context) noexcept {
     if (!scene_profile::LoadCompatibility(host)) return {ANOMALY_STATUS_V1_UNAVAILABLE,0,{}};
     const auto& layout=scene_profile::native_layout;
@@ -527,21 +580,23 @@ AnomalyStatusV1 ANOMALY_CALL Load(const AnomalyHostApiV1* host,void** context) n
     world_service=Host(host).Query<AnomalyUe5WorldServiceV1>(ANOMALY_UE5_WORLD_SERVICE_V1_ID).get();
     windows=Host(host).Query<AnomalyWindowServiceV1>(ANOMALY_WINDOW_SERVICE_V1_ID).get();
     events=Host(host).Query<AnomalyUe5ProcessEventServiceV1>(ANOMALY_UE5_PROCESS_EVENT_SERVICE_V1_ID).get();
+    LoadFilterSettings(host);
     if(context) *context=nullptr;return Ok();
 }
 AnomalyStatusV1 ANOMALY_CALL Start(void*) noexcept {
     registry=world_slot=text_string=error_exit_exec=delegate_remove=deactivate_signal=0;retry_init=next_tick=next_catalog={};functions.clear();missing_functions.clear();offsets.clear();
     window=level_table=transfer_table=clone_table={};building={};catalog={};level_rows.clear();transfer_rows.clear();clone_rows.clear();
     pending.store({});shown=refresh=force_return=dismiss_error=false;transition={};current_scene.clear();selected=selected_route=category=0;
-    cached_ps=cached_pc=subscription={};observed_ps=0;return_entrance=return_ack=0;return_queued_at=0;big_world.clear();have_world_position=false;return_points.clear();only_verified=true;
+    cached_ps=cached_pc=subscription={};observed_ps=0;return_entrance=return_ack=0;return_queued_at=0;big_world.clear();have_world_position=false;return_points.clear();
     if(events && events->subscribe) events->subscribe(events->user,Observe,nullptr,&subscription);
     layer_snapshot={};layer_generation=layer_recheck_at=0;layer_refresh=false;layer_request.store({});layer_job=LayerJob::None;
     layer_commands.clear();layer_rpc={};rpc_scan_cursor=0;
     exit_rpc={};exit_hold_unavailable=false;exit_swallowed=0;exit_reported=0;
-    fallback_open=1;filter={};only_available=true;message=T("status.reading","Reading the game's scenes.");Publish(false);EnsureWindow();return Ok();
+    fallback_open=1;filter={};message=T("status.reading","Reading the game's scenes.");Publish(false);EnsureWindow();return Ok();
 }
 AnomalyStatusV1 ANOMALY_CALL Stop(void*,uint32_t) noexcept {
     ReleaseExitHold();
+    if(config_queue) static_cast<void>(config_queue->Flush());
     pending.store({});shown=false;
     force_return=dismiss_error=false;observed_ps=0;
     if(events && subscription.id && events->unsubscribe) events->unsubscribe(events->user,subscription);
@@ -549,7 +604,9 @@ AnomalyStatusV1 ANOMALY_CALL Stop(void*,uint32_t) noexcept {
     if(window.id && windows && windows->release_window) windows->release_window(windows->user,window);
     window={};return Ok();
 }
-void ANOMALY_CALL Unload(void*) noexcept {}
+void ANOMALY_CALL Unload(void*) noexcept {
+    if(config_queue) {config_queue->Reset();config_queue.reset();}
+}
 void ANOMALY_CALL Update(void*,double) noexcept {
     try {
         if(!shown.load() && !transition.busy && !pending.load() && !force_return.load() && !dismiss_error.load() &&
@@ -698,23 +755,34 @@ void Content(const AnomalyUiServiceV1* ui) {
     if(ui->button(ui->user,StringView(localizer.Label("ui.dismiss_error","Close scene error dialog","dismiss-error")),0,0)) dismiss_error=true;
     if(ui->input_text) ui->input_text(ui->user,StringView(localizer.Label("ui.search","Search scenes","search")),filter.data(),filter.size(),0);
     int available=only_available;
-    if(ui->checkbox && ui->checkbox(ui->user,StringView(localizer.Label("ui.only_available","Only switchable scenes","only-available")),&available)) only_available=available!=0;
+    if(ui->checkbox && ui->checkbox(ui->user,StringView(localizer.Label("ui.only_available","Only switchable scenes","only-available")),&available)) {only_available=available!=0;QueueFilterSettings();}
     int verified=only_verified;
-    if(ui->checkbox && ui->checkbox(ui->user,StringView(localizer.Label("ui.only_verified","Only verified scenes","only-verified")),&verified)) only_verified=verified!=0;
+    if(ui->checkbox && ui->checkbox(ui->user,StringView(localizer.Label("ui.only_verified","Only verified scenes","only-verified")),&verified)) {only_verified=verified!=0;QueueFilterSettings();}
+    int hide_unusable=filter_unusable;
+    if(ui->checkbox && ui->checkbox(ui->user,StringView(localizer.Label("ui.filter_unusable","Filter unusable scenes","filter-unusable")),&hide_unusable)) {filter_unusable=hide_unusable!=0;QueueFilterSettings();}
     if(ui->button(ui->user,StringView(localizer.Label("ui.refresh","Refresh list","refresh")),0,0)) refresh=true;
     if(ui->separator) ui->separator(ui->user);
     const auto data=view->catalog;
     if(data) {
-        if(only_verified && (selected<0 || static_cast<size_t>(selected)>=data->scenes.size() || !scene::Verified(data->scenes[selected].key))) {
-            for(size_t i=0;i<data->scenes.size();++i) if(scene::Verified(data->scenes[i].key)) {selected=static_cast<int>(i);selected_route=0;break;}
+        const scene::SceneFilterOptions filter_options{only_available,only_verified,filter_unusable};
+        const auto selected_visible=[&]() {
+            if(selected<0 || static_cast<size_t>(selected)>=data->scenes.size()) return false;
+            const auto& cur=data->scenes[selected];
+            return scene::MatchesSceneFilter(cur.key,cur.type,!cur.routes.empty(),filter_options);
+        };
+        if(!selected_visible()) {
+            selected=-1;selected_route=0;
+            for(size_t i=0;i<data->scenes.size();++i) {
+                const auto& cand=data->scenes[i];
+                if(scene::MatchesSceneFilter(cand.key,cand.type,!cand.routes.empty(),filter_options)) {selected=static_cast<int>(i);break;}
+            }
         }
         ui->text(ui->user,StringView(F("ui.total","Scenes: {0}",{std::to_string(data->scenes.size())})));
         const bool child=ui->begin_child && ui->end_child;
         const bool display=!child || ui->begin_child(ui->user,StringView("scene-list"),0,270,0);
         if(display) for(size_t i=0;i<data->scenes.size();++i) {
-            const auto& entry=data->scenes[i];const bool can=scene::CanEnter(entry.type,!entry.routes.empty());
-            if(only_available && !can) continue;
-            if(only_verified && !scene::Verified(entry.key)) continue;
+            const auto& entry=data->scenes[i];
+            if(!scene::MatchesSceneFilter(entry.key,entry.type,!entry.routes.empty(),filter_options)) continue;
             const auto label=entry.title+" / "+T(scene::TypeName(entry.type))+" / "+T(scene::StatusLabel(entry.key));
             const std::string_view query(filter.data());
             if(!query.empty() && label.find(query)==std::string::npos && entry.key.find(query)==std::string::npos) continue;

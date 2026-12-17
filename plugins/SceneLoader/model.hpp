@@ -49,6 +49,10 @@ inline constexpr KnownScene kKnownScenes[] = {
     // ServerRequestExitSingleLevelSceneRPC(q110135). With that request held back the player stays
     // (live test 2026-10-31), so the loader holds it while the player is in this scene.
     {"DLC_Hockshop", SceneStatus::Verified, {}, true},
+    // Verified in 1.6 live tests (2026-12-17).
+    {"DLC_Lamp_Story3", SceneStatus::Verified, {}},
+    {"DLC_MainQuestPUKA", SceneStatus::Verified, {}},
+    {"DLC_UGC_Racing", SceneStatus::Verified, {}},
 };
 inline bool HoldsExit(std::string_view id) {
     for (const auto& known : kKnownScenes) if (known.key == id) return known.hold_exit;
@@ -97,6 +101,18 @@ inline size_t Nearest(const std::vector<std::array<double,3>>& points,const std:
     return found;
 }
 inline bool CanEnter(uint8_t type,bool has_route) {return has_route && type!=1 && type!=4 && type<=8;}
+struct SceneFilterOptions {
+    bool only_available{true};
+    bool only_verified{true};
+    bool filter_unusable{true};
+};
+// When filter_unusable is enabled, unusable scenes are forcibly excluded regardless of other options.
+inline bool MatchesSceneFilter(std::string_view key,uint8_t type,bool has_route,const SceneFilterOptions& options) {
+    if(options.filter_unusable && Unusable(key)) return false;
+    if(options.only_available && !CanEnter(type,has_route)) return false;
+    if(options.only_verified && !Verified(key)) return false;
+    return true;
+}
 // Choosing another entrance of the scene the player is already in: the entrance is an in-scene
 // teleport, so no world change (and no transition wait) is involved.
 inline bool SameSceneSwitch(std::string_view current,std::string_view target,bool has_route) {

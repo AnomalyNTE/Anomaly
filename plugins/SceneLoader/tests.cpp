@@ -36,10 +36,37 @@ int main() {
         Check(scene::Unusable("DLC_Bank_Safety") && scene::Unusable("DLC_Castle_Demo") && scene::Verified("DLC_DeadNumber") &&
             !scene::Verified("DLC_Bank_Safety"),"scenes that failed in live tests are unusable, not verified");
         Check(scene::Verified("DLC_SpiralDreams") && scene::Verified("DLC_MoonDog") && !scene::Unusable("DLC_SpiralDreams"),"scenes that worked in live tests are verified");
+        Check(scene::Verified("DLC_Lamp_Story3") && scene::Verified("DLC_MainQuestPUKA") && scene::Verified("DLC_UGC_Racing") &&
+            !scene::Verified("Map_BigWorld2_island") && !scene::Unusable("Map_BigWorld2_island"),
+            "1.6 live-tested scenes are verified while unopened maps stay unverified");
         Check(!scene::Verified("DLC_NeverTried") && !scene::Unusable("DLC_NeverTried") &&
             std::string(scene::StatusLabel("DLC_NeverTried").key)=="scene.unverified","untested scenes, switchable or not, stay unverified");
         Check(std::string(scene::StatusLabel("DLC_Bank_Safety").key)=="scene.unusable" && scene::UnusableReason("DLC_Bank_Safety").key &&
             !scene::UnusableReason("DLC_SpiralDreams").key,"unusable scenes carry a reason, the others none");
+        {
+            const scene::SceneFilterOptions defaults{};
+            Check(defaults.only_available && defaults.only_verified && defaults.filter_unusable,
+                "filter_unusable defaults to enabled alongside existing filters");
+            Check(scene::MatchesSceneFilter("DLC_Hotel",2,true,defaults),
+                "verified switchable scene passes default filters");
+            Check(!scene::MatchesSceneFilter("DLC_Bank_Safety",2,true,defaults),
+                "unusable scene is excluded under default filters");
+            const scene::SceneFilterOptions force_only_unusable{false,false,true};
+            Check(!scene::MatchesSceneFilter("DLC_Bank_Safety",2,true,force_only_unusable) &&
+                !scene::MatchesSceneFilter("Testmap_liuyang",0,false,force_only_unusable),
+                "filter_unusable forcibly excludes unusable scenes regardless of other options");
+            Check(scene::MatchesSceneFilter("DLC_NeverTried",2,false,force_only_unusable) &&
+                scene::MatchesSceneFilter("DLC_Hotel",2,true,force_only_unusable),
+                "filter_unusable keeps non-unusable scenes when other filters are disabled");
+            const scene::SceneFilterOptions show_all{false,false,false};
+            Check(scene::MatchesSceneFilter("DLC_Bank_Safety",2,true,show_all),
+                "unusable scenes appear when filter_unusable and only_verified are off");
+            const scene::SceneFilterOptions unverified_switchable{true,false,true};
+            Check(scene::MatchesSceneFilter("DLC_NeverTried",2,true,unverified_switchable) &&
+                !scene::MatchesSceneFilter("DLC_NeverTried",2,false,unverified_switchable) &&
+                !scene::MatchesSceneFilter("DLC_Bank_Safety",2,true,unverified_switchable),
+                "exploring switchable unverified scenes still hides unusable scenes when filter_unusable is on");
+        }
         {
             // Every text the model hands to the UI must exist in the shipped zh-CN catalog, or the
             // panel silently falls back to English for that line.
@@ -54,6 +81,7 @@ int main() {
                 if(known.reason.key) Check(has(known.reason),"every unusable reason is translated");
             }
             Check(has(scene::StatusLabel("DLC_NeverTried")),"the unverified status is translated");
+            Check(has({"ui.filter_unusable","Filter unusable scenes"}),"the filter_unusable checkbox is translated");
         }
         Check(scene::HoldsExit("DLC_Hockshop") && scene::Verified("DLC_Hockshop") && !scene::HoldsExit("DLC_WuChao"),
             "the pawnshop is entered with its own exit request held back; other scenes are left alone");

@@ -11,6 +11,7 @@
     "ui.search": "搜索场景",
     "ui.only_available": "仅显示可切换场景",
     "ui.only_verified": "仅显示已验证场景",
+    "ui.filter_unusable": "过滤不可用场景",
     "ui.refresh": "刷新列表",
     "ui.total": "场景总数：{0}",
     "ui.selected": "已选：{0}",
