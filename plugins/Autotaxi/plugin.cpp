@@ -313,6 +313,7 @@ AnomalyStatusV1 ANOMALY_CALL Load(const AnomalyHostApiV1* host, void** context) 
     } catch (...) { return {ANOMALY_STATUS_V1_FAILED,0,{}}; }
 }
 AnomalyStatusV1 ANOMALY_CALL Start(void*) noexcept {
+    if (queue_worker.joinable()) return {ANOMALY_STATUS_V1_CONFLICT,0,{}};
     try {
         enabled = false; applied_intent = ++intent; registry = world_slot = 0; next_poll = {};
         ResetBindings(); run.Reset(); confirmed.Reset(); published.store({}); next_services = {};

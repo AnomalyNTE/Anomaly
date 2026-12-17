@@ -211,7 +211,7 @@
     "nte.ClientIgnoreGameAndUiInput": {
       "module": "HTGame.exe",
       "section": ".text",
-      "pattern": "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 48 83 EC 20 41 0F B6 F8 0F B6 EA 40 0F B6 D7 41 B0 01 41 0F B6 F1 48 8B D9 E8 ?? ?? ?? ?? 48 8B 03 48 8B CB FF 90 98 14 00 00",
+      "pattern": "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 48 83 EC 20 41 0F B6 F8 0F B6 EA 40 0F B6 D7 41 B0 01 41 0F B6 F1 48 8B D9 E8 ?? ?? ?? ?? 48 8B 03 48 8B CB FF 90 C8 14 00 00 48 8B D8 48 85 C0 74 ?? 40 84 ED",
       "resolve": {
         "kind": "direct"
       },
@@ -271,7 +271,7 @@
     "nte.HTUI_MenuExtension.execAddMenuPage": {
       "module": "HTGame.exe",
       "section": ".text",
-      "pattern": "48 89 5C 24 08 48 89 74 24 18 57 48 83 EC 20 33 FF 48 8B DA 89 7C 24 38 48 8B F1 E8 ?? ?? ?? ?? 48 8B CB 48 39 7B 20 74 10 48 8B 53 18 4C 8D 44 24 38 E8 ?? ?? ?? ?? EB 1C 4C 8B 83 88 00 00 00 48 8D 54 24 38 49 8B 40 18 48 89 83 88 00 00 00 E8 ?? ?? ?? ?? 48 8B 43 20 48 8B CE 8B 54 24 38 48 85 C0 40 0F 95 C7 48 03 F8 48 89 7B 20 E8 ?? ?? D5 01",
+      "pattern": "48 89 5C 24 08 48 89 74 24 18 57 48 83 EC 20 33 FF 48 8B DA 89 7C 24 38 48 8B F1 E8 ?? ?? 5C FA 48 8B CB 48 39 7B 20 74 10 48 8B 53 18 4C 8D 44 24 38 E8 ?? ?? ?? ?? EB 1C 4C 8B 83 88 00 00 00 48 8D 54 24 38 49 8B 40 18 48 89 83 88 00 00 00 E8 ?? ?? ?? ?? 48 8B 43 20 48 8B CE 8B 54 24 38 48 85 C0 40 0F 95 C7 48 03 F8 48 89 7B 20 E8 ?? ?? 12 02",
       "resolve": {
         "kind": "direct"
       },
@@ -867,39 +867,6 @@
     {
       "module": "HTGame.exe",
       "section": ".text",
-      "pattern": "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 48 89 7C 24 20 41 56 48 83 EC 20 80 B9 50 2A 00 00 00 48 8B F2 48 8B F9 0F 84 A4 00 00 00",
-      "entry": "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 48 89 7C 24 20 41 56 48 83 EC 20",
-      "values": {
-        "abilityCharacter.characterConfigId": 7736,
-        "abilityCharacter.size": 5376,
-        "abilityData.size": 3432,
-        "abilitySystem.currentDamageCauserOrInstigator": 9104,
-        "abilitySystem.currentDamageGameplayEffect": 9112,
-        "abilitySystem.size": 9816,
-        "aiCharacter.size": 10464,
-        "controller.getPlayerCharacterVtableOffset": 5272,
-        "gameData.abilityDataAsset": 952,
-        "gameData.characterDataAsset": 152,
-        "gameData.characterDataTable": 8936,
-        "gameData.gameplayAbilityTipsDataTable": 3352,
-        "gameData.gameplayEffectTipsDataTable": 3360,
-        "gameData.monsterInfoDataTable": 8368,
-        "gameData.size": 9296,
-        "gameData.survivalGamePlayDataAsset": 9224,
-        "gameData.teleportPointDataTable": 408,
-        "playerCharacter.currentDisplayCharacterId": 10724,
-        "playerCharacter.defaultCharacterId": 10664,
-        "playerState.roleName": 1120,
-        "playerState.size": 4952
-      },
-      "symbolPatterns": {
-        "nte.ClientIgnoreGameAndUiInput": "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 48 83 EC 20 41 0F B6 F8 0F B6 EA 40 0F B6 D7 41 B0 01 41 0F B6 F1 48 8B D9 E8 ?? ?? ?? ?? 48 8B 03 48 8B CB FF 90 98 14 00 00",
-        "nte.HTUI_MenuExtension.execAddMenuPage": "48 89 5C 24 08 48 89 74 24 18 57 48 83 EC 20 33 FF 48 8B DA 89 7C 24 38 48 8B F1 E8 ?? ?? ?? ?? 48 8B CB 48 39 7B 20 74 10 48 8B 53 18 4C 8D 44 24 38 E8 ?? ?? ?? ?? EB 1C 4C 8B 83 88 00 00 00 48 8D 54 24 38 49 8B 40 18 48 89 83 88 00 00 00 E8 ?? ?? ?? ?? 48 8B 43 20 48 8B CE 8B 54 24 38 48 85 C0 40 0F 95 C7 48 03 F8 48 89 7B 20 E8 ?? ?? D5 01"
-      }
-    },
-    {
-      "module": "HTGame.exe",
-      "section": ".text",
       "pattern": "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 48 89 7C 24 20 41 56 48 83 EC 20 80 B9 48 2B 00 00 00 48 8B F2 48 8B F9 0F 84 A4 00 00 00",
       "entry": "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 48 89 7C 24 20 41 56 48 83 EC 20",
       "values": {
@@ -923,12 +890,49 @@
         "playerCharacter.currentDisplayCharacterId": 10956,
         "playerCharacter.defaultCharacterId": 10896,
         "playerState.roleName": 1136,
-        "playerState.size": 4968
+        "playerState.size": 4968,
+        "damageTextInfo.size": 72
       },
       "symbolPatterns": {
         "nte.ClientIgnoreGameAndUiInput": "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 48 83 EC 20 41 0F B6 F8 0F B6 EA 40 0F B6 D7 41 B0 01 41 0F B6 F1 48 8B D9 E8 ?? ?? ?? ?? 48 8B 03 48 8B CB FF 90 C8 14 00 00 48 8B D8 48 85 C0 74 ?? 40 84 ED",
         "nte.HTUI_MenuExtension.execAddMenuPage": "48 89 5C 24 08 48 89 74 24 18 57 48 83 EC 20 33 FF 48 8B DA 89 7C 24 38 48 8B F1 E8 ?? ?? 5C FA 48 8B CB 48 39 7B 20 74 10 48 8B 53 18 4C 8D 44 24 38 E8 ?? ?? ?? ?? EB 1C 4C 8B 83 88 00 00 00 48 8D 54 24 38 49 8B 40 18 48 89 83 88 00 00 00 E8 ?? ?? ?? ?? 48 8B 43 20 48 8B CE 8B 54 24 38 48 85 C0 40 0F 95 C7 48 03 F8 48 89 7B 20 E8 ?? ?? 12 02"
-      }
+      },
+      "comment": "1.5"
+    },
+    {
+      "module": "HTGame.exe",
+      "section": ".text",
+      "pattern": "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 48 89 7C 24 20 41 56 48 83 EC 20 80 B9 C8 2B 00 00 00 4C 8B F2 48 8B F9 0F 84 ?? ?? ?? ?? 48 81 C1 C0 2B 00 00 E8 ?? ?? ?? ?? 84 C0 0F 84 ?? ?? ?? ?? 48 8D 8F C0 2B 00 00 E8 ?? ?? ?? ?? 48 8B 8F A8 2A 00 00",
+      "entry": "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 48 89 7C 24 20 41 56 48 83 EC 20 80 B9 C8 2B 00 00 00 4C 8B F2 48 8B F9 0F",
+      "values": {
+        "abilityCharacter.characterConfigId": 7912,
+        "abilityCharacter.size": 5488,
+        "abilityData.size": 3672,
+        "abilitySystem.currentDamageCauserOrInstigator": 9304,
+        "abilitySystem.currentDamageGameplayEffect": 9312,
+        "abilitySystem.size": 10288,
+        "aiCharacter.size": 10688,
+        "controller.getPlayerCharacterVtableOffset": 5360,
+        "gameData.abilityDataAsset": 1064,
+        "gameData.characterDataAsset": 160,
+        "gameData.characterDataTable": 10008,
+        "gameData.gameplayAbilityTipsDataTable": 4232,
+        "gameData.gameplayEffectTipsDataTable": 4240,
+        "gameData.monsterInfoDataTable": 9440,
+        "gameData.size": 10432,
+        "gameData.survivalGamePlayDataAsset": 10304,
+        "gameData.teleportPointDataTable": 424,
+        "playerCharacter.currentDisplayCharacterId": 11068,
+        "playerCharacter.defaultCharacterId": 10992,
+        "playerState.roleName": 1136,
+        "playerState.size": 4968,
+        "damageTextInfo.size": 80
+      },
+      "symbolPatterns": {
+        "nte.ClientIgnoreGameAndUiInput": "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 48 83 EC 20 41 0F B6 F8 0F B6 EA 40 0F B6 D7 41 B0 01 41 0F B6 F1 48 8B D9 E8 ?? ?? ?? ?? 48 8B 03 48 8B CB FF 90 F0 14 00 00 48 8B D8 48 85 C0 74 ?? 40 84 ED 74 ?? 4C 8B 10 44 0F B6 CE 41 B0 01 40 0F B6 D7 48 8B C8 41 FF 92 D8 0F 00 00",
+        "nte.HTUI_MenuExtension.execAddMenuPage": "48 89 5C 24 08 48 89 74 24 18 57 48 83 EC 20 33 FF 48 8B DA 89 7C 24 38 48 8B F1 E8 ?? ?? ?? ?? 48 8B CB 48 39 7B 20 74 10 48 8B 53 18 4C 8D 44 24 38 E8 ?? ?? ?? ?? EB 1C 4C 8B 83 88 00 00 00 48 8D 54 24 38 49 8B 40 18 48 89 83 88 00 00 00 E8 ?? ?? ?? ?? 48 8B 43 20 48 8B CE 8B 54 24 38 48 85 C0 40 0F 95 C7 48 03 F8 48 89 7B 20 E8 ?? ?? 63 02"
+      },
+      "comment": "1.6"
     }
   ]
 }

@@ -40,7 +40,6 @@
     "FieldClass": 8,
     "FieldClassName": 0,
     "EncounterFunctionNative": 216,
-    "EncounterOverride": 44648,
     "EncounterGetterCall": 37,
     "EncounterFreeCallA": 58,
     "EncounterFreeCallB": 106,
@@ -111,7 +110,18 @@
         {
           "pattern": "48 89 6C 24 18 48 89 74 24 20 57 48 83 EC 30 33 C0 48 8B E9 48 89 02 48 8B FA 48 89 42 08 48 8B 89 68 27 00 00 48 85 C9",
           "entry": "48 89 6C 24 18 48 89 74 24 20 57 48 83 EC 30 33 C0 48 8B E9 48 89 02 48 8B FA 48 89 42 08 48 8B 89 68 27 00 00 48 85 C9",
-          "values": {}
+          "values": {
+            "EncounterOverride": 44648
+          },
+          "comment": "1.5"
+        },
+        {
+          "pattern": "48 89 6C 24 18 48 89 74 24 20 57 48 83 EC 30 33 C0 48 8B E9 48 89 02 48 8B FA 48 89 42 08 48 8B 89 C0 28 00 00 48 85 C9 0F 84 ?? ?? ?? ?? 48 89 5C 24 40 48 8D 54 24 20 4C 89 74 24 48 E8 ?? ?? ?? ?? 48 8B 5C 24 20",
+          "entry": "48 89 6C 24 18 48 89 74 24 20 57 48 83 EC 30 33 C0 48 8B E9 48 89 02 48 8B FA 48 89 42 08 48 8B 89 C0 28 00 00 48 85 C9",
+          "values": {
+            "EncounterOverride": 46360
+          },
+          "comment": "1.6"
         }
       ]
     },

@@ -64,7 +64,7 @@ inline Layout native_layout;
 inline anomaly::sdk::ProfileSnapshot compatibility;
 inline bool LoadCompatibility(const AnomalyHostApiV1* host) noexcept {
     try {
-        if (!compatibility.Load(host,"compatibility.profile.json",{"nte", "HTGame.exe", ".text", "scene-loader-v1"}, {"ProcessEvent.entry"})) return false;
+        if (!compatibility.Load(host,"compatibility.profile.json",{"nte", "HTGame.exe", ".text", "scene-loader-v1"}, {"ProcessEvent.entry"}, true, "layout")) return false;
         Layout parsed;
         parsed.ObjectClass=compatibility.Value("ObjectClass",65536);
         parsed.ObjectName=compatibility.Value("ObjectName",65536);

@@ -40,8 +40,6 @@
     "registryItemStride": 24,
     "registryItemPointer": 0,
     "registryItemSerial": 16,
-    "playerStateInventory": 10080,
-    "inventoryContainerMap": 288,
     "mapSize": 80,
     "mapData": 0,
     "mapNum": 8,
@@ -63,13 +61,11 @@
     "itemRandomBase": 120,
     "itemRandom": 136,
     "itemTemporary": 176,
-    "equipmentSize": 224,
     "equipmentLevel": 200,
     "equipmentExperience": 212,
     "equipmentCharacter": 204,
     "equipmentLocked": 216,
     "equipmentDiscarded": 217,
-    "characterSize": 768,
     "characterLevel": 204,
     "characterUnsaved": 200,
     "characterBreakthrough": 208,
@@ -92,7 +88,6 @@
     "forkLocked": 212,
     "forkCharacter": 216,
     "forkExperience": 224,
-    "playerLikeability": 8464,
     "likeabilityDataSize": 88,
     "likeabilityId": 0,
     "likeabilityValue": 8,
@@ -114,13 +109,6 @@
     "tableRowMap": 48,
     "tableStride": 24,
     "tableValue": 8,
-    "gameDataItemTable": 728,
-    "gameDataCharacterTable": 9224,
-    "gameDataCharacterUpgrade": 1856,
-    "gameDataCharacterBreakthrough": 1864,
-    "gameDataForkUpgrade": 1872,
-    "gameDataForkBreakthrough": 1880,
-    "gameDataForkRefinement": 1888,
     "growthNeedExperience": 8,
     "characterUpgradeSize": 16,
     "characterBreakthroughSize": 112,
@@ -166,7 +154,6 @@
     "forkExclusiveDescription": 224,
     "gameDataCharacterAsset": 160,
     "characterEquipmentTable": 608,
-    "gameDataAttributeTable": 2016,
     "characterCurveTable": 648,
     "curveRowMap": 48,
     "characterSuitTable": 640,
@@ -468,6 +455,51 @@
           "pattern": "48 89 5c 24 18 48 89 74 24 20 57 48 83 ec 20 33 ff 48 8b da",
           "entry": "48 89 5c 24 18 48 89 74 24 20 57 48 83 ec 20 33 ff 48 8b da",
           "values": {}
+        }
+      ]
+    },
+    {
+      "name": "layout",
+      "candidates": [
+        {
+          "pattern": "48 89 6C 24 10 48 89 74 24 18 48 89 7C 24 20 41 56 48 83 EC 20 80 B9 48 2B 00 00 00 48 8B F2 48 8B F9 0F 84 A4 00 00 00",
+          "entry": "48 89 6C 24 10 48 89 74 24 18 48 89 7C 24 20 41 56 48 83 EC 20",
+          "values": {
+            "equipmentSize": 224,
+            "characterSize": 768,
+            "playerStateInventory": 10080,
+            "playerLikeability": 8464,
+            "inventoryContainerMap": 288,
+            "gameDataItemTable": 728,
+            "gameDataCharacterTable": 9224,
+            "gameDataCharacterUpgrade": 1856,
+            "gameDataCharacterBreakthrough": 1864,
+            "gameDataForkUpgrade": 1872,
+            "gameDataForkBreakthrough": 1880,
+            "gameDataForkRefinement": 1888,
+            "gameDataAttributeTable": 2016
+          },
+          "comment": "1.5"
+        },
+        {
+          "pattern": "48 89 6C 24 10 48 89 74 24 18 48 89 7C 24 20 41 56 48 83 EC 20 80 B9 C8 2B 00 00 00 4C 8B F2 48 8B F9 0F 84 ?? ?? ?? ?? 48 81 C1 C0 2B 00 00 E8 ?? ?? ?? ?? 84 C0 0F 84 ?? ?? ?? ?? 48 8D 8F C0 2B 00 00 E8 ?? ?? ?? ?? 48 8B 8F A8 2A 00 00",
+          "entry": "48 89 6C 24 10 48 89 74 24 18 48 89 7C 24 20 41 56 48 83 EC 20 80 B9 C8 2B 00 00 00 4C 8B F2 48 8B F9 0F 84",
+          "values": {
+            "equipmentSize": 248,
+            "characterSize": 872,
+            "playerStateInventory": 10424,
+            "playerLikeability": 8808,
+            "inventoryContainerMap": 304,
+            "gameDataItemTable": 736,
+            "gameDataCharacterTable": 10008,
+            "gameDataCharacterUpgrade": 2552,
+            "gameDataCharacterBreakthrough": 2560,
+            "gameDataForkUpgrade": 2568,
+            "gameDataForkBreakthrough": 2576,
+            "gameDataForkRefinement": 2584,
+            "gameDataAttributeTable": 2712
+          },
+          "comment": "1.6"
         }
       ]
     }

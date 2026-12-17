@@ -24,6 +24,10 @@ The Runtime selects **one** active Profile by the priority `local override > rep
 - The Resolver scans symbols against the active Profile on every startup and runs the validator declared by the Profile on each resolution result.
 - After symbols are assembled, a Feature must still satisfy the dependencies, layout validators, ABI and thread conditions declared by the Profile.
 
+`layoutCandidates[].comment` can record a verified game version (such as `1.6`) for maintainers; it does not affect selection.
+The bundled Profile provides 1.5 and 1.6 candidates; the 1.4-specific candidate has been removed.
+Keep old candidates when adding a version, place differing values in candidate `values`, and select layouts through unique signatures and exact entry bytes.
+
 ### Automatic learning and signature recovery
 
 After a symbol resolves successfully, the Runtime reads up to 128 bytes of x64 instructions and automatically generates an instruction signature for the next recovery, so you do not need to write fallback patterns. Instruction decoding keeps opcodes, register selection, member and stack displacements and ordinary immediates, and wildcards only RIP-relative addresses and relative branch operands. At least 4 complete instructions and 24 fixed bytes are required; a generated signature is written to `state/signatures/<game>/signatures.json` only if it matches the original location uniquely inside the declared executable section.

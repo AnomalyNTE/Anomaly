@@ -67,7 +67,19 @@
           "pattern": "48 8D 88 68 3D 00 00 48 89 74 24 30 48 8D 93 BC 0B 00 00 E8 ?? ?? ?? ?? 48 8B CB 85 C0",
           "callOffset": 19,
           "entry": "48 89 5C 24 20 57 48 81 EC E0 00 00 00 48 8B 05",
-          "values": {"OracleRecordOwner": 15720}
+          "values": {
+            "OracleRecordOwner": 15720
+          },
+          "comment": "1.5"
+        },
+        {
+          "pattern": "48 8D 88 A0 40 00 00 48 89 74 24 30 48 8D 93 24 0C 00 00 E8 ?? ?? ?? ?? 48 8B CB 85 C0",
+          "entry": "48 89 5C 24 20 57 48 81 EC E0 00 00 00 48 8B",
+          "values": {
+            "OracleRecordOwner": 16544
+          },
+          "comment": "1.6",
+          "callOffset": 19
         }
       ]
     },
@@ -119,7 +131,14 @@
         {
           "pattern": "48 89 5C 24 08 57 48 83 EC 20 48 8B 81 C8 11 00 00 48 8B D9 48 85 C0 74 09 80 B9 D0 11 00 00 00 74 41",
           "entry": "48 89 5C 24 08 57 48 83 EC 20 48 8B 81 C8 11 00 00",
-          "values": {}
+          "values": {},
+          "comment": "1.5"
+        },
+        {
+          "pattern": "48 89 5C 24 08 57 48 83 EC 20 48 8B 81 C0 11 00 00 48 8B D9 48 85 C0 74 ?? 80 B9 C8 11 00 00 00 74 ?? E8 ?? ?? ?? ?? 48 85 C0 75 ?? 48 8B 5C 24 30 48 83 C4 20 5F C3 44 0F B6 83 A0 10 00 00 48 8B C8 44 8B 8B 10 12 00 00",
+          "entry": "48 89 5C 24 08 57 48 83 EC 20 48 8B 81 C0 11 00 00 48 8B D9 48 85 C0 74",
+          "values": {},
+          "comment": "1.6"
         }
       ]
     },
@@ -129,12 +148,20 @@
         {
           "pattern": "40 53 48 83 EC 20 48 8B 01 48 8B DA FF 90 F8 08 00 00 48 8B C3 48 83 C4 20 5B C3",
           "entry": "40 53 48 83 EC 20 48 8B 01 48 8B DA FF 90 F8 08 00 00",
-          "values": {"ClickMapDataSlot": 2280, "ClickMapExtentSlot": 2160, "ClickMapCenterSlot": 2120}
+          "values": {
+            "ClickMapDataSlot": 2280,
+            "ClickMapExtentSlot": 2160,
+            "ClickMapCenterSlot": 2120
+          }
         },
         {
           "pattern": "40 53 48 83 EC 20 48 8B 01 48 8B DA FF 90 00 09 00 00 48 8B C3 48 83 C4 20 5B C3",
           "entry": "40 53 48 83 EC 20 48 8B 01 48 8B DA FF 90 00 09 00 00",
-          "values": {"ClickMapDataSlot": 2288, "ClickMapExtentSlot": 2168, "ClickMapCenterSlot": 2128}
+          "values": {
+            "ClickMapDataSlot": 2288,
+            "ClickMapExtentSlot": 2168,
+            "ClickMapCenterSlot": 2128
+          }
         }
       ]
     },
@@ -144,7 +171,14 @@
         {
           "pattern": "0F 10 81 D8 11 00 00 48 8B C2 F2 0F 10 89 E8 11 00 00 0F 11 02 F2 0F 11 4A 10 C3",
           "entry": "0F 10 81 D8 11 00 00 48 8B C2",
-          "values": {}
+          "values": {},
+          "comment": "1.5"
+        },
+        {
+          "pattern": "0F 10 81 D0 11 00 00 48 8B C2 F2 0F 10 89 E0 11 00 00 0F 11 02 F2 0F 11 4A 10 C3",
+          "entry": "0F 10 81 D0 11 00 00 48 8B C2 F2 0F 10 89 E0 11 00 00 0F 11 02 F2 0F 11 4A 10 C3",
+          "values": {},
+          "comment": "1.6"
         }
       ]
     },

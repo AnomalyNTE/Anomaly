@@ -253,6 +253,7 @@
         "type": "object", "additionalProperties": false,
         "required": ["module", "section", "pattern", "entry", "values", "symbolPatterns"],
         "properties": {
+          "comment": { "type": "string", "minLength": 1, "maxLength": 256 },
           "module": { "type": "string", "minLength": 1, "maxLength": 260 },
           "section": { "type": "string", "minLength": 1, "maxLength": 16 },
           "pattern": { "type": "string", "minLength": 2, "maxLength": 4096 },

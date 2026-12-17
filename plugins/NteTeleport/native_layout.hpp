@@ -21,11 +21,13 @@ inline bool LoadCompatibility(const AnomalyHostApiV1* host, std::string* diagnos
         parsed.kGameInstanceLocalPlayersOffset=compatibility.Value("kGameInstanceLocalPlayersOffset",16384);
         parsed.kLocalPlayerControllerOffset=compatibility.Value("kLocalPlayerControllerOffset",16384);
         parsed.kControllerPlayerStateOffset=compatibility.Value("kControllerPlayerStateOffset",16384);
-        parsed.kNavPathActorLastRequestParamOffset=compatibility.Value("kNavPathActorLastRequestParamOffset",16384);
         parsed.kNavPathRequestGoalLocationOffset=compatibility.Value("kNavPathRequestGoalLocationOffset",16384);
         if (const auto* candidate = compatibility.Selected("layout")) {
             const auto offset = candidate->values.find("kPlayerStateCurNavigationPathEffectOffset");
-            if (offset != candidate->values.end() && offset->second <= 16384) {
+            const auto request = candidate->values.find("kNavPathActorLastRequestParamOffset");
+            if (offset != candidate->values.end() && offset->second <= 16384 &&
+                request != candidate->values.end() && request->second <= 16384) {
+                parsed.kNavPathActorLastRequestParamOffset = request->second;
                 parsed.kPlayerStateCurNavigationPathEffectOffset = offset->second;
                 parsed.tracked_target_available = true;
             }

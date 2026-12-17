@@ -746,6 +746,7 @@ struct Ue5NteAdapter::State {
         std::string_view type;
         std::int32_t element_size{};
         bool return_value{};
+        std::string_view size_layout_key;
     };
     struct NteFunctionSpec {
         NteFunctionKind kind{};
@@ -753,6 +754,7 @@ struct Ue5NteAdapter::State {
         std::string_view outer;
         std::uint16_t parms_size{};
         std::span<const NteFunctionParameterSpec> parameters;
+        std::string_view size_layout_key;
     };
     struct NteFunctionBinding {
         std::uintptr_t function{};
@@ -947,7 +949,7 @@ struct Ue5NteAdapter::State {
     // queue payload bounded to the largest useful value avoids copying the
     // 0x298-byte FGameplayEffectSpec for every buff notification.
     static constexpr std::size_t kCombatCapturePayloadBytes =
-        (std::max)(std::size_t{96}, sizeof(NteCharacterDamageCapture));
+        kNteCombatCapturePayloadBytes;
     enum class CombatCaptureKind : std::uint8_t {
         CharacterDamage,
         Damage,
@@ -966,6 +968,7 @@ struct Ue5NteAdapter::State {
     std::atomic<std::uint32_t> combat_capture_read{};
     std::atomic<std::uint64_t> combat_capture_drop_count{};
     struct CombatCaptureBindings {
+        std::uint16_t damage_text_size{};
         std::uintptr_t damage{};
         std::uintptr_t monster_damage{};
         std::uintptr_t player_damage_queue{};
@@ -1355,15 +1358,15 @@ struct Ue5NteAdapter::State {
             NteFunctionParameterSpec{"TimeRemaining", "FloatProperty", 4, false},
             NteFunctionParameterSpec{"CooldownDuration", "FloatProperty", 4, false}};
         static constexpr std::array damage_text{
-            NteFunctionParameterSpec{"InDamageInfo", "StructProperty", 72, false}};
+            NteFunctionParameterSpec{"InDamageInfo", "StructProperty", 0, false, "damageTextInfo.size"}};
         static constexpr std::array monster_damage_text{
-            NteFunctionParameterSpec{"InDamageTextInfo", "StructProperty", 72, false}};
+            NteFunctionParameterSpec{"InDamageTextInfo", "StructProperty", 0, false, "damageTextInfo.size"}};
         static constexpr std::array damage_text_queue{
             NteFunctionParameterSpec{
                 "InDamageTextInfoQueue", "StructProperty", 16, false}};
         static constexpr std::array damage_widget{
             NteFunctionParameterSpec{"InDamageFloatiesForm", "ObjectProperty", 8, false},
-            NteFunctionParameterSpec{"InDamageInfo", "StructProperty", 72, false},
+            NteFunctionParameterSpec{"InDamageInfo", "StructProperty", 0, false, "damageTextInfo.size"},
             NteFunctionParameterSpec{"bNeedSetTransform", "BoolProperty", 1, false}};
         static constexpr std::array active_effect_added{
             NteFunctionParameterSpec{"Source", "ObjectProperty", 8, false},
@@ -1427,16 +1430,16 @@ struct Ue5NteAdapter::State {
             return {kind, "HTTryActivateAbilityByClass", "HTAbilitySystemComponent", 9,
                 activate};
         case NteFunctionKind::ShowDamageFloaties:
-            return {kind, "ShowDamageFloaties", "HTUI_DamageFloatiesForm", 72, damage_text};
+            return {kind, "ShowDamageFloaties", "HTUI_DamageFloatiesForm", 0, damage_text, "damageTextInfo.size"};
         case NteFunctionKind::MulticastShowMonsterDamageInfo:
-            return {kind, "MulticastShowMonsterDamageInfo", "HTMonsterCharacter", 72,
-                monster_damage_text};
+            return {kind, "MulticastShowMonsterDamageInfo", "HTMonsterCharacter", 0,
+                monster_damage_text, "damageTextInfo.size"};
         case NteFunctionKind::ClientShowPlayerDamageInfo:
             return {kind, "ClientShowPlayerDamageInfo", "HTPlayerCharacter", 16,
                 damage_text_queue};
         case NteFunctionKind::SetDamageInfo:
-            return {kind, "SetDamageInfo", "HTUI_DamageFloatiesWidget", 81,
-                damage_widget};
+            return {kind, "SetDamageInfo", "HTUI_DamageFloatiesWidget",
+                sizeof(std::uintptr_t) + sizeof(std::uint8_t), damage_widget, "damageTextInfo.size"};
         case NteFunctionKind::OnActiveGameplayEffectAdded:
             return {kind, "BP_OnActiveGameplayEffectAdded", "HTUI_AbilityCustomBase", 680,
                 active_effect_added};
@@ -1676,7 +1679,7 @@ struct Ue5NteAdapter::State {
                  "activeGameplayEffect.replicationKey", "abilitySystem.activeGameplayEffects",
                  "activeGameplayEffects.size", "activeGameplayEffects.arrayReplicationKey",
                  "activeGameplayEffects.items", "buffs.maxCount",
-                "damageTextInfo.displayDamage", "damageTextInfo.damageType",
+                "damageTextInfo.size", "damageTextInfo.displayDamage", "damageTextInfo.damageType",
                 "damageTextInfo.critical", "damageTextInfo.headHit",
                 "damageTextInfo.weakUnbalance", "damageTextInfo.attacker",
                 "damageTextInfo.victim", "damageTextInfo.combatStatistics",
@@ -5179,9 +5182,10 @@ struct Ue5NteAdapter::State {
         const std::span<const std::uint8_t> parameters,
         const std::uint16_t info_offset,
         const std::uint64_t capture_tick_sequence) noexcept {
-        if (info_offset > parameters.size() ||
-            72U > parameters.size() - static_cast<std::size_t>(info_offset)) return;
-        const auto bytes = parameters.subspan(info_offset, 72U);
+        const auto info_size = static_cast<std::size_t>(Layout(profile, "damageTextInfo.size"));
+        if (info_size == 0 || info_offset > parameters.size() ||
+            info_size > parameters.size() - static_cast<std::size_t>(info_offset)) return;
+        const auto bytes = parameters.subspan(info_offset, info_size);
         const auto read_at = [&bytes](const std::int64_t offset, auto& destination) noexcept {
             using Value = std::remove_reference_t<decltype(destination)>;
             if (offset < 0 || static_cast<std::uint64_t>(offset) > bytes.size() ||
@@ -5352,8 +5356,9 @@ struct Ue5NteAdapter::State {
 
     [[nodiscard]] bool EnqueueDamageTextPayload(
         const std::uint8_t* const source,
+        const std::uint16_t info_size,
         const std::uint64_t capture_tick_sequence) noexcept {
-        if (source == nullptr) return false;
+        if (source == nullptr || info_size == 0 || info_size > kCombatCapturePayloadBytes) return false;
         const auto write = combat_capture_write.load(std::memory_order_relaxed);
         const auto read = combat_capture_read.load(std::memory_order_acquire);
         if (static_cast<std::uint32_t>(write - read) >= kCombatCaptureQueueCapacity) {
@@ -5362,7 +5367,7 @@ struct Ue5NteAdapter::State {
         }
         auto& capture = combat_capture_queue[write % kCombatCaptureQueueCapacity];
         capture.kind = CombatCaptureKind::Damage;
-        capture.payload_size = 72;
+        capture.payload_size = info_size;
         capture.info_offset = 0;
         capture.tick_sequence = capture_tick_sequence;
         std::memcpy(capture.payload.data(), source, capture.payload_size);
@@ -5404,8 +5409,8 @@ struct Ue5NteAdapter::State {
                 tick_sequence.load(std::memory_order_relaxed);
             for (std::int32_t index{}; index < view.num; ++index) {
                 const auto* const damage_text = reinterpret_cast<const std::uint8_t*>(
-                    view.data + static_cast<std::uintptr_t>(index) * 72U);
-                if (!EnqueueDamageTextPayload(damage_text, capture_tick_sequence)) {
+                    view.data + static_cast<std::uintptr_t>(index) * bindings.damage_text_size);
+                if (!EnqueueDamageTextPayload(damage_text, bindings.damage_text_size, capture_tick_sequence)) {
                     if (index + 1 < view.num) {
                         combat_capture_drop_count.fetch_add(
                             static_cast<std::uint64_t>(view.num - index - 1),
@@ -5421,7 +5426,7 @@ struct Ue5NteAdapter::State {
                 static_cast<const std::uint8_t*>(parameters) +
                 bindings.damage_widget_info_offset;
             static_cast<void>(EnqueueDamageTextPayload(
-                damage_text, tick_sequence.load(std::memory_order_relaxed)));
+                damage_text, bindings.damage_text_size, tick_sequence.load(std::memory_order_relaxed)));
             return;
         }
         CombatCaptureKind kind{};
@@ -5430,7 +5435,7 @@ struct Ue5NteAdapter::State {
         if (function == bindings.damage || function == bindings.monster_damage) {
             kind = CombatCaptureKind::Damage;
             info_offset = bindings.damage_info_offset;
-            payload_size = 72;
+            payload_size = bindings.damage_text_size;
         } else {
             const CombatCaptureBindings::Buff* buff = nullptr;
             for (const auto& candidate : bindings.buffs) {
@@ -7631,6 +7636,11 @@ struct Ue5NteAdapter::State {
         NteFunctionBinding& binding) const {
         try {
             const NteFunctionSpec spec = NteSpec(kind);
+            const auto layout_size = spec.size_layout_key.empty()
+                ? 0 : Layout(profile, spec.size_layout_key);
+            const auto expected_parms_size = spec.parms_size + layout_size;
+            if (!spec.size_layout_key.empty() &&
+                (layout_size <= 0 || layout_size > kCombatCapturePayloadBytes)) return false;
             if (spec.name.empty() || spec.parameters.empty() ||
                 spec.parameters.size() > kMaximumNteFunctionParameters) {
                 return false;
@@ -7667,7 +7677,7 @@ struct Ue5NteAdapter::State {
                     *memory,
                     function + Layout(profile, "ufunction.returnValueOffset"),
                     return_offset) ||
-                num_parms != spec.parameters.size() || parms_size != spec.parms_size) {
+                num_parms != spec.parameters.size() || parms_size != expected_parms_size) {
                 return false;
             }
             const bool has_return = std::ranges::any_of(
@@ -7706,8 +7716,10 @@ struct Ue5NteAdapter::State {
                     return false;
                 }
                 const NteFunctionParameterSpec& expected = spec.parameters[parameter_index];
+                const auto expected_element_size = expected.element_size + (expected.size_layout_key.empty()
+                    ? 0 : Layout(profile, expected.size_layout_key));
                 if (expected.type != info.type ||
-                    expected.element_size != info.element_size ||
+                    expected_element_size != info.element_size ||
                     static_cast<std::uint64_t>(info.offset) >
                         (std::numeric_limits<std::uint16_t>::max)()) {
                     return false;
@@ -8287,6 +8299,8 @@ struct Ue5NteAdapter::State {
                 combat_skill_discovery.direct_lookup_next_sequence =
                     current_sequence + retry_interval;
                 CombatCaptureBindings next_capture_bindings;
+                next_capture_bindings.damage_text_size = static_cast<std::uint16_t>(
+                    Layout(profile, "damageTextInfo.size"));
                 bool direct_lookup_succeeded = true;
                 const auto make_path = [](const NteFunctionSpec& spec) {
                     std::wstring path = L"/Script/HTGame.";

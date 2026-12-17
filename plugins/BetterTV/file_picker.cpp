@@ -36,7 +36,13 @@ struct FilePicker::Impl {
             FILEOPENDIALOGOPTIONS options{};
             if (SUCCEEDED(dialog->GetOptions(&options)))
                 dialog->SetOptions(options | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST);
-            if (SUCCEEDED(dialog->Show(nullptr))) {
+            bool show{};
+            {
+                // COM initialization can pump the queued stop before Show begins.
+                std::scoped_lock lock(mutex);
+                show = !stopping;
+            }
+            if (show && SUCCEEDED(dialog->Show(nullptr))) {
                 IShellItem* item{};
                 if (SUCCEEDED(dialog->GetResult(&item))) {
                     PWSTR path{};
@@ -53,6 +59,7 @@ struct FilePicker::Impl {
         std::scoped_lock lock(mutex);
         if (!stopping) result.path = std::move(picked);
         result.busy = false;
+        if (stopping) PostQuitMessage(0);
     }
 
     static LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) noexcept {
@@ -66,6 +73,7 @@ struct FilePicker::Impl {
             if (self && message == kStop) {
                 // Dispatch on the dialog's own apartment, including its modal message loop.
                 if (self->dialog) self->dialog->Close(HRESULT_FROM_WIN32(ERROR_CANCELLED));
+                // Show may consume this WM_QUIT; Open posts it again after unwinding.
                 PostQuitMessage(0);
                 return 0;
             }

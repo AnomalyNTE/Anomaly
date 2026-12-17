@@ -70,7 +70,8 @@ inline bool Load(const AnomalyHostApiV1* api) noexcept {
         if (!parsed.compatibility.Load(api,"compatibility.profile.json",
             {"nte", "HTGame.exe", ".text", "autotaxi-v1"},
             {"ProcessEvent.entry", "Encounter.exec", "Encounter.free", "Encounter.getterCleanup",
-             "Encounter.freeAllocatorCheck", "Encounter.freeDispatch"}, true)) return false;
+             "Encounter.freeAllocatorCheck", "Encounter.freeDispatch"}, true,
+            "Encounter.getter", nullptr, false)) return false;
         const auto& doc=parsed.compatibility.Document();
         const auto value=[&](std::string_view key) {
             return doc.Value(key, 65536);

@@ -202,7 +202,12 @@ int main(int argc, char** argv) {
             for (const auto& diagnostic : loaded.diagnostics) std::cerr << diagnostic.path << ": " << diagnostic.message << '\n';
         }
         Require(loaded.Ok(), "bundled profile must pass the real host schema");
-        Require(loaded.profile->layout_candidates.size() == 2, "expected both supported layouts");
+        Require(loaded.profile->layout_candidates.size() == 2, "expected 1.5 and 1.6 layouts only");
+        Require(loaded.profile->layout_candidates[0].values.at("playerCharacter.currentDisplayCharacterId") == 10956 &&
+                loaded.profile->layout_candidates[0].values.at("damageTextInfo.size") == 72 &&
+                loaded.profile->layout_candidates[1].values.at("playerCharacter.currentDisplayCharacterId") == 11068 &&
+                loaded.profile->layout_candidates[1].values.at("damageTextInfo.size") == 80,
+                "bundled 1.5/1.6 layouts must retain their independently observed structure sizes");
         Require(!loaded.profile->layout.contains("playerCharacter.currentDisplayCharacterId"),
                 "unselected layouts must not publish fabricated zero offsets");
         CheckCalleeRecovery();
@@ -210,40 +215,45 @@ int main(int argc, char** argv) {
         CheckCompactRecovery();
         CheckScalarMembers();
 
-        // Native byte fixtures, independently observed in 1.4 PID 44236 and the
-        // 1.5 IDA image. The appearance flag displacement selects the corresponding character layout.
+        // Independently observed appearance-flag displacements in the 1.5 and
+        // 1.6 native images select their corresponding layouts.
         Image image;
-        image.bytes = {0x80,0xB9,0x50,0x2A,0,0,0};
+        image.bytes = {0x80,0xB9,0x48,0x2B,0,0,0};
         anomaly::BuildProfile recipe;
         recipe.layout["unchanged"] = 16;
         anomaly::ProfileLayoutCandidate first;
         first.module = L"HTGame.exe"; first.section = ".text";
-        first.pattern = "80 B9 50 2A 00 00 00";
+        first.pattern = "80 B9 48 2B 00 00 00";
         first.entry = {0x80,0xB9};
-        first.values["display"] = 10724;
+        first.values["display"] = 10956;
+        first.values["damageSize"] = 72;
         auto second = first;
-        second.pattern = "80 B9 48 2B 00 00 00";
-        second.values["display"] = 10956;
+        second.pattern = "80 B9 C8 2B 00 00 00";
+        second.values["display"] = 11068;
+        second.values["damageSize"] = 80;
         recipe.layout_candidates = {first, second};
         std::string error;
         auto selected = recipe;
         Require(anomaly::SelectProfileLayout(selected, image, error), "first candidate should resolve");
-        Require(selected.layout.at("display") == 10724 && selected.layout.at("unchanged") == 16,
+        Require(selected.layout.at("display") == 10956 && selected.layout.at("damageSize") == 72 && selected.layout.at("unchanged") == 16,
                 "selected candidate must merge only its own fields");
-        image.bytes[2] = 0x48; image.bytes[3] = 0x2B;
+        image.bytes[2] = 0xC8;
         selected = recipe;
-        Require(anomaly::SelectProfileLayout(selected, image, error) && selected.layout.at("display") == 10956,
+        Require(anomaly::SelectProfileLayout(selected, image, error) && selected.layout.at("display") == 11068 && selected.layout.at("damageSize") == 80,
                 "second native displacement must select second layout");
-        image.bytes.insert(image.bytes.end(), {0x80,0xB9,0x50,0x2A,0,0,0});
+        image.bytes.insert(image.bytes.end(), {0x80,0xB9,0x48,0x2B,0,0,0});
         selected = recipe;
         Require(!anomaly::SelectProfileLayout(selected, image, error) && selected.layout == recipe.layout,
                 "mixed candidate image must fail without publishing partial values");
+        image.bytes = {0x80,0xB9,0x50,0x2A,0,0,0};
+        selected = recipe;
+        Require(!anomaly::SelectProfileLayout(selected, image, error), "removed 1.4 displacement must not select a layout");
         image.bytes = {0x90,0xC3};
         Require(!anomaly::SelectProfileLayout(selected, image, error), "unknown image must not get fallback layout");
-        image.bytes = {0x80,0xB9,0x50,0x2A,0,0,0};
+        image.bytes = {0x80,0xB9,0x48,0x2B,0,0,0};
         selected = recipe; selected.layout_candidates[0].entry = {0xCC};
         Require(!anomaly::SelectProfileLayout(selected, image, error), "entry mismatch must reject signature match");
-        image.bytes.insert(image.bytes.end(), {0x80,0xB9,0x50,0x2A,0,0,0});
+        image.bytes.insert(image.bytes.end(), {0x80,0xB9,0x48,0x2B,0,0,0});
         selected = recipe;
         Require(!anomaly::SelectProfileLayout(selected, image, error), "duplicate signature must be rejected");
         std::cout << "PASS: profile schema, both layouts, missing/ambiguous/entry-mismatch rejection\n";

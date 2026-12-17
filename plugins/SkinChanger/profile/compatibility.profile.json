@@ -72,7 +72,6 @@
     "awakening.GameInstanceLocalPlayers": 56,
     "awakening.LocalPlayerController": 48,
     "awakening.ControllerPlayerState": 720,
-    "awakening.InventoryContainers": 288,
     "awakening.ItemId": 40,
     "awakening.ItemUniqueId": 48,
     "awakening.ItemAwakenLevel": 212,
@@ -89,7 +88,6 @@
     "RipDisplacement": 3,
     "RipInstructionSize": 7,
     "DecorationPart": 8,
-    "DecorationMeshDatas": 144,
     "GlideActorClass": 8,
     "ScalarRecordSize": 36,
     "ScalarRecordValue": 16,
@@ -121,8 +119,30 @@
             "awakening.ActorPlayerState": 11624,
             "awakening.ActorFullAwaken": 11351,
             "awakening.ActorAppearance": 10824,
-            "awakening.ActorDisplayedFashion": 10948
-          }
+            "awakening.ActorDisplayedFashion": 10948,
+            "awakening.InventoryContainers": 288,
+            "DecorationMeshDatas": 144
+          },
+          "comment": "1.5"
+        },
+        {
+          "pattern": "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 48 89 7C 24 20 41 56 48 83 EC 20 80 B9 C8 2B 00 00 00 4C 8B F2 48 8B F9 0F 84 ?? ?? ?? ?? 48 81 C1 C0 2B 00 00 E8 ?? ?? ?? ?? 84 C0 0F 84 ?? ?? ?? ?? 48 8D 8F C0 2B 00 00 E8 ?? ?? ?? ?? 48 8B 8F A8 2A 00 00",
+          "entry": "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 48 89 7C 24 20 41 56 48 83 EC 20 80 B9 C8 2B 00 00 00 4C 8B F2 48 8B F9 0F",
+          "values": {
+            "GliderId": 11304,
+            "GliderActor": 15976,
+            "GliderLoading": 15984,
+            "DisplayCharacter": 11068,
+            "awakening.PlayerStateInventory": 10424,
+            "awakening.ActorUniqueId": 11240,
+            "awakening.ActorPlayerState": 11768,
+            "awakening.ActorFullAwaken": 11495,
+            "awakening.ActorAppearance": 10920,
+            "awakening.ActorDisplayedFashion": 11060,
+            "awakening.InventoryContainers": 304,
+            "DecorationMeshDatas": 184
+          },
+          "comment": "1.6"
         }
       ]
     },
@@ -132,7 +152,14 @@
         {
           "pattern": "40 55 41 54 48 8D AC 24 78 FD FF FF 48 81 EC 88 03 00 00 48 8B 05 ?? ?? ?? ?? 48 33 C4 48 89 85 60 02 00 00 48 FF 81 50 2B 00 00 4C 8B E1 48 8B 81 50 2B 00 00 48 89 45 88 48 89 4D 98",
           "entry": "40 55 41 54 48 8D AC 24 78 FD FF FF 48 81 EC 88 03 00 00 48 8B 05",
-          "values": {}
+          "values": {},
+          "comment": "1.5"
+        },
+        {
+          "pattern": "40 55 41 55 48 8D AC 24 68 FD FF FF 48 81 EC 98 03 00 00 48 8B 05 ?? ?? ?? ?? 48 33 C4 48 89 85 70 02 00 00 48 FF 81 D0 2B 00 00 4C 8B E9 48 8B 81 D0 2B 00 00 48 89 45 80 48 89 4D 98 E8 ?? ?? ?? ?? 49 8B CD E8 ?? ?? ?? ?? 84 C0 0F 85 ?? ?? ?? ?? 48 89 9C 24 B8 03 00 00 48 8D 55 18 48 89 B4 24 C0 03 00 00",
+          "entry": "40 55 41 55 48 8D AC 24 68 FD FF FF 48 81 EC 98 03 00 00 48 8B 05",
+          "values": {},
+          "comment": "1.6"
         }
       ]
     },
@@ -172,7 +199,14 @@
         {
           "pattern": "48 8B C4 55 48 8D 68 A1 48 81 EC A0 00 00 00 48 89 58 08 48 8B D9 4C 89 70 E8 E8 ?? ?? ?? ?? 45 33 F6 48 85 C0 74 7E 48 8B 88 A0 00 00 00 48 85 C9 74 72 48 8B 93 98 2B 00 00",
           "entry": "48 8B C4 55 48 8D 68 A1 48 81 EC A0 00 00 00 48 89 58 08 48 8B D9 4C 89 70 E8 E8",
-          "values": {}
+          "values": {},
+          "comment": "1.5"
+        },
+        {
+          "pattern": "48 8B C4 55 48 8D 68 A1 48 81 EC A0 00 00 00 48 89 58 08 48 8B D9 4C 89 70 E8 E8 ?? ?? ?? ?? 45 33 F6 48 85 C0 74 ?? 48 8B 88 A0 00 00 00 48 85 C9 74 ?? 48 8B 93 28 2C 00 00 E8 ?? ?? ?? ?? 48 85 C0 75 ?? 48 8B 83 38 2C 00 00 48 8D 93 40 2C 00 00 48 8D 4D FF 48 89 45 F7",
+          "entry": "48 8B C4 55 48 8D 68 A1 48 81 EC A0 00 00 00 48 89 58 08 48 8B D9 4C 89 70 E8 E8",
+          "values": {},
+          "comment": "1.6"
         }
       ]
     },
@@ -193,7 +227,15 @@
           "pattern": "48 8D 4E 10 48 89 46 08 E8 ?? ?? ?? ?? 48 8B 87 ?? ?? ?? ?? 48 3B 06 75 18 48 8D 8F ?? ?? ?? ?? 48 8D 56 08 E8",
           "entry": "40 53 48 83 EC 40 48 8B D9 48 3B CA",
           "values": {},
-          "callOffset": 8
+          "callOffset": 8,
+          "comment": "1.5"
+        },
+        {
+          "pattern": "49 89 0E 48 8B 87 F8 2A 00 00 49 8D 4E 10 49 89 46 08 E8 ?? ?? ?? ?? 49 8D 4E 20 48 8B D3 E8 ?? ?? ?? ?? 48 8B 87 3C 2B 00 00 49 3B 06 75 ?? 48 8D 8F 34 2B 00 00 49 8D 56 08 E8 ?? ?? ?? ??",
+          "entry": "40 53 48 83 EC 40 48 8B D9 48 3B CA",
+          "values": {},
+          "comment": "1.6",
+          "callOffset": 18
         }
       ]
     },

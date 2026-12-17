@@ -210,6 +210,7 @@ Game/Render 返回 `UNAVAILABLE`。输入必须是 UTF-8 相对 `.json` 路径�
 | 候选 `pattern` / `entry` | 空格分隔的十六进制字节；仅 pattern 允许 `??`，entry 必须精确 |
 | 候选 `callOffset` | 可选 E8 rel32 指令位置，必须落在 pattern 范围内 |
 | 候选 `values` | 该候选特有的 uint32 布局数据 |
+| 候选 `comment` | 可选的 1–256 字符人工备注（如 `1.6`）；不参与候选选择，也不作为 Build identity |
 
 C++ `ResolveProfileSymbol(signature, core, profile, name)` 使用现有 signature/memory 服务，
 检查唯一候选、可选 E8 rel32 目标与精确入口字节；失败返回空结果和 `error`，不安装 Hook。

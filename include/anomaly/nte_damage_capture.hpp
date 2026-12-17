@@ -75,4 +75,7 @@ struct NteCharacterDamageCapture {
 };
 static_assert(std::is_trivially_copyable_v<NteCharacterDamageCapture>);
 
+inline constexpr std::size_t kNteCombatCapturePayloadBytes =
+    (std::max)(std::size_t{96}, sizeof(NteCharacterDamageCapture));
+
 }  // namespace anomaly

@@ -1,4 +1,5 @@
 #include "anomaly/nte_profile_runtime.hpp"
+#include "anomaly/nte_damage_capture.hpp"
 #include "anomaly/signature_updater.hpp"
 
 #include "anomaly/nte_navigation_input_policy.hpp"
@@ -197,7 +198,7 @@ FeatureValidationResult ValidateCombatReflectionLayout(
         "activeGameplayEffects.size", "activeGameplayEffects.arrayReplicationKey",
         "activeGameplayEffects.items", "buffs.maxCount",
         "weakObject.index", "weakObject.serial",
-        "damageTextInfo.displayDamage", "damageTextInfo.damageType",
+        "damageTextInfo.size", "damageTextInfo.displayDamage", "damageTextInfo.damageType",
         "damageTextInfo.critical", "damageTextInfo.headHit",
         "damageTextInfo.weakUnbalance", "damageTextInfo.attacker",
         "damageTextInfo.victim", "damageTextInfo.combatStatistics",
@@ -257,10 +258,22 @@ FeatureValidationResult ValidateCombatReflectionLayout(
             value("abilitySpawnActor.size")) {
         return {false, "combat callback layout is internally inconsistent"};
     }
-    constexpr std::uint64_t kDamageTextInfoSize = 72U;
-    if (value("damageTextInfo.combatStatistics") + 8U > kDamageTextInfoSize ||
-        value("damageTextInfo.basicDamage") + sizeof(std::int32_t) > kDamageTextInfoSize ||
-        value("damageTextInfo.finalDamage") + sizeof(std::int32_t) > kDamageTextInfoSize) {
+    const auto damage_text_size = value("damageTextInfo.size");
+    if (damage_text_size == 0 || damage_text_size > kNteCombatCapturePayloadBytes ||
+        damage_text_size % alignof(double) != 0 ||
+        value("damageTextInfo.displayDamage") + sizeof(std::int32_t) > damage_text_size ||
+        value("damageTextInfo.displayType") + sizeof(std::uint8_t) > damage_text_size ||
+        value("damageTextInfo.damageType") + sizeof(std::uint8_t) > damage_text_size ||
+        value("damageTextInfo.critical") + sizeof(std::uint8_t) > damage_text_size ||
+        value("damageTextInfo.headHit") + sizeof(std::uint8_t) > damage_text_size ||
+        value("damageTextInfo.weakUnbalance") + sizeof(std::uint8_t) > damage_text_size ||
+        value("damageTextInfo.attacker") + 8U > damage_text_size ||
+        value("damageTextInfo.victim") + 8U > damage_text_size ||
+        value("damageTextInfo.combatStatistics") + 16U > damage_text_size ||
+        value("damageTextInfo.basicDamage") + sizeof(std::int32_t) > damage_text_size ||
+        value("damageTextInfo.finalDamage") + sizeof(std::int32_t) > damage_text_size ||
+        value("damageTextInfo.reactionType") + sizeof(std::uint8_t) > damage_text_size ||
+        value("damageTextInfo.reactionDisplayType") + sizeof(std::uint8_t) > damage_text_size) {
         return {false, "damage text layout is internally inconsistent"};
     }
     const auto field_fits = [&value](const std::string_view key,

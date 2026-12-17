@@ -2133,7 +2133,7 @@ bool GameBridge::Load(const AnomalyHostApiV1* api, std::string& error) {
                 {"get-player-state", "get-game-data", "evaluate-equipment-curve", "get-character-ability-level", "get-item-total-amount", "inventory-notify", "clear", "equip-module", "equip-core", "replace-core",
                  "unequip-module", "unequip-core", "equip-one-key", "move-module", "move-core", "set-locked", "set-discarded",
                  "avatar-load-asset", "avatar-create-target", "avatar-begin-canvas", "avatar-draw-texture", "avatar-end-canvas", "avatar-export-png", "avatar-release-target"},
-                false, "object-registry", &error)) return false;
+                false, "layout", &error)) return false;
         const auto instruction = self.profile.Address("object-registry");
         const auto displacement = self.ReadValue<std::int32_t>(instruction + self.V("registryRipOffset"));
         self.registry = instruction + self.V("registryInstructionSize") + displacement - self.V("registrySubtract");

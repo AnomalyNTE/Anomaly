@@ -9,6 +9,7 @@ snapshot-*.json
 /output/
 /imgui.ini
 /.local/
+/.temp/
 /plugins/*/build/
 /.dsh-inbox/
 __pycache__/

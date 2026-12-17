@@ -32,6 +32,8 @@ CMake 文件、构建产物或正在运行的游戏文件来掩盖源码问题�
 4. 完成前执行 `git diff --check`，检查暂存差异，并说明实际执行的验证或未执行原因。
 5. `.local/` 仅用于本机临时 fixture；其中的源码、测试代码和构建脚本禁止暂存、提交或通过
    `git add -f` 强制加入。需要纳入版本控制的实现必须移到受版本管理的模块目录。
+   `.temp/` 用于一次性脚本、构建日志、中间产物、缓存和诊断输出；fixture 的源码、输入数据与
+   可复用测试工具保留在 `.local/`，生成的临时输出写入 `.temp/`。
 
 提交不是每项修改的必需步骤。只有用户或任务流程明确要求提交时才创建 Git commit；需要提交时，
 使用 Conventional Commit 风格，例如 `fix(plugin): drain callbacks before unload`、

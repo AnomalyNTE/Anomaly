@@ -185,6 +185,7 @@ All plugins use `schemas/plugin-profile.schema.json`, installed with the SDK und
 | Candidate `pattern` / `entry` | Space-separated hexadecimal bytes; only pattern accepts `??`; entry is exact |
 | Candidate `callOffset` | Optional E8 rel32 instruction position, within the pattern |
 | Candidate `values` | Candidate-specific named uint32 layout values |
+| Candidate `comment` | Optional 1–256 character maintenance note (such as `1.6`); ignored during selection and never used as Build identity |
 
 C++ `ResolveProfileSymbol(signature, core, profile, name)` uses the existing signature/memory services to validate a unique candidate, optional E8 rel32 target and exact entry bytes. Failure returns an empty result and `error`; no hooks are installed. The result's `candidate` borrows the supplied profile, which must remain alive while used. This helper additionally requires `interop-signature` and `memory-read`. Schema validation does not establish native layout compatibility: plugins must validate their semantic contract, required fields and calling conventions. Never fall back to compiled signatures or offsets when validation fails.
 

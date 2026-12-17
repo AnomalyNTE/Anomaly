@@ -24,6 +24,10 @@ Runtime 按 `local override > repository > bundled` 的优先级选择**一个**
 - Resolver 每次启动都按活动 Profile 扫描符号，并对每个解析结果运行 Profile 声明的 validator。
 - 符号组装完成后，Feature 仍要满足 Profile 声明的依赖、布局 validator、ABI 和线程条件。
 
+`layoutCandidates[].comment` 可备注已核对的游戏版本（如 `1.6`），只供维护者阅读，不参与选择。
+当前随包提供 1.5 和 1.6 候选，已移除 1.4 专用候选。
+新增版本时保留旧候选，差异值写入候选 `values`，继续通过唯一签名和入口字节选择布局。
+
 形状相同的原生包装函数可声明 `call-target:<符号 ID>:<layout 键>` validator：
 `layout` 提供相对于函数入口的 E8 调用位置，目标符号提供被调用函数的签名。
 Resolver 只保留调用目标匹配该签名的候选，之后仍执行 Feature 的完整调用关系校验。

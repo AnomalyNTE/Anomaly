@@ -16,6 +16,19 @@ using SoftClassRef = std::array<std::uint8_t, 40>;
 using MirrorEntry = std::array<std::uint8_t, 32>;
 using MirrorBuffer = std::array<std::uint8_t, 96>;
 using Vector = std::array<double, 3>;
+// ServerSummonAI_HybridMode keeps the legacy call ABI and adds an int64
+// request identity in the newer contract. Forward it without interpreting it.
+inline void InvokeSummonRegistration(std::uintptr_t entry, bool has_request_id,
+                                    void* controller, const void* leader, void* class_cdo,
+                                    std::int32_t index, std::int64_t request_id) {
+    if (has_request_id) {
+        using Function = void (ANOMALY_CALL*)(void*, const void*, void*, std::int32_t, std::int64_t);
+        reinterpret_cast<Function>(entry)(controller, leader, class_cdo, index, request_id);
+    } else {
+        using Function = void (ANOMALY_CALL*)(void*, const void*, void*, std::int32_t);
+        reinterpret_cast<Function>(entry)(controller, leader, class_cdo, index);
+    }
+}
 struct alignas(16) Transform {
     std::array<double, 4> rotation{};
     Vector translation{};

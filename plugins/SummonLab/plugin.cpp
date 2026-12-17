@@ -2114,7 +2114,9 @@ bool ValidateSummonProfile(const anomaly::sdk::Profile& profile, summon_lab::Nat
         summon_lab::NativeLayout layout;
         if (!summon_lab::LoadNativeLayout(profile, &layout)) return false;
         static_cast<void>(profile.symbol("attribute-base-input"));
-        static_cast<void>(profile.symbol("summon-registration"));
+        for (const auto& candidate : profile.symbol("summon-registration").candidates) {
+            if (candidate.values.at("requestIdParameter") > 1) return false;
+        }
         static_cast<void>(profile.symbol("monster-default-level"));
         // This address comes from the validated object's vtable, not a global
         // signature scan: the short accessor body is not globally unique.
@@ -2178,17 +2180,16 @@ private:
     bool active_{};
 };
 
-using SummonRegistrationFn = void (ANOMALY_CALL*)(void*, const void*, void*, std::int32_t);
-void ANOMALY_CALL LocalRegistrationDetour(void* controller, const void* leader,
-                                        void* class_cdo, std::int32_t index) noexcept {
-    const auto original = reinterpret_cast<SummonRegistrationFn>(
-        g_context.local_combat_hooks[0].original);
+void ForwardLocalRegistration(void* controller, const void* leader, void* class_cdo,
+                              std::int32_t index, bool has_request_id,
+                              std::int64_t request_id) noexcept {
+    const auto original = g_context.local_combat_hooks[0].original;
     try {
         LocalCombatLease lease(0);
         if (lease && g_birth_thread.load(std::memory_order_acquire) == GetCurrentThreadId()) {
             auto* birth = g_birth_initialization;
             std::uintptr_t uclass{};
-            if (birth != nullptr && birth->actor_class != 0 && original != nullptr &&
+            if (birth != nullptr && birth->actor_class != 0 && original != 0 &&
                 ReadValue(reinterpret_cast<std::uintptr_t>(class_cdo) + g_layout.objectClass, &uclass) &&
                 uclass == birth->actor_class && index >= 0 && leader != nullptr) {
                 // Preserve the exact native leader identity and summon index.
@@ -2206,8 +2207,19 @@ void ANOMALY_CALL LocalRegistrationDetour(void* controller, const void* leader,
                 }
             }
         }
-        if (original != nullptr) original(controller, leader, class_cdo, index);
+        if (original != 0) summon_lab::InvokeSummonRegistration(original, has_request_id,
+            controller, leader, class_cdo, index, request_id);
     } catch (...) {}
+}
+
+void ANOMALY_CALL LocalRegistrationDetour(void* controller, const void* leader,
+                                        void* class_cdo, std::int32_t index) noexcept {
+    ForwardLocalRegistration(controller, leader, class_cdo, index, false, 0);
+}
+
+void ANOMALY_CALL LocalRegistrationWithRequestDetour(void* controller, const void* leader,
+    void* class_cdo, std::int32_t index, std::int64_t request_id) noexcept {
+    ForwardLocalRegistration(controller, leader, class_cdo, index, true, request_id);
 }
 
 AnomalyStatusV1 ReleaseLocalCombatHooks() {
@@ -2389,6 +2401,7 @@ bool InstallDamageReportObserver(const anomaly::sdk::Profile& profile) {
 }
 
 bool InstallLocalCombatHooks(const anomaly::sdk::Profile& profile) {
+    try {
     if (g_context.hooks == nullptr ||
         g_context.hooks->create == nullptr || g_context.hooks->release == nullptr ||
         g_context.hooks->begin_callback == nullptr || g_context.hooks->end_callback == nullptr)
@@ -2398,6 +2411,8 @@ bool InstallLocalCombatHooks(const anomaly::sdk::Profile& profile) {
     const auto registration = g_profile_scans.Resolve(g_context.core, profile, names[0]);
     const auto mirror = g_profile_scans.Resolve(g_context.core, profile, names[1]);
     if (!registration || !mirror) return false;
+    const auto request_id = registration.candidate->values.at("requestIdParameter");
+    if (request_id > 1) return false;
     const std::array<std::uintptr_t, 2> targets{registration.address, mirror.address};
     g_context.mirror_record_size = mirror.candidate->values.at("recordSize");
     g_context.camp_count = mirror.candidate->values.at("campCount");
@@ -2406,7 +2421,8 @@ bool InstallLocalCombatHooks(const anomaly::sdk::Profile& profile) {
 
     // Resolve and validate everything before publishing either callback.
     const std::array<void*, 2> detours{
-        reinterpret_cast<void*>(&LocalRegistrationDetour),
+        request_id ? reinterpret_cast<void*>(&LocalRegistrationWithRequestDetour)
+                   : reinterpret_cast<void*>(&LocalRegistrationDetour),
         reinterpret_cast<void*>(&PreserveLocalBirthMaxHP)};
     for (std::size_t i = 0; i < names.size(); ++i) {
         AnomalyHookRequestV1 request{sizeof(request)};
@@ -2423,6 +2439,7 @@ bool InstallLocalCombatHooks(const anomaly::sdk::Profile& profile) {
         }
     }
     return true;
+    } catch (const std::out_of_range&) { return false; }
 }
 
 class BirthScope {
@@ -5133,6 +5150,7 @@ void RegisterCombatRoster(const anomaly::sdk::Host& host) {
 }
 
 AnomalyStatusV1 ANOMALY_CALL Start(void* context) {
+    try {
     if (context != &g_context) return {ANOMALY_STATUS_V1_INVALID_ARGUMENT, 0, {}};
     ResetState();
     g_context.clone_refresh.store(true, std::memory_order_release);
@@ -5223,6 +5241,7 @@ AnomalyStatusV1 ANOMALY_CALL Start(void* context) {
     RegisterCombatRoster(query);
 
     return anomaly::sdk::Ok();
+    } catch (...) { return {ANOMALY_STATUS_V1_FAILED, 0, {}}; }
 }
 
 AnomalyStatusV1 ANOMALY_CALL Stop(void* context, std::uint32_t) {

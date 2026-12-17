@@ -124,7 +124,7 @@ inline Layout native_layout;
 inline anomaly::sdk::ProfileSnapshot compatibility;
 inline bool LoadCompatibility(const AnomalyHostApiV1* host) noexcept {
     try {
-        if (!compatibility.Load(host,"compatibility.profile.json",{"nte", "HTGame.exe", ".text", "box-auto-v1"}, {"ProcessEvent.entry"})) return false;
+        if (!compatibility.Load(host,"compatibility.profile.json",{"nte", "HTGame.exe", ".text", "box-auto-v1"}, {"ProcessEvent.entry"}, true, "layout")) return false;
         Layout parsed;
         parsed.kGObjectsAddend = -static_cast<std::ptrdiff_t>(compatibility.Value("kGObjectsAddendMagnitude",65536));
         parsed.kObjectItemsOffset = compatibility.Value("kObjectItemsOffset",65536);
