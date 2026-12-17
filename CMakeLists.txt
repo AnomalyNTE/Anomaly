@@ -2012,6 +2012,7 @@ if(ANOMALY_BUILD_BUILTIN_PLUGINS)
         MANIFEST plugins/NteFreeFly/manifest.json
         PACKAGE_NAME NteFreeFly
         OUTPUT_DIRECTORY "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/builtin-plugins/NteFreeFly")
+    target_link_libraries(anomaly_builtin_nte_free_fly PRIVATE nlohmann_json::nlohmann_json user32)
     anomaly_add_plugin(anomaly_builtin_vehicle_flight
         SOURCES plugins/VehicleFlight/plugin.cpp
         MANIFEST plugins/VehicleFlight/manifest.json
