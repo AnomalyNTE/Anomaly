@@ -453,11 +453,15 @@ Enable **Claw machine detection**, open a claw machine, wait for the doll list t
 
 During a volleyball match, click **Finish with full stars** or press **`X`** (rebindable; `Esc` cancels) to complete full-star objectives and finish the current match at 7 points with at least a 3-point lead. Requires your score to be 0–6 and the opponent's 0–4; otherwise it leaves the match untouched.
 
-### Free Fly
+### Free Flight
 
 `mou-mou-sama.nte-free-fly`
 
-Toggle noclip flight with **`F6`** (rebindable in the panel): `WASD` to fly horizontally, `Space` to rise, `Ctrl` to descend, with saved horizontal and vertical speed sliders.
+Toggle flight with **`F7`** (rebindable in the panel): `WASD` moves relative to the camera, `Space` rises, `Ctrl` descends and `Shift` triples the speed. Release movement keys to hover. Speed defaults to 12 m/s and ranges from 1 to 1000 m/s; noclip and camera pitch following are separate saved options.
+
+Flight suppresses native jump, sprint and root motion, then restores the captured character state when disabled. Keyboard capture or loss of game focus stops directional input; character or world changes end flight. Disable flight and wait for restoration before disabling the plugin.
+
+This version uses b1ank's character flight implementation and retains the existing plugin ID and package directory. It stores the new settings under the separate `flight` key, starting with the defaults above, and preserves the old `settings` document.
 
 > [!WARNING]
 > Turning flight off high in the air drops your character into free-fall and can cause fall damage — descend close to the ground first.
