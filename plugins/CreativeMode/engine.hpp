@@ -208,12 +208,7 @@ public:
         entry_ = profile_.Address("ue5.ProcessEvent") - selected->values.at("entryOffset");
         if (!profile_.MatchesEntry(&core_, "ue5.ProcessEvent.prologue", entry_, true))
             LocalizedStatus("error.entry", "The engine invocation entry did not validate");
-        // All offsets come from the package Profile. Structural constraints are
-        // implementation contracts; there is no numeric layout fallback.
-        if (Offset("objects.itemStride") < sizeof(Address) || !Offset("objects.chunkSize") ||
-            Offset("objects.objectOffset") + sizeof(Address) > Offset("objects.itemStride") ||
-            Offset("objects.serialOffset") + sizeof(std::uint32_t) > Offset("objects.itemStride"))
-            LocalizedStatus("error.profile", "The compatibility profile could not be loaded");
+        LoadObjectLayout();
         LoadFurnitureStates();
         LoadFastGeoLayout();
     }
@@ -227,21 +222,21 @@ public:
     std::uint32_t Offset(std::string_view key) const { return profile_.Value(key, 1048576); }
     template<class T> T Member(Address object, std::string_view key) const { return Read<T>(object + Offset(key)); }
     Address ObjectAt(std::uint32_t index, std::uint32_t& serial) const {
-        const auto count = Member<std::int32_t>(registry_, "objects.countOffset");
-        const auto chunk_count = Member<std::int32_t>(registry_, "objects.numChunksOffset");
-        const auto chunk_size = Offset("objects.chunkSize");
+        const auto& layout = object_layout_;
+        const auto count = Read<std::int32_t>(registry_ + layout.count);
+        const auto chunk_count = Read<std::int32_t>(registry_ + layout.num_chunks);
         if (count <= 0 || index >= static_cast<std::uint32_t>(count) || chunk_count <= 0 ||
-            index / chunk_size >= static_cast<std::uint32_t>(chunk_count)) return 0;
-        const auto chunks = Member<Address>(registry_, "objects.itemsOffset");
-        const auto chunk = Read<Address>(chunks + (index / chunk_size) * sizeof(Address));
+            index / layout.chunk_size >= static_cast<std::uint32_t>(chunk_count)) return 0;
+        const auto chunks = Read<Address>(registry_ + layout.items);
+        const auto chunk = Read<Address>(chunks + (index / layout.chunk_size) * sizeof(Address));
         if (!chunk) return 0;
-        const auto item = chunk + (index % chunk_size) * Offset("objects.itemStride");
-        serial = Member<std::uint32_t>(item, "objects.serialOffset");
-        return Member<Address>(item, "objects.objectOffset");
+        const auto item = chunk + (index % layout.chunk_size) * layout.item_stride;
+        serial = Read<std::uint32_t>(item + layout.serial);
+        return Read<Address>(item + layout.object);
     }
     Handle Pin(Address object) const {
         if (!object) return {};
-        const auto index = Member<std::int32_t>(object, "object.internalIndex");
+        const auto index = Read<std::int32_t>(object + object_layout_.internal_index);
         if (index < 0) return {};
         std::uint32_t serial{};
         if (ObjectAt(static_cast<std::uint32_t>(index), serial) != object) return {};
@@ -253,14 +248,15 @@ public:
         std::uint32_t serial{};
         const auto object = ObjectAt(ANOMALY_UE5_OBJECT_HANDLE_INDEX(handle), serial);
         return object && serial == ANOMALY_UE5_OBJECT_HANDLE_SERIAL(handle) &&
-            Member<std::int32_t>(object, "object.internalIndex") ==
+            Read<std::int32_t>(object + object_layout_.internal_index) ==
                 static_cast<std::int32_t>(ANOMALY_UE5_OBJECT_HANDLE_INDEX(handle)) ? object : 0;
     }
-    Address Find(std::string_view path) const {
+    Handle FindHandle(std::string_view path) const {
         Handle handle{};
-        if (objects_.find_exact(objects_.user, anomaly::sdk::StringView(path), &handle).code != 0) return 0;
-        return Resolve(handle);
+        if (objects_.find_exact(objects_.user, anomaly::sdk::StringView(path), &handle).code != 0) return {};
+        return handle;
     }
+    Address Find(std::string_view path) const { return Resolve(FindHandle(path)); }
     Address Require(std::string_view path) const {
         const auto result = Find(path);
         if (!result) LocalizedStatus("error.missing", "Engine object not found: {0}", path);
@@ -875,6 +871,7 @@ public:
     }
     void SetWorld(Handle world,Handle controller) {
         if (active_world_.id != world.id || active_world_.generation != world.generation) {
+            kismet_system_library_ = {};
             source_lighting_cache_.clear(); source_mesh_lighting_cache_.clear();
         }
         active_world_ = world;
@@ -1174,7 +1171,7 @@ public:
         if (TryBindOptional(is_valid_state_, "/Script/Engine.KismetSystemLibrary:IsValid", {
                 {"Object", "ObjectProperty", 8}, {"ReturnValue", "BoolProperty", 1}
             })) {
-            return Call("/Script/Engine.KismetSystemLibrary:IsValid", Require("/Script/Engine.Default__KismetSystemLibrary"),
+            return Call("/Script/Engine.KismetSystemLibrary:IsValid", KismetSystemLibrary(),
                 [&](Parameters& p) { p.Put("Object", object); }).Get<bool>("ReturnValue");
         }
         return true;
@@ -1200,7 +1197,7 @@ public:
         if (const auto actor = Resolve(item.light_actor)) Set(actor, "Actor:SetLifeSpan", "InLifespan", lease_seconds_);
         RenewSourceLights(item);
     }
-    void SetSceneSize(std::size_t count) { lease_seconds_ = std::max(LeaseSeconds,static_cast<float>(count)/1000); }
+    void SetSceneSize(std::size_t count) { lease_seconds_ = SceneLeaseSeconds(count); }
     void Move(LiveItem& item, const Pose& pose,bool update_bounds = true) {
         if (!pose.Valid()) LocalizedStatus("error.pose", "Position, angles and positive scale must be valid numbers");
         const auto actor = Resolve(item.actor);
@@ -3765,6 +3762,31 @@ private:
         edit.hidden = false;
         edit.pose = edit.original_pose;
         RefreshNativeBounds(edit, NativeWorldTransform(edit, edit.original_pose));
+    }
+    // Only the Profile layout is immutable. ObjectAt still reads the live registry
+    // and Resolve checks the generation, serial and index for every use.
+    struct ObjectLayout {
+        std::uint32_t count, num_chunks, items, chunk_size, item_stride, object, serial, internal_index;
+    } object_layout_{};
+    void LoadObjectLayout() {
+        const ObjectLayout layout{
+            Offset("objects.countOffset"), Offset("objects.numChunksOffset"), Offset("objects.itemsOffset"),
+            Offset("objects.chunkSize"), Offset("objects.itemStride"), Offset("objects.objectOffset"),
+            Offset("objects.serialOffset"), Offset("object.internalIndex")};
+        if (layout.item_stride < sizeof(Address) || !layout.chunk_size ||
+            layout.object + sizeof(Address) > layout.item_stride ||
+            layout.serial + sizeof(std::uint32_t) > layout.item_stride)
+            LocalizedStatus("error.profile", "The compatibility profile could not be loaded");
+        object_layout_ = layout;
+    }
+    Handle kismet_system_library_{};
+    Address KismetSystemLibrary() {
+        if (const auto receiver = Resolve(kismet_system_library_)) return receiver;
+        constexpr std::string_view path = "/Script/Engine.Default__KismetSystemLibrary";
+        kismet_system_library_ = FindHandle(path);
+        const auto receiver = Resolve(kismet_system_library_);
+        if (!receiver) LocalizedStatus("error.missing", "Engine object not found: {0}", path);
+        return receiver;
     }
     const AnomalyCoreServiceV1& core_;
     const AnomalyUe5ObjectsServiceV1& objects_;

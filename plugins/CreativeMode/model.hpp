@@ -17,12 +17,42 @@ namespace creative_mode {
 using Vector = std::array<double, 3>;
 using GroupNames = std::map<std::uint32_t,std::string>;
 inline constexpr float LeaseSeconds = 5.0f;
-// Keep fractional work between frames: a single object needs one renewal per
-// second, not ceil(1 * delta) == 1 renewal on every frame.
-inline std::size_t RenewalsDue(double& credit,std::size_t count,double delta,std::size_t maximum) {
-    credit = std::min(static_cast<double>(count),credit+count*std::min(delta,1.0));
+inline constexpr std::size_t ItemsPerLeaseSecond = 1000;
+inline float SceneLeaseSeconds(std::size_t count) {
+    return std::max(LeaseSeconds,static_cast<float>(count)/ItemsPerLeaseSecond);
+}
+// Keep fractional renewals per second. Only round the backlog limit so a
+// single static object can accumulate enough credit for one renewal.
+inline std::size_t RenewalsDue(double& credit,double rate,double delta,std::size_t maximum) {
+    credit = std::min(std::ceil(rate),credit+rate*std::min(delta,1.0));
     return std::min(maximum,static_cast<std::size_t>(credit));
 }
+struct PlacedRenewals {
+    double credit{};
+    std::uint64_t revision{};
+    std::size_t checked{};
+    bool has_furniture{};
+
+    std::size_t Due(std::size_t count,std::uint64_t scene_revision,bool editing,double delta) {
+        if (revision != scene_revision) {
+            revision = scene_revision;
+            checked = 0;
+            has_furniture = false;
+        }
+        // Finish a full pass under the current lease before reducing work. Furniture
+        // also polls interactive light state during renewal and keeps its usual rate.
+        double rate = static_cast<double>(count);
+        if (!editing && !has_furniture && checked >= count) {
+            // Target two complete passes per lease, subject to the frame budget.
+            rate = std::min(rate,2.0 * count / SceneLeaseSeconds(count));
+        }
+        return RenewalsDue(credit,rate,delta,512);
+    }
+    void Renewed(bool furniture) {
+        has_furniture |= furniture;
+        ++checked;
+    }
+};
 inline bool Finite(const Vector& v) {
     return std::all_of(v.begin(), v.end(), [](double n) { return std::isfinite(n); });
 }

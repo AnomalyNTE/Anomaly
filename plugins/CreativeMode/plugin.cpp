@@ -494,7 +494,7 @@ struct Context {
     std::uint64_t published_revision{UINT64_MAX};
     ULONGLONG published_at{};
     std::size_t renewal_cursor{};
-    double renewal_credit{};
+    PlacedRenewals renewals;
     std::optional<LiveItem> preview;
     std::optional<BlueprintPreview> blueprint_preview;
     std::vector<std::uint64_t> selected_ids,spawn_selection;
@@ -947,6 +947,10 @@ std::string SelectionLabel(const anomaly::sdk::Localizer& localizer,const Select
     const auto groups = std::to_string(info.groups),objects = std::to_string(info.independent); const std::array args{std::string_view(groups),std::string_view(objects)};
     return localizer.Format("selection.mixed","{0} groups · {1} individual objects",args);
 }
+void ClearGroundSnap(Context& c) {
+    c.ground_cache = {};
+    c.ground_anchor_z.reset(); c.ground_point.reset(); c.ground_normal.reset();
+}
 void UpdateGroundSnap(Context& c, Handle pawn) {
     std::uint64_t id{};
     bool preview{};
@@ -956,44 +960,41 @@ void UpdateGroundSnap(Context& c, Handle pawn) {
     const auto add_ignored = [&](Handle handle) {
         if (const auto address = c.engine->Resolve(handle)) ignored.push_back(address);
     };
-    add_ignored(pawn);
-    for (const auto& item : c.discarded_previews) AppendIgnoredItemActors(*c.engine,item,ignored);
-    const auto clear_ground = [&] { c.ground_cache = {}; c.ground_anchor_z.reset(); c.ground_point.reset(); c.ground_normal.reset(); };
+    const auto ignore_common = [&] {
+        add_ignored(pawn);
+        for (const auto& item : c.discarded_previews) AppendIgnoredItemActors(*c.engine,item,ignored);
+    };
+    const LiveItem* single{};
     if (c.blueprint_preview) {
         const auto& group = *c.blueprint_preview;
-        if (group.placing || group.items.empty()) { clear_ground(); return; }
+        if (group.placing || group.items.empty()) { ClearGroundSnap(c); return; }
         id = group.root.id; preview = true; anchor = group.root.item.pose.position; corners = group.Corners();
-        AppendIgnoredItemActors(*c.engine,group.root,ignored);
-        for (const auto& item : group.items) AppendIgnoredItemActors(*c.engine,item,ignored);
     } else if (c.preview) {
         id = 0; preview = true;
         anchor = Finite(c.preview->anchor) ? c.preview->anchor : c.preview->item.pose.position;
         corners = c.preview->corners;
-        AppendIgnoredItemActors(*c.engine,*c.preview,ignored);
+        single = &*c.preview;
     } else if (c.selected_ids.size() > 1 && SelectionReady(c)) {
         const auto& assembly = *c.selection_assembly;
         id = assembly.root.id; preview = false; anchor = assembly.root.item.pose.position; corners = assembly.Corners();
-        AppendIgnoredItemActors(*c.engine,assembly.root,ignored);
-        for (const auto& member : assembly.members) AppendIgnoredItemActors(*c.engine,member.object,ignored);
     } else if (c.selected_ids.size() == 1) {
         const auto found = std::find_if(c.items.begin(), c.items.end(), [&](const LiveItem& item) { return item.id == c.selected_ids.front(); });
-        if (found == c.items.end()) { clear_ground(); return; }
+        if (found == c.items.end()) { ClearGroundSnap(c); return; }
         id = found->id; preview = false;
         anchor = Finite(found->anchor) ? found->anchor : found->item.pose.position;
         corners = found->corners;
-        AppendIgnoredItemActors(*c.engine,*found,ignored);
+        single = &*found;
     } else if (!c.selected_native_ids.empty()) {
         NativeEdit* lowest{};
         double lowest_z = 1e30;
         for (const auto nid : c.selected_native_ids) {
             const auto found = std::find_if(c.native_edits.begin(), c.native_edits.end(), [&](const NativeEdit& e) { return e.id == nid; });
             if (found == c.native_edits.end() || found->hidden) continue;
-            if (found->kind == NativeKind::static_mesh && found->actor.id) add_ignored(found->actor);
             double z = found->corners[0][2];
             for (const auto& pt : found->corners) z = std::min(z, pt[2]);
             if (!lowest || z < lowest_z) { lowest = &*found; lowest_z = z; }
         }
-        if (!lowest) { clear_ground(); return; }
+        if (!lowest) { ClearGroundSnap(c); return; }
         id = (c.selected_native_ids.front() ^ (static_cast<std::uint64_t>(c.selected_native_ids.size()) << 32)) | (std::uint64_t{1} << 63);
         preview = false;
         anchor = c.selected_native_ids.size() == 1 ? lowest->anchor : NativeSelectionPose(c).position;
@@ -1001,6 +1002,14 @@ void UpdateGroundSnap(Context& c, Handle pawn) {
         if (c.ground_cache.valid && Same(c.ground_cache.world, c.world) && c.ground_cache.id == id &&
             c.ground_cache.preview == preview && std::abs(c.ground_cache.x - anchor[0]) < 1e-3 &&
             std::abs(c.ground_cache.y - anchor[1]) < 1e-3 && std::abs(c.ground_cache.bottom_offset - bottom_offset) < 1e-3) return;
+        ignore_common();
+        // TraceGroundForNative already excludes the lowest mesh itself.
+        if (c.selected_native_ids.size() > 1) {
+            for (const auto& edit : c.native_edits) {
+                if (&edit != lowest && !edit.hidden && edit.kind == NativeKind::static_mesh &&
+                    edit.actor.id && Contains(c.selected_native_ids,edit.id)) add_ignored(edit.actor);
+            }
+        }
         try {
             const auto hit = c.engine->TraceGroundForNative(*lowest, ignored);
             if (hit && Finite(hit->first) && Finite(hit->second)) {
@@ -1014,7 +1023,7 @@ void UpdateGroundSnap(Context& c, Handle pawn) {
         c.ground_cache = {c.world, id, preview, anchor[0], anchor[1], bottom_offset, true};
         return;
     } else {
-        clear_ground(); return;
+        ClearGroundSnap(c); return;
     }
     double bottom_z = corners[0][2], top_z = corners[0][2];
     for (const auto& point : corners) {
@@ -1025,6 +1034,20 @@ void UpdateGroundSnap(Context& c, Handle pawn) {
     if (c.ground_cache.valid && Same(c.ground_cache.world, c.world) && c.ground_cache.id == id &&
         c.ground_cache.preview == preview && std::abs(c.ground_cache.x - anchor[0]) < 1e-3 &&
         std::abs(c.ground_cache.y - anchor[1]) < 1e-3 && std::abs(c.ground_cache.bottom_offset - bottom_offset) < 1e-3) return;
+    // Resolve handles only for a fresh trace. A stationary selection may contain
+    // the entire scene, and the cached result needs no actor addresses.
+    ignore_common();
+    if (single) {
+        AppendIgnoredItemActors(*c.engine,*single,ignored);
+    } else if (c.blueprint_preview) {
+        const auto& group = *c.blueprint_preview;
+        AppendIgnoredItemActors(*c.engine,group.root,ignored);
+        for (const auto& item : group.items) AppendIgnoredItemActors(*c.engine,item,ignored);
+    } else {
+        const auto& assembly = *c.selection_assembly;
+        AppendIgnoredItemActors(*c.engine,assembly.root,ignored);
+        for (const auto& member : assembly.members) AppendIgnoredItemActors(*c.engine,member.object,ignored);
+    }
     try {
         const Vector start{anchor[0], anchor[1], top_z + 20.0};
         const Vector end{anchor[0], anchor[1], bottom_z - 10000.0};
@@ -1038,6 +1061,13 @@ void UpdateGroundSnap(Context& c, Handle pawn) {
         }
     } catch (...) { c.ground_anchor_z.reset(); c.ground_point.reset(); c.ground_normal.reset(); }
     c.ground_cache = {c.world, id, preview, anchor[0], anchor[1], bottom_offset, true};
+}
+void TickGroundSnap(Context& c, Handle pawn) {
+    if (c.editor_interactive.load()) {
+        const auto settings = c.editor_settings.load();
+        if (settings && settings->editor_enabled) return UpdateGroundSnap(c, pawn);
+    }
+    ClearGroundSnap(c);
 }
 void Publish(Context& c) {
     const auto previous = c.view.load();
@@ -1451,6 +1481,13 @@ void ApplyTransformIntent(Context& c,const editor::TransformIntent& edit) {
 bool HasObjectHandles(const AnomalyNtePlayerServiceV1* player) {
     return player && player->struct_size >= offsetof(AnomalyNtePlayerServiceV1, get_object_handles) +
         sizeof(player->get_object_handles) && player->get_object_handles;
+}
+void RefreshGroundSnap(Context& c) {
+    Handle pawn{}, controller{};
+    if (HasObjectHandles(c.player))
+        static_cast<void>(c.player->get_object_handles(c.player->user, &pawn, &controller));
+    c.ground_cache = {};
+    UpdateGroundSnap(c, pawn);
 }
 std::pair<Vector,Vector> DropSurfaceAt(Context& c, const Settings& settings, editor::Point cursor) {
     if (!Valid(settings) || !HasObjectHandles(c.player))
@@ -2138,11 +2175,7 @@ void ExecuteAction(Context& c, const Command& command) {
     }
     case Action::snap_preview: {
         if (!c.preview && (!c.blueprint_preview || c.blueprint_preview->placing)) break;
-        Handle pawn{}, controller{};
-        if (HasObjectHandles(c.player))
-            static_cast<void>(c.player->get_object_handles(c.player->user, &pawn, &controller));
-        c.ground_cache = {};
-        UpdateGroundSnap(c, pawn);
+        RefreshGroundSnap(c);
         if (!c.ground_anchor_z) break;
         if (c.blueprint_preview) {
             const auto& group = *c.blueprint_preview;
@@ -2178,6 +2211,7 @@ void ExecuteAction(Context& c, const Command& command) {
             Status(c, c.localizer.Text("status.locked", "Selected objects are locked; unlock them first"));
             break;
         }
+        RefreshGroundSnap(c);
         const bool single = c.selected_ids.size() == 1;
         Pose pose = single ? Selected(c, c.selected_ids.front()).item.pose : SelectionPose(c);
         if (single) {
@@ -2192,11 +2226,7 @@ void ExecuteAction(Context& c, const Command& command) {
         }
         MoveSelection(c, pose);
         if (command.settings.align_surface) {
-            Handle pawn{}, controller{};
-            if (HasObjectHandles(c.player))
-                static_cast<void>(c.player->get_object_handles(c.player->user, &pawn, &controller));
-            c.ground_cache = {};
-            UpdateGroundSnap(c, pawn);
+            RefreshGroundSnap(c);
             if (c.ground_point && c.ground_normal) {
                 const auto& active = single ? Selected(c, c.selected_ids.front()) : c.selection_assembly->root;
                 const Vector anchor = (single && Finite(active.anchor)) ? active.anchor : active.item.pose.position;
@@ -2221,11 +2251,7 @@ void ExecuteAction(Context& c, const Command& command) {
         }
         MoveSelection(c, pose);
         if (command.align_to_ground && !c.selected_ids.empty()) {
-            Handle pawn{}, controller{};
-            if (HasObjectHandles(c.player))
-                static_cast<void>(c.player->get_object_handles(c.player->user, &pawn, &controller));
-            c.ground_cache = {};
-            UpdateGroundSnap(c, pawn);
+            RefreshGroundSnap(c);
             if (c.ground_point && c.ground_normal) {
                 const bool single = c.selected_ids.size() == 1;
                 const auto& active = single ? Selected(c, c.selected_ids.front()) : c.selection_assembly->root;
@@ -3395,6 +3421,7 @@ void ANOMALY_CALL Update(void* raw, double delta) noexcept {
         if (world_changed) {
             if (c.mcp) c.mcp->ResetGuide();
             c.items.clear(); c.preview.reset(); c.restore_queue.clear();
+            c.renewals = {}; c.renewal_cursor = 0; c.renew_in = 0;
             c.blueprint_preview.reset(); c.discarded_previews.clear(); c.blueprint_error.clear();
             c.selection_assembly.reset(); c.selected_ids.clear(); c.spawn_selection.clear(); c.select_spawned = false; c.duplicate_chain = {}; c.drag_clone = {};
             c.history.Clear(); c.history_replay.reset(); c.edit_feedback.clear(); c.feedback_until = 0;
@@ -3406,7 +3433,7 @@ void ANOMALY_CALL Update(void* raw, double delta) noexcept {
                 static_cast<void>(c.streaming_source->clear_override(c.streaming_source->user));
             }
             c.streaming_override_armed = false;
-            c.focus = 0; c.highlight = 0; c.ground_cache = {}; c.ground_anchor_z.reset(); c.ground_point.reset(); c.ground_normal.reset(); c.scanning = false; c.prepared = false; c.bindings_valid = false;
+            c.focus = 0; c.highlight = 0; ClearGroundSnap(c); c.scanning = false; c.prepared = false; c.bindings_valid = false;
             c.pending_pick.reset(); c.pending_rect_end.reset(); c.editor_frame.store({}); c.drag_intent.store({}); c.drop_preview_intent.store({}); ++c.edit_revision; ++c.scene_revision;
             c.model_preview.ResetWorld(); c.gpu_capture.store({}); c.gpu_ack = 0;
             ResetWorldRequests(c);
@@ -3456,16 +3483,22 @@ void ANOMALY_CALL Update(void* raw, double delta) noexcept {
         c.catalog = asset_state->assets;
         c.scanning = asset_state->phase != AssetCatalog::Phase::Ready && asset_state->phase != AssetCatalog::Phase::Failed;
         if (std::isfinite(delta) && delta > 0 && !c.items.empty()) {
-            const auto renewals = RenewalsDue(c.renewal_credit,c.items.size(),delta,512);
+            const auto renewals = c.renewals.Due(c.items.size(),c.scene_revision,c.editor_interactive.load(),delta);
             const auto deadline = std::chrono::steady_clock::now()+std::chrono::milliseconds(2);
             for (std::size_t i = 0; i < renewals && !c.items.empty(); ++i) {
-                c.renewal_credit -= 1;
+                c.renewals.credit -= 1;
                 if (c.renewal_cursor >= c.items.size()) c.renewal_cursor = 0;
                 const auto& item = c.items[c.renewal_cursor];
                 if (c.engine->Alive(item)) {
                     ++c.renewal_cursor;
-                    try { c.engine->Renew(item); }
-                    catch (const std::exception& error) { if (c.engine->Faulted()) throw; Status(c,error.what(),true); }
+                    try {
+                        c.engine->Renew(item);
+                        c.renewals.Renewed(item.primary_component.id != 0);
+                    } catch (const std::exception& error) {
+                        c.renewals.checked = 0;
+                        if (c.engine->Faulted()) throw;
+                        Status(c,error.what(),true);
+                    }
                 }
                 else {
                     const auto id = item.id;
@@ -3500,7 +3533,7 @@ void ANOMALY_CALL Update(void* raw, double delta) noexcept {
             auto& group = *c.blueprint_preview; const auto remaining = group.items.size()-group.committed;
             // Spread preview leases over approximately one second, rather than
             // renewing hundreds of attached actors in a single Game callback.
-            const auto count = RenewalsDue(group.renewal_credit,remaining,delta,256);
+            const auto count = RenewalsDue(group.renewal_credit,static_cast<double>(remaining),delta,256);
             const auto deadline = std::chrono::steady_clock::now()+std::chrono::milliseconds(1);
             for (std::size_t i = 0; i < count; ++i) {
                 group.renewal_credit -= 1;
@@ -3625,7 +3658,7 @@ void ANOMALY_CALL Update(void* raw, double delta) noexcept {
             }
             c.gpu_capture.store(image);
         }
-        UpdateGroundSnap(c, pawn);
+        TickGroundSnap(c, pawn);
         Publish(c);
     } catch (const std::exception& error) {
         if (c.engine->Faulted()) { c.bindings_valid = false; c.ready = false; c.restore_queue.clear(); }
