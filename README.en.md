@@ -79,7 +79,7 @@ If Anomaly is useful to you, you can support the project's continued maintenance
 
 ### 🔌 Built-in plugins
 
-The runtime package includes **49** user-facing built-in plugins, all disabled by default, plus **5** plugins visible only in developer mode. Enable them under **Plugins > Installed**. See the [built-in plugin guide](docs/en/user-guide/built-in-plugins.md) for details.
+The runtime package includes **49** user-facing built-in plugins, all disabled by default, plus **6** plugins visible only in developer mode. Enable them under **Plugins > Installed**. See the [built-in plugin guide](docs/en/user-guide/built-in-plugins.md) for details.
 
 **UI and information**
 

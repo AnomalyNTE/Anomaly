@@ -1631,11 +1631,13 @@ if(ANOMALY_BUILD_BUILTIN_PLUGINS)
         OUTPUT_DIRECTORY "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/builtin-plugins/CameraDirector")
     target_link_libraries(anomaly_builtin_camera_director PRIVATE nlohmann_json::nlohmann_json ole32 mfplat mfreadwrite mfuuid)
     target_compile_options(anomaly_builtin_camera_director PRIVATE /utf-8)
-    anomaly_add_plugin(anomaly_builtin_object_inspector TEST_PLUGIN
+    anomaly_add_plugin(anomaly_builtin_object_inspector
         SOURCES plugins/ObjectInspector/plugin.cpp
         MANIFEST plugins/ObjectInspector/manifest.json
         PACKAGE_NAME ObjectInspector
         OUTPUT_DIRECTORY "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/builtin-plugins/ObjectInspector")
+    target_link_libraries(anomaly_builtin_object_inspector PRIVATE nlohmann_json::nlohmann_json)
+    target_compile_options(anomaly_builtin_object_inspector PRIVATE /utf-8)
     anomaly_add_plugin(anomaly_builtin_health_display
         SOURCES plugins/HealthDisplay/plugin.cpp
         MANIFEST plugins/HealthDisplay/manifest.json
@@ -2388,18 +2390,15 @@ if(ANOMALY_BUILD_BUILTIN_PLUGINS)
         anomaly_builtin_npc_summon anomaly_builtin_training_dummy
         anomaly_builtin_summon_lab anomaly_builtin_health_display anomaly_builtin_memory_dump anomaly_builtin_nailong
         anomaly_builtin_better_tv anomaly_builtin_nte_combat_tracker anomaly_builtin_godmode anomaly_builtin_time_of_day
-        anomaly_builtin_infinite_stamina)
+        anomaly_builtin_infinite_stamina anomaly_builtin_object_inspector anomaly_builtin_time_accel)
 
     if(ANOMALY_BUILD_TEST_PLUGINS)
         list(APPEND ANOMALY_BUILTIN_PLUGIN_TARGETS
-            anomaly_builtin_object_inspector
             anomaly_builtin_nte_movement_hold
             anomaly_builtin_nte_navigation anomaly_builtin_nte_pickup_demo
             anomaly_builtin_teleport_landmarks_probe
             anomaly_builtin_map_spawn_exporter
             anomaly_builtin_mod_name_export)
-        target_link_libraries(anomaly_builtin_object_inspector PRIVATE nlohmann_json::nlohmann_json)
-        target_compile_options(anomaly_builtin_object_inspector PRIVATE /utf-8)
         target_link_libraries(anomaly_builtin_mod_name_export PRIVATE nlohmann_json::nlohmann_json)
         target_compile_options(anomaly_builtin_mod_name_export PRIVATE /utf-8)
     endif()

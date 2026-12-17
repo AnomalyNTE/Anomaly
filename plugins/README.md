@@ -1,57 +1,77 @@
 # 内建插件
 
-本目录拥有随 `GameRuntime` 组件发布的产品插件。默认安装的面向用户插件包括：
+## 随运行包安装的用户插件（49 个）
 
-- `NtePosition`
-- `EntityESP`
-- `PinkPawHeistESP`
-- `NteVehicle`
-- `FakeUID`
-- `CameraTools`
-- `CameraDirector`（镜头导演）
-- `TeleportCamera`
-- `TimeOfDay`
-- `CameraBlurFix`
-- `FpsUnlocker`
-- `BetterPose`
-- `BetterMap`
-- `HiFiVehicleMusic`
-- `BoxAuto`
-- `CombatBox`
-- `CloneEnter`
+- `AutoClaw`
 - `AutoDaily`
-- `SceneLoader`
-- `QuickUltimate`
-- `WalletCollector`
-- `NteFreeFly`
 - `AutoFish`
-- `VolleyballWin`
-- `SkinChanger`
-- `ModelScale`
-- `UiButtons`
+- `Autotaxi`
+- `BetterMap`
+- `BetterPose`
+- `BetterTV`
+- `BoxAuto`
+- `CameraBlurFix`
+- `CameraDirector`
+- `CameraTools`
+- `CharacterStudio`
+- `CloneEnter`
+- `CombatBox`
+- `CreativeMode`
+- `Deserted`
+- `EntityESP`
+- `EquipmentManager`
+- `FakeUID`
+- `FpsUnlocker`
+- `GodMode`
+- `HauntedHouse`
+- `HealthDisplay`
+- `HiFiVehicleMusic`
+- `InfiniteStamina`
 - `Jelly`
+- `LightDistance`
+- `ModelScale`
+- `ModManager`
+- `Nailong`
 - `Night999`
 - `NpcSummon`
+- `NteCombatTracker`
+- `NteFreeFly`
+- `NtePosition`
+- `NteVehicle`
+- `PinkPawHeistESP`
+- `QuickUltimate`
+- `RemoteShop`
+- `SceneLoader`
+- `SkinChanger`
+- `StatusBar`
 - `SummonLab`
-- `Deserted`
-- `GodMode`
+- `TeleportCamera`
+- `TimeOfDay`
+- `TrainingDummy`
+- `UiButtons`
+- `VolleyballWin`
+- `WalletCollector`
 
-随运行包安装、仅在会话开发者模式启用时显示的调试插件：
+## 随运行包安装的开发者模式插件（6 个）
 
-- `NteTeleport`
 - `DllLoader`
-- `TimeAccel`
 - `MemoryDump`
+- `NteTeleport`
+- `ObjectInspector`
+- `TimeAccel`
 - `VehicleFlight`
 
-开发者测试插件：默认不构建、不安装，只有 `build.cmd testplugins`（或
-`-DANOMALY_BUILD_TEST_PLUGINS=ON` 加 `--component TestPlugins` 安装）才会构建并放进运行包；
-它们属于独立的 `TestPlugins` 组件，发布包不含。
+## 开发者测试插件（6 个）
 
+通过 `build.cmd testplugins` 构建，属于独立的 `TestPlugins` 组件。
+
+- `MapSpawnExporter`
+- `ModNameExport`
 - `NteMovementHold`
 - `NteNavmeshDemo`
 - `NtePickupDemo`
 - `TeleportLandmarksProbe`
-- `MapSpawnExporter`
 
-SDK 教学插件属于 `examples/`，不安装进游戏运行时。诊断插件源码留在 `tools/`；调试插件的 manifest 使用 `"audience": "developer"`，因此管理界面仅在会话开发者模式启用时才把它们纳入已安装插件视图。
+## SDK 教学插件
+
+开启 SDK 示例构建时，`NteCombatDemo` 额外随运行包安装，不计入上述 55 个内建插件；其余示例不安装进运行包。
