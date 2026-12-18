@@ -49,6 +49,7 @@ struct DesiredPak {
     std::shared_ptr<const MemoryFileSet> memory_files;
     bool pak_only{};
     std::uint32_t mount_order{};
+    bool checked_peers{};
 };
 
 std::string Narrow(const std::filesystem::path& path) {
@@ -146,18 +147,17 @@ std::string ContainerFingerprint(const std::filesystem::path& pak) {
     return result;
 }
 
-// Keep the requested order for selection matching. Reserve one adjacent engine
-// priority for each overlay, staying in the positive range of both UE backends.
+// Keep requested priorities for selection matching and assign unique engine orders.
 void AssignMountOrders(std::vector<DesiredPak>& desired) {
     std::vector<DesiredPak*> ordered;
     for (auto& item : desired) ordered.push_back(&item);
     std::stable_sort(ordered.begin(), ordered.end(), [](auto a, auto b) { return a->order < b->order; });
     std::uint32_t next{};
-    auto ceiling = static_cast<std::uint32_t>(INT32_MAX) - static_cast<std::uint32_t>(ordered.size() * 2);
+    auto ceiling = static_cast<std::uint32_t>(INT32_MAX) - static_cast<std::uint32_t>(ordered.size());
     for (auto* item : ordered) {
         item->mount_order = std::clamp(item->order, next, ceiling);
-        next = item->mount_order + 2;
-        ceiling += 2;
+        next = item->mount_order + 1;
+        ++ceiling;
     }
 }
 
@@ -192,7 +192,9 @@ struct PakModRuntime::Impl final {
             startup_selection = nlohmann::json::parse(text, text + input.bytes.size());
             if (startup_selection.value("schemaVersion", 0) != 1 || !startup_selection.at("mods").is_array())
                 throw std::runtime_error("invalid full mod startup selection");
-            check_startup_selection = !startup_selection.at("mods").empty();
+            const auto module = GameModuleStamp();
+            check_startup_selection = !module.empty() && startup_selection.value("gameModuleStamp", "") == module &&
+                !startup_selection.at("mods").empty();
             restart_prepared = check_startup_selection;
         }
     }
@@ -221,18 +223,14 @@ struct PakModRuntime::Impl final {
     // Strong references transferred by Mount, retained for explicit diagnostic reads and released
     // after unmount or shutdown. Engine-owned references have their own lifetime.
     std::map<std::string, std::uintptr_t, std::less<>> containers;
-    struct CompatibilityAttachment {
+    struct MemoryAttachment {
         std::filesystem::path file;
-        std::uintptr_t container{};
         std::shared_ptr<const MemoryFileSet> memory_files;
-        std::vector<std::string> retained_packages;
     };
-    std::map<std::string, CompatibilityAttachment, std::less<>> compatibility_containers;
-    std::map<std::string, CompatibilityAttachment, std::less<>> memory_containers;
+    std::map<std::string, MemoryAttachment, std::less<>> memory_containers;
     struct WorldReloadPlan {
         AnomalyGenerationHandleV1 token{};
         std::vector<DesiredPak> desired;
-        std::map<std::string, Ue5ModCompatibilityPlan> compatibility;
         std::vector<std::shared_ptr<void>> inputs;
         std::filesystem::path previous_directory;
         std::shared_ptr<const PakModLayout> previous_layout;
@@ -242,7 +240,7 @@ struct PakModRuntime::Impl final {
     std::uint64_t reload_sequence{};
     std::atomic<bool> full_fidelity{}, world_reload_active{}, world_reload_pending{}, world_reload_failed{}, status_dirty{};
     nlohmann::json startup_selection;
-    bool check_startup_selection{}, startup_pending{}, incomplete_history{}, deferred_peer{};
+    bool check_startup_selection{}, startup_pending{}, incomplete_history{};
     std::vector<DesiredPak> startup_choices;
     std::atomic<bool> restart_prepared{};
     std::uintptr_t platform_file{};
@@ -280,7 +278,7 @@ struct PakModRuntime::Impl final {
             if (!self.last_error.empty()) return SyncError(self.last_error);
             if (!self.conflicting_mods.empty())
                 return SyncError("overlapping resources: " + *self.conflicting_mods.begin());
-            if ((self.full_fidelity || self.deferred_peer) && self.world_reload_pending) return ReloadRequired();
+            if (self.world_reload_pending) return ReloadRequired();
             std::size_t mounted{};
             for (const auto& entry : self.entries) if (entry.state == PakModState::Mounted) {
                 ++mounted;
@@ -288,7 +286,7 @@ struct PakModRuntime::Impl final {
                     return want.id == entry.id && want.file == entry.file && want.order == entry.order && want.fingerprint == entry.fingerprint;
                 })) return SyncError("could not replace or unmount " + entry.id + ": " + entry.message);
             }
-            if (mounted == desired.size()) return self.world_reload_pending ? ReloadRequired() : Error(ANOMALY_STATUS_V1_OK);
+            if (mounted == desired.size()) return Error(ANOMALY_STATUS_V1_OK);
             const auto missing = std::find_if(desired.begin(), desired.end(), [&](const auto& want) {
                 return !self.containers.contains(want.id);
             });
@@ -468,12 +466,8 @@ struct PakModRuntime::Impl final {
                 };
                 for (const auto& source : sources) pin(source);
                 const std::vector<std::filesystem::path> source_files(sources.begin(), sources.end());
-                if (self.options.prepare_world_compatibility) for (const auto& want : plan.desired) {
-                    auto conversion = self.options.prepare_world_compatibility(want.mount_file, source_files, self.options.mod_directory);
-                    if (!conversion.retained_packages.empty()) return SyncError("full reload cannot retain original-game script definitions");
-                    if (!conversion.overlay.empty()) pin(conversion.overlay);
-                    plan.compatibility.emplace(want.id, std::move(conversion));
-                }
+                for (const auto& want : plan.desired)
+                    self.InspectMod(want.mount_file, source_files, Ue5ModCompatibilityPolicy::WorldReload);
                 try {
                     if (self.incomplete_history)
                         throw std::runtime_error("old mod package identities unavailable; restart required");
@@ -521,8 +515,7 @@ struct PakModRuntime::Impl final {
                 return Error(ANOMALY_STATUS_V1_NOT_FOUND);
             if (self.world_reload->committed) return Error(ANOMALY_STATUS_V1_CONFLICT);
             self.world_reload->committed = true;
-            self.check_startup_selection = self.startup_pending = self.deferred_peer = false;
-            // Enter the staged-selection mode before removing any masking overlay.
+            self.check_startup_selection = self.startup_pending = false;
             // A partial native failure must never resume ordinary hot reconciliation.
             self.full_fidelity = true;
             self.world_reload_pending = true;
@@ -530,10 +523,9 @@ struct PakModRuntime::Impl final {
             self.status_dirty = true;
             bool released = true;
             for (const auto& entry : self.Mounted()) if (!self.ReleaseEntry(entry)) released = false;
-            if (!released || !self.ReleaseOrphanedCompatibility()) return SyncError("could not release old containers for world reload", ANOMALY_STATUS_V1_FAILED);
+            if (!released) return SyncError("could not release old containers for world reload", ANOMALY_STATUS_V1_FAILED);
             self.ReleaseUnownedMounts(self.world_reload->desired);
-            for (const auto& want : self.world_reload->desired)
-                self.MountEntry(want, self.world_reload->compatibility[want.id]);
+            for (const auto& want : self.world_reload->desired) self.MountEntry(want);
             self.PruneRemoved(self.world_reload->desired);
             const auto mounted = self.Mounted();
             if (mounted.size() != self.world_reload->desired.size() ||
@@ -592,16 +584,24 @@ struct PakModRuntime::Impl final {
         return ConfigPath().parent_path().parent_path() / L"state" / L"pak-mod-startup.json";
     }
 
+    std::string GameModuleStamp() const {
+        std::uint64_t size{};
+        const auto stamp = FileStamp(options.game_module_file, &size);
+        if (!stamp || !size) return {};
+        return Narrow(options.game_module_file) + ":" + std::to_string(stamp) + ":" + std::to_string(size);
+    }
+
+    // Both callers have completed WorldReload inspection of the entire selection,
+    // even when computing the old world's dependency closure subsequently failed.
     void SaveStartupSelection(const std::vector<DesiredPak>& desired) {
-        // Disk stores intent only. An overlay also depends on the current game,
-        // native property contract and every partition, not just the mod's stamp.
         if (desired.empty() && !std::filesystem::exists(StartupPath())) {
             restart_prepared = false;
             return;
         }
-        nlohmann::json document{{"schemaVersion", 1}, {"mods", nlohmann::json::array()}};
+        nlohmann::json document{{"schemaVersion", 1}, {"gameModuleStamp", GameModuleStamp()}, {"mods", nlohmann::json::array()}};
         for (const auto& want : desired)
-            document["mods"].push_back({{"id", want.id}, {"file", Narrow(want.file)}, {"order", want.order}});
+            document["mods"].push_back({{"id", want.id}, {"file", Narrow(want.file)}, {"order", want.order},
+                {"fingerprint", want.fingerprint}});
         const auto path = StartupPath();
         std::filesystem::create_directories(path.parent_path());
         ReliableStorage storage(path.parent_path().wstring());
@@ -613,14 +613,6 @@ struct PakModRuntime::Impl final {
 
     bool StartupOpen() const {
         return options.process_startup && (!options.startup_open || options.startup_open());
-    }
-
-    Ue5ModCompatibilityPlan StartupCompatibility(const DesiredPak& want,
-        const std::vector<std::filesystem::path>& sources) {
-        auto plan = options.prepare_world_compatibility ?
-            options.prepare_world_compatibility(want.mount_file, sources, options.mod_directory) : Ue5ModCompatibilityPlan{};
-        if (!plan.retained_packages.empty()) throw std::runtime_error("startup selection cannot mask mod scripts");
-        return plan;
     }
 
     // The engine keeps a mounted container open, so a replacement can only land after the unmount
@@ -1024,29 +1016,6 @@ struct PakModRuntime::Impl final {
         return options.unmount_pak(engine, file.wstring());
     }
 
-    bool ReleaseCompatibilityAttachment(std::string_view id) {
-        const auto attached = compatibility_containers.find(id);
-        if (attached == compatibility_containers.end()) return true;
-        if (!Unmount(attached->second.file)) return false;
-        if (options.release_container) options.release_container(attached->second.container);
-        compatibility_containers.erase(attached);
-        return true;
-    }
-
-    bool ReleaseOrphanedCompatibility() {
-        std::vector<std::string> orphaned;
-        for (const auto& [id, attachment] : compatibility_containers) {
-            static_cast<void>(attachment);
-            if (!containers.contains(id)) orphaned.push_back(id);
-        }
-        bool complete = true;
-        for (const auto& id : orphaned) {
-            if (!ReleaseCompatibilityAttachment(id)) complete = false;
-            else SetEntryState(id, PakModState::Failed, "compatibility cleanup completed; source container is not mounted");
-        }
-        return complete;
-    }
-
     // ------------------------------------------------------------------ reconcile
 
     std::wstring EnginePathKey(const std::filesystem::path& file) const {
@@ -1069,8 +1038,6 @@ struct PakModRuntime::Impl final {
     bool OwnsContainer(std::uintptr_t container) const {
         return std::any_of(containers.begin(), containers.end(), [&](const auto& own) {
             return own.second == container;
-        }) || std::any_of(compatibility_containers.begin(), compatibility_containers.end(), [&](const auto& overlay) {
-            return overlay.second.container == container;
         });
     }
 
@@ -1194,15 +1161,13 @@ struct PakModRuntime::Impl final {
         static_cast<void>(ApplyLocked(force));
     }
 
-    Ue5ModCompatibilityPlan HotCompatibility(const std::filesystem::path& file,
-        const std::vector<std::filesystem::path>& sources) {
-        if (options.prepare_hot_compatibility) return options.prepare_hot_compatibility(file, sources, options.mod_directory);
-        if (options.prepare_compatibility) return options.prepare_compatibility(file, options.mod_directory);
-        return {};
+    Ue5ModInspection InspectMod(const std::filesystem::path& file,
+        const std::vector<std::filesystem::path>& sources, Ue5ModCompatibilityPolicy policy) {
+        if (!options.inspect_mod) return {};
+        return options.inspect_mod(file, sources, options.mod_directory, policy);
     }
 
-    // A new mod can turn a running leaf Blueprint into a parent. Installing
-    // the mask now would change its live schema, so defer the change to travel.
+    // A new mod can turn a running leaf Blueprint into a parent.
     bool ExistingLeavesSafe(const std::vector<PakModEntrySnapshot>& mounted,
         const std::vector<std::filesystem::path>& sources, const std::vector<DesiredPak>* desired = nullptr) {
         for (const auto& entry : mounted) {
@@ -1212,13 +1177,8 @@ struct PakModRuntime::Impl final {
             if (desired && std::none_of(desired->begin(), desired->end(), [&](const auto& want) {
                     return want.file == entry.file && want.fingerprint == entry.fingerprint;
                 })) continue;
-            const auto old = compatibility_containers.find(entry.id);
-            const auto plan = HotCompatibility(MountedSource(entry), sources);
-            for (const auto& name : plan.retained_packages) {
-                if (old == compatibility_containers.end()) return false;
-                const auto& previous = old->second.retained_packages;
-                if (std::find(previous.begin(), previous.end(), name) == previous.end()) return false;
-            }
+            if (InspectMod(MountedSource(entry), sources, Ue5ModCompatibilityPolicy::Hot).requires_world_reload)
+                return false;
         }
         return true;
     }
@@ -1242,13 +1202,11 @@ struct PakModRuntime::Impl final {
         reconcile_pending = true;
         ++reconcile_passes;
         if (full_fidelity) {
-            // Original Blueprint schemas now own this session. A later selection
-            // must not reinstall original-game overlays or swap scripts mid-world.
+            // After a world commit, future script changes also require teardown.
             try {
                 auto desired = Desired();
                 const auto mounted = Mounted();
                 const bool pending = world_reload_failed ||
-                    std::any_of(compatibility_containers.begin(), compatibility_containers.end(), [](const auto& item) { return !item.second.retained_packages.empty(); }) ||
                     mounted.size() != desired.size() ||
                     std::any_of(desired.begin(), desired.end(), [&](const auto& want) {
                         return std::none_of(mounted.begin(), mounted.end(), [&](const auto& have) {
@@ -1268,11 +1226,6 @@ struct PakModRuntime::Impl final {
                 { std::scoped_lock lock(mutex); last_error = error.what(); }
                 PublishStatus(); return {};
             }
-        }
-        if (!ReleaseOrphanedCompatibility()) {
-            { std::scoped_lock lock(mutex); last_error = "compatibility overlay unmount is still pending"; }
-            PublishStatus();
-            return {};
         }
         if (options.compatibility_mode) {
             PublishStatus();
@@ -1294,9 +1247,13 @@ struct PakModRuntime::Impl final {
                     const auto found = saved.find(item.id);
                     if (found == saved.end()) continue;
                     const auto& row = *found->second;
-                    if (row.at("file") == Narrow(item.file) && row.value("order", item.order) == item.order)
+                    if (row.at("file") == Narrow(item.file) && row.at("order") == item.order &&
+                        row.value("fingerprint", "") == item.fingerprint)
                         startup_choices.push_back(item);
                 }
+                // A stale or missing member invalidates the batch. Mounting just
+                // the rest would put the session into full fidelity prematurely.
+                if (startup_choices.size() != saved.size()) startup_choices.clear();
                 startup_selection.clear();
                 check_startup_selection = false;
                 restart_prepared = startup_pending = !startup_choices.empty();
@@ -1351,7 +1308,6 @@ struct PakModRuntime::Impl final {
             PublishStatus();
             return {};
         }
-        deferred_peer = false;
         const bool startup = startup_pending;
         const bool staged_extras = startup && startup_choices.size() != desired.size();
         if (startup) {
@@ -1392,7 +1348,6 @@ struct PakModRuntime::Impl final {
                 if (!wanted) releases.push_back(entry);
             }
         }
-        std::map<std::string, Ue5ModCompatibilityPlan> compatibility_plans;
         std::vector<std::filesystem::path> sources;
         std::set<std::string> refused;
         std::set<std::wstring> preserved;
@@ -1411,15 +1366,18 @@ struct PakModRuntime::Impl final {
         }
         const auto mounted_before = Mounted();
         for (const auto& entry : mounted_before) sources.push_back(MountedSource(entry));
-        for (const auto& candidate : to_mount) {
+        bool requires_reload{};
+        for (auto& candidate : to_mount) {
             if (refused.contains(candidate.id)) continue;
             try {
-                auto plan = startup ? StartupCompatibility(candidate, sources) : HotCompatibility(candidate.mount_file, sources);
-                compatibility_plans.emplace(candidate.id, std::move(plan));
+                const auto inspection = InspectMod(candidate.mount_file, sources,
+                    startup ? Ue5ModCompatibilityPolicy::ValidatedStartup : Ue5ModCompatibilityPolicy::Hot);
+                candidate.checked_peers = inspection.checked_peers;
+                requires_reload |= inspection.requires_world_reload;
             } catch (const std::exception& error) { refuse(candidate, error); }
         }
-        if (startup && !StartupOpen()) {
-            // Nothing was mounted yet; let the next pass reconcile via normal hot loading.
+        if (startup && (!refused.empty() || !StartupOpen())) {
+            // Never commit a partial preflight. Retry the selection through normal hot loading.
             restart_prepared = false;
             reconcile_pending = true;
             PublishStatus();
@@ -1427,8 +1385,9 @@ struct PakModRuntime::Impl final {
         }
         if (!startup && !to_mount.empty()) {
             try {
-                if (!ExistingLeavesSafe(mounted_before, sources, &desired)) {
-                    deferred_peer = true;
+                // Keep the current selection intact until teardown. Never pair a
+                // new asset with a substituted definition from another container.
+                if (requires_reload || !ExistingLeavesSafe(mounted_before, sources, &desired)) {
                     world_reload_pending = true;
                     reconcile_pending = false;
                     PublishStatus();
@@ -1454,7 +1413,7 @@ struct PakModRuntime::Impl final {
                 release_failed = true;
                 std::scoped_lock lock(mutex);
                 if (last_error.empty()) last_error = entry.id + " [" + Narrow(entry.file.filename()) +
-                    "]: engine refused to unmount the container or its compatibility overlay";
+                    "]: engine refused to unmount the container";
             }
         }
         for (const auto& candidate : to_mount) {
@@ -1463,8 +1422,7 @@ struct PakModRuntime::Impl final {
             if (!release_failed && !refused.contains(candidate.id)) {
                 if (startup && !StartupOpen()) break;
                 if (startup) full_fidelity = true;
-                MountEntry(candidate, compatibility_plans[candidate.id]);
-                if (compatibility_containers.contains(candidate.id) && !containers.contains(candidate.id)) break;
+                MountEntry(candidate);
             }
         }
         // Admission can also close between preflight and the first mount.
@@ -1472,17 +1430,13 @@ struct PakModRuntime::Impl final {
         if (retry_hot) restart_prepared = false;
         PruneRemoved(desired);
         // Ordinary failures retry; native faults require a changed file or an explicit operation.
-        reconcile_pending = retry_hot || release_failed || !refused.empty() ||
-            std::any_of(compatibility_containers.begin(), compatibility_containers.end(),
-            [&](const auto& entry) { return !containers.contains(entry.first); });
+        reconcile_pending = retry_hot || release_failed || !refused.empty();
         {
             std::scoped_lock lock(mutex);
             reconcile_pending = reconcile_pending || std::any_of(entries.begin(), entries.end(),
                 [](const auto& entry) { return entry.state == PakModState::Failed && !entry.native_fault; });
         }
-        world_reload_pending = (startup && full_fidelity && (staged_extras || Mounted().size() != desired.size())) ||
-            std::any_of(compatibility_containers.begin(), compatibility_containers.end(),
-                [](const auto& item) { return !item.second.retained_packages.empty(); });
+        world_reload_pending = startup && full_fidelity && (staged_extras || Mounted().size() != desired.size());
         PublishStatus();
         return desired;
     }
@@ -1513,14 +1467,11 @@ struct PakModRuntime::Impl final {
             containers.erase(entry.id);
             memory_containers.erase(entry.id);
         }
-        // Keep the compatibility overlay visible until the unsafe source has left
-        // the dispatcher. The same async-load barrier applies to both containers.
-        const bool compatibility_released = unmounted && ReleaseCompatibilityAttachment(entry.id);
         // Keep ownership if the engine refuses or the unload safety barrier is unavailable;
         // reporting the entry as released would silently leave a mounted container behind.
         SetEntryState(entry.id,
-            unmounted && compatibility_released ? PakModState::Released : PakModState::Mounted,
-            unmounted && compatibility_released ? std::string{} : std::string{"engine refused unmount or async-load barrier unavailable"});
+            unmounted ? PakModState::Released : PakModState::Mounted,
+            unmounted ? std::string{} : std::string{"engine refused unmount or async-load barrier unavailable"});
         // Failures are retried on every scan, so only a state transition is worth a log line.
         if (entry.state == PakModState::Mounted &&
             (unmounted || entry.message != "engine refused unmount or async-load barrier unavailable")) {
@@ -1528,57 +1479,23 @@ struct PakModRuntime::Impl final {
                 unmounted ? "pak_mods.unmounted id=" + entry.id
                           : "pak_mods.unmount_failed id=" + entry.id);
         }
-        return unmounted && compatibility_released;
+        return unmounted;
     }
 
-    void MountEntry(const DesiredPak& desired, const Ue5ModCompatibilityPlan& compatibility = {}) {
-        PakModMountOutcome outcome;
-        if (!ReleaseCompatibilityAttachment(desired.id)) {
-            SetEntryState(desired.id, PakModState::Failed, "previous compatibility overlay is still mounted");
-            { std::scoped_lock lock(mutex); last_error = "previous compatibility overlay is still mounted"; }
-            return;
-        }
-        if (!compatibility.overlay.empty()) {
-            Ue5PakMountRequest request;
-            request.pak_file = compatibility.overlay.wstring();
-            request.order = desired.mount_order + 1;
-            const auto overlay = options.mount_pak(platform_file, request);
-            if (overlay.mounted) {
-                compatibility_containers.insert_or_assign(desired.id,
-                    CompatibilityAttachment{compatibility.overlay, overlay.container, compatibility.memory_files, compatibility.retained_packages});
-                outcome = Mount(desired);
-                if (outcome.mounted) {
-                    outcome.detail = "prepared cooked package compatibility";
-                    for (const auto& path : compatibility.converted_packages) {
-                        outcome.detail += " " + path;
-                        Log(LogLevel::Info, "pak_mods.properties_migrated id=" + desired.id + " package=" + path);
-                    }
-                    for (const auto& path : compatibility.retained_packages) {
-                        outcome.detail += " " + path;
-                        Log(LogLevel::Warning, "pak_mods.schema_retained id=" + desired.id + " package=" + path);
-                    }
-                } else if (!ReleaseCompatibilityAttachment(desired.id))
-                    outcome.detail += "; compatibility overlay cleanup is pending";
-            } else {
-                outcome.detail = "compatibility overlay mount failed: " + overlay.detail;
-                outcome.native_fault = overlay.native_fault;
-            }
-        } else outcome = Mount(desired);
+    void MountEntry(const DesiredPak& desired) {
+        auto outcome = Mount(desired);
         // Capture while the inspected generation (including a memory-backed .anomod)
         // is still accessible. A later OFF, deletion or replacement cannot erase it.
         if (outcome.mounted && !full_fidelity) RememberPackages(desired.mount_file);
         if (outcome.mounted && desired.memory_files)
-            memory_containers.insert_or_assign(desired.id, CompatibilityAttachment{desired.mount_file, outcome.container, desired.memory_files});
-        else if (outcome.native_fault) {
-            RetainMemoryFiles(desired.memory_files);
-            RetainMemoryFiles(compatibility.memory_files);
-        }
+            memory_containers.insert_or_assign(desired.id, MemoryAttachment{desired.mount_file, desired.memory_files});
+        else if (outcome.native_fault) RetainMemoryFiles(desired.memory_files);
         if (!outcome.mounted && outcome.detail.empty()) outcome.detail = "engine rejected the container";
-        RecordMountResult(desired, outcome, outcome.detail, "pak_mods.mount_failed", compatibility.checked_peers);
+        RecordMountResult(desired, outcome, outcome.detail, "pak_mods.mount_failed");
     }
 
     void RecordMountResult(const DesiredPak& desired, const PakModMountOutcome& outcome,
-        const std::string& detail, std::string_view failure_event, bool checked_peers = false) {
+        const std::string& detail, std::string_view failure_event) {
         const bool mounted = outcome.mounted;
         PakModState previous_state{PakModState::Pending};
         std::string previous_message;
@@ -1599,7 +1516,7 @@ struct PakModRuntime::Impl final {
                 existing->file = desired.file;
                 existing->order = desired.order;
                 existing->mount_order = desired.mount_order;
-                existing->checked_peers = checked_peers;
+                existing->checked_peers = desired.checked_peers;
                 existing->bytes = desired.bytes;
                 existing->stamp = desired.stamp;
                 existing->fingerprint = desired.fingerprint;
@@ -1673,7 +1590,7 @@ struct PakModRuntime::Impl final {
         result["mounts"] = mounts;
         result["unmounts"] = unmounts;
         if (!last_error.empty()) result["lastError"] = last_error;
-        else if (full_fidelity && world_reload_pending)
+        else if (world_reload_pending)
             result["lastError"] = "mod selection is staged; reload the world to apply it";
         if (!forced_conflicts.empty()) result["forcedConflicts"] = forced_conflicts;
         if (!conflicting_mods.empty()) {
@@ -1760,17 +1677,16 @@ struct PakModRuntime::Impl final {
         static_cast<void>(BuildLayout());
         const auto catalog = catalog_cache.Read(options.mod_directory, ReadSettings());
         if (Restricted(desired.file, *catalog)) return Failure("mod is restricted").dump();
-        if (!ReleaseOrphanedCompatibility()) return Failure("compatibility overlay cleanup is still pending").dump();
         desired.fingerprint = ContainerFingerprint(desired.file);
         desired.order = order == 0 ? options.base_order : order;
         const auto mounted = Mounted();
         std::uint32_t minimum{}, maximum = INT32_MAX - 1;
         for (const auto& entry : mounted) {
             if (entry.id == desired.id || entry.file == desired.file) continue;
-            if (entry.order <= desired.order) minimum = (std::max)(minimum, entry.mount_order + 2);
+            if (entry.order <= desired.order) minimum = (std::max)(minimum, entry.mount_order + 1);
             else {
-                if (entry.mount_order < 2) return Failure("no lower mod priority available").dump();
-                maximum = (std::min)(maximum, entry.mount_order - 2);
+                if (entry.mount_order == 0) return Failure("no lower mod priority available").dump();
+                maximum = (std::min)(maximum, entry.mount_order - 1);
             }
         }
         if (minimum > maximum) return Failure("cannot insert this priority without reordering mounted mods").dump();
@@ -1779,9 +1695,9 @@ struct PakModRuntime::Impl final {
         PrepareContainer(desired);
         std::vector<std::filesystem::path> sources{desired.mount_file};
         for (const auto& entry : mounted) sources.push_back(MountedSource(entry));
-        const auto compatibility = HotCompatibility(desired.mount_file, sources);
-        if (!ExistingLeavesSafe(mounted, sources))
-            return Failure("new Blueprint dependent requires world reload").dump();
+        const auto inspection = InspectMod(desired.mount_file, sources, Ue5ModCompatibilityPolicy::Hot);
+        if (inspection.requires_world_reload || !ExistingLeavesSafe(mounted, sources))
+            return Failure("Blueprint change requires world reload").dump();
         ReleaseUnownedMounts({desired});
         // Replacing a mounted container needs the release first; the engine would otherwise hold
         // two containers under one path.
@@ -1790,7 +1706,8 @@ struct PakModRuntime::Impl final {
                 return Failure("engine refused to unmount the previous container").dump();
             }
         }
-        MountEntry(desired, compatibility);
+        desired.checked_peers = inspection.checked_peers;
+        MountEntry(desired);
         PublishStatus();
         return SnapshotJson().dump();
     }
@@ -1858,7 +1775,6 @@ struct PakModRuntime::Impl final {
         for (const auto& entry : Mounted()) {
             static_cast<void>(ReleaseEntry(entry));
         }
-        static_cast<void>(ReleaseOrphanedCompatibility());
         PublishStatus();
     }
 };
@@ -1906,11 +1822,6 @@ void PakModRuntime::Stop() noexcept {
         for (const auto& [id, container] : impl_->containers) {
             if (impl_->options.release_container) impl_->options.release_container(container);
         }
-        for (const auto& [id, attachment] : impl_->compatibility_containers) {
-            if (impl_->options.release_container) impl_->options.release_container(attachment.container);
-            RetainMemoryFiles(attachment.memory_files);
-        }
-        impl_->compatibility_containers.clear();
         for (const auto& [id, attachment] : impl_->memory_containers) RetainMemoryFiles(attachment.memory_files);
         impl_->memory_containers.clear();
         std::scoped_lock lock(impl_->mutex);

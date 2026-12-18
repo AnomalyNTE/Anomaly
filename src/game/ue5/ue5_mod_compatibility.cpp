@@ -4,7 +4,6 @@
 
 #include <Windows.h>
 #include <bcrypt.h>
-#include <blake3.h>
 #include <algorithm>
 #include <cctype>
 #include <cstring>
@@ -14,7 +13,6 @@
 #include <optional>
 #include <set>
 #include <stdexcept>
-#include <type_traits>
 #include <utility>
 
 namespace anomaly {
@@ -22,7 +20,6 @@ namespace {
 using Bytes = std::vector<std::uint8_t>;
 constexpr std::uint32_t MaxEntries = 1000000;
 constexpr std::size_t MaxMetadata = 128 * 1024 * 1024;
-constexpr std::size_t MaxOverlayBytes = 512 * 1024 * 1024;
 constexpr std::uint64_t NullObject = ~std::uint64_t{};
 struct Invalid : std::runtime_error { using std::runtime_error::runtime_error; };
 
@@ -51,22 +48,6 @@ struct Reader {
         return value;
     }
 };
-template<class T> requires std::is_arithmetic_v<T>
-void Append(Bytes& out, const T& value) {
-    const auto at = out.size(); out.resize(at + sizeof(T));
-    std::memcpy(out.data() + at, &value, sizeof(T));
-}
-template<class T, std::size_t N> requires std::is_same_v<std::remove_const_t<T>, std::uint8_t>
-void Append(Bytes& out, std::span<T, N> value) { out.insert(out.end(), value.begin(), value.end()); }
-void Append(Bytes& out, const Bytes& value) { Append(out, std::span(value)); }
-template<class T> void Put(Bytes& out, std::size_t at, const T& value) {
-    if (at > out.size() || sizeof(T) > out.size() - at) throw Invalid("invalid output range");
-    std::memcpy(out.data() + at, &value, sizeof(T));
-}
-void Packed(Bytes& out, std::uint64_t value, std::size_t n, bool big = false) {
-    if (n < 8 && (value >> (n * 8))) throw Invalid("container exceeds packed integer range");
-    for (std::size_t i{}; i < n; ++i) out.push_back(static_cast<std::uint8_t>(value >> (8 * (big ? n - 1 - i : i))));
-}
 std::uint64_t FileSize(const std::filesystem::path& path) {
     if (const auto file = FindMemoryFile(path)) return file->bytes.size();
     return std::filesystem::file_size(path);
@@ -86,47 +67,6 @@ Bytes Range(const std::filesystem::path& path, std::uint64_t at, std::size_t n) 
         !file.read(reinterpret_cast<char*>(out.data()), static_cast<std::streamsize>(n)))
         throw Invalid("cannot read container");
     return out;
-}
-void Write(const std::filesystem::path& path, std::span<const std::uint8_t> bytes) {
-    // Never truncate a content-addressed file that an existing mount may still hold.
-    const auto file = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_NEW,
-        FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE) throw Invalid("cannot create compatibility container");
-    std::size_t offset{};
-    while (offset < bytes.size()) {
-        const auto count = static_cast<DWORD>((std::min)(bytes.size() - offset, std::size_t{1024 * 1024}));
-        DWORD written{};
-        if (!WriteFile(file, bytes.data() + offset, count, &written, nullptr) || written != count) break;
-        offset += written;
-    }
-    const bool complete = offset == bytes.size() && FlushFileBuffers(file);
-    CloseHandle(file);
-    if (!complete) {
-        std::error_code error;
-        std::filesystem::remove(path, error);
-        throw Invalid("cannot write compatibility container");
-    }
-}
-void WriteImmutable(const std::filesystem::path& path, std::span<const std::uint8_t> bytes) {
-    std::error_code error;
-    if (std::filesystem::exists(path, error)) {
-        if (error || std::filesystem::file_size(path, error) != bytes.size() || error)
-            throw Invalid("compatibility container cache entry does not match its content key");
-        std::ifstream file(path, std::ios::binary);
-        if (!file) throw Invalid("cannot verify compatibility container cache entry");
-        std::array<std::uint8_t, 64 * 1024> buffer{};
-        std::size_t offset{};
-        while (offset < bytes.size()) {
-            const auto count = (std::min)(buffer.size(), bytes.size() - offset);
-            if (!file.read(reinterpret_cast<char*>(buffer.data()), static_cast<std::streamsize>(count)) ||
-                std::memcmp(buffer.data(), bytes.data() + offset, count) != 0)
-                throw Invalid("compatibility container cache key collision");
-            offset += count;
-        }
-        return;
-    }
-    if (error) throw Invalid("cannot inspect compatibility container cache");
-    Write(path, bytes);
 }
 std::string Utf8(std::span<const std::uint8_t> text, bool wide) {
     if (!wide) return {reinterpret_cast<const char*>(text.data()), text.size()};
@@ -159,10 +99,6 @@ std::vector<std::string> Names(Reader& r) {
     if (r.pos - start != byte_count) throw Invalid("invalid name batch");
     return names;
 }
-std::array<std::uint8_t, 32> Hash(std::span<const std::uint8_t> bytes) {
-    blake3_hasher h; blake3_hasher_init(&h); blake3_hasher_update(&h, bytes.data(), bytes.size());
-    std::array<std::uint8_t, 32> out{}; blake3_hasher_finalize(&h, out.data(), out.size()); return out;
-}
 void Decrypt(Bytes& bytes, const std::array<std::uint8_t, 32>& key) {
     if (bytes.size() % 16) throw Invalid("unaligned encrypted container block");
     BCRYPT_ALG_HANDLE algorithm{}; BCRYPT_KEY_HANDLE handle{};
@@ -180,7 +116,7 @@ void Decrypt(Bytes& bytes, const std::array<std::uint8_t, 32>& key) {
 }
 
 struct Chunk { std::array<std::uint8_t, 12> id{}; std::uint64_t offset{}, size{}; };
-struct StoreEntry { std::vector<std::uint64_t> imports; Bytes shaders; };
+struct StoreEntry { std::vector<std::uint64_t> imports; };
 struct Container {
     std::filesystem::path path;
     Bytes toc;
@@ -188,7 +124,6 @@ struct Container {
     std::map<std::uint64_t, std::size_t> packages;
     std::map<std::uint64_t, StoreEntry> store;
     std::map<std::uint64_t, std::string> package_names;
-    std::set<std::uint64_t> optional_packages;
     std::vector<std::string> methods;
     std::uint32_t block_size{}, block_count{}, flags{};
     std::uint64_t partition_size{};
@@ -273,15 +208,11 @@ struct Container {
                 const auto elements = entries.Count(), relative = entries.Get<std::uint32_t>();
                 entries.pos = at + relative;
                 if (!kind) for (std::uint32_t j{}; j < elements; ++j) value.imports.push_back(entries.Get<std::uint64_t>());
-                else {
-                    const auto start = entries.pos; entries.Skip(std::size_t(elements) * 20);
-                    value.shaders.assign(entries.bytes.begin() + start, entries.bytes.begin() + entries.pos);
-                }
+                else entries.Skip(std::size_t(elements) * 20); // shader map hashes
             }
             if (!store.emplace(ids[i], std::move(value)).second) throw Invalid("duplicate package store entry");
         }
-        const auto optional_count = s.Count();
-        for (std::uint32_t i{}; i < optional_count; ++i) optional_packages.insert(s.Get<std::uint64_t>());
+        s.Skip(std::size_t(s.Count()) * sizeof(std::uint64_t)); // optional segment package IDs
         s.Skip(s.Get<std::uint32_t>());
         for (const auto& [id, index] : packages) {
             static_cast<void>(index);
@@ -608,7 +539,7 @@ Ue5CookedType CookedType(const Field& field, const ScriptNames& scripts) {
     if (type.kind == "StructProperty") {
         if (field.references.size() != 1) throw Invalid("invalid cooked struct declaration");
         const auto name = ScriptName(field.references[0], scripts);
-        if (name.empty()) throw Invalid("user-defined cooked struct requires a separate migration contract");
+        if (name.empty()) throw Invalid("unsupported user-defined struct in cooked defaults");
         type.structure = name.substr(name.find_last_of('/') + 1);
     } else if (field.type == "EnumProperty") {
         if (field.inner.size() != 1) throw Invalid("invalid cooked enum declaration");
@@ -619,36 +550,6 @@ Ue5CookedType CookedType(const Field& field, const ScriptNames& scripts) {
     } else for (const auto& inner : field.inner) type.inner.push_back(CookedType(inner, scripts));
     return type;
 }
-void RewriteDefaults(Package& package, const std::map<std::size_t, Bytes>& replacements) {
-    // Zen offsets are relative to the export-data start. Keep all gaps, native
-    // class records, functions and script bytecode exactly as supplied by the mod.
-    std::vector<std::size_t> order;
-    for (std::size_t i{}; i < package.exports.size(); ++i) order.push_back(i);
-    std::sort(order.begin(), order.end(), [&](auto a, auto b) {
-        const auto& x = package.exports[a]; const auto& y = package.exports[b];
-        return x.offset == y.offset ? x.size < y.size : x.offset < y.offset;
-    });
-    Bytes output(package.bytes.begin(), package.bytes.begin() + package.header);
-    std::size_t cursor = package.header;
-    const auto export_map = Reader{package.bytes}.At<std::uint32_t>(32);
-    for (const auto index : order) {
-        auto& e = package.exports[index];
-        const auto start = package.header + static_cast<std::size_t>(e.offset);
-        const auto end = start + static_cast<std::size_t>(e.size);
-        if (start < cursor || end > package.bytes.size()) throw Invalid("overlapping cooked exports cannot be migrated");
-        Append(output, std::span(package.bytes).subspan(cursor, start - cursor));
-        e.offset = output.size() - package.header;
-        if (const auto replacement = replacements.find(index); replacement != replacements.end()) {
-            Append(output, replacement->second); e.size = replacement->second.size();
-        } else Append(output, std::span(package.bytes).subspan(start, end - start));
-        Put(output, export_map + index * 72, e.offset);
-        Put(output, export_map + index * 72 + 8, e.size);
-        cursor = end;
-    }
-    Append(output, std::span(package.bytes).subspan(cursor));
-    package.bytes = std::move(output);
-}
-
 std::vector<std::string> EnumNames(const Package& p, std::size_t index) {
     const auto bytes = p.Data(index);
     unsigned matches{};
@@ -669,149 +570,6 @@ std::vector<std::string> EnumNames(const Package& p, std::size_t index) {
     }
     if (matches != 1) throw Invalid("enum schema is not uniquely readable: " + p.name);
     return names;
-}
-
-struct RetainedPackage {
-    std::uint64_t id{};
-    Bytes data;
-    StoreEntry store;
-    std::string name;
-};
-struct RetainedChunk { std::array<std::uint8_t, 12> id; Bytes data; };
-
-Bytes ContainerHeader(std::uint64_t container, const std::vector<RetainedPackage>& packages) {
-    Bytes out;
-    Append(out, std::uint32_t{0x496f436e}); Append(out, std::uint32_t{5}); Append(out, container);
-    Append(out, static_cast<std::uint32_t>(packages.size()));
-    for (const auto& p : packages) Append(out, p.id);
-    Bytes entries(packages.size() * 16);
-    for (std::size_t i{}; i < packages.size(); ++i) {
-        const auto& p = packages[i]; const auto at = i * 16;
-        Put(entries, at, static_cast<std::uint32_t>(p.store.imports.size()));
-        Put(entries, at + 4, static_cast<std::uint32_t>(entries.size() - at));
-        for (const auto id : p.store.imports) Append(entries, id);
-        Put(entries, at + 8, static_cast<std::uint32_t>(p.store.shaders.size() / 20));
-        Put(entries, at + 12, static_cast<std::uint32_t>(entries.size() - at - 8));
-        Append(entries, p.store.shaders);
-    }
-    Append(out, static_cast<std::uint32_t>(entries.size())); Append(out, entries);
-    // No optional segments, redirects, localized packages or soft-reference hints.
-    for (unsigned i{}; i < 5; ++i) Append(out, std::uint32_t{});
-    Append(out, std::uint64_t(out.size() + 16)); Append(out, std::uint64_t{4}); Append(out, std::uint32_t{});
-    return out;
-}
-
-std::array<std::uint8_t, 20> Sha1(std::span<const std::uint8_t> bytes) {
-    BCRYPT_ALG_HANDLE algorithm{}; std::array<std::uint8_t, 20> out{};
-    auto status = BCryptOpenAlgorithmProvider(&algorithm, BCRYPT_SHA1_ALGORITHM, nullptr, 0);
-    if (status >= 0) status = BCryptHash(algorithm, nullptr, 0, const_cast<PUCHAR>(bytes.data()),
-        static_cast<ULONG>(bytes.size()), out.data(), static_cast<ULONG>(out.size()));
-    if (algorithm) BCryptCloseAlgorithmProvider(algorithm, 0);
-    if (status < 0) throw Invalid("cannot hash compatibility pak index");
-    return out;
-}
-Bytes EmptyPak() {
-    // FPakInfo v8, with an empty legacy index. IoStore supplies the package data.
-    const std::string mount = "../../../";
-    Bytes index; Append(index, static_cast<std::uint32_t>(mount.size() + 1));
-    index.insert(index.end(), mount.begin(), mount.end()); index.push_back(0); Append(index, std::uint32_t{});
-    const auto digest = Sha1(index);
-    Bytes footer(221);
-    Put(footer, 17, std::uint32_t{0x5a6f12e1}); Put(footer, 21, std::uint32_t{8});
-    Put(footer, 25, std::uint64_t{}); Put(footer, 33, std::uint64_t(index.size()));
-    std::copy(digest.begin(), digest.end(), footer.begin() + 41);
-    Append(index, footer); return index;
-}
-std::filesystem::path WriteOverlay(const std::filesystem::path& candidate,
-    const std::filesystem::path& directory, const std::vector<RetainedPackage>& packages,
-    const std::vector<RetainedChunk>& bulk, std::shared_ptr<const MemoryFileSet>& memory_files) {
-    const auto path_text = candidate.generic_u8string();
-    Bytes identity(reinterpret_cast<const std::uint8_t*>(path_text.data()),
-        reinterpret_cast<const std::uint8_t*>(path_text.data()) + path_text.size());
-    Append(identity, std::uint32_t{4});
-    Append(identity, static_cast<std::uint32_t>(packages.size()));
-    for (const auto& p : packages) {
-        Append(identity, p.id);
-        const auto hash = Hash(p.data); Append(identity, std::span(hash));
-        Append(identity, static_cast<std::uint32_t>(p.store.imports.size()));
-        for (const auto imported : p.store.imports) Append(identity, imported);
-        Append(identity, static_cast<std::uint64_t>(p.store.shaders.size()));
-        Append(identity, std::span(p.store.shaders));
-    }
-    for (const auto& chunk : bulk) {
-        Append(identity, std::span(chunk.id));
-        const auto hash = Hash(chunk.data); Append(identity, std::span(hash));
-    }
-    const auto digest = Hash(identity);
-    constexpr char hex[] = "0123456789abcdef";
-    std::string stem = "schema-";
-    for (std::size_t i{}; i < 12; ++i) { stem += hex[digest[i] >> 4]; stem += hex[digest[i] & 15]; }
-    // FPakPlatformFile adds a filename-based priority bonus to patch paks before
-    // mounting IoStore. Match it so the overlay's requested +1 survives the mount.
-    const auto source = candidate.stem().u8string();
-    if (source.ends_with(u8"_P") || source.ends_with(u8"_p")) {
-        const auto prefix = std::u8string_view(source).substr(0, source.size() - 2);
-        const auto separator = prefix.rfind(u8'_');
-        if (separator != prefix.npos && separator + 1 < prefix.size() &&
-            prefix.find_first_not_of(u8"+-.0123456789", separator + 1) == prefix.npos) {
-            stem.append(prefix.begin() + separator, prefix.end());
-        }
-        stem += "_P";
-    }
-    const auto container_id = Reader{digest}.Get<std::uint64_t>();
-    const auto container_header = ContainerHeader(container_id, packages);
-    Bytes ids, offsets, blocks, metadata, data;
-    std::uint64_t logical{};
-    const auto append_chunk = [&](const std::array<std::uint8_t, 12>& id, std::span<const std::uint8_t> bytes) {
-        Append(ids, std::span(id));
-        Packed(offsets, logical, 5, true); Packed(offsets, bytes.size(), 5, true);
-        if (id.back() == 4) data.resize((data.size() + 65535) & ~std::size_t{65535});
-        for (std::size_t at{}; at < bytes.size();) {
-            const auto n = (std::min)(std::size_t{65536}, bytes.size() - at);
-            data.resize((data.size() + 15) & ~std::size_t{15});
-            Packed(blocks, data.size(), 5); Packed(blocks, n, 3); Packed(blocks, n, 3); blocks.push_back(0);
-            Append(data, bytes.subspan(at, n)); at += n;
-        }
-        const auto hash = Hash(bytes); metadata.insert(metadata.end(), hash.begin(), hash.begin() + 20);
-        Append(metadata, std::uint32_t{id.back() == 4 ? 2u : 0u});
-        logical += (bytes.size() + 65535) & ~std::uint64_t{65535};
-    };
-    const auto chunk_id = [](std::uint64_t id, std::uint8_t type) {
-        std::array<std::uint8_t, 12> value{};
-        std::memcpy(value.data(), &id, sizeof(id)); value.back() = type;
-        return value;
-    };
-    for (const auto& p : packages) append_chunk(chunk_id(p.id, 1), p.data);
-    for (const auto& chunk : bulk) append_chunk(chunk.id, chunk.data);
-    append_chunk(chunk_id(container_id, 6), container_header);
-    // ReadContainerHeader reads Align(logical size, AESBlockSize), including the final block.
-    data.resize((data.size() + 15) & ~std::size_t{15});
-    Bytes toc(144);
-    constexpr char magic[] = "-==--==--==--==-";
-    std::memcpy(toc.data(), magic, 16); toc[16] = 8;
-    Put(toc, 20, std::uint32_t{144}); Put(toc, 24, static_cast<std::uint32_t>(packages.size() + bulk.size() + 1));
-    Put(toc, 28, static_cast<std::uint32_t>(blocks.size() / 12)); Put(toc, 32, std::uint32_t{12});
-    Put(toc, 40, std::uint32_t{32}); Put(toc, 44, std::uint32_t{65536});
-    Put(toc, 52, std::uint32_t{1}); Put(toc, 56, container_id); Put(toc, 88, ~std::uint64_t{});
-    Append(toc, ids); Append(toc, offsets); Append(toc, blocks); Append(toc, metadata);
-    auto empty_pak = EmptyPak();
-    if (FindMemoryFile(candidate)) {
-        const auto root = MemoryFileDirectory(candidate.parent_path());
-        auto payload = std::make_shared<std::array<Bytes, 3>>(
-            std::array<Bytes, 3>{std::move(empty_pak), std::move(toc), std::move(data)});
-        std::vector<MemoryFile> files;
-        std::size_t i{};
-        for (const auto* extension : {".pak", ".utoc", ".ucas"})
-            files.push_back({root / (stem + extension), payload, (*payload)[i++]});
-        memory_files = std::make_shared<MemoryFileSet>(std::move(files));
-        return root / (stem + ".pak");
-    }
-    std::filesystem::create_directories(directory);
-    const auto pak = directory / (stem + ".pak");
-    WriteImmutable(directory / (stem + ".ucas"), data);
-    WriteImmutable(directory / (stem + ".utoc"), toc);
-    WriteImmutable(pak, empty_pak);
-    return pak;
 }
 
 } // namespace
@@ -839,11 +597,10 @@ struct Ue5ModCompatibility::Impl {
     }
     struct Prepared {
         std::vector<std::filesystem::path> official;
-        std::filesystem::path directory;
         std::vector<FileState> files;
-        bool migration_provider{};
+        bool validates_native{};
         Ue5ModCompatibilityPolicy policy{};
-        Ue5ModCompatibilityPlan plan;
+        Ue5ModInspection plan;
     };
     std::map<std::filesystem::path, Prepared> prepared;
     std::map<std::uint64_t, std::string> retired_packages;
@@ -862,9 +619,9 @@ struct Ue5ModCompatibility::Impl {
         auto value = std::make_shared<Container>(path, codecs);
         official.insert_or_assign(path, Cached{stamp, size, value}); return value;
     }
-    Ue5ModCompatibilityPlan Run(const std::filesystem::path& candidate,
+    Ue5ModInspection Run(const std::filesystem::path& candidate,
         const std::vector<std::filesystem::path>& official_containers,
-        const std::filesystem::path& output_directory, const Ue5ContainerCodecs& codecs, Ue5ModCompatibilityPolicy policy,
+        const Ue5ContainerCodecs& codecs, Ue5ModCompatibilityPolicy policy,
         const std::vector<std::filesystem::path>& peers = {});
 };
 Ue5ModCompatibility::Ue5ModCompatibility() : impl_(std::make_unique<Impl>()) {}
@@ -959,8 +716,8 @@ std::vector<std::string> Ue5ModCompatibility::PackagesForWorldReload(
     return {paths.begin(), paths.end()};
 }
 
-Ue5ModCompatibilityPlan Ue5ModCompatibility::Impl::Run(const std::filesystem::path& candidate,
-    const std::vector<std::filesystem::path>& official_containers, const std::filesystem::path& output_directory,
+Ue5ModInspection Ue5ModCompatibility::Impl::Run(const std::filesystem::path& candidate,
+    const std::vector<std::filesystem::path>& official_containers,
     const Ue5ContainerCodecs& codecs, Ue5ModCompatibilityPolicy policy,
     const std::vector<std::filesystem::path>& peers) {
     auto toc = candidate; toc.replace_extension(L".utoc");
@@ -990,7 +747,6 @@ Ue5ModCompatibilityPlan Ue5ModCompatibility::Impl::Run(const std::filesystem::pa
     }
     if (!inspected_baseline) throw Invalid("no mounted game IoStore baseline available for Blueprint compatibility");
     if (scripts.empty()) throw Invalid("game script type table unavailable for cooked schema inspection");
-    if (base.empty()) return {};
 
     std::map<std::uint64_t, std::unique_ptr<Package>> classes;
     for (const auto& [id, index] : mod.packages) {
@@ -1029,27 +785,27 @@ Ue5ModCompatibilityPlan Ue5ModCompatibility::Impl::Run(const std::filesystem::pa
         return *found->second;
     };
 
-    std::set<std::uint64_t> retain;
+    // The startup window closes as soon as Game can serve reflection requests.
+    // Container parsing above still runs for the previously validated generation.
+    if (policy == Ue5ModCompatibilityPolicy::ValidatedStartup) return {};
+
     std::set<std::string> checked_defaults;
-    std::set<std::uint64_t> checked_packages;
-    std::set<std::uint64_t> migrated;
-    if (codecs.property_migration) for (const auto& [id, package] : classes) {
-        std::map<std::size_t, Bytes> replacements;
-        std::vector<std::string> checked;
-        bool failed{};
+    if (codecs.native_schemas) for (const auto& [id, package] : classes) {
         for (const auto& [index, kind] : package->Definitions(scripts)) {
             if (kind != DefinitionKind::Struct) continue;
             try {
                 std::vector<std::pair<const Package*, std::size_t>> declarations;
                 std::set<std::string> ancestry;
-                auto* owner = package.get(); auto declaration = index;
-                std::shared_ptr<const Ue5CookedPropertyMigration> migration;
-                for (unsigned depth{}; depth < 32; ++depth) {
-                    if (!ancestry.insert(owner->Identity(declaration)).second) throw Invalid("cyclic cooked class inheritance");
+                auto* owner = package.get();
+                auto declaration = index;
+                std::string native_path;
+                for (;;) {
+                    if (declarations.size() >= 32 || !ancestry.insert(owner->Identity(declaration)).second)
+                        throw Invalid("invalid cooked class inheritance");
                     declarations.emplace_back(owner, declaration);
                     const auto base_type = owner->Reference(owner->exports[declaration].super);
                     if (!base_type.package_id) {
-                        migration = codecs.property_migration(ScriptName(base_type, scripts));
+                        native_path = ScriptName(base_type, scripts);
                         break;
                     }
                     owner = mod.packages.contains(base_type.package_id) ? &mod_package(base_type.package_id) : &base_package(base_type.package_id);
@@ -1057,45 +813,41 @@ Ue5ModCompatibilityPlan Ue5ModCompatibility::Impl::Run(const std::filesystem::pa
                     if (!parent) throw Invalid("cooked class parent unavailable");
                     declaration = *parent;
                 }
-                // Unrelated Blueprint mods must not depend on a migration's native
-                // reflection readiness or its more restrictive default-value parser.
-                if (!migration) continue;
-                std::vector<Field> fields;
-                for (const auto& [type_package, type_index] : declarations) {
-                    const auto schema = ReadSchema(*type_package, type_index);
-                    fields.insert(fields.end(), schema.fields.begin(), schema.fields.end());
-                }
+                const auto schemas = codecs.native_schemas(native_path);
+                if (!schemas) continue;
+                const auto root = schemas->find(native_path.substr(native_path.rfind('/') + 1));
+                if (root == schemas->end()) throw Invalid("native class declaration unavailable");
                 if (!(Reader{package->bytes}.At<std::uint32_t>(16) & 0x2000u))
-                    throw Invalid("vehicle index migration requires unversioned properties");
-                std::vector<Ue5CookedProperty> prefix;
-                for (const auto& field : fields) if (!field.serialized_flags) {
-                    const auto type = CookedType(field, scripts);
-                    for (std::uint32_t i{}; i < field.dimension; ++i) prefix.push_back({field.name, i, type});
+                    throw Invalid("expected unversioned cooked properties");
+                // UE indexes the most-derived Blueprint first, then its ancestors
+                // and finally the current native property chain.
+                std::vector<Ue5CookedProperty> properties;
+                for (const auto& [type_package, type_index] : declarations) {
+                    for (const auto& field : ReadSchema(*type_package, type_index).fields) {
+                        if (field.serialized_flags) continue;
+                        const auto type = CookedType(field, scripts);
+                        for (std::uint32_t i{}; i < field.dimension; ++i) properties.push_back({field.name, i, type});
+                    }
                 }
+                const auto& native = root->second.properties;
+                properties.insert(properties.end(), native.begin(), native.end());
                 unsigned defaults{};
                 for (std::size_t e{}; e < package->exports.size(); ++e) if (package->exports[e].type == index) {
-                    // Serialized actor instances have another tail/native serialization
-                    // contract. Keep the existing package fallback until it is verified.
-                    if (!(package->exports[e].flags & 0x10u)) throw Invalid("non-default vehicle export requires its own migration contract");
+                    if (!(package->exports[e].flags & 0x10u)) throw Invalid("unsupported non-default native instance");
                     ++defaults;
-                    auto result = MigrateUe5CookedDefault(package->Data(e), prefix, *migration,
-                        package->names.size(), package->imports.size(), package->exports.size());
-                    if (!result.compatible) throw Invalid("vehicle defaults have an unsupported or ambiguous cooked layout");
-                    if (!result.converted.empty()) replacements.emplace(e, std::move(result.converted));
+                    if (!ValidateUe5CookedDefault(package->Data(e), properties, *schemas,
+                            package->names.size(), package->imports.size(), package->exports.size()))
+                        throw Invalid("class defaults do not match the current game schema");
                 }
-                if (defaults != 1) throw Invalid("vehicle class must have one cooked default export");
-                checked.push_back(package->Identity(index));
-            } catch (const Invalid&) { failed = true; break; }
+                if (defaults != 1) throw Invalid("expected a single class default object");
+                checked_defaults.insert(package->Identity(index));
+            } catch (const std::runtime_error& error) {
+                throw Invalid(package->name + ": " + error.what());
+            }
         }
-        if (failed) { retain.insert(id); continue; }
-        if (!replacements.empty()) {
-            RewriteDefaults(*package, replacements);
-            migrated.insert(id);
-        }
-        checked_defaults.insert(checked.begin(), checked.end());
-        if (!checked.empty()) checked_packages.insert(id);
     }
-    std::set<std::uint64_t> incompatible_type_packages;
+    if (policy == Ue5ModCompatibilityPolicy::WorldReload) return {};
+
     std::set<std::string> active_schemas;
     std::set<std::string> unstable_baselines;
     std::function<bool(const Package::TypeReference&, DefinitionKind)> baseline_stable;
@@ -1104,7 +856,7 @@ Ue5ModCompatibilityPlan Ue5ModCompatibility::Impl::Run(const std::filesystem::pa
     std::function<bool(const Package::TypeReference&, const Package::TypeReference&, DefinitionKind, bool)> definition_compatible;
     std::function<bool(const Field&, const Field&)> field_compatible;
 
-    Ue5ModCompatibilityPlan plan;
+    Ue5ModInspection plan;
     const auto leaf_class_extension = [&](const Package& before, std::size_t before_index,
                                          const Package& after, std::size_t after_index) {
         // The class's own package supplies newly cooked defaults for its appended
@@ -1176,7 +928,7 @@ Ue5ModCompatibilityPlan Ue5ModCompatibility::Impl::Run(const std::filesystem::pa
         // Unversioned defaults in a mod child also contain inherited properties. A
         // changed game parent need not be shipped by the mod to shift those indices.
         // Cooked children do not identify which parent schema they were built against;
-        // retain the current game child when the mounted base/patch layers disagree.
+        // defer switching the class if the mounted base/patch layers disagree.
         if (compatible && !schema && !enumerators) throw Invalid("game dependency schema unavailable: " + reference.identity);
         if (compatible && schema) {
             compatible = baseline_stable(schema->parent, DefinitionKind::Struct) &&
@@ -1198,10 +950,7 @@ Ue5ModCompatibilityPlan Ue5ModCompatibility::Impl::Run(const std::filesystem::pa
         auto& new_package = mod_package(after.package_id);
         const auto old_index = old_package.FindExport(before);
         const auto new_index = new_package.FindExport(after);
-        if (!old_index || !new_index) {
-            incompatible_type_packages.insert(after.package_id);
-            return false;
-        }
+        if (!old_index || !new_index) return false;
         const auto key = std::to_string(after.package_id) + ":" + after.identity + ":" +
             std::to_string(static_cast<unsigned>(kind));
         if (active_schemas.contains(key)) return true;
@@ -1210,7 +959,6 @@ Ue5ModCompatibilityPlan Ue5ModCompatibility::Impl::Run(const std::filesystem::pa
             ? schema_compatible(old_package, *old_index, new_package, *new_index)
             : EnumNames(old_package, *old_index) == EnumNames(new_package, *new_index);
         active_schemas.erase(key);
-        if (!compatible) incompatible_type_packages.insert(after.package_id);
         return compatible;
     };
     field_compatible = [&](const Field& before, const Field& after) {
@@ -1249,7 +997,7 @@ Ue5ModCompatibilityPlan Ue5ModCompatibility::Impl::Run(const std::filesystem::pa
         return compatible;
     };
 
-    if (policy == Ue5ModCompatibilityPolicy::Hot) for (const auto& [id, package] : classes) {
+    for (const auto& [id, package] : classes) {
         // New classes have no existing game schema to displace.
         const auto original = base.find(id);
         if (original == base.end()) continue;
@@ -1272,98 +1020,26 @@ Ue5ModCompatibilityPlan Ue5ModCompatibility::Impl::Run(const std::filesystem::pa
                 : EnumNames(before, old_definition.first) == EnumNames(*package, replacement->second.first);
             if (!compatible) break;
         }
-        if (!compatible) retain.insert(id);
-    }
-    retain.insert(incompatible_type_packages.begin(), incompatible_type_packages.end());
-    // An uninspected asset importing a converted vehicle may contain a serialized
-    // instance of that class. Its bytes must follow the same verified contract.
-    for (const auto id : migrated) for (const auto& [dependent, store] : mod.store)
-        if (dependent != id && std::find(store.imports.begin(), store.imports.end(), id) != store.imports.end()) {
-            if (!checked_packages.contains(dependent)) retain.insert(id);
+        if (!compatible) {
+            plan.requires_world_reload = true;
+            break;
         }
-    if (policy == Ue5ModCompatibilityPolicy::WorldReload && !retain.empty())
-        throw Invalid("native cooked defaults cannot be migrated without replacing mod logic; update the mod for this game version");
-    if (retain.empty() && migrated.empty()) return plan;
-    // A mod child cooked against the rejected parent must not be paired with the
-    // game's parent. Retain its baseline too; new dependent packages cannot be
-    // safely separated and cause a pre-mount refusal instead of a loader fatal.
-    bool changed;
-    do {
-        changed = false;
-        for (const auto& [id, entry] : mod.store) if (!retain.contains(id) &&
-            std::any_of(entry.imports.begin(), entry.imports.end(), [&](auto dependency) { return retain.contains(dependency); })) {
-            if (!base.contains(id)) throw Invalid("incompatible Blueprint has a mod-only dependent package: " + std::to_string(id));
-            retain.insert(id); changed = true;
-        }
-    } while (changed);
-    std::vector<RetainedPackage> retained;
-    std::vector<RetainedChunk> bulk;
-    std::size_t retained_storage{};
-    for (const auto id : retain) {
-        if (!base.contains(id)) throw Invalid("cannot retain a mod-only vehicle package with unsupported defaults");
-        const auto& container = *base.at(id);
-        if (container.optional_packages.contains(id) || mod.optional_packages.contains(id))
-            throw Invalid("cannot retain a schema with optional package segments");
-        Package package(container, id, codecs, true);
-        if (package.bytes.size() != container.chunks[container.packages.at(id)].size)
-            throw Invalid("compatibility package exceeds supported metadata size");
-        const auto& store = container.store.at(id);
-        const auto store_bytes = store.shaders.size() + store.imports.size() * sizeof(std::uint64_t);
-        if (package.bytes.size() > MaxOverlayBytes - retained_storage ||
-            store_bytes > MaxOverlayBytes - retained_storage - package.bytes.size())
-            throw Invalid("compatibility dependency closure exceeds memory budget");
-        retained_storage += package.bytes.size() + store_bytes;
-        plan.retained_packages.push_back(package.name);
-        retained.push_back({id, std::move(package.bytes), container.store.at(id), std::move(package.name)});
     }
-    for (const auto id : migrated) if (!retain.contains(id)) {
-        auto& package = *classes.at(id);
-        if (mod.optional_packages.contains(id)) throw Invalid("cannot migrate optional package segments");
-        const auto& store = mod.store.at(id);
-        const auto store_bytes = store.shaders.size() + store.imports.size() * sizeof(std::uint64_t);
-        if (package.bytes.size() > MaxOverlayBytes - retained_storage ||
-            store_bytes > MaxOverlayBytes - retained_storage - package.bytes.size())
-            throw Invalid("converted cooked packages exceed memory budget");
-        retained_storage += package.bytes.size() + store_bytes;
-        plan.converted_packages.push_back(package.name);
-        retained.push_back({id, std::move(package.bytes), store, std::move(package.name)});
-    }
-    if (retained.empty()) return plan;
-    // A retained package must not read mod bulk bytes with the original offsets or sizes.
-    // Resolve every colliding chunk against the mounted baseline in the engine's read order.
-    for (const auto& chunk : mod.chunks) {
-        if (chunk.id.back() < 2 || chunk.id.back() > 4 || !retain.contains(Reader{chunk.id}.Get<std::uint64_t>())) continue;
-        bool found{};
-        for (const auto& container : baseline_containers) {
-            const auto original = std::find_if(container->chunks.begin(), container->chunks.end(),
-                [&](const auto& value) { return value.id == chunk.id; });
-            if (original == container->chunks.end()) continue;
-            if (original->size > MaxMetadata || original->size > MaxOverlayBytes - retained_storage)
-                throw Invalid("compatibility bulk dependency exceeds memory budget");
-            const auto index = static_cast<std::size_t>(original - container->chunks.begin());
-            auto data = container->Read(index, codecs);
-            retained_storage += data.size();
-            bulk.push_back({chunk.id, std::move(data)}); found = true; break;
-        }
-        if (!found) throw Invalid("retained package has mod-only bulk data that cannot be masked");
-    }
-    plan.overlay = WriteOverlay(candidate, output_directory, retained, bulk, plan.memory_files);
     return plan;
 }
 
-Ue5ModCompatibilityPlan Ue5ModCompatibility::Prepare(const std::filesystem::path& candidate,
-    const std::vector<std::filesystem::path>& official_containers, const std::filesystem::path& output_directory,
+Ue5ModInspection Ue5ModCompatibility::Inspect(const std::filesystem::path& candidate,
+    const std::vector<std::filesystem::path>& official_containers,
     const Ue5ContainerCodecs& codecs, Ue5ModCompatibilityPolicy policy,
     const std::vector<std::filesystem::path>& peers) {
     // .anomod registrations belong to a mount generation. Do not pin their memory
     // or file names in a session cache after that generation is released.
     if (FindMemoryFile(candidate))
-        return impl_->Run(candidate, official_containers, output_directory, codecs, policy, peers);
+        return impl_->Run(candidate, official_containers, codecs, policy, peers);
     const auto cached = impl_->prepared.find(candidate);
     if (cached != impl_->prepared.end()) {
         const auto& value = cached->second;
-        if (value.official == official_containers && value.directory == output_directory &&
-            value.migration_provider == bool(codecs.property_migration) && value.policy == policy &&
+        if (value.official == official_containers && value.validates_native == bool(codecs.native_schemas) && value.policy == policy &&
             std::all_of(value.files.begin(), value.files.end(), [](const auto& file) { return Impl::State(file.path) == file; }))
             return value.plan;
         impl_->prepared.erase(cached);
@@ -1379,24 +1055,19 @@ Ue5ModCompatibilityPlan Ue5ModCompatibility::Prepare(const std::filesystem::path
         path.replace_extension(L".pak"); inputs.insert(path);
         return true;
     };
-    if (!container(candidate)) return impl_->Run(candidate, official_containers, output_directory, codecs, policy, peers);
+    if (!container(candidate)) return impl_->Run(candidate, official_containers, codecs, policy, peers);
     for (const auto& path : official_containers) {
         if (!container(path) || !container(path.parent_path() / L"global.utoc"))
-            return impl_->Run(candidate, official_containers, output_directory, codecs, policy, peers);
+            return impl_->Run(candidate, official_containers, codecs, policy, peers);
     }
     std::vector<Impl::FileState> before;
     for (const auto& path : inputs) before.push_back(Impl::State(path));
-    auto plan = impl_->Run(candidate, official_containers, output_directory, codecs, policy, peers);
+    auto plan = impl_->Run(candidate, official_containers, codecs, policy, peers);
     // Only leaf decisions depend on the changing set of enabled siblings.
     // Other plans stay reusable even in a large library.
     if (plan.checked_peers) return plan;
     if (!std::all_of(before.begin(), before.end(), [](const auto& file) { return Impl::State(file.path) == file; })) return plan;
-    Impl::Prepared value{official_containers, output_directory, std::move(before), bool(codecs.property_migration), policy, plan};
-    const auto source_inputs = inputs;
-    if (!plan.overlay.empty() && !container(plan.overlay)) return plan;
-    // Keep the stamps of the bytes inspected above, rather than stamping a newer
-    // source version that could arrive just before publishing this cache entry.
-    for (const auto& path : inputs) if (!source_inputs.contains(path)) value.files.push_back(Impl::State(path));
+    Impl::Prepared value{official_containers, std::move(before), bool(codecs.native_schemas), policy, plan};
     impl_->prepared.insert_or_assign(candidate, std::move(value));
     return plan;
 }

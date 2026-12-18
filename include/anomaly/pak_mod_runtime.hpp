@@ -70,6 +70,8 @@ struct PakModRuntimeOptions {
     // before game initialization; live attach/restarting Runtime must use world teardown.
     bool process_startup{};
     std::function<bool()> startup_open;
+    // Invalidate a previous process's native validation if the game module changes.
+    std::filesystem::path game_module_file;
     // Default engine mod directory. Hot mode can replace it through settings.modsDirectory.
     std::filesystem::path mod_directory;
     // UE resolves relative mounted filenames against the executable directory.
@@ -82,19 +84,14 @@ struct PakModRuntimeOptions {
     // caching the failure, because the platform file chain only exists after engine start-up.
     std::function<std::uintptr_t()> resolve_pak_platform_file;
     std::function<PakModMountOutcome(std::uintptr_t, const Ue5PakMountRequest&)> mount_pak;
-    // Inspects candidate cooked schemas before any engine mount can expose them.
-    std::function<Ue5ModCompatibilityPlan(const std::filesystem::path&,
-        const std::filesystem::path& mod_directory)> prepare_compatibility;
-    std::function<Ue5ModCompatibilityPlan(const std::filesystem::path&,
-        const std::vector<std::filesystem::path>& sources,
-        const std::filesystem::path& mod_directory)> prepare_hot_compatibility;
+    // Worker only. Inspect the original container before any mount can expose it.
+    std::function<Ue5ModInspection(const std::filesystem::path&,
+        const std::vector<std::filesystem::path>& sources, const std::filesystem::path& mod_directory,
+        Ue5ModCompatibilityPolicy)> inspect_mod;
     // Worker only. Preserve names and ids before releasing the last view of an old mod.
     std::function<void(const std::filesystem::path&)> remember_world_packages;
     std::function<std::vector<std::string>(const std::vector<std::filesystem::path>&,
         const std::filesystem::path& mod_directory)> prepare_world_reload;
-    std::function<Ue5ModCompatibilityPlan(const std::filesystem::path&,
-        const std::vector<std::filesystem::path>& sources,
-        const std::filesystem::path& mod_directory)> prepare_world_compatibility;
     std::function<bool()> is_game_thread;
     // The engine adapter must drain async package loads on its required thread before unmounting.
     std::function<bool(std::uintptr_t, const std::wstring&)> unmount_pak;

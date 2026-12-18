@@ -123,7 +123,7 @@ typedef struct AnomalyPluginStateServiceV1 {
 
 Version 1, capability `mods`; see `anomaly/sdk/services/mods.h`. `synchronize` runs on Worker and
 verifies container selection without clearing resident UObjects.
-Hot mode returns `CONFLICT` when original-game script definitions remain or a selection awaits world reload.
+Hot mode returns `CONFLICT` when a selection awaits world reload.
 
 The optional `AnomalyModEntryV1.catalog_revision` changes with the root directory or container
 metadata. Check `struct_size >= offsetof(AnomalyModEntryV1, catalog_revision) + sizeof(entry.catalog_revision)`.
@@ -140,10 +140,13 @@ belong to the calling plugin generation and are revoked with its Scope.
 
 After commit, further changes are staged for another world reload. The caller must verify old object
 serials after the new world is ready; container mounting alone does not prove resource replacement.
-Preparation pins generated overlays as well as source files. It includes previously unloaded
-packages in the closure and saves the original selection for the next process-start bootstrap.
-Each process revalidates conversions. Missing game IoStore data prevents a legacy package
-from being treated as a complete closure.
+Preparation pins the source files and includes previously unloaded packages in the closure.
+Before the first Game dispatch, process startup can reuse the previous native property validation
+only if the game module and all saved mod files still match by path, size and modification time,
+and their mount priorities are unchanged. A missing record, changed input or failed startup
+preflight returns the selection to normal hot loading. Live attach and world reload validate
+native properties again. Missing game IoStore data prevents a legacy package from being treated
+as a complete closure.
 Restore retired names if commit returns `UNAVAILABLE` or `NOT_FOUND` before mutation.
 `FAILED` may indicate a partial swap. `CONFLICT` indicates an already committed transaction.
 A failed native commit must not be reported as an applied mod.

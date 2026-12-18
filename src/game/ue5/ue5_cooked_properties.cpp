@@ -1,12 +1,10 @@
 #include "anomaly/ue5_cooked_properties.hpp"
 
-#include <algorithm>
 #include <cstring>
 #include <stdexcept>
 
 namespace anomaly {
 namespace {
-using Bytes = std::vector<std::uint8_t>;
 constexpr std::uint32_t MaxValues = 1000000;
 struct Invalid : std::runtime_error { using std::runtime_error::runtime_error; };
 struct Reader {
@@ -27,8 +25,7 @@ struct Reader {
     }
 };
 struct Slot { std::uint32_t index{}; bool zero{}; };
-struct Header { std::vector<Slot> slots; std::size_t size{}; };
-Header ReadHeader(Reader& r) {
+std::vector<Slot> ReadHeader(Reader& r) {
     struct Fragment { std::uint32_t start{}, count{}; bool masked{}; };
     std::vector<Fragment> fragments;
     std::uint32_t index{}, mask_count{};
@@ -45,41 +42,14 @@ Header ReadHeader(Reader& r) {
     }
     const auto mask_bytes = mask_count == 0 ? 0u : mask_count <= 8 ? 1u : mask_count <= 16 ? 2u : ((mask_count + 31) / 32) * 4;
     const auto mask_at = r.pos; r.Skip(mask_bytes);
-    Header result;
+    std::vector<Slot> result;
     std::uint32_t bit{};
     for (const auto& f : fragments) for (std::uint32_t i{}; i < f.count; ++i) {
         bool zero{};
         if (f.masked) { zero = (r.bytes[mask_at + bit / 8] & (1u << (bit % 8))) != 0; ++bit; }
-        result.slots.push_back({f.start + i, zero});
+        result.push_back({f.start + i, zero});
     }
-    result.size = r.pos;
     return result;
-}
-void Put16(Bytes& bytes, std::uint16_t word) {
-    bytes.push_back(static_cast<std::uint8_t>(word)); bytes.push_back(static_cast<std::uint8_t>(word >> 8));
-}
-Bytes WriteHeader(const std::vector<Slot>& slots) {
-    Bytes bytes, mask;
-    std::uint32_t cursor{}, mask_count{};
-    if (slots.empty()) { Put16(bytes, 256); return bytes; }
-    for (std::size_t at{}; at < slots.size();) {
-        if (slots[at].index < cursor) throw Invalid("non-monotonic cooked property migration");
-        auto skip = slots[at].index - cursor;
-        while (skip > 127) { Put16(bytes, 127); skip -= 127; }
-        const auto begin = at++;
-        while (at < slots.size() && at - begin < 127 && slots[at].index == slots[at - 1].index + 1) ++at;
-        const bool masked = std::any_of(slots.begin() + begin, slots.begin() + at, [](const auto& s) { return s.zero; });
-        if (masked) for (auto i = begin; i < at; ++i) {
-            if (mask_count % 8 == 0) mask.push_back(0);
-            if (slots[i].zero) mask.back() |= static_cast<std::uint8_t>(1u << (mask_count % 8));
-            ++mask_count;
-        }
-        Put16(bytes, static_cast<std::uint16_t>(skip | (masked ? 128 : 0) | ((at - begin) << 9) | (at == slots.size() ? 256 : 0)));
-        cursor = slots[at - 1].index + 1;
-    }
-    if (mask_count > 16) mask.resize(((mask_count + 31) / 32) * 4);
-    bytes.insert(bytes.end(), mask.begin(), mask.end());
-    return bytes;
 }
 std::size_t IntegerSize(std::string_view type) {
     if (type == "ByteProperty" || type == "Int8Property" || type == "BoolProperty") return 1;
@@ -124,7 +94,7 @@ struct Values {
     }
     void Properties(Reader& r, std::span<const Ue5CookedProperty> properties, unsigned depth) {
         const auto header = ReadHeader(r);
-        for (const auto slot : header.slots) {
+        for (const auto slot : header) {
             if (slot.index >= properties.size()) throw Invalid("cooked property has no declaration");
             if (!slot.zero) Value(r, properties[slot.index].type, depth + 1, true);
         }
@@ -173,7 +143,7 @@ struct Values {
         } else if (t == "StructProperty") {
             if (const auto n = RawStructSize(type.structure)) { r.Skip(n); return; }
             if (type.structure == "PointerToUberGraphFrame") {
-                if (!ReadHeader(r).slots.empty()) throw Invalid("unsupported ubergraph frame value");
+                if (!ReadHeader(r).empty()) throw Invalid("unsupported ubergraph frame value");
                 return;
             }
             const auto found = schemas.find(type.structure);
@@ -193,56 +163,14 @@ struct Values {
         } else throw Invalid("unsupported cooked property type");
     }
 };
-bool ValidDefault(std::span<const std::uint8_t> bytes, std::span<const Ue5CookedProperty> properties,
+} // namespace
+
+bool ValidateUe5CookedDefault(std::span<const std::uint8_t> bytes, std::span<const Ue5CookedProperty> properties,
     const Ue5CookedSchemas& schemas, std::size_t names, std::size_t imports, std::size_t exports) {
     try {
         Reader r{bytes}; Values{schemas, names, imports, exports}.Properties(r, properties, 0);
         return r.Get<std::uint32_t>() == 0 && r.pos == bytes.size();
     } catch (const Invalid&) { return false; }
-}
-} // namespace
-
-Ue5CookedDefaultResult MigrateUe5CookedDefault(std::span<const std::uint8_t> bytes,
-    std::span<const Ue5CookedProperty> blueprint_properties, const Ue5CookedPropertyMigration& migration,
-    std::size_t name_count, std::size_t import_count, std::size_t export_count) {
-    if (!migration.current) return {};
-    const auto root = migration.current->find(migration.native_class);
-    if (root == migration.current->end() || migration.inserted_property >= root->second.properties.size()) return {};
-    std::vector<Ue5CookedProperty> current(blueprint_properties.begin(), blueprint_properties.end());
-    current.insert(current.end(), root->second.properties.begin(), root->second.properties.end());
-    auto legacy = current;
-    const auto insertion = blueprint_properties.size() + migration.inserted_property;
-    legacy.erase(legacy.begin() + insertion);
-    const bool current_valid = ValidDefault(bytes, current, *migration.current, name_count, import_count, export_count);
-    const bool legacy_valid = ValidDefault(bytes, legacy, *migration.current, name_count, import_count, export_count);
-    if (!legacy_valid) return {current_valid, {}};
-    Reader r{bytes}; auto header = ReadHeader(r);
-    bool changed{};
-    for (auto& slot : header.slots) if (slot.index >= insertion) { ++slot.index; changed = true; }
-    if (!changed) return {current_valid, {}};
-    if (current_valid) return {}; // Both interpretations fit: keep the existing safe fallback.
-    auto converted = WriteHeader(header.slots);
-    converted.insert(converted.end(), bytes.begin() + header.size, bytes.end());
-    if (!ValidDefault(converted, current, *migration.current, name_count, import_count, export_count)) return {};
-    return {true, std::move(converted)};
-}
-
-std::uint64_t HashUe5CookedSchemas(const Ue5CookedSchemas& schemas) {
-    std::uint64_t hash = 14695981039346656037ull;
-    const auto byte = [&](std::uint8_t value) { hash = (hash ^ value) * 1099511628211ull; };
-    const auto number = [&](std::uint32_t value) { for (unsigned i{}; i < 4; ++i) byte(static_cast<std::uint8_t>(value >> (i * 8))); };
-    const auto string = [&](const std::string& value) { number(static_cast<std::uint32_t>(value.size())); for (auto c : value) byte(static_cast<std::uint8_t>(c)); };
-    std::function<void(const Ue5CookedType&)> type;
-    type = [&](const Ue5CookedType& value) {
-        string(value.kind); string(value.structure); number(value.enum_size); number(static_cast<std::uint32_t>(value.inner.size()));
-        for (const auto& inner : value.inner) type(inner);
-    };
-    number(1); // Canonical schema contract, independent of process/build identity.
-    for (const auto& [name, schema] : schemas) {
-        string(name); number(static_cast<std::uint32_t>(schema.properties.size()));
-        for (const auto& property : schema.properties) { string(property.name); number(property.array_index); type(property.type); }
-    }
-    return hash;
 }
 
 } // namespace anomaly

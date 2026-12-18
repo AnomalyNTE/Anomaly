@@ -142,7 +142,7 @@ In-place refresh covers visual assets. If a mod changes **custom Blueprint scrip
 - After a world reload, further mod toggles in the same game session are staged until you click **Reload world** again.
 - For startup-level system assets that stay loaded for the whole process, restart the game if a world reload is not enough.
 
-> **Compatibility protection**: Before mounting, Hot mode checks whether a mod's Blueprint/data definitions match the current game version. If an older mod has incompatible definitions, Anomaly keeps the game's original definitions to avoid crashes while still loading the mod's models and textures where possible.
+> Anomaly mounts the original mod files and leaves their Blueprints and property indices intact. If a change to a Blueprint definition requires the old objects to be released, click **Reload world** to apply the staged selection. If vehicle defaults fail validation against the current game, use the asset path in the error to identify and update or disable the affected mod.
 
 ---
 

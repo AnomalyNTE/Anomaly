@@ -188,16 +188,18 @@ C++ 侧直接用 SDK 的 `anomaly::sdk::Localizer`（`include/anomaly/sdk/locali
 | `enumerate` | Lifecycle / Worker | 同步遍历目录索引分析结果及共享开关，回调返回 0 停止遍历 |
 | `set_enabled` | Lifecycle / Worker | 保存开关；启用时关闭资源重叠或相同车型模型替换项，成功仅表示选择已保存 |
 | `assets` | Lifecycle / Worker | 遍历完整索引中的 `/game/...` 包路径，去掉扩展名；任一容器不可读时返回不可用 |
-| `synchronize` | Worker | 应用保存的选择并核对挂载集合；不执行 UObject 清理，仍保留原版脚本或选择暂存时返回 CONFLICT，不能报告为完整应用 |
+| `synchronize` | Worker | 应用保存的选择并核对挂载集合，不执行 UObject 清理。选择等待世界重载时返回 CONFLICT |
 | `prepare_world_reload` | Worker | V1 尾部扩展；冻结一次完整选择，固定源文件，并同步遍历 Mod 包及游戏/补丁的反向依赖闭包，返回事务 handle；visitor 返回 0 则取消 |
-| `commit_world_reload` | Game | 只能在指定旧世界结束 Actor、退役旧包名后调用；卸载旧容器及原版回退包，按准备好的读序挂载原始 Mod，不执行文案/配置/目录 I/O |
+| `commit_world_reload` | Game | 只能在指定旧世界结束 Actor、退役旧包名后调用。卸载旧容器并按准备好的读序挂载原始 Mod，不执行文案、配置或目录 I/O |
 | `finish_world_reload` | 任意 | 释放未使用或已提交的事务；宿主同样在插件 Scope 撤销时释放，不能跨插件或 generation 使用 handle |
 
 读取这三个尾字段前检查 `struct_size >= offsetof(AnomalyModsServiceV1, finish_world_reload) + sizeof(service.finish_world_reload)`。
 准备阶段不会把 Mod 的蓝图、结构体或枚举替换成游戏版本；挂载成功也不证明旧 UObject 已回收。
 调用方必须在新世界就绪后核对旧包与导出对象的 serial handle，并单独报告仍驻留的资源。
-提交后，本进程后续开关、目录或文件变化只暂存，下一次完整世界重载才生效，避免恢复原版回退包或在活动世界混用脚本布局。
-准备阶段在 Worker 固定源文件及转换包，闭包包含当前会话已卸载的 Mod 包。下一进程使用保存的非空选择，按当前基线重新校验转换。
+提交后，本进程后续开关、目录或文件变化只暂存，下一次完整世界重载才生效，避免在活动世界混用脚本布局。
+准备阶段在 Worker 固定源文件并校验原包，闭包包含当前会话已卸载的 Mod 包。
+进程启动时，只有在首次 Game 调度前，且游戏模块和整批已校验 Mod 的路径、大小、修改时间及 Mod 读序仍匹配时，才能复用上次的原生属性校验结果。
+记录缺失、文件变化或启动预检失败时，整批转入正常热加载检查。运行中附加和世界重载均需重新执行原生属性检查。
 提交返回 `UNAVAILABLE` 或 `NOT_FOUND` 表示尚未变更挂载，调用方应恢复已退役的包名。
 `FAILED` 可能表示部分挂载已改变，`CONFLICT` 表示事务已经提交，此时不能直接恢复旧包名。
 涉及 GameInstance/进程级系统或旧资源仍被持有时最多要求重启游戏，不得回退到兼容模式，也不得报告为完整应用。
