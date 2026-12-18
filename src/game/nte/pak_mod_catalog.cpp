@@ -308,8 +308,11 @@ void AddAsset(PakModCatalogEntry& row, IndexedAsset asset) {
     MergeFingerprint(row.asset_fingerprints, path, asset.fingerprint);
     if (const auto token = VehicleToken(path); !token.empty()) {
         row.vehicles.insert(token);
+        // Camera presets share the vehicle blueprint directory but do not replace the model.
         if (path.ends_with(".uasset") && (path.find("/carbody/") != std::string::npos ||
-            path.find("/blueprints/vehicle/") != std::string::npos)) row.model_vehicles.insert(token);
+            (path.find("/blueprints/vehicle/") != std::string::npos &&
+             !path.ends_with("/da_firstpersonvehiclepreset_v" + token.substr(8) + ".uasset"))))
+            row.model_vehicles.insert(token);
     }
 }
 void ClassifyResources(PakModCatalogEntry& row) {
