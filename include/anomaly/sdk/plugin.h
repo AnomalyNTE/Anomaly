@@ -1,3 +1,4 @@
+/* AUTO-GENERATED from ABCFramework/sdk/templates/plugin.h.in - DO NOT EDIT DIRECTLY */
 #pragma once
 #include "anomaly/sdk/base.h"
 #include "anomaly/sdk/services/ui.h"
@@ -21,10 +22,12 @@ typedef struct AnomalyPluginDescriptorV1 {
     void (ANOMALY_CALL *on_unload)(void* plugin_context);
     void (ANOMALY_CALL *on_update)(void* plugin_context, double delta_seconds);
     AnomalyPluginRenderCallbackV1 on_draw;
+#if 1
     // Persistent game-window overlay. Runs every render frame while started,
     // including while the plugin catalog window is closed. Do not create UI
     // windows here; use draw_screen_primitives or other draw-only operations.
     AnomalyPluginRenderCallbackV1 on_overlay;
+#endif
 } AnomalyPluginDescriptorV1;
 typedef AnomalyStatusV1 (ANOMALY_CALL *AnomalyPluginEntryV1Fn)(AnomalyPluginDescriptorV1* descriptor);
 #ifdef __cplusplus

@@ -257,10 +257,12 @@ int main() {
     AnomalyPluginDescriptorV1 descriptor{sizeof(descriptor)};
     Check(AnomalyPluginEntryV1(&descriptor).code==0 && descriptor.on_draw==Draw && descriptor.on_update==Update,
         "standalone entry did not expose the taxi lifecycle");
-    Check(std::string_view(descriptor.id.data,descriptor.id.size)=="b1ank.autotaxi" &&
-        std::string_view(descriptor.version.data,descriptor.version.size)=="0.1.11" &&
-        std::string_view(descriptor.name.data,descriptor.name.size)=="AutoTaxi","standalone metadata did not match its manifest");
     anomaly::testing::ProfileHost profile_host("Autotaxi");PrepareProfileHost(profile_host);
+    std::ifstream manifest_file(profile_host.package/"manifest.json");
+    const auto manifest=nlohmann::json::parse(manifest_file);
+    Check(std::string_view(descriptor.id.data,descriptor.id.size)==manifest.at("id").get<std::string>() &&
+        std::string_view(descriptor.version.data,descriptor.version.size)==manifest.at("version").get<std::string>() &&
+        std::string_view(descriptor.name.data,descriptor.name.size)==manifest.at("name").get<std::string>(),"standalone metadata did not match its manifest");
     struct WaitingServices {fixture::Game* game;anomaly::testing::ProfileHost* profile;} waiting_services{&f,&profile_host};
     AnomalyHostApiV1 waiting_host{};waiting_host.struct_size=sizeof(waiting_host);waiting_host.api_major=1;waiting_host.host_context=&waiting_services;
     waiting_host.query_service=[](void* user,AnomalyStringViewV1 id,uint32_t,const void** table) {
@@ -270,6 +272,7 @@ int main() {
         }
         return anomaly::testing::ProfileHost::Query(static_cast<WaitingServices*>(user)->profile,id,1,table);
     };
+    Check(Stop(nullptr,0).code==0,"fixture did not drain before reloading the plugin");
     void* waiting_context{};
     Check(Load(&waiting_host,&waiting_context).code==0 && Start(nullptr).code==0,"unavailable game services prevented the standalone window from loading");
     Check(f.localization_queries==1 && published.load()->status=="localized startup","localization was not acquired once at load and used for status text");
@@ -295,6 +298,7 @@ int main() {
     windows.end=[](void* user,AnomalyGenerationHandleV1) {++static_cast<WindowProbe*>(user)->ends;return Ok();};
     AnomalyUiServiceV1 ui{sizeof(ui),1,&window_probe};
     ui.text=[](void* user,AnomalyStringViewV1) {++static_cast<WindowProbe*>(user)->texts;};
+    Check(Stop(nullptr,0).code==0,"fixture did not drain before restarting the plugin");
     window_service=&windows;
     Check(Start(nullptr).code==0 && !enabled.load() && window_handle.id==123 && window_probe.registrations==1,"standalone startup failed to create its own window");
     Draw(nullptr,&ui);

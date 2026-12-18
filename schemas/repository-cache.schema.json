@@ -1,4 +1,5 @@
 {
+  "$comment": "AUTO-GENERATED from shared schemas/templates/repository-cache.schema.json.in - DO NOT EDIT DIRECTLY",
   "title": "Anomaly Repository Cache State v1",
   "type": "object",
   "additionalProperties": false,

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "anomaly/hook_manager.hpp"
+
 #include "anomaly/adapter_service_registry.hpp"
 #include "anomaly/sdk/anomaly_sdk.h"
 #include "anomaly/symbol_resolver.hpp"
@@ -109,7 +111,8 @@ public:
         // and reflection validators supply an invocation bridge.
         ProcessEventInvoker process_event_invoker = {},
         ObjectLookup object_lookup = {},
-        std::shared_ptr<NteNavigationInputPolicy> navigation_input_policy = {});
+        std::shared_ptr<NteNavigationInputPolicy> navigation_input_policy = {},
+        std::shared_ptr<HookManager> hooks = {});
     ~Ue5NteAdapter();
 
     Ue5NteAdapter(const Ue5NteAdapter&) = delete;

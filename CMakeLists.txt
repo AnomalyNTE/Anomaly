@@ -132,6 +132,7 @@ FetchContent_MakeAvailable(imgui)
 FetchContent_Declare(
     minhook
     URL https://github.com/TsudaKageyu/minhook/archive/refs/tags/v1.3.4.zip
+    URL_HASH SHA256=172708123daa0c98d20d3a980b16a50be14af243dc95dee6f79c24193ad010e4
     DOWNLOAD_EXTRACT_TIMESTAMP TRUE
 )
 FetchContent_MakeAvailable(minhook)
@@ -280,51 +281,11 @@ if(MSVC)
     target_compile_options(anomaly_monkeys_audio PRIVATE /w)
 endif()
 
-# Liquid glass shaders live in src/ui/shaders and are compiled at build time into
-# bytecode headers, so the renderer never compiles HLSL at run time.
-file(GLOB ANOMALY_GLASS_FXC_CANDIDATES
-    "$ENV{ProgramFiles\(x86\)}/Windows Kits/10/bin/*/x64/fxc.exe")
-list(SORT ANOMALY_GLASS_FXC_CANDIDATES COMPARE NATURAL ORDER DESCENDING)
-set(ANOMALY_GLASS_FXC_HINTS "")
-foreach(candidate IN LISTS ANOMALY_GLASS_FXC_CANDIDATES)
-    get_filename_component(candidate_directory "${candidate}" DIRECTORY)
-    list(APPEND ANOMALY_GLASS_FXC_HINTS "${candidate_directory}")
-endforeach()
-find_program(ANOMALY_GLASS_FXC fxc
-    HINTS
-        "${CMAKE_WINDOWS_KITS_10_DIR}/bin/${CMAKE_VS_WINDOWS_TARGET_PLATFORM_VERSION}/x64"
-        ${ANOMALY_GLASS_FXC_HINTS}
-    REQUIRED)
-set(ANOMALY_GLASS_SHADER_DIR "${GENERATED_DIR}/anomaly/shaders")
-file(MAKE_DIRECTORY "${ANOMALY_GLASS_SHADER_DIR}")
-set(ANOMALY_GLASS_SHADER_HEADERS "")
-function(anomaly_compile_glass_shader source entry profile variable)
-    set(output "${ANOMALY_GLASS_SHADER_DIR}/${variable}.h")
-    add_custom_command(
-        OUTPUT "${output}"
-        COMMAND "${ANOMALY_GLASS_FXC}" /nologo /O3 /Ges /T ${profile} /E ${entry}
-                /Vn ${variable} /Fh "${output}" "${CMAKE_SOURCE_DIR}/${source}"
-        DEPENDS "${CMAKE_SOURCE_DIR}/${source}"
-        COMMENT "Compiling ${source} (${entry})"
-        VERBATIM)
-    set(ANOMALY_GLASS_SHADER_HEADERS ${ANOMALY_GLASS_SHADER_HEADERS} "${output}" PARENT_SCOPE)
-endfunction()
-anomaly_compile_glass_shader(src/ui/shaders/glass_pass.hlsl vs_full vs_4_0 kGlassFullScreenVs)
-anomaly_compile_glass_shader(src/ui/shaders/glass_pass.hlsl ps_down ps_4_0 kGlassDownsamplePs)
-anomaly_compile_glass_shader(src/ui/shaders/glass_pass.hlsl ps_blur ps_4_0 kGlassBlurPs)
-anomaly_compile_glass_shader(src/ui/shaders/glass_surface.hlsl vs_quad vs_4_0 kGlassSurfaceVs)
-anomaly_compile_glass_shader(src/ui/shaders/glass_surface.hlsl ps_glass ps_4_0 kGlassSurfacePs)
+include(cmake/BrandIdentity.cmake)
+include(cmake/ABCFrameworkIntegration.cmake)
+
 
 add_library(anomaly_imgui STATIC
-    ${ANOMALY_GLASS_SHADER_HEADERS}
-    src/ui/shaders/glass_pass.hlsl
-    src/ui/shaders/glass_surface.hlsl
-    src/ui/host_ui_service.cpp
-    src/ui/liquid_glass.cpp
-    src/render/liquid_glass_internal.cpp
-    src/render/dx11/liquid_glass.cpp
-    src/render/dx12/liquid_glass.cpp
-    src/ui/platform_ui_theme.cpp
     "${imgui_SOURCE_DIR}/imgui.cpp"
     "${imgui_SOURCE_DIR}/imgui_draw.cpp"
     "${imgui_SOURCE_DIR}/imgui_tables.cpp"
@@ -333,17 +294,22 @@ add_library(anomaly_imgui STATIC
     "${imgui_SOURCE_DIR}/backends/imgui_impl_dx11.cpp"
     "${imgui_SOURCE_DIR}/backends/imgui_impl_dx12.cpp"
 )
+add_dependencies(anomaly_imgui abc_render_shaders)
+set_source_files_properties("${imgui_SOURCE_DIR}/backends/imgui_impl_dx11.cpp"
+    "${imgui_SOURCE_DIR}/backends/imgui_impl_dx12.cpp"
+    PROPERTIES COMPILE_DEFINITIONS "D3DCompile=AnomalyImguiD3DCompile")
+set_source_files_properties("${imgui_SOURCE_DIR}/backends/imgui_impl_win32.cpp"
+    PROPERTIES COMPILE_DEFINITIONS "LoadLibraryA=AnomalyImguiWin32LoadLibraryA")
+
+target_include_directories(anomaly_imgui PRIVATE ${ABC_FRAMEWORK_PUBLIC_INCLUDE_DIRS})
 target_include_directories(anomaly_imgui PUBLIC "${imgui_SOURCE_DIR}"
     PRIVATE include src "${GENERATED_DIR}")
 target_compile_definitions(anomaly_imgui PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(anomaly_imgui PRIVATE /W3 /EHsc)
 target_link_libraries(anomaly_imgui PUBLIC d3d11 d3d12 dxgi dxguid)
-# The .hlsl files are listed for the IDE only; fxc builds them above.
-set_source_files_properties(
-    src/ui/shaders/glass_pass.hlsl src/ui/shaders/glass_surface.hlsl
-    PROPERTIES HEADER_FILE_ONLY TRUE)
 
-add_executable(proxy_generator tools/proxy_generator.cpp)
+add_executable(proxy_generator "${ABC_SOURCE_DIR}/core/bootstrap/proxy_generator.cpp")
+target_link_libraries(proxy_generator PRIVATE abc_base)
 target_compile_definitions(proxy_generator PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 
 set(PROXY_DEF "${GENERATED_DIR}/dwmapi.def")
@@ -385,37 +351,6 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
 set(LAUNCHER_RESOURCES_RC "${GENERATED_DIR}/AnomalyLauncher.rc")
 
 file(MAKE_DIRECTORY "${GENERATED_DIR}")
-set(ANOMALY_HOST_EN_US_CATALOG_FILE
-    "${CMAKE_SOURCE_DIR}/locales/host/en-US.json")
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-    "${ANOMALY_HOST_EN_US_CATALOG_FILE}")
-file(READ "${ANOMALY_HOST_EN_US_CATALOG_FILE}" ANOMALY_HOST_EN_US_CATALOG_JSON)
-set(ANOMALY_HOST_EN_US_CATALOG_LITERALS "")
-string(LENGTH "${ANOMALY_HOST_EN_US_CATALOG_JSON}"
-    ANOMALY_HOST_EN_US_CATALOG_LENGTH)
-set(ANOMALY_HOST_EN_US_CATALOG_OFFSET 0)
-while(ANOMALY_HOST_EN_US_CATALOG_OFFSET LESS ANOMALY_HOST_EN_US_CATALOG_LENGTH)
-    math(EXPR ANOMALY_HOST_EN_US_CATALOG_REMAINING
-        "${ANOMALY_HOST_EN_US_CATALOG_LENGTH} - ${ANOMALY_HOST_EN_US_CATALOG_OFFSET}")
-    if(ANOMALY_HOST_EN_US_CATALOG_REMAINING GREATER 8000)
-        set(ANOMALY_HOST_EN_US_CATALOG_CHUNK_LENGTH 8000)
-    else()
-        set(ANOMALY_HOST_EN_US_CATALOG_CHUNK_LENGTH
-            ${ANOMALY_HOST_EN_US_CATALOG_REMAINING})
-    endif()
-    string(SUBSTRING "${ANOMALY_HOST_EN_US_CATALOG_JSON}"
-        ${ANOMALY_HOST_EN_US_CATALOG_OFFSET}
-        ${ANOMALY_HOST_EN_US_CATALOG_CHUNK_LENGTH}
-        ANOMALY_HOST_EN_US_CATALOG_CHUNK)
-    string(APPEND ANOMALY_HOST_EN_US_CATALOG_LITERALS
-        "    R\"anomaly_catalog(${ANOMALY_HOST_EN_US_CATALOG_CHUNK})anomaly_catalog\"\n")
-    math(EXPR ANOMALY_HOST_EN_US_CATALOG_OFFSET
-        "${ANOMALY_HOST_EN_US_CATALOG_OFFSET} + ${ANOMALY_HOST_EN_US_CATALOG_CHUNK_LENGTH}")
-endwhile()
-configure_file(
-    "${CMAKE_SOURCE_DIR}/cmake/i18n_embedded_catalog.hpp.in"
-    "${GENERATED_DIR}/anomaly/i18n_embedded_catalog.hpp"
-    @ONLY)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     "${CMAKE_SOURCE_DIR}/locales/host/en-US.json"
     "${CMAKE_SOURCE_DIR}/schemas/plugin-manifest.schema.json"
@@ -438,13 +373,6 @@ configure_file(
     "${LAUNCHER_RESOURCES_RC}"
     @ONLY)
 file(READ
-    "${CMAKE_SOURCE_DIR}/schemas/plugin-manifest.schema.json"
-    ANOMALY_PLUGIN_MANIFEST_SCHEMA_JSON)
-configure_file(
-    "${CMAKE_SOURCE_DIR}/cmake/plugin_manifest_schema.hpp.in"
-    "${GENERATED_DIR}/plugin_manifest_schema.hpp"
-    @ONLY)
-file(READ
     "${CMAKE_SOURCE_DIR}/schemas/plugin-profile.schema.json"
     ANOMALY_PLUGIN_PROFILE_SCHEMA_JSON)
 configure_file(
@@ -459,27 +387,6 @@ file(READ
 configure_file(
     "${CMAKE_SOURCE_DIR}/cmake/build_profile_schema.hpp.in"
     "${GENERATED_DIR}/build_profile_schema.hpp"
-    @ONLY)
-file(READ
-    "${CMAKE_SOURCE_DIR}/schemas/repository-index.schema.json"
-    ANOMALY_REPOSITORY_INDEX_SCHEMA_JSON)
-configure_file(
-    "${CMAKE_SOURCE_DIR}/cmake/repository_index_schema.hpp.in"
-    "${GENERATED_DIR}/repository_index_schema.hpp"
-    @ONLY)
-file(READ
-    "${CMAKE_SOURCE_DIR}/schemas/repository-config.schema.json"
-    ANOMALY_REPOSITORY_CONFIG_SCHEMA_JSON)
-configure_file(
-    "${CMAKE_SOURCE_DIR}/cmake/repository_config_schema.hpp.in"
-    "${GENERATED_DIR}/repository_config_schema.hpp"
-    @ONLY)
-file(READ
-    "${CMAKE_SOURCE_DIR}/schemas/repository-cache.schema.json"
-    ANOMALY_REPOSITORY_CACHE_SCHEMA_JSON)
-configure_file(
-    "${CMAKE_SOURCE_DIR}/cmake/repository_cache_schema.hpp.in"
-    "${GENERATED_DIR}/repository_cache_schema.hpp"
     @ONLY)
 set(ANOMALY_SOURCE_COMMIT "")
 set(ANOMALY_SOURCE_DIRTY true)
@@ -519,150 +426,87 @@ add_custom_command(
     VERBATIM
 )
 
-add_library(ue5mem_memory STATIC
-    src/platform/memory.cpp
-    src/platform/pattern.cpp)
-target_include_directories(ue5mem_memory PUBLIC include)
-target_compile_definitions(
-    ue5mem_memory PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_compile_options(ue5mem_memory PRIVATE /W4 /permissive- /EHsc)
-target_link_libraries(ue5mem_memory PUBLIC Psapi)
+add_library(ue5mem_memory INTERFACE)
+target_include_directories(ue5mem_memory INTERFACE include)
+target_link_libraries(ue5mem_memory INTERFACE abc_platform_memory)
 
-add_library(anomaly_i18n STATIC src/i18n/i18n.cpp)
-target_include_directories(
-    anomaly_i18n PUBLIC include PRIVATE "${GENERATED_DIR}")
-target_compile_definitions(
-    anomaly_i18n PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+add_library(anomaly_i18n INTERFACE)
+target_include_directories(anomaly_i18n INTERFACE include)
+target_link_libraries(anomaly_i18n INTERFACE abc_i18n)
+
+
 # The embedded catalog is a raw string literal holding UTF-8; without /utf-8 MSVC decodes it
 # with the local code page and the bytes become ill-formed at parse time.
-target_compile_options(anomaly_i18n PRIVATE /W4 /permissive- /EHsc /utf-8)
-target_link_libraries(anomaly_i18n PRIVATE nlohmann_json::nlohmann_json)
 
-add_library(anomaly_config STATIC src/platform/config.cpp)
-target_include_directories(anomaly_config PUBLIC include)
-target_compile_definitions(
-    anomaly_config PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_compile_options(anomaly_config PRIVATE /W4 /permissive- /EHsc)
-target_link_libraries(anomaly_config PUBLIC anomaly_i18n)
+add_library(anomaly_config INTERFACE)
+target_include_directories(anomaly_config INTERFACE include)
+target_link_libraries(anomaly_config INTERFACE abc_platform_windows)
 
-add_library(anomaly_telemetry STATIC src/services/telemetry.cpp)
-target_include_directories(anomaly_telemetry PUBLIC include)
-target_compile_definitions(anomaly_telemetry PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_compile_options(anomaly_telemetry PRIVATE /W4 /permissive- /EHsc)
-target_link_libraries(anomaly_telemetry PRIVATE winhttp bcrypt shell32 ole32 nlohmann_json::nlohmann_json)
+add_library(anomaly_telemetry INTERFACE)
+target_include_directories(anomaly_telemetry INTERFACE include)
+target_link_libraries(anomaly_telemetry INTERFACE abc_services)
 
-add_library(anomaly_bootstrap_client STATIC src/bootstrap/bootstrap_client.cpp)
-target_include_directories(anomaly_bootstrap_client PUBLIC include)
-target_compile_definitions(
-    anomaly_bootstrap_client PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_compile_options(anomaly_bootstrap_client PRIVATE /W4 /permissive- /EHsc)
+add_library(anomaly_bootstrap_client INTERFACE)
+target_include_directories(anomaly_bootstrap_client INTERFACE include)
+target_link_libraries(anomaly_bootstrap_client INTERFACE abc_bootstrap)
 
-add_library(anomaly_internal_memory_services STATIC
-    src/platform/module_memory_service.cpp
-    src/platform/pattern_service.cpp)
-target_include_directories(anomaly_internal_memory_services PUBLIC include)
-target_compile_definitions(
-    anomaly_internal_memory_services PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_compile_options(anomaly_internal_memory_services PRIVATE /W4 /permissive- /EHsc)
-target_link_libraries(anomaly_internal_memory_services PUBLIC ue5mem_memory)
+add_library(anomaly_internal_memory_services INTERFACE)
+target_include_directories(anomaly_internal_memory_services INTERFACE include)
+target_link_libraries(anomaly_internal_memory_services INTERFACE abc_platform_memory)
 
-add_library(anomaly_build_profile STATIC src/game/ue5/build_profile.cpp)
-target_include_directories(
-    anomaly_build_profile PUBLIC include PRIVATE "${GENERATED_DIR}")
-target_compile_definitions(
-    anomaly_build_profile PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_compile_options(anomaly_build_profile PRIVATE /W4 /permissive- /EHsc)
-target_link_libraries(
-    anomaly_build_profile
-    PRIVATE nlohmann_json::nlohmann_json nlohmann_json_schema_validator::validator
-            ue5mem_memory bcrypt Version)
+abc_static_library(anomaly_engine_policy
+    src/game/nte/nte_symbol_validation.cpp
+    src/game/nte/nte_ue5_validation.cpp
+    src/game/nte/pak_mod_policy.cpp)
+target_include_directories(anomaly_engine_policy PUBLIC include)
+target_link_libraries(anomaly_engine_policy PUBLIC abc_engine_ue5)
 
-add_library(anomaly_udp_packet_parser STATIC src/diagnostics/udp_packet_parser.cpp)
-target_include_directories(anomaly_udp_packet_parser PUBLIC include)
-target_compile_definitions(
-    anomaly_udp_packet_parser PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_compile_options(anomaly_udp_packet_parser PRIVATE /W4 /permissive- /EHsc)
+add_library(anomaly_build_profile INTERFACE)
+target_include_directories(anomaly_build_profile INTERFACE include)
+target_link_libraries(anomaly_build_profile INTERFACE abc_engine_ue5 anomaly_engine_policy)
 
-add_library(anomaly_npcap_capture STATIC src/diagnostics/npcap_capture.cpp)
-target_include_directories(anomaly_npcap_capture PUBLIC include)
-target_compile_definitions(
-    anomaly_npcap_capture PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_compile_options(anomaly_npcap_capture PRIVATE /W4 /permissive- /EHsc)
-target_link_libraries(anomaly_npcap_capture PUBLIC Ws2_32)
+add_library(anomaly_udp_packet_parser INTERFACE)
+target_include_directories(anomaly_udp_packet_parser INTERFACE include)
+target_link_libraries(anomaly_udp_packet_parser INTERFACE abc_packet_capture)
 
-add_library(anomaly_ue5_bit_reader STATIC src/game/ue5/ue5_bit_reader.cpp)
-target_include_directories(anomaly_ue5_bit_reader PUBLIC include)
-target_compile_definitions(
-    anomaly_ue5_bit_reader PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_compile_options(anomaly_ue5_bit_reader PRIVATE /W4 /permissive- /EHsc)
+add_library(anomaly_npcap_capture INTERFACE)
+target_include_directories(anomaly_npcap_capture INTERFACE include)
+target_link_libraries(anomaly_npcap_capture INTERFACE abc_packet_capture)
 
-add_library(
-    anomaly_ue5_network_deserializer STATIC src/game/ue5/ue5_network_deserializer.cpp)
-target_include_directories(anomaly_ue5_network_deserializer PUBLIC include)
-target_compile_definitions(
-    anomaly_ue5_network_deserializer PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_compile_options(anomaly_ue5_network_deserializer PRIVATE /W4 /permissive- /EHsc)
-target_link_libraries(anomaly_ue5_network_deserializer PUBLIC anomaly_ue5_bit_reader)
-target_link_libraries(anomaly_build_profile PUBLIC anomaly_ue5_network_deserializer)
+add_library(anomaly_ue5_bit_reader INTERFACE)
+target_include_directories(anomaly_ue5_bit_reader INTERFACE include)
+target_link_libraries(anomaly_ue5_bit_reader INTERFACE abc_engine_ue5 anomaly_engine_policy)
 
-add_library(anomaly_signature_updater STATIC src/services/signature_updater.cpp)
-target_include_directories(anomaly_signature_updater PUBLIC include
-    PRIVATE "${minhook_SOURCE_DIR}/src/hde")
-target_compile_definitions(anomaly_signature_updater PUBLIC
-    UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_compile_options(anomaly_signature_updater PRIVATE /W4 /permissive- /EHsc)
-target_link_libraries(anomaly_signature_updater PUBLIC ue5mem_memory
-    PRIVATE anomaly_reliable_storage minhook nlohmann_json::nlohmann_json)
+add_library(anomaly_ue5_network_deserializer INTERFACE)
+target_include_directories(anomaly_ue5_network_deserializer INTERFACE include)
+target_link_libraries(anomaly_ue5_network_deserializer INTERFACE abc_engine_ue5 anomaly_engine_policy)
 
-add_library(anomaly_symbol_resolver STATIC src/game/ue5/symbol_resolver.cpp)
-target_include_directories(anomaly_symbol_resolver PUBLIC include)
-target_compile_definitions(
-    anomaly_symbol_resolver PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_compile_options(anomaly_symbol_resolver PRIVATE /W4 /permissive- /EHsc)
-target_link_libraries(
-    anomaly_symbol_resolver PUBLIC anomaly_build_profile anomaly_internal_memory_services anomaly_artifact_crypto
-    anomaly_signature_updater)
+add_library(anomaly_signature_updater INTERFACE)
+target_include_directories(anomaly_signature_updater INTERFACE include)
+target_link_libraries(anomaly_signature_updater INTERFACE abc_services)
 
-add_library(anomaly_ue5_ftext STATIC src/game/ue5/ue5_ftext.cpp)
-target_include_directories(anomaly_ue5_ftext PUBLIC include)
-target_compile_options(anomaly_ue5_ftext PRIVATE /W4 /permissive- /EHsc)
-target_link_libraries(anomaly_ue5_ftext PUBLIC anomaly_symbol_resolver)
+add_library(anomaly_symbol_resolver INTERFACE)
+target_include_directories(anomaly_symbol_resolver INTERFACE include)
+target_link_libraries(anomaly_symbol_resolver INTERFACE abc_engine_ue5 anomaly_engine_policy)
 
-add_library(anomaly_ue5_reflection_query STATIC src/game/ue5/ue5_reflection_query.cpp)
-target_include_directories(anomaly_ue5_reflection_query PUBLIC include)
-target_compile_definitions(
-    anomaly_ue5_reflection_query PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_compile_options(anomaly_ue5_reflection_query PRIVATE /W4 /permissive- /EHsc)
-target_link_libraries(anomaly_ue5_reflection_query PUBLIC anomaly_symbol_resolver anomaly_ue5_ftext)
+add_library(anomaly_ue5_ftext INTERFACE)
+target_include_directories(anomaly_ue5_ftext INTERFACE include)
+target_link_libraries(anomaly_ue5_ftext INTERFACE abc_engine_ue5 anomaly_engine_policy)
 
-add_library(anomaly_ue5_network_profile STATIC src/game/ue5/ue5_network_profile.cpp)
-target_include_directories(anomaly_ue5_network_profile PUBLIC include)
-target_compile_definitions(
-    anomaly_ue5_network_profile PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_compile_options(anomaly_ue5_network_profile PRIVATE /W4 /permissive- /EHsc)
-target_link_libraries(
-    anomaly_ue5_network_profile
-    PUBLIC anomaly_symbol_resolver anomaly_ue5_network_deserializer)
+add_library(anomaly_ue5_reflection_query INTERFACE)
+target_include_directories(anomaly_ue5_reflection_query INTERFACE include)
+target_link_libraries(anomaly_ue5_reflection_query INTERFACE abc_engine_ue5 anomaly_engine_policy)
+
+add_library(anomaly_ue5_network_profile INTERFACE)
+target_include_directories(anomaly_ue5_network_profile INTERFACE include)
+target_link_libraries(anomaly_ue5_network_profile INTERFACE abc_engine_ue5 anomaly_engine_policy)
 
 add_library(anomaly_adapter_services STATIC
-    src/game/ue5/adapter_service_registry.cpp
-    src/game/ue5/ue5_assets.cpp
-    src/game/ue5/ue5_pak.cpp
-    src/game/ue5/ue5_cooked_properties.cpp
-    src/game/ue5/ue5_cooked_schema.cpp
-    src/game/ue5/ue5_mod_compatibility.cpp
-    src/game/ue5/ue5_object_lookup.cpp
-    src/game/ue5/ue5_process_event.cpp
-    src/game/ue5/ue5_process_event_hook.cpp
-    src/game/ue5/ue5_actor_process_event_hook.cpp
     src/game/ue5/ue5_damage_function_hook.cpp
     src/game/ue5/ue5_nte_adapter.cpp
     src/game/nte/nte_navigation_input_policy.cpp
     src/game/nte/nte_mod_compatibility.cpp
-    src/game/nte/nte_ui_buttons.cpp
-    src/game/ue5/game_tick_hook.cpp
-    src/game/ue5/ue5_streaming_source_override.cpp
-    src/game/ue5/ue5_outbound_bit_count_probe.cpp)
+    src/game/nte/nte_ui_buttons.cpp)
 target_include_directories(anomaly_adapter_services PUBLIC include)
 target_compile_definitions(
     anomaly_adapter_services PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
@@ -672,25 +516,17 @@ target_link_libraries(
     PUBLIC anomaly_symbol_resolver anomaly_hook_manager anomaly_minhook_backend anomaly_ue5_ftext
     PRIVATE anomaly_blake3 anomaly_memory_files bcrypt)
 
-add_library(anomaly_memory_files STATIC src/platform/memory_files.cpp)
-target_include_directories(anomaly_memory_files PUBLIC include)
-target_compile_definitions(anomaly_memory_files PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_compile_options(anomaly_memory_files PRIVATE /W4 /permissive- /EHsc)
-target_link_libraries(anomaly_memory_files PUBLIC anomaly_minhook_backend)
+add_library(anomaly_memory_files INTERFACE)
+target_include_directories(anomaly_memory_files INTERFACE include)
+target_link_libraries(anomaly_memory_files INTERFACE abc_platform_windows)
 
-add_library(anomaly_websocket_server STATIC src/platform/websocket_server.cpp)
-target_include_directories(anomaly_websocket_server PUBLIC include)
-target_compile_definitions(
-    anomaly_websocket_server PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_compile_options(anomaly_websocket_server PRIVATE /W4 /permissive- /EHsc)
-target_link_libraries(anomaly_websocket_server PUBLIC Ws2_32 bcrypt)
+add_library(anomaly_websocket_server INTERFACE)
+target_include_directories(anomaly_websocket_server INTERFACE include)
+target_link_libraries(anomaly_websocket_server INTERFACE abc_platform_windows)
 
-add_library(anomaly_web_server STATIC src/platform/web_server.cpp)
-target_include_directories(anomaly_web_server PUBLIC include)
-target_compile_definitions(
-    anomaly_web_server PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_compile_options(anomaly_web_server PRIVATE /W4 /permissive- /EHsc)
-target_link_libraries(anomaly_web_server PUBLIC anomaly_reliable_storage anomaly_plugin_runtime Ws2_32 bcrypt)
+add_library(anomaly_web_server INTERFACE)
+target_include_directories(anomaly_web_server INTERFACE include)
+target_link_libraries(anomaly_web_server INTERFACE abc_platform_windows)
 
 add_library(anomaly_nte_profile_runtime STATIC
     src/game/nte/nte_profile_runtime.cpp
@@ -705,94 +541,48 @@ target_link_libraries(
 
 # Runtime pak mod loading: discovers containers under the game's Paks directory, mounts them through
 # the resolved FPakPlatformFile, and reconciles the mounted set with the directory (hot swap).
-add_library(anomaly_pak_mod_runtime STATIC src/runtime/pak_mod_runtime.cpp)
-target_include_directories(anomaly_pak_mod_runtime PUBLIC include)
-target_compile_definitions(
-    anomaly_pak_mod_runtime PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_compile_options(anomaly_pak_mod_runtime PRIVATE /W4 /permissive- /EHsc /utf-8)
-target_link_libraries(
-    anomaly_pak_mod_runtime PUBLIC anomaly_adapter_services
-    PRIVATE nlohmann_json::nlohmann_json anomaly_pak_mod_catalog)
+add_library(anomaly_pak_mod_runtime INTERFACE)
+target_include_directories(anomaly_pak_mod_runtime INTERFACE include)
+target_link_libraries(anomaly_pak_mod_runtime INTERFACE abc_engine_ue5 anomaly_engine_policy)
 
-add_library(ue5mem_core STATIC
-    src/diagnostics/analyzer.cpp
-    src/diagnostics/diagnostic_pipe_service.cpp
-    src/diagnostics/json.cpp
-    src/diagnostics/pipe_server.cpp
-    src/runtime/service_graph_diagnostics.cpp)
-target_include_directories(ue5mem_core PUBLIC include)
-target_compile_definitions(ue5mem_core PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_compile_options(ue5mem_core PRIVATE /W4 /permissive- /EHsc)
-target_link_libraries(
-    ue5mem_core
-    PUBLIC anomaly_config anomaly_internal_memory_services ue5mem_memory Advapi32
-    PRIVATE nlohmann_json::nlohmann_json)
+add_library(ue5mem_core INTERFACE)
+target_include_directories(ue5mem_core INTERFACE include)
+target_link_libraries(ue5mem_core INTERFACE abc_diagnostics)
 
-add_library(anomaly_runtime_kernel STATIC src/runtime/runtime_session.cpp)
-target_include_directories(anomaly_runtime_kernel PUBLIC include)
-target_compile_definitions(
-    anomaly_runtime_kernel PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_compile_options(anomaly_runtime_kernel PRIVATE /W4 /permissive- /EHsc)
+add_library(anomaly_runtime_kernel INTERFACE)
+target_include_directories(anomaly_runtime_kernel INTERFACE include)
+target_link_libraries(anomaly_runtime_kernel INTERFACE abc_runtime)
 
-add_library(anomaly_dispatcher STATIC src/runtime/dispatcher.cpp)
-target_include_directories(anomaly_dispatcher PUBLIC include)
-target_compile_definitions(
-    anomaly_dispatcher PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_compile_options(anomaly_dispatcher PRIVATE /W4 /permissive- /EHsc)
+add_library(anomaly_dispatcher INTERFACE)
+target_include_directories(anomaly_dispatcher INTERFACE include)
+target_link_libraries(anomaly_dispatcher INTERFACE abc_runtime)
 
-add_library(anomaly_runtime_dispatchers STATIC src/runtime/runtime_dispatchers.cpp)
-target_include_directories(anomaly_runtime_dispatchers PUBLIC include)
-target_compile_definitions(
-    anomaly_runtime_dispatchers PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_compile_options(anomaly_runtime_dispatchers PRIVATE /W4 /permissive- /EHsc)
-target_link_libraries(anomaly_runtime_dispatchers PUBLIC anomaly_dispatcher)
+add_library(anomaly_runtime_dispatchers INTERFACE)
+target_include_directories(anomaly_runtime_dispatchers INTERFACE include)
+target_link_libraries(anomaly_runtime_dispatchers INTERFACE abc_runtime)
 
-add_library(anomaly_structured_logger STATIC
-    src/services/log_retention.cpp
-    src/services/structured_logger.cpp)
-target_include_directories(anomaly_structured_logger PUBLIC include)
-target_compile_definitions(
-    anomaly_structured_logger PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_compile_options(anomaly_structured_logger PRIVATE /W4 /permissive- /EHsc)
+add_library(anomaly_structured_logger INTERFACE)
+target_include_directories(anomaly_structured_logger INTERFACE include)
+target_link_libraries(anomaly_structured_logger INTERFACE abc_services)
 
-add_library(anomaly_crash_reporter STATIC src/diagnostics/crash_reporter.cpp)
-target_include_directories(anomaly_crash_reporter PUBLIC include)
-target_compile_definitions(
-    anomaly_crash_reporter PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_compile_options(anomaly_crash_reporter PRIVATE /W4 /permissive- /EHsc)
+add_library(anomaly_crash_reporter INTERFACE)
+target_include_directories(anomaly_crash_reporter INTERFACE include)
+target_link_libraries(anomaly_crash_reporter INTERFACE abc_diagnostics)
 
-add_library(anomaly_reliable_storage STATIC src/services/reliable_storage.cpp)
-add_library(anomaly_pak_mod_catalog STATIC
-    src/game/nte/mod_container.cpp
-    src/game/nte/pak_mod_catalog.cpp
-    src/game/nte/mod_group_names.cpp)
-set_source_files_properties(
-    src/game/nte/pak_mod_catalog.cpp
-    src/game/nte/mod_group_names.cpp
-    src/game/nte/mod_container.cpp
-    PROPERTIES COMPILE_OPTIONS "/GL-")
-target_include_directories(anomaly_pak_mod_catalog PUBLIC include)
-target_compile_definitions(anomaly_pak_mod_catalog PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_compile_options(anomaly_pak_mod_catalog PRIVATE /W4 /permissive- /EHsc /utf-8)
-target_link_libraries(anomaly_pak_mod_catalog PUBLIC anomaly_artifact_crypto anomaly_reliable_storage nlohmann_json::nlohmann_json)
-target_include_directories(anomaly_reliable_storage PUBLIC include)
-target_compile_definitions(
-    anomaly_reliable_storage PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_compile_options(anomaly_reliable_storage PRIVATE /W4 /permissive- /EHsc)
+add_library(anomaly_reliable_storage INTERFACE)
+target_include_directories(anomaly_reliable_storage INTERFACE include)
+target_link_libraries(anomaly_reliable_storage INTERFACE abc_services)
+add_library(anomaly_pak_mod_catalog INTERFACE)
+target_include_directories(anomaly_pak_mod_catalog INTERFACE include)
+target_link_libraries(anomaly_pak_mod_catalog INTERFACE abc_engine_ue5 anomaly_engine_policy)
 
-add_library(anomaly_artifact_crypto STATIC src/repository/artifact_crypto.cpp)
-target_include_directories(anomaly_artifact_crypto PUBLIC include)
-target_compile_definitions(
-    anomaly_artifact_crypto PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_compile_options(anomaly_artifact_crypto PRIVATE /W4 /permissive- /EHsc)
-target_link_libraries(anomaly_artifact_crypto PUBLIC bcrypt)
+add_library(anomaly_artifact_crypto INTERFACE)
+target_include_directories(anomaly_artifact_crypto INTERFACE include)
+target_link_libraries(anomaly_artifact_crypto INTERFACE abc_repository)
 
-add_library(anomaly_launcher_proxy STATIC src/launcher/proxy_installation.cpp)
-target_include_directories(anomaly_launcher_proxy PUBLIC include)
-target_compile_definitions(
-    anomaly_launcher_proxy PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_compile_options(anomaly_launcher_proxy PRIVATE /W4 /permissive- /EHsc)
-target_link_libraries(anomaly_launcher_proxy PUBLIC anomaly_artifact_crypto)
+add_library(anomaly_launcher_proxy INTERFACE)
+target_include_directories(anomaly_launcher_proxy INTERFACE include)
+target_link_libraries(anomaly_launcher_proxy INTERFACE abc_launcher)
 
 add_library(anomaly_launcher_configuration STATIC src/launcher/configuration.cpp)
 target_include_directories(anomaly_launcher_configuration PUBLIC include)
@@ -802,17 +592,9 @@ target_compile_options(anomaly_launcher_configuration PRIVATE /W4 /permissive- /
 target_link_libraries(anomaly_launcher_configuration
     PRIVATE nlohmann_json::nlohmann_json Advapi32)
 
-add_library(anomaly_manual_map STATIC
-    src/launcher/import_procedure.cpp
-    src/launcher/manual_map.cpp
-    src/launcher/manual_map_remote.asm
-    src/launcher/manual_map_hijack.asm
-    src/launcher/manual_map_load_library.asm)
-target_include_directories(anomaly_manual_map PUBLIC include)
-target_compile_definitions(
-    anomaly_manual_map PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_compile_options(anomaly_manual_map PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/W4 /permissive- /EHsc>)
-target_link_libraries(anomaly_manual_map PUBLIC Advapi32 Psapi)
+add_library(anomaly_manual_map INTERFACE)
+target_include_directories(anomaly_manual_map INTERFACE include)
+target_link_libraries(anomaly_manual_map INTERFACE abc_launcher)
 
 # The NTEGameHook library that hides the official launcher's window and asks it to start the game is no
 # longer part of this build: the launcher only ever loads it from the kAutoStartOfficialClient path in
@@ -820,275 +602,135 @@ target_link_libraries(anomaly_manual_map PUBLIC Advapi32 Psapi)
 # stays at src/launcher/hook/nte_game_hook.cpp without a build rule; bringing it back means adding the
 # target here, in ANOMALY_RELEASE_PE_TARGETS and as a GameRuntime install component.
 
-add_library(anomaly_semver STATIC src/plugin/semver.cpp)
-target_include_directories(anomaly_semver PUBLIC include)
-target_compile_definitions(
-    anomaly_semver PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_compile_options(anomaly_semver PRIVATE /W4 /permissive- /EHsc)
+add_library(anomaly_semver INTERFACE)
+target_include_directories(anomaly_semver INTERFACE include)
+target_link_libraries(anomaly_semver INTERFACE abc_repository)
 
 # The launcher's own update check. It reads a GitHub release, decides whether that release is newer
 # than this build, and publishes the downloaded package over the installation. It sits beside the
 # proxy installer because it reuses that installer's list of files an update must not overwrite.
-add_library(anomaly_launcher_release STATIC src/launcher/release_update.cpp)
-target_include_directories(anomaly_launcher_release PUBLIC include)
-target_compile_definitions(
-    anomaly_launcher_release PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_compile_options(anomaly_launcher_release PRIVATE /W4 /permissive- /EHsc)
-target_link_libraries(anomaly_launcher_release
-    PUBLIC anomaly_launcher_proxy anomaly_semver
-    PRIVATE nlohmann_json::nlohmann_json)
+add_library(anomaly_launcher_release INTERFACE)
+target_include_directories(anomaly_launcher_release INTERFACE include)
+target_link_libraries(anomaly_launcher_release INTERFACE abc_launcher)
 
-add_library(anomaly_plugin_manifest STATIC
-    src/plugin/plugin_manifest.cpp
-    src/plugin/plugin_capability_policy.cpp)
-target_include_directories(
-    anomaly_plugin_manifest PUBLIC include PRIVATE "${GENERATED_DIR}")
-target_compile_definitions(
-    anomaly_plugin_manifest PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_compile_options(anomaly_plugin_manifest PRIVATE /W4 /permissive- /EHsc)
+add_library(anomaly_plugin_manifest STATIC src/plugin/plugin_service_extension_policy.cpp)
+target_include_directories(anomaly_plugin_manifest PUBLIC include)
+target_link_libraries(anomaly_plugin_manifest PUBLIC abc_engine_ue5 abc_plugin_host PRIVATE abc_tls_free_compile_options)
+target_compile_options(anomaly_plugin_manifest PRIVATE /W4 /permissive- /EHsc /utf-8)
+
+add_library(anomaly_plugin_profile INTERFACE)
+target_include_directories(anomaly_plugin_profile INTERFACE include)
+target_link_libraries(anomaly_plugin_profile INTERFACE abc_plugin_host anomaly_plugin_manifest)
+
+add_library(anomaly_plugin_compatibility INTERFACE)
+target_include_directories(anomaly_plugin_compatibility INTERFACE include)
+target_link_libraries(anomaly_plugin_compatibility INTERFACE abc_plugin_host anomaly_plugin_manifest)
+
+add_library(anomaly_plugin_package INTERFACE)
+target_include_directories(anomaly_plugin_package INTERFACE include)
+target_link_libraries(anomaly_plugin_package INTERFACE abc_repository)
+
+add_library(anomaly_artifact_bundle INTERFACE)
+target_include_directories(anomaly_artifact_bundle INTERFACE include)
+target_link_libraries(anomaly_artifact_bundle INTERFACE abc_repository)
+
+add_library(anomaly_repository_index INTERFACE)
+target_include_directories(anomaly_repository_index INTERFACE include)
+target_link_libraries(anomaly_repository_index INTERFACE abc_repository)
+
+add_library(anomaly_repository_configuration INTERFACE)
+target_include_directories(anomaly_repository_configuration INTERFACE include)
+target_link_libraries(anomaly_repository_configuration INTERFACE abc_repository)
+
+add_library(anomaly_repository_policy INTERFACE)
+target_include_directories(anomaly_repository_policy INTERFACE include)
+target_link_libraries(anomaly_repository_policy INTERFACE abc_repository)
+
+add_library(anomaly_runtime_launch INTERFACE)
+target_include_directories(anomaly_runtime_launch INTERFACE include)
+target_link_libraries(anomaly_runtime_launch INTERFACE abc_repository)
+
+add_library(anomaly_update_transaction INTERFACE)
+target_include_directories(anomaly_update_transaction INTERFACE include)
+target_link_libraries(anomaly_update_transaction INTERFACE abc_repository anomaly_build_profile)
+
+add_library(anomaly_repository_network INTERFACE)
+target_include_directories(anomaly_repository_network INTERFACE include)
+target_link_libraries(anomaly_repository_network INTERFACE abc_repository)
+
+add_library(anomaly_repository_coordinator INTERFACE)
+target_include_directories(anomaly_repository_coordinator INTERFACE include)
+target_link_libraries(anomaly_repository_coordinator INTERFACE abc_repository)
+
+add_library(anomaly_plugin_catalog INTERFACE)
+target_include_directories(anomaly_plugin_catalog INTERFACE include)
+target_link_libraries(anomaly_plugin_catalog INTERFACE abc_plugin_host anomaly_plugin_manifest)
+
+add_library(anomaly_plugin_dependency_resolver INTERFACE)
+target_include_directories(anomaly_plugin_dependency_resolver INTERFACE include)
+target_link_libraries(anomaly_plugin_dependency_resolver INTERFACE abc_plugin_host anomaly_plugin_manifest)
+
+add_library(anomaly_plugin_enablement INTERFACE)
+target_include_directories(anomaly_plugin_enablement INTERFACE include)
+target_link_libraries(anomaly_plugin_enablement INTERFACE abc_plugin_host anomaly_plugin_manifest)
+
+add_library(anomaly_plugin_native_dependency INTERFACE)
+target_include_directories(anomaly_plugin_native_dependency INTERFACE include)
+target_link_libraries(anomaly_plugin_native_dependency INTERFACE abc_plugin_host anomaly_plugin_manifest)
+
+add_library(anomaly_plugin_shadow INTERFACE)
+target_include_directories(anomaly_plugin_shadow INTERFACE include)
+target_link_libraries(anomaly_plugin_shadow INTERFACE abc_plugin_host anomaly_plugin_manifest)
+
+add_library(anomaly_plugin_runtime INTERFACE)
+target_include_directories(anomaly_plugin_runtime INTERFACE include)
+target_link_libraries(anomaly_plugin_runtime INTERFACE abc_plugin_host anomaly_plugin_manifest)
+
+add_library(anomaly_mcp_service INTERFACE)
+target_include_directories(anomaly_mcp_service INTERFACE include)
+target_link_libraries(anomaly_mcp_service INTERFACE abc_services)
+
+add_library(anomaly_ui_resources INTERFACE)
+target_include_directories(anomaly_ui_resources INTERFACE include)
+target_link_libraries(anomaly_ui_resources INTERFACE abc_ui_core)
+
+add_library(anomaly_hook_manager INTERFACE)
+target_include_directories(anomaly_hook_manager INTERFACE include)
+target_link_libraries(anomaly_hook_manager INTERFACE abc_hook)
+
+add_library(anomaly_ui_service INTERFACE)
+target_include_directories(anomaly_ui_service INTERFACE include)
+target_link_libraries(anomaly_ui_service INTERFACE abc_ui)
+
+add_library(anomaly_platform_ui_model INTERFACE)
+target_include_directories(anomaly_platform_ui_model INTERFACE include)
+target_link_libraries(anomaly_platform_ui_model INTERFACE abc_ui)
+
+add_library(anomaly_platform_settings INTERFACE)
+target_include_directories(anomaly_platform_settings INTERFACE include)
+target_link_libraries(anomaly_platform_settings INTERFACE abc_ui)
+
+add_library(anomaly_platform_ui_layout INTERFACE)
+target_include_directories(anomaly_platform_ui_layout INTERFACE include)
+target_link_libraries(anomaly_platform_ui_layout INTERFACE abc_ui)
+
+add_library(anomaly_platform_notice INTERFACE)
+target_include_directories(anomaly_platform_notice INTERFACE include)
+target_link_libraries(anomaly_platform_notice INTERFACE abc_ui)
+
+add_library(anomaly_minhook_backend INTERFACE)
+target_include_directories(anomaly_minhook_backend INTERFACE include)
+target_link_libraries(anomaly_minhook_backend INTERFACE abc_hook)
+
+add_library(anomaly_scoped_platform INTERFACE)
+target_include_directories(anomaly_scoped_platform INTERFACE include)
+target_link_libraries(anomaly_scoped_platform INTERFACE abc_plugin_host anomaly_plugin_manifest)
+
+add_library(anomaly_service_graph INTERFACE)
+target_include_directories(anomaly_service_graph INTERFACE include)
+target_link_libraries(anomaly_service_graph INTERFACE abc_runtime)
 target_link_libraries(
-    anomaly_plugin_manifest
-    PUBLIC anomaly_semver
-    PRIVATE nlohmann_json::nlohmann_json nlohmann_json_schema_validator::validator)
-
-add_library(anomaly_plugin_profile STATIC src/plugin/plugin_profile.cpp)
-target_include_directories(anomaly_plugin_profile PUBLIC include PRIVATE "${GENERATED_DIR}")
-target_compile_definitions(anomaly_plugin_profile PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_compile_options(anomaly_plugin_profile PRIVATE /W4 /permissive- /EHsc)
-target_link_libraries(anomaly_plugin_profile
-    PUBLIC anomaly_reliable_storage nlohmann_json::nlohmann_json
-    PRIVATE nlohmann_json_schema_validator::validator)
-
-add_library(anomaly_plugin_compatibility STATIC src/plugin/plugin_compatibility.cpp)
-target_include_directories(anomaly_plugin_compatibility PUBLIC include)
-target_compile_definitions(
-    anomaly_plugin_compatibility PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_compile_options(anomaly_plugin_compatibility PRIVATE /W4 /permissive- /EHsc)
-target_link_libraries(anomaly_plugin_compatibility PUBLIC anomaly_plugin_manifest)
-
-add_library(anomaly_plugin_package STATIC src/plugin/plugin_package.cpp)
-target_include_directories(anomaly_plugin_package PUBLIC include)
-target_compile_definitions(
-    anomaly_plugin_package PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_compile_options(anomaly_plugin_package PRIVATE /W4 /permissive- /EHsc)
-
-add_library(anomaly_artifact_bundle STATIC src/repository/artifact_bundle.cpp)
-target_include_directories(anomaly_artifact_bundle PUBLIC include)
-target_compile_definitions(
-    anomaly_artifact_bundle PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_compile_options(anomaly_artifact_bundle PRIVATE /W4 /permissive- /EHsc)
-target_link_libraries(anomaly_artifact_bundle PUBLIC anomaly_artifact_crypto anomaly_plugin_package)
-
-add_library(anomaly_repository_index STATIC src/repository/repository_index.cpp)
-target_include_directories(
-    anomaly_repository_index PUBLIC include PRIVATE "${GENERATED_DIR}")
-target_compile_definitions(
-    anomaly_repository_index PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_compile_options(anomaly_repository_index PRIVATE /W4 /permissive- /EHsc)
-target_link_libraries(anomaly_repository_index
-    PUBLIC anomaly_semver anomaly_artifact_crypto
-    PRIVATE nlohmann_json::nlohmann_json nlohmann_json_schema_validator::validator)
-
-add_library(anomaly_repository_configuration STATIC
-    src/repository/repository_configuration.cpp)
-target_include_directories(
-    anomaly_repository_configuration PUBLIC include PRIVATE "${GENERATED_DIR}")
-target_compile_definitions(
-    anomaly_repository_configuration PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_compile_options(anomaly_repository_configuration PRIVATE /W4 /permissive- /EHsc)
-target_link_libraries(anomaly_repository_configuration
-    PUBLIC anomaly_repository_index
-    PRIVATE nlohmann_json::nlohmann_json nlohmann_json_schema_validator::validator)
-
-add_library(anomaly_repository_policy STATIC
-    src/repository/repository_policy.cpp)
-target_include_directories(
-    anomaly_repository_policy PUBLIC include PRIVATE "${GENERATED_DIR}")
-target_compile_definitions(
-    anomaly_repository_policy PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_compile_options(anomaly_repository_policy PRIVATE /W4 /permissive- /EHsc)
-target_link_libraries(anomaly_repository_policy
-    PUBLIC anomaly_repository_configuration
-    PRIVATE nlohmann_json::nlohmann_json nlohmann_json_schema_validator::validator)
-
-add_library(anomaly_runtime_launch STATIC
-    src/repository/runtime_launch.cpp)
-target_include_directories(anomaly_runtime_launch PUBLIC include)
-target_compile_definitions(
-    anomaly_runtime_launch PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_compile_options(anomaly_runtime_launch PRIVATE /W4 /permissive- /EHsc)
-
-add_library(anomaly_update_transaction STATIC src/repository/update_transaction.cpp)
-target_include_directories(anomaly_update_transaction PUBLIC include)
-target_compile_definitions(
-    anomaly_update_transaction PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_compile_options(anomaly_update_transaction PRIVATE /W4 /permissive- /EHsc)
-target_link_libraries(anomaly_update_transaction PUBLIC
-    anomaly_repository_index anomaly_artifact_bundle anomaly_build_profile anomaly_plugin_manifest
-    PRIVATE nlohmann_json::nlohmann_json)
-
-add_library(anomaly_repository_network STATIC src/repository/repository_network.cpp)
-target_include_directories(anomaly_repository_network PUBLIC include)
-target_compile_definitions(
-    anomaly_repository_network PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_compile_options(anomaly_repository_network PRIVATE /W4 /permissive- /EHsc)
-target_link_libraries(anomaly_repository_network PUBLIC winhttp Shlwapi)
-
-add_library(anomaly_repository_coordinator STATIC
-    src/repository/repository_coordinator.cpp
-    src/repository/plugin_repository_config.cpp
-    src/repository/plugin_list.cpp
-    src/repository/safe_zip.cpp)
-target_include_directories(anomaly_repository_coordinator PUBLIC include)
-target_compile_definitions(
-    anomaly_repository_coordinator PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_compile_options(anomaly_repository_coordinator PRIVATE /W4 /permissive- /EHsc)
-target_link_libraries(anomaly_repository_coordinator
-    PUBLIC anomaly_repository_network anomaly_semver anomaly_miniz
-        nlohmann_json::nlohmann_json
-    PRIVATE anomaly_artifact_crypto anomaly_plugin_manifest anomaly_plugin_package)
-
-add_library(anomaly_plugin_catalog STATIC src/plugin/plugin_catalog.cpp)
-target_include_directories(anomaly_plugin_catalog PUBLIC include)
-target_compile_definitions(
-    anomaly_plugin_catalog PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_compile_options(anomaly_plugin_catalog PRIVATE /W4 /permissive- /EHsc)
-target_link_libraries(
-    anomaly_plugin_catalog PUBLIC anomaly_plugin_compatibility anomaly_plugin_package)
-
-add_library(anomaly_plugin_dependency_resolver STATIC src/plugin/plugin_dependency_resolver.cpp)
-target_include_directories(anomaly_plugin_dependency_resolver PUBLIC include)
-target_compile_definitions(
-    anomaly_plugin_dependency_resolver PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_compile_options(anomaly_plugin_dependency_resolver PRIVATE /W4 /permissive- /EHsc)
-target_link_libraries(
-    anomaly_plugin_dependency_resolver PUBLIC anomaly_plugin_catalog)
-
-add_library(anomaly_plugin_enablement STATIC src/plugin/plugin_enablement.cpp)
-target_include_directories(anomaly_plugin_enablement PUBLIC include)
-target_compile_definitions(
-    anomaly_plugin_enablement PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_compile_options(anomaly_plugin_enablement PRIVATE /W4 /permissive- /EHsc)
-target_link_libraries(anomaly_plugin_enablement
-    PUBLIC anomaly_plugin_catalog PRIVATE nlohmann_json::nlohmann_json)
-
-add_library(anomaly_plugin_native_dependency STATIC src/plugin/plugin_native_dependency.cpp)
-target_include_directories(anomaly_plugin_native_dependency PUBLIC include)
-target_compile_definitions(
-    anomaly_plugin_native_dependency PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_compile_options(anomaly_plugin_native_dependency PRIVATE /W4 /permissive- /EHsc)
-target_link_libraries(anomaly_plugin_native_dependency PUBLIC Psapi)
-
-add_library(anomaly_plugin_shadow STATIC
-    src/plugin/plugin_shadow_store.cpp
-    src/plugin/plugin_file_watcher.cpp
-    src/plugin/plugin_config_watcher.cpp)
-target_include_directories(anomaly_plugin_shadow PUBLIC include)
-target_compile_definitions(
-    anomaly_plugin_shadow PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_compile_options(anomaly_plugin_shadow PRIVATE /W4 /permissive- /EHsc)
-target_link_libraries(
-    anomaly_plugin_shadow PUBLIC anomaly_plugin_catalog anomaly_plugin_native_dependency)
-
-add_library(anomaly_plugin_runtime STATIC
-    src/plugin/ipc_registry.cpp
-    src/plugin/plugin_scope.cpp
-    src/plugin/plugin_runtime.cpp)
-target_include_directories(anomaly_plugin_runtime PUBLIC include)
-target_compile_definitions(
-    anomaly_plugin_runtime PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_compile_options(anomaly_plugin_runtime PRIVATE /W4 /permissive- /EHsc)
-
-add_library(anomaly_mcp_service STATIC src/services/mcp_service.cpp)
-target_include_directories(anomaly_mcp_service PUBLIC include)
-target_compile_definitions(anomaly_mcp_service PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_compile_options(anomaly_mcp_service PRIVATE /W4 /permissive- /EHsc)
-target_link_libraries(anomaly_mcp_service PUBLIC anomaly_plugin_runtime nlohmann_json::nlohmann_json advapi32)
-
-add_library(anomaly_ui_resources STATIC
-    src/ui/input_service.cpp
-    src/ui/ui_resource_decoder.cpp
-    src/ui/ui_resource_registry.cpp)
-target_include_directories(anomaly_ui_resources PUBLIC include)
-target_compile_definitions(
-    anomaly_ui_resources PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_compile_options(anomaly_ui_resources PRIVATE /W4 /permissive- /EHsc)
-target_link_libraries(anomaly_ui_resources PUBLIC anomaly_plugin_runtime ole32 shell32)
-
-add_library(anomaly_hook_manager STATIC src/hook/hook_manager.cpp)
-target_include_directories(anomaly_hook_manager PUBLIC include)
-target_compile_definitions(
-    anomaly_hook_manager PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_compile_options(anomaly_hook_manager PRIVATE /W4 /permissive- /EHsc)
-target_link_libraries(anomaly_hook_manager PUBLIC anomaly_plugin_runtime)
-
-add_library(anomaly_ui_service STATIC src/ui/ui_service_registry.cpp)
-target_include_directories(anomaly_ui_service PUBLIC include)
-target_compile_definitions(
-    anomaly_ui_service PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_compile_options(anomaly_ui_service PRIVATE /W4 /permissive- /EHsc)
-
-add_library(anomaly_platform_ui_model STATIC src/ui/platform_ui_model.cpp)
-target_include_directories(anomaly_platform_ui_model PUBLIC include)
-target_compile_definitions(
-    anomaly_platform_ui_model PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_compile_options(anomaly_platform_ui_model PRIVATE /W4 /permissive- /EHsc)
-target_link_libraries(
-    anomaly_platform_ui_model PUBLIC anomaly_plugin_dependency_resolver
-    anomaly_plugin_enablement anomaly_repository_coordinator)
-
-add_library(anomaly_platform_settings STATIC src/ui/platform_settings.cpp)
-target_include_directories(anomaly_platform_settings PUBLIC include)
-target_compile_definitions(
-    anomaly_platform_settings PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_compile_options(anomaly_platform_settings PRIVATE /W4 /permissive- /EHsc)
-target_link_libraries(
-    anomaly_platform_settings PUBLIC anomaly_reliable_storage
-    PRIVATE nlohmann_json::nlohmann_json)
-
-# Theme layout geometry and parsing. It has no ImGui or D3D dependency so the
-# launcher, the in-game shell and the standalone verification can share it.
-add_library(anomaly_platform_ui_layout STATIC src/ui/platform_ui_layout.cpp)
-target_include_directories(anomaly_platform_ui_layout PUBLIC include)
-target_compile_definitions(
-    anomaly_platform_ui_layout PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_compile_options(anomaly_platform_ui_layout PRIVATE /W4 /permissive- /EHsc)
-
-# First-launch notice: Markdown parser shared by the host and the preview.
-add_library(anomaly_platform_notice STATIC src/ui/platform_notice.cpp)
-target_include_directories(anomaly_platform_notice PUBLIC include)
-target_compile_definitions(
-    anomaly_platform_notice PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_compile_options(anomaly_platform_notice PRIVATE /W4 /permissive- /EHsc)
-target_link_libraries(anomaly_platform_notice PRIVATE winhttp)
-target_link_libraries(
-    anomaly_platform_ui_layout PRIVATE nlohmann_json::nlohmann_json)
-
-add_library(anomaly_minhook_backend STATIC src/hook/minhook_backend.cpp)
-target_include_directories(anomaly_minhook_backend PUBLIC include)
-target_compile_definitions(
-    anomaly_minhook_backend PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_compile_options(anomaly_minhook_backend PRIVATE /W4 /permissive- /EHsc)
-target_link_libraries(anomaly_minhook_backend PUBLIC anomaly_hook_manager minhook)
-
-add_library(anomaly_scoped_platform STATIC src/plugin/scoped_platform_services.cpp)
-target_include_directories(anomaly_scoped_platform PUBLIC include)
-target_compile_definitions(
-    anomaly_scoped_platform PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_compile_options(anomaly_scoped_platform PRIVATE /W4 /permissive- /EHsc)
-target_link_libraries(
-    anomaly_scoped_platform
-    PUBLIC anomaly_internal_memory_services anomaly_reliable_storage anomaly_minhook_backend
-    anomaly_signature_updater anomaly_web_server
-    PRIVATE nlohmann_json::nlohmann_json nlohmann_json_schema_validator::validator)
-
-add_library(anomaly_service_graph STATIC src/runtime/service_graph.cpp)
-target_include_directories(anomaly_service_graph PUBLIC include)
-target_compile_definitions(
-    anomaly_service_graph PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_compile_options(anomaly_service_graph PRIVATE /W4 /permissive- /EHsc)
-target_link_libraries(
-    anomaly_runtime_kernel PUBLIC anomaly_service_graph anomaly_runtime_dispatchers)
+    anomaly_runtime_kernel INTERFACE anomaly_service_graph anomaly_runtime_dispatchers)
 
 if(CMAKE_VERSION VERSION_GREATER_EQUAL "3.26")
     set(ANOMALY_COPY_DIR_CMD copy_directory_if_different)
@@ -1107,34 +749,25 @@ add_custom_target(anomaly_stage_nte_profiles ALL
 
 # Compile plugin_manager.cpp once and share across anomaly_core, anomaly_test_host,
 # anomaly-platform-preview, and anomaly_ui_overlay_fixture (TLS-free for manual-mapped Core).
-add_library(anomaly_plugin_manager STATIC src/plugin/plugin_manager.cpp)
-target_include_directories(anomaly_plugin_manager PRIVATE include)
-target_compile_definitions(anomaly_plugin_manager PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_compile_options(anomaly_plugin_manager PRIVATE /W4 /permissive- /EHsc /utf-8)
-target_link_libraries(anomaly_plugin_manager PUBLIC
-    ue5mem_core anomaly_plugin_shadow anomaly_plugin_dependency_resolver anomaly_plugin_enablement
-    anomaly_adapter_services anomaly_plugin_runtime
-    anomaly_structured_logger anomaly_scoped_platform anomaly_ui_resources anomaly_mcp_service
-    anomaly_i18n anomaly_plugin_profile nlohmann_json::nlohmann_json)
+add_library(anomaly_plugin_service_extensions STATIC
+    src/plugin/nte_plugin_service_extension.cpp)
+target_include_directories(anomaly_plugin_service_extensions PUBLIC include)
+target_link_libraries(anomaly_plugin_service_extensions
+    PUBLIC abc_plugin_host anomaly_plugin_manifest anomaly_adapter_services anomaly_ui_resources
+    PRIVATE abc_tls_free_compile_options)
+target_compile_options(anomaly_plugin_service_extensions PRIVATE /W4 /permissive- /EHsc /utf-8)
+
+add_library(anomaly_plugin_manager INTERFACE)
+target_include_directories(anomaly_plugin_manager INTERFACE include)
+target_link_libraries(anomaly_plugin_manager INTERFACE
+    abc_plugin_host anomaly_plugin_service_extensions anomaly_ui_resources)
 
 add_library(anomaly_core SHARED
     src/runtime/core_main.cpp
-    src/runtime/manual_map_exception.cpp
-    src/ui/platform_host.cpp
+    src/ui/platform_host_page_provider.cpp
+    src/render/platform_bridge.cpp
     "${PLATFORM_UI_RESOURCES_RC}"
-    src/render/embedded_bridge.cpp
     src/game/nte/nte_esc_menu_bridge.cpp
-    src/render/dx12/embedded_discovery.cpp
-    src/render/embedded_input.cpp
-    src/render/embedded_renderer.cpp
-    src/render/dx11/renderer.cpp
-    src/render/dx12/renderer.cpp
-    src/render/dx12/frame_aux.cpp
-    src/render/dx12/frame_aux_payload.cpp
-    src/render/embedded_ui_resource_render_backend.cpp
-    src/render/dx11/ui_resource_backend.cpp
-    src/render/dx12/ui_resource_backend.cpp
-    src/ui/embedded_ui.cpp
 )
 set_target_properties(anomaly_core PROPERTIES
     OUTPUT_NAME "Anomaly.Core"
@@ -1143,40 +776,27 @@ set_target_properties(anomaly_core PROPERTIES
     LIBRARY_OUTPUT_DIRECTORY "${CMAKE_LIBRARY_OUTPUT_DIRECTORY}/Anomaly")
 target_include_directories(anomaly_core PRIVATE include src "${GENERATED_DIR}")
 target_compile_definitions(anomaly_core PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_compile_options(anomaly_core PRIVATE /W4 /permissive- /EHsc)
+target_compile_options(anomaly_core PRIVATE /W4 /permissive- /EHsc /utf-8)
 
 # The Core is manually mapped and cannot use MSVC's loader-managed TLS slot for
 # function-local static guards. These targets initialize their process-scoped
 # local statics on the lifecycle thread before publishing concurrent services.
 set(ANOMALY_MANUAL_MAP_TLS_FREE_TARGETS
-    anomaly_telemetry
+    abc_ui_materials abc_render_shader_bytecode
     anomaly_blake3
-    anomaly_pak_mod_catalog
-    anomaly_memory_files
     anomaly_core
-    anomaly_plugin_manager
-    anomaly_i18n
     anomaly_adapter_services
     anomaly_imgui
     anomaly_nte_profile_runtime
-    anomaly_pak_mod_runtime
     anomaly_plugin_manifest
-    anomaly_plugin_profile
-    anomaly_platform_notice
-    anomaly_reliable_storage
-    anomaly_repository_configuration
-    anomaly_repository_index
-    anomaly_repository_policy
-    anomaly_service_graph
-    anomaly_web_server
-    anomaly_mcp_service
     nlohmann_json_schema_validator)
 foreach(target IN LISTS ANOMALY_MANUAL_MAP_TLS_FREE_TARGETS)
-    target_compile_options(${target} PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/Zc:threadSafeInit->)
+    target_link_libraries(${target} PRIVATE abc_tls_free_compile_options)
 endforeach()
 target_link_libraries(
     anomaly_core PRIVATE
-    bcrypt d3dcompiler
+    abc_render_common abc_render_dx11 abc_render_dx12
+    bcrypt
     anomaly_telemetry
     ue5mem_core anomaly_runtime_kernel anomaly_imgui anomaly_minhook_backend anomaly_ui_service
     anomaly_platform_ui_model
@@ -1194,6 +814,9 @@ target_link_libraries(
     anomaly_crash_reporter
     anomaly_structured_logger anomaly_ui_resources anomaly_i18n anomaly_plugin_profile anomaly_mcp_service
     nlohmann_json::nlohmann_json)
+if(TARGET abc_render_dx12_aux)
+    target_link_libraries(anomaly_core PRIVATE abc_render_dx12_aux)
+endif()
 add_dependencies(anomaly_core anomaly_stage_nte_profiles)
 add_custom_command(TARGET anomaly_core POST_BUILD
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different
@@ -1228,7 +851,7 @@ add_custom_command(TARGET anomaly_core POST_BUILD
             "$<TARGET_FILE_DIR:anomaly_core>/config/themes")
 
 add_library(dwmapi SHARED
-    src/bootstrap/dwmapi/proxy_main.cpp
+    "${ABC_SOURCE_DIR}/core/bootstrap/dwmapi/proxy_main.cpp"
     "${PROXY_CPP}"
     "${PROXY_ASM}"
     "${PROXY_DEF}"
@@ -1416,7 +1039,7 @@ if(ANOMALY_BUILD_TEST_FIXTURES)
     target_link_libraries(anomaly_d3d12_interop_fixture PRIVATE d3d12 dxgi user32)
     add_test(NAME d3d12_interop COMMAND anomaly_d3d12_interop_fixture)
     add_executable(anomaly-platform-preview WIN32 apps/platform_preview/main.cpp
-        src/ui/platform_host.cpp
+        src/ui/platform_host_page_provider.cpp
         "${PLATFORM_UI_RESOURCES_RC}")
     set_target_properties(anomaly-platform-preview PROPERTIES
         OUTPUT_NAME "anomaly-platform-preview")
@@ -1432,7 +1055,9 @@ if(ANOMALY_BUILD_TEST_FIXTURES)
     add_dependencies(anomaly-platform-preview anomaly_stage_nte_profiles)
 endif()
 
-include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/launcher_archive.cmake")
+add_library(anomaly_launcher_archive INTERFACE)
+target_include_directories(anomaly_launcher_archive INTERFACE include)
+target_link_libraries(anomaly_launcher_archive INTERFACE abc_launcher)
 
 add_executable(anomaly_launcher WIN32
     apps/launcher/main.cpp
@@ -2613,7 +2238,8 @@ install(EXPORT AnomalySDKTargets
     COMPONENT SDK)
 install(DIRECTORY include/anomaly/sdk/
     DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/anomaly/sdk COMPONENT SDK
-    PATTERN "version.h" EXCLUDE)
+    PATTERN "version.h" EXCLUDE
+    PATTERN ".abc-generated-sdk-files" EXCLUDE)
 install(FILES "${ANOMALY_GENERATED_INSTALL_INCLUDE_DIR}/anomaly/sdk/version.h"
     DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/anomaly/sdk COMPONENT SDK)
 install(FILES schemas/plugin-manifest.schema.json schemas/plugin-profile.schema.json schemas/build-profile.schema.json
@@ -2692,4 +2318,9 @@ if(ANOMALY_BUILD_TEST_FIXTURES AND ANOMALY_BUILD_BUILTIN_PLUGINS)
 )
         target_link_libraries(${profile_fixture} PRIVATE anomaly_plugin_profile ue5mem_memory)
     endforeach()
+endif()
+
+# Shared UI tables now live outside the renderer archive.
+if(TARGET anomaly_test_host)
+    target_link_libraries(anomaly_test_host PRIVATE abc_ui)
 endif()

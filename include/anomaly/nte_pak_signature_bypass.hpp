@@ -1,5 +1,7 @@
 #pragma once
 
+#include "anomaly/hook_manager.hpp"
+
 #include <Windows.h>
 
 #include <cstdint>
@@ -14,14 +16,14 @@ namespace anomaly {
 // thunk. This module locates that thunk from a pattern that lives in
 // `<runtime>/config/pak-signature-bypass.json` (data, not code), follows the jump to the real
 // function and installs a hook that always reports "valid". The hook is owned by a private
-// MinHook backend so it can be removed again, unlike the byte patch the community loaders use.
+// process HookManager with a dedicated owner so it can be removed independently.
 //
 // Timing matters: the engine mounts its paks during start-up, so Start() has to be called as early
 // as possible — it is invoked from the core entry point, before configuration, services and
 // plugins come up. The scan runs on its own thread and polls until the packed image is decrypted.
 class NtePakSignatureBypass final {
 public:
-    NtePakSignatureBypass();
+    explicit NtePakSignatureBypass(std::shared_ptr<HookManager> hooks = {});
     ~NtePakSignatureBypass();
 
     NtePakSignatureBypass(const NtePakSignatureBypass&) = delete;

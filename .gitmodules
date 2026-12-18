@@ -1,0 +1,3 @@
+[submodule "third_party/ABCFramework"]
+	path = third_party/ABCFramework
+	url = https://github.com/DetourWorks/ABCFramework.git

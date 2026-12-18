@@ -703,7 +703,7 @@ void PickerUiContracts() {
         "turning off the selected switch did not queue cancellation for Game");
     probe.search="no matching role";probe.change_search=true;draw();
     Check(probe.toggles.empty() && encounter_pending.load() && !encounter_commands.load() &&
-        std::any_of(probe.texts.begin(),probe.texts.end(),[](const auto& text){return text=="Selected: Role 16";}),
+        std::any_of(probe.texts.begin(),probe.texts.end(),[](const auto& text){return text=="Auto queue: Role 16(armed)";}),
         "filtering the selected role out cleared the preference or hid the selected summary");
     probe.click_button="##encounter-refresh";draw();command=encounter_commands.exchange({});
     Check(command && command->kind==EncounterCommandKind::Refresh,"refresh no longer queued a fresh candidate list");

@@ -972,6 +972,69 @@
         "label": 24
       }
     },
+    "AnomalyHookSpecV2": {
+      "size": 104,
+      "alignment": 8,
+      "offsets": {
+        "struct_size": 0,
+        "kind": 4,
+        "flags": 8,
+        "priority": 12,
+        "target": 16,
+        "detour": 24,
+        "label": 32,
+        "module_name": 48,
+        "secondary_name": 64,
+        "symbol_or_pattern": 80,
+        "ordinal_or_index": 96,
+        "vtable_method_count": 100
+      }
+    },
+    "AnomalyHookInfoV2": {
+      "size": 48,
+      "alignment": 8,
+      "offsets": {
+        "struct_size": 0,
+        "kind": 4,
+        "flags": 8,
+        "chain_index": 12,
+        "resolved_target": 16,
+        "original": 24,
+        "handle": 32
+      }
+    },
+    "AnomalyHookStateV2": {
+      "size": 40,
+      "alignment": 8,
+      "offsets": {
+        "struct_size": 0,
+        "enabled": 4,
+        "chain_index": 8,
+        "chain_length": 12,
+        "priority": 16,
+        "reserved": 20,
+        "in_flight": 24,
+        "resolved_target": 32
+      }
+    },
+    "AnomalyHookServiceV2": {
+      "size": 88,
+      "alignment": 8,
+      "offsets": {
+        "struct_size": 0,
+        "service_version": 4,
+        "user": 8,
+        "create": 16,
+        "release": 24,
+        "begin_callback": 32,
+        "end_callback": 40,
+        "create_v2": 48,
+        "enable": 56,
+        "disable": 64,
+        "state": 72,
+        "read_original_bytes": 80
+      }
+    },
     "AnomalySignatureServiceV1": {
       "size": 24,
       "alignment": 8,
@@ -2359,6 +2422,7 @@
     { "id": "anomaly.interop.signature", "version": 2, "table": "AnomalySignatureServiceV2" },
     { "id": "anomaly.interop.signature", "version": 3, "table": "AnomalySignatureServiceV3" },
     { "id": "anomaly.interop.hook", "version": 1, "table": "AnomalyHookServiceV1" },
+    { "id": "anomaly.interop.hook", "version": 2, "table": "AnomalyHookServiceV2" },
     { "id": "anomaly.interop.patch", "version": 1, "table": "AnomalyPatchServiceV1" },
     { "id": "anomaly.ui", "version": 1, "table": "AnomalyUiServiceV1" },
     { "id": "anomaly.window", "version": 1, "table": "AnomalyWindowServiceV1" },

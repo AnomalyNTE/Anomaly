@@ -1,5 +1,5 @@
-#include "render/dx12/embedded_d3d12_interop.hpp"
-#include "render/embedded_present_scope.hpp"
+#include <abc/render/dx12/interop.hpp>
+#include <abc/render/embedded_present_scope.hpp>
 
 #include <dxgi1_4.h>
 #include <wrl/client.h>
@@ -10,7 +10,8 @@
 #include <thread>
 
 using Microsoft::WRL::ComPtr;
-using namespace ue5mem::embedded;
+using namespace abc::render;
+using namespace abc::render::dx12;
 
 namespace {
 
@@ -57,7 +58,7 @@ bool SameObject(IUnknown* left, IUnknown* right) {
 }
 
 void TestPresentationScopes() {
-    anomaly::ThreadLocalScalar<bool> active;
+    abc::ThreadLocalScalar<bool> active;
     unsigned drawings{};
     unsigned forwards{};
     const auto native_present = [&] {

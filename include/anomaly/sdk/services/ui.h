@@ -1,3 +1,4 @@
+/* AUTO-GENERATED from ABCFramework/sdk/templates/services/ui.h.in - DO NOT EDIT DIRECTLY */
 #pragma once
 #include "anomaly/sdk/base.h"
 
@@ -75,6 +76,7 @@ typedef enum AnomalyUiFrameStateV1 {
     ANOMALY_UI_FRAME_V1_WANT_TEXT_INPUT = 1u << 5u
 } AnomalyUiFrameStateV1;
 
+#if 1
 // Current child/table content area and scaled widget geometry, valid during on_draw.
 typedef struct AnomalyUiLayoutMetricsV1 {
     uint32_t struct_size;
@@ -91,6 +93,7 @@ typedef struct AnomalyUiLayoutMetricsV1 {
     float cell_padding_y;
     float tab_bar_trailing_height;
 } AnomalyUiLayoutMetricsV1;
+#endif
 
 typedef enum AnomalyUiTextInputFlagsV1 {
     ANOMALY_UI_TEXT_INPUT_V1_NONE = 0,
@@ -300,7 +303,7 @@ typedef struct AnomalyUiServiceV1 {
     int (ANOMALY_CALL *overlay_glass_ring_sector)(
         void* user, float center_x, float center_y, float inner_radius, float outer_radius,
         float angle_start, float angle_end, const AnomalyUiGlassStyleV1* style);
-    // Appends a batch below host plugin windows. Valid during on_draw and on_overlay.
+    // Appends a batch below host plugin windows. Valid during plugin rendering callbacks.
     int (ANOMALY_CALL *draw_screen_primitives)(
         void* user, const AnomalyUiScreenPrimitiveV1* primitives,
         size_t count);
@@ -311,16 +314,25 @@ typedef struct AnomalyUiServiceV1 {
     int (ANOMALY_CALL *button_selected)(
         void* user, AnomalyStringViewV1 label, float width, float height,
         int selected, int enabled);
+#if 1
     // Optional append-only. Returns zero for an undersized output structure.
     int (ANOMALY_CALL *get_layout_metrics)(void* user, AnomalyUiLayoutMetricsV1* metrics);
     // Text on the same background layer as draw_screen_primitives, below plugin windows.
     void (ANOMALY_CALL *draw_screen_text)(
         void* user, float x, float y, AnomalyStringViewV1 text,
         uint32_t color_rgba, float font_size);
+#endif
+#if 1
     // Optional on_draw opt-in for a non-interactive item (e.g. a texture).
     // Claims its rectangle without drawing or advancing layout. The caller
     // supplies a stable ID unique in the current window. Returns 1 on press.
     int (ANOMALY_CALL *button_over_last_item)(void* user, AnomalyStringViewV1 id);
+#endif
+#if 0
+    int (ANOMALY_CALL *combo)(
+        void* user, AnomalyStringViewV1 label,
+        const AnomalyStringViewV1* items, size_t item_count, size_t* selected_index);
+#endif
 } AnomalyUiServiceV1;
 
 #ifdef __cplusplus

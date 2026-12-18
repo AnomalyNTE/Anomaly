@@ -1215,6 +1215,7 @@ struct Ue5NteAdapter::State {
 
     // Framework-owned streaming override shared by every consumer of
     // anomaly.ue5.streaming-source and by the teleport preload.
+    std::shared_ptr<HookManager> hooks;
     std::unique_ptr<Ue5StreamingSourceOverride> streaming_source_override;
     ArrivalHold arrival_hold;
     std::uint64_t player_generation{};
@@ -10674,7 +10675,7 @@ struct Ue5NteAdapter::State {
                           "PlayerController streaming source is unavailable");
         }
         if (streaming_source_override == nullptr) {
-            streaming_source_override = std::make_unique<Ue5StreamingSourceOverride>();
+            streaming_source_override = std::make_unique<Ue5StreamingSourceOverride>(hooks);
         }
         if (!streaming_source_override->Install(live.controller, streaming_source)) {
             return Status(ANOMALY_STATUS_V1_FAILED,
@@ -15153,7 +15154,8 @@ Ue5NteAdapter::Ue5NteAdapter(
     FeatureLayoutValidatorRegistry feature_layout_validators,
     ProcessEventInvoker process_event_invoker,
     ObjectLookup object_lookup,
-    std::shared_ptr<NteNavigationInputPolicy> navigation_input_policy)
+    std::shared_ptr<NteNavigationInputPolicy> navigation_input_policy,
+    std::shared_ptr<HookManager> hooks)
     : state_(std::make_shared<State>()) {
     state_->fingerprint = std::move(fingerprint);
     state_->profile = std::move(profile);
@@ -15164,6 +15166,7 @@ Ue5NteAdapter::Ue5NteAdapter(
     state_->process_event_invoker = std::move(process_event_invoker);
     state_->object_lookup = std::move(object_lookup);
     state_->navigation_input_policy = std::move(navigation_input_policy);
+    state_->hooks = std::move(hooks);
     {
         State* const owner = state_.get();
         NteUiButtonsBindings bindings;

@@ -1247,6 +1247,69 @@ std::string BuildSnapshot() {
         false);
     AppendStruct(
         output,
+        "AnomalyHookSpecV2",
+        sizeof(AnomalyHookSpecV2),
+        alignof(AnomalyHookSpecV2),
+        {{"struct_size", offsetof(AnomalyHookSpecV2, struct_size)},
+         {"kind", offsetof(AnomalyHookSpecV2, kind)},
+         {"flags", offsetof(AnomalyHookSpecV2, flags)},
+         {"priority", offsetof(AnomalyHookSpecV2, priority)},
+         {"target", offsetof(AnomalyHookSpecV2, target)},
+         {"detour", offsetof(AnomalyHookSpecV2, detour)},
+         {"label", offsetof(AnomalyHookSpecV2, label)},
+         {"module_name", offsetof(AnomalyHookSpecV2, module_name)},
+         {"secondary_name", offsetof(AnomalyHookSpecV2, secondary_name)},
+         {"symbol_or_pattern", offsetof(AnomalyHookSpecV2, symbol_or_pattern)},
+         {"ordinal_or_index", offsetof(AnomalyHookSpecV2, ordinal_or_index)},
+         {"vtable_method_count", offsetof(AnomalyHookSpecV2, vtable_method_count)}},
+        false);
+    AppendStruct(
+        output,
+        "AnomalyHookInfoV2",
+        sizeof(AnomalyHookInfoV2),
+        alignof(AnomalyHookInfoV2),
+        {{"struct_size", offsetof(AnomalyHookInfoV2, struct_size)},
+         {"kind", offsetof(AnomalyHookInfoV2, kind)},
+         {"flags", offsetof(AnomalyHookInfoV2, flags)},
+         {"chain_index", offsetof(AnomalyHookInfoV2, chain_index)},
+         {"resolved_target", offsetof(AnomalyHookInfoV2, resolved_target)},
+         {"original", offsetof(AnomalyHookInfoV2, original)},
+         {"handle", offsetof(AnomalyHookInfoV2, handle)}},
+        false);
+    AppendStruct(
+        output,
+        "AnomalyHookStateV2",
+        sizeof(AnomalyHookStateV2),
+        alignof(AnomalyHookStateV2),
+        {{"struct_size", offsetof(AnomalyHookStateV2, struct_size)},
+         {"enabled", offsetof(AnomalyHookStateV2, enabled)},
+         {"chain_index", offsetof(AnomalyHookStateV2, chain_index)},
+         {"chain_length", offsetof(AnomalyHookStateV2, chain_length)},
+         {"priority", offsetof(AnomalyHookStateV2, priority)},
+         {"reserved", offsetof(AnomalyHookStateV2, reserved)},
+         {"in_flight", offsetof(AnomalyHookStateV2, in_flight)},
+         {"resolved_target", offsetof(AnomalyHookStateV2, resolved_target)}},
+        false);
+    AppendStruct(
+        output,
+        "AnomalyHookServiceV2",
+        sizeof(AnomalyHookServiceV2),
+        alignof(AnomalyHookServiceV2),
+        {{"struct_size", offsetof(AnomalyHookServiceV2, struct_size)},
+         {"service_version", offsetof(AnomalyHookServiceV2, service_version)},
+         {"user", offsetof(AnomalyHookServiceV2, user)},
+         {"create", offsetof(AnomalyHookServiceV2, create)},
+         {"release", offsetof(AnomalyHookServiceV2, release)},
+         {"begin_callback", offsetof(AnomalyHookServiceV2, begin_callback)},
+         {"end_callback", offsetof(AnomalyHookServiceV2, end_callback)},
+         {"create_v2", offsetof(AnomalyHookServiceV2, create_v2)},
+         {"enable", offsetof(AnomalyHookServiceV2, enable)},
+         {"disable", offsetof(AnomalyHookServiceV2, disable)},
+         {"state", offsetof(AnomalyHookServiceV2, state)},
+         {"read_original_bytes", offsetof(AnomalyHookServiceV2, read_original_bytes)}},
+        false);
+    AppendStruct(
+        output,
         "AnomalySignatureServiceV1",
         sizeof(AnomalySignatureServiceV1),
         alignof(AnomalySignatureServiceV1),
@@ -2644,6 +2707,8 @@ std::string BuildSnapshot() {
         ANOMALY_SIGNATURE_SERVICE_V3_VERSION, "AnomalySignatureServiceV3", false);
     AppendService(output, ANOMALY_HOOK_SERVICE_V1_ID,
         ANOMALY_HOOK_SERVICE_V1_VERSION, "AnomalyHookServiceV1", false);
+    AppendService(output, ANOMALY_HOOK_SERVICE_V2_ID,
+        ANOMALY_HOOK_SERVICE_V2_VERSION, "AnomalyHookServiceV2", false);
     AppendService(output, ANOMALY_PATCH_SERVICE_V1_ID,
         ANOMALY_PATCH_SERVICE_V1_VERSION, "AnomalyPatchServiceV1", false);
     AppendService(output, ANOMALY_UI_SERVICE_V1_ID,
@@ -2731,7 +2796,8 @@ bool WriteFile(const char* path, const std::string_view contents) {
 }
 
 bool ReadFile(const char* path, std::string& contents) {
-    std::ifstream stream(path, std::ios::binary);
+    // Git checkouts can use CRLF; compare the JSON text with the LF snapshot.
+    std::ifstream stream(path);
     if (!stream) return false;
     contents.assign(std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>());
     return stream.good() || stream.eof();

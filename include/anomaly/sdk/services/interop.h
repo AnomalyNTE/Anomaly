@@ -1,3 +1,4 @@
+/* AUTO-GENERATED from ABCFramework/sdk/templates/services/interop.h.in - DO NOT EDIT DIRECTLY */
 #pragma once
 
 #include "anomaly/sdk/base.h"
@@ -159,6 +160,112 @@ typedef struct AnomalyPatchServiceV1 {
     AnomalyStatusV1 (ANOMALY_CALL *release)(
         void* user, AnomalyGenerationHandleV1 handle);
 } AnomalyPatchServiceV1;
+
+#ifdef __cplusplus
+}
+#endif
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+#define ANOMALY_HOOK_SERVICE_V2_ID      ANOMALY_HOOK_SERVICE_V1_ID
+#define ANOMALY_HOOK_SERVICE_V2_VERSION 2u
+
+typedef enum AnomalyHookKindV2 {
+    ANOMALY_HOOK_V2_FUNCTION      = 1, /* Inline code hook at target (FollowJmp unless NO_FOLLOW_JMP) */
+    ANOMALY_HOOK_V2_IAT           = 2, /* PE IAT slot hook: target_module + import_module + symbol_name/ordinal */
+    ANOMALY_HOOK_V2_EXPORT        = 3, /* DLL export: module_name + symbol_name -> GetProcAddress -> FollowJmp */
+    ANOMALY_HOOK_V2_VTABLE_SLOT   = 4, /* Direct 8-byte function pointer variable / vtable entry slot at target */
+    ANOMALY_HOOK_V2_OBJECT_VTABLE = 5, /* Per-object shadow VTable: target=object*, vtable_index, vtable_method_count */
+    ANOMALY_HOOK_V2_SIGNATURE     = 6  /* Resolve pattern in module_name/section_name -> FollowJmp (Lifecycle/Worker only, requires interop-signature) */
+} AnomalyHookKindV2;
+
+typedef enum AnomalyHookFlagsV2 {
+    ANOMALY_HOOK_FLAG_V2_NONE          = 0u,
+    ANOMALY_HOOK_FLAG_V2_START_ENABLED = 1u << 0, /* Default is DISABLED (Dalamud-style, eliminates startup race) */
+    ANOMALY_HOOK_FLAG_V2_NO_FOLLOW_JMP = 1u << 1  /* Do not resolve JMP/thunk chains for FUNCTION/EXPORT/SIGNATURE */
+} AnomalyHookFlagsV2;
+
+/* Higher priority runs OUTERMOST (intercepts call earlier, observes return value later).
+ * Equal priority breaks ties in FIFO registration order. */
+typedef enum AnomalyHookPriorityV2 {
+    ANOMALY_HOOK_PRIORITY_V2_LOWEST  = -1000,
+    ANOMALY_HOOK_PRIORITY_V2_LOW     = -100,
+    ANOMALY_HOOK_PRIORITY_V2_NORMAL  = 0,
+    ANOMALY_HOOK_PRIORITY_V2_HIGH    = 100,
+    ANOMALY_HOOK_PRIORITY_V2_HIGHEST = 1000
+} AnomalyHookPriorityV2;
+
+typedef struct AnomalyHookSpecV2 {
+    uint32_t struct_size;
+    uint32_t kind;                 /* AnomalyHookKindV2 */
+    uint32_t flags;                /* AnomalyHookFlagsV2 bitmask */
+    int32_t  priority;             /* Clamped to [-1000, 1000] for plugins; host reserves outside range */
+    uintptr_t target;              /* FUNCTION: code addr; VTABLE_SLOT: void** slot addr; OBJECT_VTABLE: object* */
+    void* detour;                  /* Required plugin detour function pointer */
+    AnomalyStringViewV1 label;     /* Required safe token identifying this hook */
+    AnomalyStringViewV1 module_name;   /* EXPORT/SIGNATURE: target DLL; IAT: host module (empty = main exe) */
+    AnomalyStringViewV1 secondary_name;/* IAT: imported DLL name; SIGNATURE: PE section name (e.g. ".text") */
+    AnomalyStringViewV1 symbol_or_pattern; /* EXPORT/IAT: symbol name; SIGNATURE: IDA byte pattern */
+    uint32_t ordinal_or_index;     /* IAT: hint/ordinal (0 if by name); OBJECT_VTABLE: vtable method index */
+    uint32_t vtable_method_count;  /* OBJECT_VTABLE: total virtual methods in vtable (required > ordinal_or_index) */
+} AnomalyHookSpecV2;
+
+typedef struct AnomalyHookInfoV2 {
+    uint32_t struct_size;
+    uint32_t kind;                 /* Resolved AnomalyHookKindV2 */
+    uint32_t flags;                /* Output flags (e.g. bit 0 = currently enabled) */
+    uint32_t chain_index;          /* 0-based position in target chain at creation time */
+    uintptr_t resolved_target;     /* Canonical target address after FollowJmp / symbol / IAT / signature resolution */
+    uintptr_t original;            /* Immutable host next_stub callable pointer: invokes next hook in chain or raw original */
+    AnomalyGenerationHandleV1 handle;
+} AnomalyHookInfoV2;
+
+typedef struct AnomalyHookStateV2 {
+    uint32_t struct_size;
+    uint32_t enabled;              /* 0 = disabled, 1 = enabled */
+    uint32_t chain_index;          /* Current 0-based position among active hooks (UINT32_MAX if disabled) */
+    uint32_t chain_length;         /* Total logical hooks currently attached to this target */
+    int32_t  priority;
+    uint32_t reserved;
+    uint64_t in_flight;            /* Approximate live in-flight callback count */
+    uintptr_t resolved_target;
+} AnomalyHookStateV2;
+
+typedef struct AnomalyHookServiceV2 {
+    /* V1 binary-compatible prefix */
+    uint32_t struct_size;
+    uint32_t service_version;      /* ANOMALY_HOOK_SERVICE_V2_VERSION (2u) */
+    void* user;
+    AnomalyStatusV1 (ANOMALY_CALL *create)(
+        void* user,
+        const AnomalyHookRequestV1* request,
+        uintptr_t* original,
+        AnomalyGenerationHandleV1* handle);
+    AnomalyStatusV1 (ANOMALY_CALL *release)(
+        void* user, AnomalyGenerationHandleV1 handle);
+    AnomalyStatusV1 (ANOMALY_CALL *begin_callback)(
+        void* user,
+        AnomalyGenerationHandleV1 hook,
+        AnomalyGenerationHandleV1* callback_lease);
+    AnomalyStatusV1 (ANOMALY_CALL *end_callback)(
+        void* user, AnomalyGenerationHandleV1 callback_lease);
+
+    /* V2 additions */
+    AnomalyStatusV1 (ANOMALY_CALL *create_v2)(
+        void* user,
+        const AnomalyHookSpecV2* spec,
+        AnomalyHookInfoV2* info);
+    AnomalyStatusV1 (ANOMALY_CALL *enable)(
+        void* user, AnomalyGenerationHandleV1 handle);
+    AnomalyStatusV1 (ANOMALY_CALL *disable)(
+        void* user, AnomalyGenerationHandleV1 handle);
+    AnomalyStatusV1 (ANOMALY_CALL *state)(
+        void* user, AnomalyGenerationHandleV1 handle, AnomalyHookStateV2* out_state);
+    /* Read memory with pristine pre-hook bytes overlaid by the host. */
+    AnomalyStatusV1 (ANOMALY_CALL *read_original_bytes)(
+        void* user, uintptr_t address, AnomalyMutableByteSpanV1 destination);
+} AnomalyHookServiceV2;
 
 #ifdef __cplusplus
 }

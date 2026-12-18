@@ -137,7 +137,7 @@ struct Context final {
     NteEscMenuBridge::SnapshotProvider snapshot_provider;
     NteEscMenuBridge::InvokeButton invoke_button;
     NteEscMenuBridge::Logger logger;
-    std::unique_ptr<HookManager> hooks;
+    std::shared_ptr<HookManager> hooks;
     std::atomic_bool stopping{true};
     std::uintptr_t process_event{};
     std::uintptr_t add_menu_page{};
@@ -1623,7 +1623,8 @@ public:
         ProfileResolutionSnapshot resolution,
         SnapshotProvider snapshot_provider,
         InvokeButton invoke_button,
-        Logger logger) {
+        Logger logger, std::shared_ptr<HookManager> hooks)
+        : hooks_(hooks ? std::move(hooks) : std::make_shared<HookManager>(CreateMinHookBackend())) {
         context_.memory_services = NormalizeCoreMemoryServices(std::move(memory_services));
         context_.snapshot_provider = std::move(snapshot_provider);
         context_.invoke_button = std::move(invoke_button);
@@ -1659,7 +1660,7 @@ public:
             g_active.load(std::memory_order_acquire) != nullptr) {
             return false;
         }
-        context_.hooks = std::make_unique<HookManager>(CreateMinHookBackend());
+        context_.hooks = hooks_;
         void* add_menu_page_original{};
         void* button_clicked_original{};
         if (!context_.hooks->Create(
@@ -1735,6 +1736,7 @@ public:
     }
 
 private:
+    std::shared_ptr<HookManager> hooks_;
     Context context_;
 };
 
@@ -1743,10 +1745,11 @@ NteEscMenuBridge::NteEscMenuBridge(
     ProfileResolutionSnapshot resolution,
     SnapshotProvider snapshot_provider,
     InvokeButton invoke_button,
-    Logger logger)
+    Logger logger, std::shared_ptr<HookManager> hooks)
     : impl_(std::make_unique<Impl>(
           std::move(memory_services), std::move(resolution),
-          std::move(snapshot_provider), std::move(invoke_button), std::move(logger))) {}
+          std::move(snapshot_provider), std::move(invoke_button), std::move(logger),
+          std::move(hooks))) {}
 
 NteEscMenuBridge::~NteEscMenuBridge() {
     if (impl_ != nullptr && !impl_->Stop(std::chrono::milliseconds::zero())) {

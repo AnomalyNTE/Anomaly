@@ -1,10 +1,10 @@
 #pragma once
 
-struct EncounterChoice { FName character{}; std::string label; };
+struct EncounterChoice { FName character{}; std::string label; std::string id; };
 // SDK FSoftObjectPtr: weak object, top-level asset path, owned UTF-8 subpath.
 struct EncounterSelectionResult {uint64_t weak{};FName package{},asset{};RowArray subpath{};};
 static_assert(sizeof(EncounterSelectionResult)==40 && offsetof(EncounterSelectionResult,subpath)==24);
-struct EncounterPreference { taxi::Identity identity{}; FName character{}; std::string label; };
+struct EncounterPreference { taxi::Identity identity{}; FName character{}; std::string label; std::string id; };
 struct AssignedEncounter {taxi::Identity identity{};taxi::Order order{};FName character{};EncounterSelectionResult appearance{};};
 std::shared_ptr<const AssignedEncounter> assigned_encounter; // Game-owned, cleared after hook drain.
 struct EncounterView {
@@ -17,7 +17,8 @@ struct EncounterCommand {
     EncounterCommandKind kind{};
     taxi::Identity identity{};
     FName character{};
-    std::string label{}; // 0.2.0: 队列以跨会话稳定的角色标签为键。
+    std::string label{};
+    std::string id{};
 };
 std::atomic<std::shared_ptr<const EncounterPreference>> encounter_pending;
 std::atomic<std::shared_ptr<const EncounterCommand>> encounter_commands;
@@ -30,20 +31,21 @@ Clock::time_point encounter_next_poll{};
 std::array<char,128> encounter_search{};
 size_t encounter_page{};
 // 0.2.0 自动队列:勾选的角色按勾选顺序逐个自动预选(每单消耗一个)。
-// 以跨会话稳定的角色标签为键,持久化于 state 目录 encounter-queue.cfg。
+// 以跨会话稳定的角色原始标识为键,显示标签不能用于身份匹配。
 // 全局共享(所有车/所有会话),权威数据在 Game 线程,渲染线程读快照。
 // 0.2.1 维护者 review 修复:武装(预选)不再移除队列项——仅在 detour 确认
 // 游戏实际接受该偏好后,由 Game 线程在 Update 中移除;取消/换车/不可遇时
 // 条目保留在队列中可再次武装。文件写入全部由插件自有 worker 线程执行,
 // Game/Render 回调只改内存、发布原子快照并标记 dirty。
-std::deque<std::string> encounter_queue;
-std::atomic<std::shared_ptr<const std::vector<std::string>>> encounter_queue_published;
+struct EncounterQueueEntry { std::string id, label; };
+std::deque<EncounterQueueEntry> encounter_queue;
+std::atomic<std::shared_ptr<const std::vector<EncounterQueueEntry>>> encounter_queue_published;
 std::string plugin_state_directory;
 std::thread queue_worker;
 std::atomic_bool queue_worker_exit{};
 std::atomic_bool queue_dirty{};
 std::mutex encounter_consume_mutex;
-std::string encounter_consumed_label;
+std::string encounter_consumed_id;
 std::atomic_bool encounter_consume_requested{};
 
 void EncounterStatus(std::string text, const Runtime* runtime=nullptr,
@@ -61,8 +63,8 @@ void EncounterLog(const std::string& text) {
 bool EncounterReadFailed(std::string_view step) {
     EncounterLog("Encounter list unavailable: "+std::string(step));return false;
 }
-// 0.2.0 队列持久化:encounter-queue.cfg(state 目录),每行一个角色标签。
-// 标签来自角色数据表 FText,跨会话稳定。
+// Old A/C records contain display labels. P/I records retain the raw character
+// ID and quoted display label, including whitespace and escaped quotes.
 std::string EncounterQueuePath() {
     if(plugin_state_directory.empty()) return {};
     std::string path=plugin_state_directory;
@@ -70,21 +72,24 @@ std::string EncounterQueuePath() {
     path+="encounter-queue.cfg";
     return path;
 }
-// 0.2.1 维护者 review 修复:只由 worker 线程调用。持久化最新发布的原子快照,
-// 武装中(待消费)的角色以 A| 行单独记录、不写入 C| 列表避免重复。
+// Lifecycle/Worker only. The Game-owned queue is read through its snapshot.
 void SaveEncounterQueue() {
     const auto path=EncounterQueuePath();
     if(path.empty()) return;
     const auto snapshot=encounter_queue_published.load();
     const auto pending=encounter_pending.load();
-    const std::string armed=(pending&&!pending->label.empty())?pending->label:std::string();
     std::ofstream out(path,std::ios::binary|std::ios::trunc);
     if(!out) {EncounterLog("Encounter queue save failed: "+path);return;}
-    if(!armed.empty()) out<<"A|"<<armed<<"\n";
+    if(pending && !pending->label.empty()) {
+        if(pending->id.empty()) out<<"A|"<<pending->label<<"\n";
+        else out<<"P|"<<std::quoted(pending->id)<<' '<<std::quoted(pending->label)<<'\n';
+    }
     if(snapshot) {
-        for(const auto& label:*snapshot) {
-            if(!armed.empty()&&label==armed) continue;
-            out<<"C|"<<label<<"\n";
+        for(const auto& entry:*snapshot) {
+            if(pending && (!entry.id.empty()?entry.id==pending->id:
+                    entry.label==pending->label)) continue;
+            if(entry.id.empty()) out<<"C|"<<entry.label<<'\n';
+            else out<<"I|"<<std::quoted(entry.id)<<' '<<std::quoted(entry.label)<<'\n';
         }
     }
 }
@@ -94,31 +99,33 @@ void LoadEncounterQueue() {
     std::ifstream in(path,std::ios::binary);
     if(!in) return;
     encounter_queue.clear();
-    std::string line;
     size_t restored_armed=0;
-    while(std::getline(in,line)) {
-        while(!line.empty()&&(line.back()=='\r'||line.back()=='\n'||line.back()==' ')) line.pop_back();
-        if(line.size()<3||line[1]!='|') continue;
-        const auto label=line.substr(2);
-        if(label.empty()) continue;
-        if(line[0]=='A') {
-            // 上次会话武装但未消费的角色:回到队首(0.2.0 的 A 行兼容网)。
-            if(std::find(encounter_queue.begin(),encounter_queue.end(),label)==encounter_queue.end()) {
-                encounter_queue.push_front(label);++restored_armed;
-            }
-            continue;
+    char kind{},separator{};
+    while(in.get(kind)) {
+        if(kind=='\r'||kind=='\n') continue;
+        if(!in.get(separator)) break;
+        EncounterQueueEntry entry;
+        if(separator=='|' && (kind=='I'||kind=='P')) {
+            if(!(in>>std::quoted(entry.id)>>std::quoted(entry.label))) break;
+            in.ignore((std::numeric_limits<std::streamsize>::max)(),'\n');
+        } else {
+            std::getline(in,entry.label);
+            if(separator!='|' || (kind!='A'&&kind!='C')) continue;
+            while(!entry.label.empty()&&(entry.label.back()=='\r'||entry.label.back()==' ')) entry.label.pop_back();
         }
-        if(line[0]!='C') continue;
-        if(std::find(encounter_queue.begin(),encounter_queue.end(),label)==encounter_queue.end()) {
-            encounter_queue.push_back(label);
-        }
+        if(entry.label.empty()) continue;
+        if(std::any_of(encounter_queue.begin(),encounter_queue.end(),[&](const auto& item) {
+            return entry.id.empty()?item.id.empty()&&item.label==entry.label:item.id==entry.id;
+        })) continue;
+        if(kind=='A'||kind=='P') {encounter_queue.push_front(std::move(entry));++restored_armed;}
+        else encounter_queue.push_back(std::move(entry));
     }
     EncounterLog("Encounter queue loaded: "+std::to_string(encounter_queue.size())+
         " entries"+(restored_armed!=0?" (armed label restored to queue front)":""));
 }
 void PublishEncounterQueue() {
     encounter_queue_published.store(
-        std::make_shared<const std::vector<std::string>>(encounter_queue.begin(),encounter_queue.end()));
+        std::make_shared<const std::vector<EncounterQueueEntry>>(encounter_queue.begin(),encounter_queue.end()));
 }
 // 0.2.1 维护者 review 修复:worker 线程负责全部文件写入。
 void EncounterQueueWorkerLoop() {
@@ -128,16 +135,18 @@ void EncounterQueueWorkerLoop() {
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
     }
 }
-bool EncounterQueued(const std::string& label) {
-    return std::find(encounter_queue.begin(),encounter_queue.end(),label)!=encounter_queue.end();
-}
-void EncounterQueueAdd(const std::string& label) {
-    if(label.empty()||EncounterQueued(label)) return;
-    encounter_queue.push_back(label);
+void EncounterQueueAdd(const EncounterChoice& choice) {
+    if(choice.id.empty() || std::any_of(encounter_queue.begin(),encounter_queue.end(),
+        [&](const auto& entry){return entry.id==choice.id;})) return;
+    const auto legacy=std::find_if(encounter_queue.begin(),encounter_queue.end(),
+        [&](const auto& entry){return entry.id.empty()&&entry.label==choice.label;});
+    if(legacy!=encounter_queue.end()) *legacy={choice.id,choice.label};
+    else encounter_queue.push_back({choice.id,choice.label});
     queue_dirty.store(true,std::memory_order_release);PublishEncounterQueue();
 }
-void EncounterQueueRemove(const std::string& label) {
-    const auto it=std::find(encounter_queue.begin(),encounter_queue.end(),label);
+void EncounterQueueRemove(const std::string& id,const std::string& label={}) {
+    const auto it=std::find_if(encounter_queue.begin(),encounter_queue.end(),
+        [&](const auto& entry){return !entry.id.empty()?entry.id==id:entry.label==label;});
     if(it==encounter_queue.end()) return;
     encounter_queue.erase(it);
     queue_dirty.store(true,std::memory_order_release);PublishEncounterQueue();
@@ -279,7 +288,10 @@ bool ReadEncounterCandidates(const Reader& r,const Runtime& runtime,std::vector<
         struct Amount { FName item{};uint8_t type{3},bound{1},pad[6]{};int64_t total{}; } query{id};
         static_assert(sizeof(Amount)==24);
         if(!Invoke(r,inventory,amount,&query)) return EncounterReadFailed("ownership getter invocation");
-        if(query.total>0) choices.push_back({id,r.Name(id)});
+        if(query.total>0) {
+            const auto name=r.Name(id);
+            choices.push_back({id,name,name});
+        }
     }
     ResolveEncounterLabels(r,choices);
     return true;
@@ -297,7 +309,7 @@ bool ArmEncounter(const Reader& r,const Runtime& runtime,FName character) {
     if(found==choices.end()) {
         EncounterStatus(localizer.Text("encounter.ineligible","This character is no longer eligible. Refresh the list."),&runtime,&choices);return false;
     }
-    encounter_pending.store(std::make_shared<const EncounterPreference>(EncounterPreference{runtime.observation.identity,character,found->label}));
+    encounter_pending.store(std::make_shared<const EncounterPreference>(EncounterPreference{runtime.observation.identity,character,found->label,found->id}));
     EncounterStatus(localizer.Format("encounter.armed","Next passenger preference: {0}. Start taking orders in the game.",
         std::array<std::string_view,1>{found->label}),&runtime,&choices);
     EncounterLog("Encounter preference armed: "+found->label);
@@ -310,12 +322,16 @@ void AutoArmNextFromQueue(const Reader& r,const Runtime& runtime) {
     std::vector<EncounterChoice> choices;
     if(!ReadEncounterCandidates(r,runtime,choices) || choices.empty()) return;
     for(std::size_t k=0;k<encounter_queue.size();++k) {
-        const std::string& label=encounter_queue[k];
+        auto& entry=encounter_queue[k];
         const auto found=std::find_if(choices.begin(),choices.end(),
-            [&](const auto& item){return item.label==label;});
+            [&](const auto& item){return entry.id.empty()?item.label==entry.label:item.id==entry.id;});
         if(found==choices.end()) continue;
+        // Legacy label-only records can migrate only when the label is unique.
+        if(entry.id.empty() && std::count_if(choices.begin(),choices.end(),
+            [&](const auto& item){return item.label==entry.label;})!=1) continue;
+        entry={found->id,found->label};
         encounter_pending.store(std::make_shared<const EncounterPreference>(
-            EncounterPreference{runtime.observation.identity,found->character,found->label}));
+            EncounterPreference{runtime.observation.identity,found->character,found->label,found->id}));
         // 0.2.1 维护者 review 修复:武装不再移除队列项;角色仅在 detour 确认
         // 游戏实际接受该偏好后由 Update 移除。取消/换车/不可遇时条目保留。
         queue_dirty.store(true,std::memory_order_release);PublishEncounterQueue();
@@ -369,13 +385,6 @@ void* __fastcall EncounterDetour(void* player,void* output) noexcept {
                 if(encounter_pending.compare_exchange_strong(request,{})) {
                     written=WriteEncounterName(slot,request->character);
                     if(!written) EncounterStatus(localizer.Text("encounter.read_failed","Could not verify the encounter list. No character preference was applied."));
-                    else {
-                        // 0.2.1 维护者 review 修复:消费在 detour 里只做标记,
-                        // 队列移除与落盘由 Game 线程 Update 与 worker 完成。
-                        std::scoped_lock consume_lock(encounter_consume_mutex);
-                        encounter_consumed_label=request->label;
-                        encounter_consume_requested.store(true,std::memory_order_release);
-                    }
                 }
                 } else {
                     encounter_pending.compare_exchange_strong(request,{});
@@ -393,6 +402,13 @@ void* __fastcall EncounterDetour(void* player,void* output) noexcept {
             const auto data_offset=Field(r,reinterpret_cast<uintptr_t>(player),"TaxiGamePlaySaveData",sizeof(SaveData),"StructProperty");
             SaveData actual{};
             if(data_offset>=0 && r.Read(reinterpret_cast<uintptr_t>(player)+data_offset,actual) && Pack(actual.character)==Pack(request->character)) {
+                // Only the native result confirms consumption, not writing the
+                // temporary preference before calling the selector.
+                {
+                    std::scoped_lock consume_lock(encounter_consume_mutex);
+                    encounter_consumed_id=request->id.empty()?r.Name(request->character):request->id;
+                    encounter_consume_requested.store(true,std::memory_order_release);
+                }
                 const auto label=request->label.empty()?r.Name(actual.character):request->label;
                 EncounterStatus(localizer.Format("encounter.generated","Game selected passenger: {0}. Confirm the NPC and finish the encounter in the game.",std::array<std::string_view,1>{label}));
                 EncounterLog("Native passenger selected: "+label+"; encounter completion remains unverified");
@@ -442,6 +458,8 @@ void StartEncounters() {
     encounter_commands.store({});encounter_pending.store({});encounter_published.store({});encounter_next_poll={};
     encounter_search.fill('\0');encounter_page=0;
     assigned_encounter.reset();
+    encounter_consume_requested.store(false,std::memory_order_release);
+    encounter_consumed_id.clear();
     if(!encounter_hooks || !encounter_hooks->create || !encounter_hooks->release ||
        !encounter_hooks->begin_callback || !encounter_hooks->end_callback || !core || !core->write_memory ||
        !taxi::profile::snapshot.encounter) {
@@ -469,13 +487,11 @@ void UpdateEncounters(const Reader& r) {
         std::string consumed;
         {
             std::scoped_lock consume_lock(encounter_consume_mutex);
-            consumed=std::move(encounter_consumed_label);
-            encounter_consumed_label.clear();
+            consumed=std::move(encounter_consumed_id);
+            encounter_consumed_id.clear();
         }
         if(!consumed.empty()) {
-            const auto it=std::find(encounter_queue.begin(),encounter_queue.end(),consumed);
-            if(it!=encounter_queue.end()) encounter_queue.erase(it);
-            queue_dirty.store(true,std::memory_order_release);PublishEncounterQueue();
+            EncounterQueueRemove(consumed);
             EncounterLog("Encounter queue entry consumed: "+consumed+
                 " (remaining "+std::to_string(encounter_queue.size())+")");
         }
@@ -490,9 +506,9 @@ void UpdateEncounters(const Reader& r) {
             queue_dirty.store(true,std::memory_order_release);PublishEncounterQueue();
             EncounterStatus(localizer.Text("encounter.queue_cleared","Passenger preference cancelled and the auto queue cleared."));return;
         }
-        EncounterQueueRemove(command->label);
+        EncounterQueueRemove(command->id.empty()?r.Name(command->character):command->id,command->label);
         const auto pending=encounter_pending.load();
-        if(pending && pending->label==command->label) {
+        if(pending && Pack(pending->character)==Pack(command->character)) {
             encounter_pending.store({});
             EncounterStatus(localizer.Text("encounter.cancelled","Passenger preference cancelled."));
         } else {
@@ -531,7 +547,14 @@ void UpdateEncounters(const Reader& r) {
         }
         // 0.2.0 队列语义:勾选 = 加入自动队列(首项在 Idle/Waiting 时由
         // 自动队列立即武装;其余逐单消费)。不再单发武装。
-        EncounterQueueAdd(command->label);
+        std::vector<EncounterChoice> choices;
+        if(!ReadEncounterCandidates(r,runtime,choices)) return;
+        const auto found=std::find_if(choices.begin(),choices.end(),
+            [&](const auto& item){return Pack(item.character)==Pack(command->character);});
+        if(found==choices.end()) {
+            EncounterStatus(localizer.Text("encounter.ineligible","This character is no longer eligible. Refresh the list."),&runtime,&choices);return;
+        }
+        EncounterQueueAdd(*found);
         EncounterStatus(localizer.Format("encounter.queued","{0} added to the auto queue ({1} left). Queued characters are used in order, one per order.",
             std::array<std::string_view,2>{command->label,std::to_string(encounter_queue.size())}),&runtime);
         EncounterLog("Encounter queued: "+command->label);
@@ -597,8 +620,12 @@ void DrawEncounters(const AnomalyUiServiceV1* ui) {
                 }
                 const auto& choice=*matches[i];
                 // 0.2.0 队列语义:勾选 = 在自动队列中;武装中的角色额外标记。
-                bool in_queue=queue_view &&
-                    std::find(queue_view->begin(),queue_view->end(),choice.label)!=queue_view->end();
+                bool in_queue=queue_view && std::any_of(queue_view->begin(),queue_view->end(),
+                    [&](const auto& entry){
+                        if(!entry.id.empty()) return entry.id==choice.id;
+                        return entry.label==choice.label && std::count_if(view->choices.begin(),view->choices.end(),
+                            [&](const auto& item){return item.label==choice.label;})==1;
+                    });
                 const bool armed=pending && pending->identity==view->identity &&
                     Pack(pending->character)==Pack(choice.character);
                 int checked=(in_queue||armed)?1:0;
@@ -606,7 +633,7 @@ void DrawEncounters(const AnomalyUiServiceV1* ui) {
                 if(ui->checkbox && ui->checkbox(ui->user,StringView(label),&checked))
                     encounter_commands.store(std::make_shared<const EncounterCommand>(
                         checked?EncounterCommandKind::Select:EncounterCommandKind::Cancel,
-                        view->identity,choice.character,choice.label));
+                        view->identity,choice.character,choice.label,choice.id));
             }
         }
         if(table) ui->end_table(ui->user);
@@ -615,12 +642,12 @@ void DrawEncounters(const AnomalyUiServiceV1* ui) {
         {
             std::string queue_text;
             const bool armed_exists=pending && !pending->label.empty();
-            if(armed_exists) queue_text+=pending->label+localizer.Text("encounter.armed_tag","(armed)")+" -> ";
+            if(armed_exists) queue_text+=pending->label+localizer.Text("encounter.armed_tag","(armed)");
             if(queue_view) {
-                for(std::size_t i=0;i<queue_view->size();++i) {
-                    if(queue_view->at(i)==(armed_exists?pending->label:std::string())) continue;
-                    if(!queue_text.empty() && queue_text.back()!=' ') queue_text+=" -> ";
-                    queue_text+=queue_view->at(i);
+                for(const auto& entry:*queue_view) {
+                    if(armed_exists && (!entry.id.empty()?entry.id==pending->id:entry.label==pending->label)) continue;
+                    if(!queue_text.empty()) queue_text+=" -> ";
+                    queue_text+=entry.label;
                 }
             }
             if(queue_text.empty()) queue_text=localizer.Text("encounter.queue_none","empty");

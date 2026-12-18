@@ -1,3 +1,4 @@
+/* AUTO-GENERATED from ABCFramework/sdk/templates/base.h.in - DO NOT EDIT DIRECTLY */
 #pragma once
 
 #include <stddef.h>

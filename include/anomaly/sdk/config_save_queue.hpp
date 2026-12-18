@@ -1,40 +1,37 @@
+/* AUTO-GENERATED from ABCFramework/sdk/templates/config_save_queue.hpp.in - DO NOT EDIT DIRECTLY */
 #pragma once
-// Header-only C++ helper for anomaly.config and anomaly.scheduler.
-// The queue lives inside the plugin DLL and is not part of the C ABI.
 
 #include "anomaly/sdk/cpp.hpp"
 
 #include <chrono>
-#include <cstdint>
 #include <mutex>
 #include <optional>
 #include <string>
-#include <string_view>
 #include <utility>
 
 namespace anomaly::sdk {
 
 // The settings owner serializes a snapshot; only Worker/Lifecycle writes it.
-// Keep the queue alive until its generation's scheduled callbacks have drained.
-// The host drains them before Stop; Flush in Stop and destroy the queue in Unload.
+// The host drains scheduled callbacks before Stop and destroys this queue after Unload.
 class ConfigSaveQueue final {
 public:
-    // Lifecycle only, with a registered schema and no outstanding callbacks from
-    // a previous binding. Bind discards any pending document via Reset.
     void Bind(const AnomalyHostApiV1* host, const AnomalyConfigServiceV1* config,
               std::string_view id, std::uint32_t version) {
         Reset();
         config_ = config;
         id_ = id;
         version_ = version;
-        const auto scheduler = Host(host).Query<AnomalySchedulerServiceV1>(
+#if 0
+        const auto core = sdk::Host(host).Query<AnomalyCoreServiceV1>(ANOMALY_CORE_SERVICE_V1_ID);
+        if (core && core->struct_size >= offsetof(AnomalyCoreServiceV1, log) + sizeof(core->log))
+            core_ = core.get();
+#endif
+        const auto scheduler = sdk::Host(host).Query<AnomalySchedulerServiceV1>(
             ANOMALY_SCHEDULER_SERVICE_V1_ID, ANOMALY_SCHEDULER_SERVICE_V1_VERSION);
         if (scheduler && scheduler->struct_size >= sizeof(*scheduler.get()) && scheduler->schedule)
             scheduler_ = scheduler.get();
     }
 
-    // Copies the latest document without file I/O; Worker saves after 500 ms idle.
-    // True means queued, not persisted. Without a scheduler, Flush is required.
     bool Queue(std::string_view document) noexcept {
         if (!config_ || !config_->write_atomic) return false;
         try {
@@ -47,8 +44,6 @@ public:
         } catch (...) { return false; }
     }
 
-    // Worker/Lifecycle only: synchronously saves the pending document, if any.
-    // A failed write returns false and retains it unless a newer edit is queued.
     bool Flush() noexcept { return FlushPending(false); }
 
     // Lifecycle only, after the previous generation's callbacks have drained.
@@ -58,6 +53,10 @@ public:
         scheduled_ = false;
         config_ = nullptr;
         scheduler_ = nullptr;
+#if 0
+        core_ = nullptr;
+        write_failed_ = false;
+#endif
     }
 
 private:
@@ -66,7 +65,7 @@ private:
     void ScheduleLocked(std::uint32_t delay) {
         if (scheduled_ || !scheduler_) return;
         AnomalyGenerationHandleV1 task{};
-        scheduled_ = Succeeded(scheduler_->schedule(
+        scheduled_ = sdk::Succeeded(scheduler_->schedule(
             scheduler_->user, delay, SaveTask, this, &task)) && task.id != 0;
     }
 
@@ -86,11 +85,31 @@ private:
             document = std::exchange(pending_, {});
         }
         if (!document) return true;
+        AnomalyStatusV1 status{ANOMALY_STATUS_V1_FAILED, 0, {}};
         try {
-            if (Succeeded(config_->write_atomic(config_->user, StringView(id_), version_,
-                    {reinterpret_cast<const std::uint8_t*>(document->data()), document->size()})))
+            status = config_->write_atomic(config_->user, sdk::StringView(id_), version_,
+                {reinterpret_cast<const std::uint8_t*>(document->data()), document->size()});
+            if (sdk::Succeeded(status)) {
+#if 0
+                write_failed_ = false;
+#endif
                 return true;
+            }
         } catch (...) {}
+#if 0
+        if (!std::exchange(write_failed_, true) && core_ && core_->log) {
+            try {
+                // Service/schema identifiers and ABI status codes are diagnostic data.
+                std::string message = "anomaly.config.write_atomic schema=" + id_ +
+                    " status=" + std::to_string(status.code);
+                if (status.message.data && status.message.size) {
+                    message += " ";
+                    message.append(status.message.data, status.message.size);
+                }
+                core_->log(core_->user, ANOMALY_CORE_LOG_LEVEL_V1_WARNING, sdk::StringView(message));
+            } catch (...) {}
+        }
+#endif
         std::scoped_lock lock(mutex_);
         if (!pending_) pending_ = std::move(document);
         if (debounce) ScheduleLocked(500);
@@ -108,12 +127,18 @@ private:
 
     const AnomalyConfigServiceV1* config_{};
     const AnomalySchedulerServiceV1* scheduler_{};
+#if 0
+    const AnomalyCoreServiceV1* core_{};
+#endif
     std::string id_;
     std::uint32_t version_{};
     std::mutex mutex_, io_mutex_;
     std::optional<std::string> pending_;
     Clock::time_point changed_at_{};
     bool scheduled_{};
+#if 0
+    bool write_failed_{};
+#endif
 };
 
 } // namespace anomaly::sdk

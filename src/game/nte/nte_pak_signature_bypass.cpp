@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <utility>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -128,7 +129,8 @@ bool FollowJump(const std::uintptr_t address, std::uintptr_t& target) noexcept {
 
 struct NtePakSignatureBypass::Impl final {
 public:
-    Impl() : hooks_(CreateMinHookBackend()) {}
+    explicit Impl(std::shared_ptr<HookManager> hooks)
+        : hooks_(hooks ? std::move(hooks) : std::make_shared<HookManager>(CreateMinHookBackend())) {}
 
     ~Impl() { Stop(); }
 
@@ -180,8 +182,8 @@ public:
             }
         }
         // Also remove a created-but-never-enabled hook after EnableOwner failed.
-        if (original_ != nullptr && hooks_.DisableOwner(kOwner, kGeneration)) {
-            if (hooks_.RemoveOwner(kOwner, kGeneration)) original_ = nullptr;
+        if (original_ != nullptr && hooks_->DisableOwner(kOwner, kGeneration)) {
+            if (hooks_->RemoveOwner(kOwner, kGeneration)) original_ = nullptr;
         }
         patched_.store(false);
     }
@@ -252,7 +254,7 @@ private:
                         Log("pattern found but the jump could not be followed");
                         return;
                     }
-                    if (!hooks_.Create(
+                    if (!hooks_->Create(
                             std::string(kOwner), kGeneration, std::string(kLabel),
                             reinterpret_cast<void*>(target),
                             reinterpret_cast<void*>(&Impl::Detour),
@@ -260,7 +262,7 @@ private:
                         Log("hook creation failed");
                         return;
                     }
-                    if (!hooks_.EnableOwner(kOwner, kGeneration)) {
+                    if (!hooks_->EnableOwner(kOwner, kGeneration)) {
                         Log("hook enable failed");
                         return;
                     }
@@ -281,7 +283,7 @@ private:
         }
     }
 
-    HookManager hooks_;
+    std::shared_ptr<HookManager> hooks_;
     void* original_{};
     Pattern pattern_{};
     std::filesystem::path config_path_;
@@ -292,7 +294,7 @@ private:
     std::atomic_bool patched_{};
 };
 
-NtePakSignatureBypass::NtePakSignatureBypass() : impl_(std::make_unique<Impl>()) {}
+NtePakSignatureBypass::NtePakSignatureBypass(std::shared_ptr<HookManager> hooks) : impl_(std::make_unique<Impl>(std::move(hooks))) {}
 
 NtePakSignatureBypass::~NtePakSignatureBypass() = default;
 

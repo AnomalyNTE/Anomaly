@@ -1,4 +1,5 @@
 {
+  "$comment": "AUTO-GENERATED from shared schemas/templates/plugin-manifest.schema.json.in - DO NOT EDIT DIRECTLY",
   "title": "Anomaly Plugin Manifest",
   "type": "object",
   "additionalProperties": false,

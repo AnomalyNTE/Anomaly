@@ -1,0 +1,7 @@
+build-profile.schema.json
+plugin-enablement.schema.json
+plugin-manifest.schema.json
+plugin-profile.schema.json
+repository-cache.schema.json
+repository-config.schema.json
+repository-index.schema.json

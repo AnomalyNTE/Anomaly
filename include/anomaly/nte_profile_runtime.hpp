@@ -31,6 +31,7 @@ struct NteProfileRuntimeOptions {
     NteSnapshotSamplingOptions snapshot_sampling;
     std::function<void(std::uint32_t thread_id, double duration_micros)>
         tick_evidence_observer;
+    std::shared_ptr<HookManager> hooks;
 };
 
 struct NteProfileEvidenceSnapshot {

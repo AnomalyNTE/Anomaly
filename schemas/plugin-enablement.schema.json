@@ -1,4 +1,5 @@
 {
+  "$comment": "AUTO-GENERATED from shared schemas/templates/plugin-enablement.schema.json.in - DO NOT EDIT DIRECTLY",
   "title": "Anomaly Plugin Enablement State v1",
   "type": "object",
   "additionalProperties": false,

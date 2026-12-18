@@ -1,3 +1,4 @@
+/* AUTO-GENERATED from ABCFramework/sdk/templates/signature.hpp.in - DO NOT EDIT DIRECTLY */
 #pragma once
 
 #include "anomaly/sdk/cpp.hpp"

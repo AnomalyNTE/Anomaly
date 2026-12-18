@@ -1,3 +1,4 @@
+/* AUTO-GENERATED from ABCFramework/sdk/templates/services/platform.h.in - DO NOT EDIT DIRECTLY */
 #pragma once
 
 #include "anomaly/sdk/base.h"

@@ -121,7 +121,7 @@ bool ProfileLayoutValue(
 }
 
 std::shared_ptr<NteNavigationInputPolicy> CreateNavigationInputPolicy(
-    const BuildProfile& profile) {
+    const BuildProfile& profile, const std::shared_ptr<HookManager>& hooks) {
     std::uint64_t get_player_character{};
     std::uint64_t set_ignore_move{};
     std::uint64_t set_limit_input{};
@@ -141,7 +141,7 @@ std::shared_ptr<NteNavigationInputPolicy> CreateNavigationInputPolicy(
     }
     try {
         return std::make_shared<NteNavigationInputPolicy>(
-            CreateMinHookBackend(),
+            hooks,
             static_cast<std::uint32_t>(get_player_character),
             static_cast<std::uint32_t>(set_ignore_move),
             static_cast<std::uint32_t>(set_limit_input));
@@ -1166,7 +1166,7 @@ class NteProfileRuntime::Impl final {
 public:
     explicit Impl(NteProfileRuntimeOptions options)
         : options_(std::move(options)),
-          memory_(std::make_shared<LiveSymbolMemory>(options_.memory_services)) {
+          memory_(std::make_shared<LiveSymbolMemory>(options_.memory_services, options_.hooks)) {
         options_.runtime_root = std::filesystem::absolute(options_.runtime_root);
         if (!options_.profile_directory.is_absolute()) {
             options_.profile_directory = options_.runtime_root / options_.profile_directory;
@@ -1247,7 +1247,7 @@ public:
         }
         try {
             process_event_hook_ = std::make_unique<Ue5ProcessEventHook>(
-                [weak = std::weak_ptr<Ue5NteAdapter>(adapter_)](
+                options_.hooks, [weak = std::weak_ptr<Ue5NteAdapter>(adapter_)](
                     const std::uintptr_t object,
                     const std::uintptr_t function,
                     void* const parameters,
@@ -1293,7 +1293,7 @@ public:
         }
         try {
             actor_process_event_hook_ = std::make_unique<Ue5ActorProcessEventHook>(
-                [weak = std::weak_ptr<Ue5NteAdapter>(adapter_),
+                options_.hooks, [weak = std::weak_ptr<Ue5NteAdapter>(adapter_),
                   invoker = process_event_invoker_](
                     const std::uintptr_t object,
                     const std::uintptr_t function,
@@ -1344,7 +1344,7 @@ public:
                 // rejects every later attempt, so rebuild the object now and then.
                 if (!tick_hook_ || tick_retry_attempts_ % kTickRetryRebuildAfter == 0) {
                     tick_hook_.reset();
-                    tick_hook_ = std::make_unique<GameTickHook>(MakeTickCallback(
+                    tick_hook_ = std::make_unique<GameTickHook>(options_.hooks, MakeTickCallback(
                         damage_function_hook_.get(), tick_retry_damage_targets_));
                 }
                 ++tick_retry_attempts_;
@@ -1514,16 +1514,16 @@ public:
             ProcessAdapterServices(),
             options_.snapshot_sampling,
             NteFeatureLayoutValidators(
-                resolution_->FeatureAvailable(kUe5ProcessEventFeature),
-                resolution_->FeatureAvailable(kUe5ActorProcessEventFeature)),
+                !options_.hooks && resolution_->FeatureAvailable(kUe5ProcessEventFeature),
+                !options_.hooks && resolution_->FeatureAvailable(kUe5ActorProcessEventFeature)),
             process_event_invoker,
             profile_ ? CreateUe5ObjectLookup(*profile_, *resolution_, *memory_)
                       : Ue5NteAdapter::ObjectLookup{},
-             profile_ ? CreateNavigationInputPolicy(*profile_)
-                      : std::shared_ptr<NteNavigationInputPolicy>{});
+             profile_ ? CreateNavigationInputPolicy(*profile_, options_.hooks)
+                      : std::shared_ptr<NteNavigationInputPolicy>{}, options_.hooks);
         try {
             damage_function_hook_ = std::make_unique<Ue5DamageFunctionHook>(
-                [weak = std::weak_ptr<Ue5NteAdapter>(adapter_)](
+                options_.hooks, [weak = std::weak_ptr<Ue5NteAdapter>(adapter_)](
                     const std::uintptr_t damage_event,
                     const std::uintptr_t victim,
                     const std::uintptr_t attacker,
@@ -1625,7 +1625,7 @@ public:
                 tick_evidence_gate_ = std::make_shared<TickEvidenceObserverGate>(
                     options_.tick_evidence_observer);
             }
-            tick_hook_ = std::make_unique<GameTickHook>(MakeTickCallback(damage_hook, damage_targets));
+            tick_hook_ = std::make_unique<GameTickHook>(options_.hooks, MakeTickCallback(damage_hook, damage_targets));
             hook_ready = tick_hook_->Start(reinterpret_cast<void*>(tick->address));
             if (!hook_ready) {
                 // Keep the target so a later maintenance pass can install the hook without
@@ -1731,7 +1731,7 @@ public:
             } else {
                 try {
                     auto probe = std::make_unique<Ue5OutboundBitCountProbe>(
-                        CreateMinHookBackend());
+                        options_.hooks);
                     if (!probe->Start(reinterpret_cast<void*>(target->address))) {
                         diagnostics_.push_back("outgoing transform metadata probe activation failed");
                     } else {

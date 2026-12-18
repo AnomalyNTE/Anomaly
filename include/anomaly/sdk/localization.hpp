@@ -1,3 +1,4 @@
+/* AUTO-GENERATED from ABCFramework/sdk/templates/localization.hpp.in - DO NOT EDIT DIRECTLY */
 #pragma once
 // C++ convenience layer over the `anomaly.localization` service
 // (docs/api-reference/lifecycle-and-core.md#anomalylocalization). It is not part of the
@@ -48,7 +49,7 @@ public:
         std::size_t size = buffer.size();
         if (service_ != nullptr && service_->locale != nullptr &&
             service_->locale(service_->user, buffer.data(), &size).code == ANOMALY_STATUS_V1_OK &&
-            size > 1U && size <= buffer.size()) return {buffer.data(), size - 1U};
+            size > 1U && size <= buffer.size() && buffer[size - 1U] == '\0') return {buffer.data(), size - 1U};
         return "en-US";
     }
 
@@ -74,12 +75,12 @@ public:
             status = Translate(key, english_fallback, views, arguments.size(), sized.data(),
                                &required);
             if (status.code == ANOMALY_STATUS_V1_OK && required >= 1U &&
-                required <= sized.size()) {
+                required <= sized.size() && sized[required - 1U] == '\0') {
                 return std::string(sized.data(), required - 1U);
             }
             return FormatFallback(english_fallback, arguments);
         }
-        if (status.code == ANOMALY_STATUS_V1_OK && size != 0 && size <= sizeof(buffer)) {
+        if (status.code == ANOMALY_STATUS_V1_OK && size != 0 && size <= sizeof(buffer) && buffer[size - 1U] == '\0') {
             return std::string(buffer, size - 1U);
         }
         return FormatFallback(english_fallback, arguments);
@@ -116,7 +117,7 @@ private:
         const std::string_view pattern,
         const std::span<const std::string_view> arguments) {
         std::string result;
-        result.reserve(pattern.size() + 32U);
+        result.reserve(pattern.size());
         for (std::size_t index = 0; index < pattern.size();) {
             if (index + 1U < pattern.size() && pattern[index] == '{' &&
                 pattern[index + 1U] == '{') {
@@ -135,8 +136,15 @@ private:
                 pattern[index + 1U] <= '7') {
                 const std::size_t argument =
                     static_cast<std::size_t>(pattern[index + 1U] - '0');
-                if (argument >= arguments.size()) return std::string(pattern);
-                result.append(arguments[argument]);
+                if (argument >= arguments.size()) {
+#if 0
+                    result.append(pattern.substr(index, 3U));
+#else
+                    return std::string(pattern);
+#endif
+                } else {
+                    result.append(arguments[argument]);
+                }
                 index += 3U;
                 continue;
             }

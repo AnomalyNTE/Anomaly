@@ -1,16 +1,8 @@
 #pragma once
 
-#include "analyzer.hpp"
-
-#include <stop_token>
-#include <string>
+#include <abc/pipe_server.hpp>
 
 namespace ue5mem {
-
-std::wstring BuildPipeName(std::wstring_view prefix, unsigned long process_id);
-void RunPipeServer(
-    const Analyzer& analyzer,
-    const std::wstring& pipe_name,
-    std::stop_token stop_token);
-
-}  // namespace ue5mem
+using abc::BuildPipeName;
+using abc::RunPipeServer;
+}
