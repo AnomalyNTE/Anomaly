@@ -30,6 +30,15 @@ struct View {
     Json creative;
     std::shared_ptr<const CameraVideoSnapshot> video;
 };
+enum class Follow { None, PlayerCamera, Vehicle, TrackVehicle };
+CameraKeyframe AimAtVehicle(CameraKeyframe key,const Vector& vehicle) {
+    const double dx=vehicle[0]-key.position[0],dy=vehicle[1]-key.position[1];
+    const double dz=vehicle[2]+60.0-key.position[2]; // Aim 60 cm above the vehicle origin.
+    constexpr double degrees=180.0/std::numbers::pi;
+    key.rotation[0]+=std::atan2(dz,std::hypot(dx,dy))*degrees;
+    key.rotation[1]+=std::atan2(dy,dx)*degrees;
+    return key;
+}
 struct Context;
 struct Binding { Context* context{}; std::string name; Handle handle{}; };
 struct Context {
@@ -65,6 +74,7 @@ struct Context {
     CameraKeyframe camera;
     CameraPath active_path;
     bool active{},paused{};
+    Follow follow{};
     double time{},elapsed{},armed_time{};
     ULONGLONG clock{};
     std::atomic<std::shared_ptr<const View>> view;
@@ -209,7 +219,11 @@ void PlayNow(Context& c) {
     c.clock=GetTickCount64(); c.active=true; c.arming.clear();
 }
 void VideoNow(Context& c) {
-    c.active_path=ResolveRoute(c.settings.route);
+    if(c.follow==Follow::Vehicle) {
+        // The live vehicle replaces any saved anchor. Arm already verified the world.
+        c.active_path=c.settings.route.path;
+        c.active_path.world=c.world_path;
+    } else c.active_path=ResolveRoute(c.settings.route);
     c.video.Start(*c.engine,c.world,c.active_path,c.settings.video); c.arming.clear();
 }
 void Arm(Context& c,std::string action,double time=0) {
@@ -262,6 +276,14 @@ void Dispatch(Context& c,const std::string& action,const Json& args,Handle reque
         else throw std::runtime_error(Text(c,"error.arguments","Invalid camera command"));
     } else if(action=="camera.video_export") {
         Require(!c.video.Busy() && c.arming.empty() && !c.building && !c.releasing,c,"error.busy","Finish the current camera operation first");
+        const bool player=args.value("follow_player_camera",false),vehicle=args.value("follow_vehicle",false);
+        const bool track=args.value("track_vehicle",false);
+        Require(player+vehicle+track<=1,c,"error.follow_conflict","Select only one camera follow mode");
+        if(player || vehicle || track) {
+            Require(!c.active,c,"error.busy","Finish the current camera operation first");
+            const bool build=args.contains("construction") ? args.at("construction").value("enabled",false) : c.settings.build_enabled;
+            Require(!build,c,"error.follow_build","Disable construction capture to use a follow shot");
+        }
         if(args.contains("video")) c.settings.video=DecodeCameraVideoSettings(args.at("video"));
         if(args.contains("construction")) {
             const auto& build=args.at("construction");
@@ -270,6 +292,7 @@ void Dispatch(Context& c,const std::string& action,const Json& args,Handle reque
             Require(c.settings.build_order=="height" || c.settings.build_order=="groups",c,"error.arguments","Invalid camera command");
         }
         Save(c); Arm(c,"video");
+        c.follow=track?Follow::TrackVehicle:vehicle?Follow::Vehicle:player?Follow::PlayerCamera:Follow::None;
     } else if(action=="camera.video_cancel") { c.video.Cancel(); c.arming.clear(); if(c.acquired || c.building) c.releasing=true; }
     else if(action=="route.import" || action=="route.export") {
         std::optional<RouteOrigin> anchor;
@@ -280,6 +303,8 @@ void Dispatch(Context& c,const std::string& action,const Json& args,Handle reque
         c.creative.Send({{"action","status"}}); c.arming="origin";
     } else if(action=="coordinates") {
         Require(!Busy(c),c,"error.busy","Finish the current camera operation first");
+        Require(args.contains("origin") || args.at("mode")=="absolute" || c.camera_valid,c,
+            "camera.player_unavailable","The player camera is unavailable");
         auto origin=args.contains("origin")?DecodeOrigin(args.at("origin")):CameraOrigin(c);
         Require(args.at("mode")=="relative" || args.at("mode")=="absolute",c,"error.arguments","Invalid camera command");
         SetCoordinateMode(c.settings.route,args.at("mode")=="relative",origin); Save(c);
@@ -310,7 +335,8 @@ void RegisterMcp(Context& c) {
     add("camera.get","mcp.get","Read camera route","Read the persisted route document, coordinate origin and video state",Json::object(),Json::array(),true);
     add("camera.set_path","mcp.set","Set camera route","Set an absolute path or a versioned route document with relative coordinates",{{"path",CameraPathSchema()},{"route",RouteDocumentSchema()}},Json::array());
     add("camera.control","mcp.control","Control camera","Play, pause, stop or seek; stopping restores the preceding view target",{{"action",{{"type","string"},{"enum",{"play","pause","stop","seek"}}}},{"time",{{"type","number"},{"minimum",0},{"maximum",86400}}}},Json::array({"action"}));
-    add("camera.video_export","mcp.video","Export MP4","Export every route frame to H.264 MP4; fps controls playback, capture_fps limits acquisition, render_scale enables 2x supersampling, settle_frames renders each pose before readback; sync_game_time defaults true and advances simulation by one output frame; construction uses CreativeMode IPC; poll status until completed",{{"video",CameraVideoSettingsSchema()},
+    add("camera.video_export","mcp.video","Export MP4","Export H.264 MP4 using route timing. Optionally choose one mode with construction disabled. follow_player_camera uses the player view, follow_vehicle uses vehicle-local keyframes, track_vehicle aims a world-space camera 60 cm above the car with pitch and yaw offsets. fps controls playback, capture_fps limits acquisition, render_scale enables 2x supersampling, settle_frames renders each pose before readback, sync_game_time defaults true. Poll status until completed",{{"video",CameraVideoSettingsSchema()},
+        {"follow_player_camera",{{"type","boolean"}}},{"follow_vehicle",{{"type","boolean"}}},{"track_vehicle",{{"type","boolean"}}},
         {"construction",{{"type","object"},{"additionalProperties",false},{"properties",{{"enabled",{{"type","boolean"}}},{"selected_only",{{"type","boolean"}}},{"order",{{"type","string"},{"enum",{"height","groups"}}}}}}}}},Json::array());
     add("camera.video_cancel","mcp.cancel","Cancel MP4 export","Cancel the export and restore construction visibility",Json::object(),Json::array());
     const Json filename={{"type","string"},{"minLength",1},{"maxLength",4096}};
@@ -372,16 +398,20 @@ void PumpCreative(Context& c) {
     if(now>=c.next_ipc) { c.next_ipc=now+1000; c.creative.Send({{"action",c.acquired?"heartbeat":"status"}}); }
 }
 bool NeedsCameraControl(const Context& c) {
+    // Player-view capture follows the active getter. Vehicle-local capture
+    // uses its own offscreen camera and needs no streaming override either.
     return c.active || c.arming=="play" || c.arming=="seek" ||
-        c.arming=="video" || c.video.Capturing();
+        ((c.follow==Follow::None || c.follow==Follow::TrackVehicle) &&
+         (c.arming=="video" || c.video.Capturing()));
 }
 void SyncStreaming(Context& c) {
     if(!c.streaming || !c.arming.empty()) return;
     const auto now=GetTickCount64(); if(now<c.stream_at) return;
-    const auto sample=SampleCameraPath(c.active_path,c.active?c.time:c.video.State()->route_time);
+    const auto* pose=c.active?&c.preview.item.pose:c.video.AppliedPose();
+    if(!pose) return;
     AnomalyUe5StreamingSourceOverrideV1 request{sizeof(request)};
     request.flags=ANOMALY_UE5_STREAMING_SOURCE_OVERRIDE_V1_ROTATION; request.duration_milliseconds=1500;
-    std::copy(sample.position.begin(),sample.position.end(),request.position); std::copy(sample.rotation.begin(),sample.rotation.end(),request.rotation);
+    std::copy(pose->position.begin(),pose->position.end(),request.position); std::copy(pose->rotation.begin(),pose->rotation.end(),request.rotation);
     c.stream_at=Succeeded(c.streaming->set_override(c.streaming->user,&request))?now+100:0;
 }
 AnomalyStatusV1 ANOMALY_CALL Cleanup(void* raw) noexcept {
@@ -448,6 +478,18 @@ AnomalyStatusV1 ANOMALY_CALL Start(void* raw) noexcept {
         Require(c.lifecycle->register_stop_cleanup(c.lifecycle->user,Cleanup,&c,&c.cleanup).code==0,c,"error.services","Required camera services are unavailable");
         c.video.Initialize(c.host,c.localizer);
         RegisterRender(c);
+        c.video.resolve_sample=[&c](CameraKeyframe key) {
+            if(c.follow==Follow::PlayerCamera) {
+                Require(c.camera_valid && ValidCameraKeyframe(c.camera),c,"camera.player_unavailable","The player camera is unavailable");
+                return c.camera;
+            }
+            if(c.follow==Follow::Vehicle || c.follow==Follow::TrackVehicle) {
+                const auto pose=c.engine->DrivingVehiclePose(c.controller);
+                if(c.follow==Follow::TrackVehicle) return AimAtVehicle(key,pose.position);
+                return TransformKey(key,{pose.position,pose.rotation[1]},true);
+            }
+            return key;
+        };
         c.video.before_frame=[&c](std::uint64_t frame,std::uint64_t total) {
             if(!c.building) return true;
             // Empty opening and a completed closing hold; reveal uses exact
@@ -502,9 +544,13 @@ void ANOMALY_CALL Update(void* raw,double) noexcept {
         c.pawn=pawn; c.controller=controller; c.engine->SetWorld(world,controller); c.ready=world.id!=0;
         if(c.ready && !c.prepared) { c.engine->Preflight(); c.world_path=c.engine->Path(c.engine->World()); c.prepared=true; }
         AnomalyNteCameraSnapshotV1 camera{sizeof(camera)};
-        c.camera_valid=c.ready && c.player->camera_snapshot(c.player->user,&camera).code==0;
-        if(c.camera_valid) { std::copy(std::begin(camera.position),std::end(camera.position),c.camera.position.begin());
-            std::copy(std::begin(camera.rotation),std::end(camera.rotation),c.camera.rotation.begin()); c.camera.fov=camera.horizontal_fov_degrees; }
+        // The manager snapshot predates the final view-point overrides. It
+        // can supply a missing lens, but never a substitute recording pose.
+        float fov=c.ready && c.player->camera_snapshot(c.player->user,&camera).code==0
+            ? camera.horizontal_fov_degrees : 0.0f;
+        c.camera_valid=c.ready && c.engine->ReadPlayerView(controller,c.camera.position,c.camera.rotation,fov)
+            && fov>=5 && fov<=170;
+        if(c.camera_valid) c.camera.fov=fov;
         if(auto file=c.files.Take()) {
             try {
             if(file->ok && file->route) {

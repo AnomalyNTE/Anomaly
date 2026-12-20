@@ -253,6 +253,56 @@ public:
             {"SpawnTransform", "StructProperty", sizeof(Transform), "Transform"},
             {"TransformScaleMethod", "EnumProperty|ByteProperty", 1}, {"ReturnValue", "ObjectProperty", 8}});
     }
+    bool ReadPlayerView(Handle controller, Vector& position, Vector& rotation, float& fov) {
+        // The controller's final view includes camera adjustments applied after
+        // the manager populated the snapshot used by the player service.
+        Address pc{};
+        try {
+            const char* view="/Script/Engine.Controller:GetPlayerViewPoint";
+            pc=Resolve(controller);
+            if (!IsA(pc,"PlayerController") || !TryBindOptional(player_view_state_,view,{
+                {"Location","StructProperty",sizeof(Vector),"Vector"},
+                {"Rotation","StructProperty",sizeof(Vector),"Rotator"}})) return false;
+            const auto result=Call(view,pc);
+            const auto location=result.Get<Vector>("Location"), angles=result.Get<Vector>("Rotation");
+            if (!Finite(location) || !Finite(angles)) return false;
+            position=location;
+            rotation=angles;
+        } catch (...) { return false; }
+
+        // Keep the caller's snapshot lens if this controller has no usable getter.
+        try {
+            const char* lens="/Script/Engine.PlayerCameraManager:GetFOVAngle";
+            if (!TryBindOptional(player_fov_state_,lens,{{"ReturnValue","FloatProperty",sizeof(float)}})) return true;
+            if (!Same(controller,view_controller_)) {
+                camera_manager_=Property(Class(pc),{"PlayerCameraManager","ObjectProperty",sizeof(Address)});
+                view_controller_=controller;
+            }
+            const auto manager=Read<Address>(pc+camera_manager_.offset);
+            if (IsA(manager,"PlayerCameraManager")) {
+                const auto value=Call(lens,manager).Get<float>("ReturnValue");
+                if (std::isfinite(value) && value>=5.0f && value<=170.0f) fov=value;
+            }
+        } catch (...) {}
+        return true;
+    }
+    Pose DrivingVehiclePose(Handle controller) {
+        const auto pc=Resolve(controller);
+        if (!IsA(pc,"HTPlayerController"))
+            LocalizedStatus("camera.vehicle_unavailable","The player is not driving a wheeled vehicle");
+        const char* current="/Script/HTGame.HTPlayerController:BP_GetCurrentDriveVehicle";
+        const char* location="/Script/Engine.Actor:K2_GetActorLocation";
+        const char* rotation="/Script/Engine.Actor:K2_GetActorRotation";
+        Bind(current,{{"ReturnValue","ObjectProperty",sizeof(Address)}});
+        const auto actor=Call(current,pc).Get<Address>("ReturnValue");
+        if (!IsA(actor,"HTWheeledVehicleBase") || Call("/Script/Engine.Actor:IsActorBeingDestroyed",actor).Get<bool>("ReturnValue"))
+            LocalizedStatus("camera.vehicle_unavailable","The player is not driving a wheeled vehicle");
+        Bind(location,{{"ReturnValue","StructProperty",sizeof(Vector),"Vector"}});
+        Bind(rotation,{{"ReturnValue","StructProperty",sizeof(Vector),"Rotator"}});
+        Pose pose{Call(location,actor).Get<Vector>("ReturnValue"),Call(rotation,actor).Get<Vector>("ReturnValue")};
+        if (!pose.Valid()) LocalizedStatus("error.pose","Position and angles must be finite");
+        return pose;
+    }
     void TimePreflight() {
         Bind("/Script/Engine.World:K2_GetWorldSettings",{{"ReturnValue","ObjectProperty",8}});
         Bind("/Script/Engine.GameplayStatics:GetTimeSeconds",{{"WorldContextObject","ObjectProperty",8},{"ReturnValue","DoubleProperty",8}});
@@ -555,6 +605,9 @@ private:
     Address registry_{},entry_{},level_{};
     Field level_world_{};
     Handle active_world_{};
+    Handle view_controller_{};
+    Field camera_manager_{};
+    std::int8_t player_view_state_{},player_fov_state_{};
     bool faulted_{};
     std::int8_t view_target_set_state_{},view_target_get_state_{},view_target_get_pc_state_{},set_bool_prop_state_{};
     std::map<std::string,Function,std::less<>> functions_;

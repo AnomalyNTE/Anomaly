@@ -53,7 +53,9 @@ save dialog provides explicit overwrite confirmation for UI exports.
 pauses at the requested route time. Stop restores the previous view target.
 Route edits and imports require playback/export to stop first.
 
-`camera.video_export` accepts optional `video` and `construction` objects:
+`camera.video_export` accepts optional `video` and `construction` objects
+and three mutually exclusive booleans, `follow_player_camera`, `follow_vehicle`
+and `track_vehicle`. Stop preview and disable construction for any follow shot.
 
 ```json
 {
@@ -61,6 +63,30 @@ Route edits and imports require playback/export to stop first.
   "construction": {"enabled": true, "order": "height", "selected_only": false}
 }
 ```
+
+Set `follow_player_camera: true` at the top level for a HUD-free driving shot.
+Stop any route preview and pass `"construction": {"enabled": false}` if building
+was previously enabled. Two keyframes in the current world still define the
+timing. The offscreen camera uses the player's live position, rotation and
+horizontal FOV for each frame. Capture fails if the camera becomes unavailable.
+This option defaults to false on every export and leaves the player view unchanged.
+
+Set `follow_vehicle: true` for an independent chase camera. Stop route preview
+and disable construction first. The vehicle replaces any saved route anchor.
+Keyframe positions are centimeters relative to the driven vehicle's origin,
+in forward, right and up order. Yaw is relative to the vehicle's heading.
+Pitch and roll stay relative to the horizon, and FOV follows the route.
+For example, two keys at 0 and 4 seconds with `position: [-750, 0, 215]`,
+`rotation: [-8, 0, 0]` and `fov: 70` follow the car from behind without
+turning the player's camera. Leaving the vehicle fails the capture.
+The next export defaults to ordinary route playback.
+
+Set `track_vehicle: true` for a trackside pan or crane shot. Use identical
+world positions at both ends for a stationary camera, or move it along the
+route. Each frame aims 60 cm above the driven vehicle's origin and then adds
+the sampled pitch and yaw offsets in degrees. Zero offsets centre the car.
+Roll and horizontal FOV come directly from the keyframes. This mode only
+applies to the requested export and fails if the player leaves the vehicle.
 
 `fps` is the output playback rate. `capture_fps` (1–60) limits real-time
 acquisition independently: a 10-second, 60 FPS route still requires 600 unique

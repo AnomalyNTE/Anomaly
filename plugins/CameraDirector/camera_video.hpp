@@ -62,6 +62,8 @@ public:
     // Game callback: return false until external scene changes for this exact
     // frame have completed. No frame is skipped while the IPC provider works.
     std::function<bool(std::uint64_t,std::uint64_t)> before_frame;
+    // Resolve once per output pose on Game, after the simulation has advanced.
+    std::function<CameraKeyframe(CameraKeyframe)> resolve_sample;
     ~CameraVideoCapture() { Stop(); }
     void Initialize(const AnomalyHostApiV1* host,const anomaly::sdk::Localizer& localizer) {
         localizer_=&localizer;
@@ -95,6 +97,8 @@ public:
         std::scoped_lock lock(job->mutex);
         return std::make_shared<const CameraVideoSnapshot>(job->snapshot);
     }
+    // Game only. The current camera pose stays fixed during settle and readback.
+    const Pose* AppliedPose() const noexcept { return capture_.actor.id ? &capture_.item.pose : nullptr; }
     bool Busy() const {
         const auto job = current_.load();
         const auto frame = frame_.load();
@@ -167,10 +171,14 @@ public:
                 if (encoded <= frame->index) return;
                 frame_.store({}); frame.reset();
             }
+            const auto sample_pose = [&](double time) {
+                const auto key=SampleCameraPath(job->route,time);
+                return resolve_sample ? resolve_sample(key) : key;
+            };
             switch (phase_) {
             case 0: {
                 engine.PreviewPreflight();
-                const auto first = SampleCameraPath(job->route,0);
+                const auto first = sample_pose(0);
                 Pose pose; pose.position = first.position; pose.rotation = first.rotation;
                 capture_ = engine.SpawnAuxiliary("/Script/Engine.SceneCapture2D",pose);
                 const auto component = engine.ObjectField(engine.Resolve(capture_.actor),"CaptureComponent2D");
@@ -215,7 +223,7 @@ public:
                 if (before_frame && !before_frame(index,total)) return;
                 if(!game_clock_.AtFrame(engine,index)) return;
                 const double route_time = CameraVideoRouteTime(job->route,index,total);
-                const auto sample = SampleCameraPath(job->route,route_time);
+                const auto sample = sample_pose(route_time);
                 Pose pose; pose.position = sample.position; pose.rotation = sample.rotation;
                 engine.Move(capture_,pose,false);
                 engine.WriteProperty(engine.Resolve(component_),{"FOVAngle","FloatProperty",4},static_cast<float>(sample.fov));

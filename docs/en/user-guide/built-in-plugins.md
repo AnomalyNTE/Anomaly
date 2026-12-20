@@ -135,6 +135,8 @@ When several plugins request the camera, priority runs from **Camera Director �
 
 Builds and previews keyframe camera routes and exports clean H.264 MP4 videos without game HUD or editor overlays. Organized into **Keyframes**, **Coordinates & Time**, and **Video Export** tabs.
 
+Leave the free camera on while framing a shot. Adding or replacing a keyframe records the current position, rotation and FOV. Camera Director keeps the view while paused, after a seek and at the final frame. Choose **Stop** to return control. If an older route saved the player view in place of a shot, reframe and replace that keyframe.
+
 - **Routes & sharing**: capture your current camera pose as keyframes and fine-tune time, position, rotation, and FOV. Import/export JSON routes in absolute or relative-anchor coordinates (check **Import relative route to current camera** to place someone else's route right where you are).
 - **60 FPS & high-quality export**: defaults to `1920×1080`, 60 FPS, 20 Mbps silent MP4 (never overwrites an existing file with the same name). **High quality** mode captures slowly (up to 5 FPS) at 2× supersampling with 4 settling frames per shot, then encodes all 600 frames for a smooth 10-second 60 FPS clip with cleaner edges.
 - **Game time sync**: on by default so characters, vehicles, and animations still move at normal speed during slow capture; turn it off for real-time time-lapse shots.
