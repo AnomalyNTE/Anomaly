@@ -291,6 +291,8 @@ void ChainStop(const StopCause cause, const char* note_key, const char* note_fal
         SetStatusText(TextLocalized("status.stopped_disabled", "Stopped because the master switch is off."));
     } else if (cause == StopCause::Manual) {
         SetStatusText(TextLocalized("status.stopped_manual", "Stopped."));
+    } else if (cause == StopCause::Blocked && note_key != nullptr) {
+        SetStatusText(TextLocalized(note_key, note_fallback != nullptr ? note_fallback : ""));
     }
 }
 
@@ -489,12 +491,12 @@ void ChainTick(const double delta_seconds) {
             if (!state.stage_entered) {
                 state.stage_entered = true;
                 if (!StartFonsChain())
-                    ChainStop(StopCause::Manual, "stage.cafe_failed", "Could not start the one-shop withdrawal");
+                    ChainStop(StopCause::Failed, "stage.cafe_failed", "Could not start the one-shop withdrawal");
                 return;
             }
             const auto result = TickFonsChain();
             if (result == FonsResult::Failed || (result == FonsResult::Pending && StageTimedOut())) {
-                ChainStop(StopCause::Manual, "stage.cafe_blocked",
+                ChainStop(StopCause::Blocked, "stage.cafe_blocked",
                           "Could not verify the award window closed. Close it and run the remaining rewards.");
                 return;
             }
@@ -523,7 +525,7 @@ void ChainTick(const double delta_seconds) {
                 return;
             }
             if (state.reward_failed) {
-                ChainStop(StopCause::Manual, "stage.reward_blocked", "Reward panel unavailable. Close any popups and retry.");
+                ChainStop(StopCause::Blocked, "stage.reward_blocked", "Reward panel unavailable. Close any popups and retry.");
                 return;
             }
             WinLog("daily reward stage finished");
@@ -547,7 +549,7 @@ void ChainTick(const double delta_seconds) {
                 return;
             }
             if (state.reward_failed) {
-                ChainStop(StopCause::Manual, "stage.reward_blocked", "Reward panel unavailable. Close any popups and retry.");
+                ChainStop(StopCause::Blocked, "stage.reward_blocked", "Reward panel unavailable. Close any popups and retry.");
                 return;
             }
             WinLog("periodic reward stage finished");

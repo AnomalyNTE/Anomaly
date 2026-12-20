@@ -554,163 +554,181 @@ AnomalyStatusV1 ANOMALY_CALL Load(const AnomalyHostApiV1* host, void** plugin_co
     if (host == nullptr || plugin_context == nullptr) {
         return {ANOMALY_STATUS_V1_INVALID_ARGUMENT, 0, {}};
     }
-    ResetState();
-    State& state = S();
-    state.host = host;
-    state.core = Query<AnomalyCoreServiceV1>(host, ANOMALY_CORE_SERVICE_V1_ID, 1);
-    if (state.core == nullptr) {
-        return {ANOMALY_STATUS_V1_UNAVAILABLE, 0, {}};
-    }
-    state.ui = Query<AnomalyUiServiceV1>(host, ANOMALY_UI_SERVICE_V1_ID, 1);
-    state.localization =
-        Query<AnomalyLocalizationServiceV1>(host, ANOMALY_LOCALIZATION_SERVICE_V1_ID, 1);
-    BindLocalization(state.localization);
-    state.config = Query<AnomalyConfigServiceV1>(host, ANOMALY_CONFIG_SERVICE_V1_ID, 1);
-    state.json = Query<AnomalyJsonServiceV1>(host, ANOMALY_JSON_SERVICE_V1_ID, 1);
-
-    state.scheduler = Query<AnomalySchedulerServiceV1>(host, ANOMALY_SCHEDULER_SERVICE_V1_ID, 1);
-    state.signature = Query<AnomalySignatureServiceV1>(host, ANOMALY_SIGNATURE_SERVICE_V1_ID, 1);
-    state.ipc = Query<AnomalyIpcServiceV1>(host, ANOMALY_IPC_SERVICE_V1_ID, 1);
-    state.profile = Query<AnomalyProfileServiceV1>(host, ANOMALY_PROFILE_SERVICE_V1_ID, 1);
-    state.names = Query<AnomalyUe5NamesServiceV1>(host, ANOMALY_UE5_NAMES_SERVICE_V1_ID, 1);
-    state.objects = Query<AnomalyUe5ObjectsServiceV1>(host, ANOMALY_UE5_OBJECTS_SERVICE_V1_ID, 1);
-    state.uibuttons =
-        Query<AnomalyNteUiButtonsServiceV1>(host, ANOMALY_NTE_UI_BUTTONS_SERVICE_V1_ID, 1);
-    state.session = Query<AnomalyNteSessionServiceV1>(host, ANOMALY_NTE_SESSION_SERVICE_V1_ID, 1);
-    state.plugin_state =
-        Query<AnomalyPluginStateServiceV1>(host, ANOMALY_PLUGIN_STATE_SERVICE_V1_ID, 1);
-    // 解析宿主 config/plugin-enablement.json 的位置：副本阶段要用它开关副本插件。
-    static_cast<void>(BindCloneEnterControl());
-
-    state.config_store.Bind(state.config, state.json);
-    if (state.config_store.RegisterSchema()) {
-        Settings stored{};
-        if (state.config_store.Read(stored)) {
-            state.settings = stored;
-            WinLog("configuration restored");
-        } else {
-            state.settings_dirty.store(true, std::memory_order_release);
+    try {
+        ResetState();
+        State& state = S();
+        state.host = host;
+        state.core = Query<AnomalyCoreServiceV1>(host, ANOMALY_CORE_SERVICE_V1_ID, 1);
+        if (state.core == nullptr) {
+            return {ANOMALY_STATUS_V1_UNAVAILABLE, 0, {}};
         }
-    } else {
-        WinLog("configuration schema registration failed");
-    }
-    NormalizeSettings(state.settings);
-    if (state.settings.auto_run_pending &&
-        (state.settings.auto_run_pid == 0 && state.settings.auto_run_stamp == 0)) {
-        // 老配置没有会话标记：按「本会话刚勾上」处理，等下次重启游戏再跑，绝不就地触发。
-        const SessionIdentity now = CurrentSession();
-        state.settings.auto_run_pid = now.pid;
-        state.settings.auto_run_stamp = now.stamp;
-        state.settings_dirty.store(true, std::memory_order_release);
-    }
+        state.ui = Query<AnomalyUiServiceV1>(host, ANOMALY_UI_SERVICE_V1_ID, 1);
+        state.localization =
+            Query<AnomalyLocalizationServiceV1>(host, ANOMALY_LOCALIZATION_SERVICE_V1_ID, 1);
+        BindLocalization(state.localization);
+        state.config = Query<AnomalyConfigServiceV1>(host, ANOMALY_CONFIG_SERVICE_V1_ID, 1);
+        state.json = Query<AnomalyJsonServiceV1>(host, ANOMALY_JSON_SERVICE_V1_ID, 1);
 
-    if (state.profile != nullptr && state.json != nullptr && state.core != nullptr) {
-        char error[kLogLineBytes]{};
-        if (LoadCompatibilityProfile(state.profile, state.json, g_profile, error, sizeof(error))) {
-            state.layout = g_profile.layout;
-            state.layout_ready = true;
-            WinLog("compatibility profile loaded");
+        state.scheduler = Query<AnomalySchedulerServiceV1>(host, ANOMALY_SCHEDULER_SERVICE_V1_ID, 1);
+        state.signature = Query<AnomalySignatureServiceV1>(host, ANOMALY_SIGNATURE_SERVICE_V1_ID, 1);
+        state.ipc = Query<AnomalyIpcServiceV1>(host, ANOMALY_IPC_SERVICE_V1_ID, 1);
+        state.profile = Query<AnomalyProfileServiceV1>(host, ANOMALY_PROFILE_SERVICE_V1_ID, 1);
+        state.names = Query<AnomalyUe5NamesServiceV1>(host, ANOMALY_UE5_NAMES_SERVICE_V1_ID, 1);
+        state.objects = Query<AnomalyUe5ObjectsServiceV1>(host, ANOMALY_UE5_OBJECTS_SERVICE_V1_ID, 1);
+        state.uibuttons =
+            Query<AnomalyNteUiButtonsServiceV1>(host, ANOMALY_NTE_UI_BUTTONS_SERVICE_V1_ID, 1);
+        state.session = Query<AnomalyNteSessionServiceV1>(host, ANOMALY_NTE_SESSION_SERVICE_V1_ID, 1);
+        state.plugin_state =
+            Query<AnomalyPluginStateServiceV1>(host, ANOMALY_PLUGIN_STATE_SERVICE_V1_ID, 1);
+        // 解析宿主 config/plugin-enablement.json 的位置：副本阶段要用它开关副本插件。
+        static_cast<void>(BindCloneEnterControl());
+
+        state.config_store.Bind(state.config, state.json);
+        if (state.config_store.RegisterSchema()) {
+            Settings stored{};
+            if (state.config_store.Read(stored)) {
+                state.settings = stored;
+                WinLog("configuration restored");
+            } else {
+                state.settings_dirty.store(true, std::memory_order_release);
+            }
         } else {
-            std::snprintf(state.layout_error, sizeof(state.layout_error), "%s", error);
-            WinLogf("compatibility profile rejected: %s", error);
+            WinLog("configuration schema registration failed");
         }
-    } else {
-        std::snprintf(state.layout_error, sizeof(state.layout_error), "%s",
-                      "anomaly.profile is unavailable");
-        WinLog("anomaly.profile is unavailable");
-    }
-
-    state.first_run_popup = !state.settings.configured;
-    *plugin_context = &state;
-    return {ANOMALY_STATUS_V1_OK, 0, {}};
-}
-
-AnomalyStatusV1 ANOMALY_CALL Start(void*) {
-    ScheduleReload();
-    SetStatusText(TextLocalized("status.ready", "Ready."));
-    WinLog("auto-daily started");
-    return {ANOMALY_STATUS_V1_OK, 0, {}};
-}
-
-AnomalyStatusV1 ANOMALY_CALL Stop(void*, std::uint32_t /*deadline_milliseconds*/) {
-    State& state = S();
-    ChainStop(StopCause::Manual, "stage.stopped_manual", "Stopped");
-    StopWorkerTasks();
-    static_cast<void>(state.config_store.Write(state.settings));
-    WinLog("auto-daily stopped");
-    return {ANOMALY_STATUS_V1_OK, 0, {}};
-}
-
-void ANOMALY_CALL Unload(void*) {
-    State& state = S();
-    ChainStop(StopCause::Manual, "stage.stopped_manual", "Stopped");
-    DungeonCancelPending();
-    StopWorkerTasks();
-    static_cast<void>(state.config_store.Write(state.settings));
-    ResetState();
-}
-
-void ANOMALY_CALL Update(void*, double delta_seconds) {
-    State& state = S();
-    ++state.updates;
-    ++state.tick;
-    ConsumeRequests();
-    // 「下次游戏启动时跑一次」：只有当进程换过一次（真的重启了游戏）才触发。
-    // 同一个进程里热重载插件不算，勾上之后不会立刻执行。
-    if (state.settings.auto_run_pending && state.settings.enabled) {
-        const SessionIdentity now = CurrentSession();
-        const bool armed_here = state.settings.auto_run_pid == now.pid &&
-                                state.settings.auto_run_stamp == now.stamp;
-        if (!armed_here && state.stage == Stage::Idle) {
-            WinLogf("auto run fired: new game session (pid=%u, armed pid=%u)", now.pid,
-                    state.settings.auto_run_pid);
-            // 常驻开关：只把会话标记推进到当前会话（同一次启动内不再重复触发），
-            // 开关本身保持打开，下次启动继续自动运行。
+        NormalizeSettings(state.settings);
+        if (state.settings.auto_run_pending &&
+            (state.settings.auto_run_pid == 0 && state.settings.auto_run_stamp == 0)) {
+            // 老配置没有会话标记：按「本会话刚勾上」处理，等下次重启游戏再跑，绝不就地触发。
+            const SessionIdentity now = CurrentSession();
             state.settings.auto_run_pid = now.pid;
             state.settings.auto_run_stamp = now.stamp;
             state.settings_dirty.store(true, std::memory_order_release);
-            ChainStart(true);
         }
-    }
-    ChainTick(delta_seconds);
-    TickClaimAll();
-    if (state.tick % 600u == 0u && state.layout_ready && !state.engine_ready) {
-        static_cast<void>(EnsureEngine());
+
+        if (state.profile != nullptr && state.json != nullptr && state.core != nullptr) {
+            char error[kLogLineBytes]{};
+            if (LoadCompatibilityProfile(state.profile, state.json, g_profile, error, sizeof(error))) {
+                state.layout = g_profile.layout;
+                state.layout_ready = true;
+                WinLog("compatibility profile loaded");
+            } else {
+                std::snprintf(state.layout_error, sizeof(state.layout_error), "%s", error);
+                WinLogf("compatibility profile rejected: %s", error);
+            }
+        } else {
+            std::snprintf(state.layout_error, sizeof(state.layout_error), "%s",
+                          "anomaly.profile is unavailable");
+            WinLog("anomaly.profile is unavailable");
+        }
+
+        state.first_run_popup = !state.settings.configured;
+        *plugin_context = &state;
+        return {ANOMALY_STATUS_V1_OK, 0, {}};
+    } catch (...) {
+        return {ANOMALY_STATUS_V1_FAILED, 0, {}};
     }
 }
 
+AnomalyStatusV1 ANOMALY_CALL Start(void*) {
+    try {
+        ScheduleReload();
+        SetStatusText(TextLocalized("status.ready", "Ready."));
+        WinLog("auto-daily started");
+        return {ANOMALY_STATUS_V1_OK, 0, {}};
+    } catch (...) {
+        return {ANOMALY_STATUS_V1_FAILED, 0, {}};
+    }
+}
+
+AnomalyStatusV1 ANOMALY_CALL Stop(void*, std::uint32_t /*deadline_milliseconds*/) {
+    try {
+        State& state = S();
+        ChainStop(StopCause::Manual, "stage.stopped_manual", "Stopped");
+        StopWorkerTasks();
+        static_cast<void>(state.config_store.Write(state.settings));
+        WinLog("auto-daily stopped");
+        return {ANOMALY_STATUS_V1_OK, 0, {}};
+    } catch (...) {
+        return {ANOMALY_STATUS_V1_FAILED, 0, {}};
+    }
+}
+
+void ANOMALY_CALL Unload(void*) {
+    try {
+        State& state = S();
+        ChainStop(StopCause::Manual, "stage.stopped_manual", "Stopped");
+        DungeonCancelPending();
+        StopWorkerTasks();
+        static_cast<void>(state.config_store.Write(state.settings));
+        ResetState();
+    } catch (...) {}
+}
+
+void ANOMALY_CALL Update(void*, double delta_seconds) {
+    try {
+        State& state = S();
+        ++state.updates;
+        ++state.tick;
+        ConsumeRequests();
+        // 「下次游戏启动时跑一次」：只有当进程换过一次（真的重启了游戏）才触发。
+        // 同一个进程里热重载插件不算，勾上之后不会立刻执行。
+        if (state.settings.auto_run_pending && state.settings.enabled) {
+            const SessionIdentity now = CurrentSession();
+            const bool armed_here = state.settings.auto_run_pid == now.pid &&
+                                    state.settings.auto_run_stamp == now.stamp;
+            if (!armed_here && state.stage == Stage::Idle) {
+                WinLogf("auto run fired: new game session (pid=%u, armed pid=%u)", now.pid,
+                        state.settings.auto_run_pid);
+                // 常驻开关：只把会话标记推进到当前会话（同一次启动内不再重复触发），
+                // 开关本身保持打开，下次启动继续自动运行。
+                state.settings.auto_run_pid = now.pid;
+                state.settings.auto_run_stamp = now.stamp;
+                state.settings_dirty.store(true, std::memory_order_release);
+                ChainStart(true);
+            }
+        }
+        ChainTick(delta_seconds);
+        TickClaimAll();
+        if (state.tick % 600u == 0u && state.layout_ready && !state.engine_ready) {
+            static_cast<void>(EnsureEngine());
+        }
+    } catch (...) {}
+}
+
 void ANOMALY_CALL Draw(void*, const AnomalyUiServiceV1* ui_service) {
-    const AnomalyUiServiceV1* ui = ui_service != nullptr ? ui_service : S().ui;
-    if (!HAS(ui, AnomalyUiServiceV1, begin_window) || !HAS(ui, AnomalyUiServiceV1, end_window)) return;
-    if (HAS(ui, AnomalyUiServiceV1, set_next_window_size_constraints)) {
-        ui->set_next_window_size_constraints(ui->user, 420.0f, 380.0f, 100000.0f, 100000.0f);
-    }
-    if (HAS(ui, AnomalyUiServiceV1, set_next_window_size)) {
-        ui->set_next_window_size(ui->user, 520.0f, 620.0f, kFirstRunWindowSize);
-    }
-    const std::string title = TextLocalized("window.title", "Auto Daily");
-    if (ui->begin_window(ui->user, Str(title.data(), title.size()), &g_panel_open, 0u) ==
-        0) {
-        // 窗口收起/关掉：设置界面不在画了，后台热读可以恢复。
-        S().settings_ui_milliseconds.store(0, std::memory_order_release);
-        ui->end_window(ui->user);
-        return;
-    }
-    State& state = S();
-    // 标记「设置界面正在画」：Worker 热读看到这个时间戳就不会用磁盘文档覆盖面板里的开关。
-    state.settings_ui_milliseconds.store(SteadyMilliseconds(), std::memory_order_release);
-    DrawStatus(ui);
-    if (HAS(ui, AnomalyUiServiceV1, separator)) ui->separator(ui->user);
-    if (state.first_run_popup || !state.settings.configured) {
-        DrawFirstRun(ui);
-    } else {
-        DrawActions(ui);
+    try {
+        const AnomalyUiServiceV1* ui = ui_service != nullptr ? ui_service : S().ui;
+        if (!HAS(ui, AnomalyUiServiceV1, begin_window) || !HAS(ui, AnomalyUiServiceV1, end_window)) return;
+        if (HAS(ui, AnomalyUiServiceV1, set_next_window_size_constraints)) {
+            ui->set_next_window_size_constraints(ui->user, 420.0f, 380.0f, 100000.0f, 100000.0f);
+        }
+        if (HAS(ui, AnomalyUiServiceV1, set_next_window_size)) {
+            ui->set_next_window_size(ui->user, 520.0f, 620.0f, kFirstRunWindowSize);
+        }
+        const std::string title = TextLocalized("window.title", "Auto Daily");
+        if (ui->begin_window(ui->user, Str(title.data(), title.size()), &g_panel_open, 0u) ==
+            0) {
+            // 窗口收起/关掉：设置界面不在画了，后台热读可以恢复。
+            S().settings_ui_milliseconds.store(0, std::memory_order_release);
+            ui->end_window(ui->user);
+            return;
+        }
+        State& state = S();
+        // 标记「设置界面正在画」：Worker 热读看到这个时间戳就不会用磁盘文档覆盖面板里的开关。
+        state.settings_ui_milliseconds.store(SteadyMilliseconds(), std::memory_order_release);
+        DrawStatus(ui);
         if (HAS(ui, AnomalyUiServiceV1, separator)) ui->separator(ui->user);
-        DrawSettings(ui);
-    }
-    if (HAS(ui, AnomalyUiServiceV1, separator)) ui->separator(ui->user);
-    DrawLogs(ui);
-    ui->end_window(ui->user);
+        if (state.first_run_popup || !state.settings.configured) {
+            DrawFirstRun(ui);
+        } else {
+            DrawActions(ui);
+            if (HAS(ui, AnomalyUiServiceV1, separator)) ui->separator(ui->user);
+            DrawSettings(ui);
+        }
+        if (HAS(ui, AnomalyUiServiceV1, separator)) ui->separator(ui->user);
+        DrawLogs(ui);
+        ui->end_window(ui->user);
+    } catch (...) {}
 }
 
 }  // namespace

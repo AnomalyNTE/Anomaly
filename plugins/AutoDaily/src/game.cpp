@@ -581,8 +581,11 @@ bool SubmitScan() {
     if (service == nullptr) return false;
     State& state = S();
     if (state.pending_request.id != 0) return true;
-    return service->request_scan(service->user, &state.pending_request).code ==
-           ANOMALY_STATUS_V1_OK;
+    if (service->request_scan(service->user, &state.pending_request).code != ANOMALY_STATUS_V1_OK) {
+        state.pending_request = {};
+        return false;
+    }
+    return true;
 }
 
 bool PollRequestDone(AnomalyNteUiButtonRequestSnapshotV1* done) {
@@ -1447,7 +1450,9 @@ void AdvanceRewardStep(const std::uint32_t clicked_in, const bool blocked) {
     const std::uint32_t clicked = clicked_in;
     if (clicked) {
         state.reward_blocked_step = -1;
-        state.reward_tab_rounds = 0;
+        if (table.steps[state.reward_step].mode != 8) {
+            state.reward_tab_rounds = 0;
+        }
         ++state.reward_step;
         if (state.reward_step >= table.count) {
             state.reward_step = -1;
@@ -1571,6 +1576,7 @@ void StartRewardChain(const RewardGroup group) {
     state.reward_step = 0;
     state.reward_retries = kRewardRetries;
     state.reward_close_clicks = 0;
+    state.reward_logged_click = 0;
     state.reward_window_name.clear();
     state.reward_window_scope.clear();
     state.reward_windows.clear();
@@ -1609,13 +1615,39 @@ void TickRewardChain() {
 
     }
     if (done.kind != ANOMALY_NTE_UI_BUTTON_REQUEST_V1_SCAN || done.status != ANOMALY_STATUS_V1_OK) {
-        if (done.kind == ANOMALY_NTE_UI_BUTTON_REQUEST_V1_CLICK && done.status != ANOMALY_STATUS_V1_OK &&
-            state.reward_step == 1 && RewardTable().steps[0].mode == 8) {
-            state.reward_step = 0;
-            state.reward_wait = 15;
+        if (done.kind == ANOMALY_NTE_UI_BUTTON_REQUEST_V1_CLICK) {
+            if (done.status != ANOMALY_STATUS_V1_OK &&
+                state.reward_step == 1 && RewardTable().steps[0].mode == 8) {
+                if (state.reward_tab_rounds < kRewardTabRounds && state.reward_retries > 0) {
+                    ++state.reward_tab_rounds;
+                    --state.reward_retries;
+                    state.reward_step = 0;
+                    WinLogf("reward step %s click rejected (status=%u); retry step 0 (%d/%d)",
+                            step.label, done.status, state.reward_tab_rounds, kRewardTabRounds);
+                    static_cast<void>(SubmitScan());
+                    state.reward_wait = 15;
+                    return;
+                }
+                WinLogf("reward step %s click failed (status=%u); retry budget exhausted",
+                        step.label, done.status);
+                state.reward_failed = true;
+                state.reward_step = -1;
+                return;
+            }
+            // SubmitScan cannot replace an outstanding click. Refresh only after polling it.
+            if (!SubmitScan()) state.reward_wait = 15;
+            return;
         }
-        // SubmitScan cannot replace an outstanding click. Refresh only after polling it.
-        if (!SubmitScan()) state.reward_wait = 15;
+        if (state.reward_retries > 0) {
+            --state.reward_retries;
+            static_cast<void>(SubmitScan());
+            state.reward_wait = 15;
+            return;
+        }
+        WinLogf("reward chain aborted: scan failed repeatedly (status=%u)", done.status);
+        state.reward_failed = true;
+        state.reward_step = -1;
+        SetStatus(TextLocalized("status.reward_broken", "The reward chain stopped because the scan was rejected."));
         return;
     }
     if (step.mode == 3) {
@@ -1706,7 +1738,11 @@ void AbortRewardChain() {
 bool StartFonsChain() {
     State& state = S();
     const auto* service = Buttons();
-    if (!service || !service->status || !service->window_at || !service->button_at || !service->request_click) return false;
+    if (!service || !service->status || !service->window_at || !service->button_at || !service->request_click) {
+        WinLog("fons: ui-buttons service is unavailable");
+        SetStatus(TextLocalized("status.ui_buttons_missing", "The ui-buttons service is unavailable."));
+        return false;
+    }
     CancelPendingRequest();
     if (!ExtractFons()) return false;
     state.fons_running = true;
@@ -1727,6 +1763,7 @@ FonsResult TickFonsChain() {
     if (!state.pending_request.id) {
         if (++state.fons_retries > kFonsDialogTries) {
             WinLog("fons: closure not verified; stopping before rewards");
+            AbortFonsChain();
             return FonsResult::Failed;
         }
         if (!SubmitScan()) state.fons_wait = 15;
@@ -1799,6 +1836,9 @@ FonsResult TickFonsChain() {
             if (priority == 5) click.flags = ANOMALY_NTE_UI_BUTTON_CLICK_V1_FORCE;
             click.button = target.button;
             const auto sent = service->request_click(service->user, &click, &state.pending_request);
+            if (sent.code != ANOMALY_STATUS_V1_OK) {
+                state.pending_request = {};
+            }
             WinLogf("fons: %s window=%s submitted status=%u scan=%d", target.name, current.c_str(),
                     sent.code, state.fons_retries);
         }

@@ -65,6 +65,8 @@ enum class StopCause {
     None = 0,
     Disabled = 2,
     Manual = 3,
+    Failed = 4,
+    Blocked = 5,
 };
 
 struct State {
