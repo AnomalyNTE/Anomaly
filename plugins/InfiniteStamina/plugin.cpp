@@ -1777,6 +1777,12 @@ void CaptureSample(Context& c, Address pawn, Address state, float current, float
                 exit_hook::g_block.store(false, std::memory_order_relaxed);
                 exit_hook::Log("Q_ULTRA_ESCAPE attempt");
                 static_cast<void>(exit_hook::ExitByTags());
+                // The first physical Q press was already rejected while state==2.
+                // We are now state==0; synthesize a fresh Q key tap so the game sees
+                // a new press with the ultimate condition available, entering 升腾之焰.
+                keybd_event(static_cast<BYTE>('Q'), 0x10, KEYEVENTF_KEYUP, 0);
+                keybd_event(static_cast<BYTE>('Q'), 0x10, 0, 0);
+                exit_hook::Log("Q_ULTRA_REPRESS synthetic");
             }
             s_q_prev = q_now;
             // OFF: always remove tags/exit form when state274==2, even after reload or short ON cycle
@@ -2174,6 +2180,6 @@ ANOMALY_SDK_EXPORT AnomalyStatusV1 ANOMALY_CALL AnomalyPluginEntryV1(AnomalyPlug
     if (!out || out->struct_size < sizeof(*out)) return {ANOMALY_STATUS_V1_INVALID_ARGUMENT};
     *out = {sizeof(*out), ANOMALY_PLUGIN_API_V1_MAJOR, ANOMALY_PLUGIN_API_V1_MINOR,
         StringView("nekoniko.infinite-stamina"), StringView("无限耐力"), StringView("NEKONIKO"),
-        StringView("1.4.5"), Load, Start, Stop, Unload, Update, Draw, nullptr};
+        StringView("1.4.6"), Load, Start, Stop, Unload, Update, Draw, nullptr};
     return Ok();
 }
