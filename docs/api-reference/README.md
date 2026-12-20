@@ -10,7 +10,7 @@
 
 | 页面 | 内容 |
 | --- | --- |
-| [生命周期与 Core 服务](lifecycle-and-core.md) | 插件入口、Host API、描述符、`anomaly.core`、`plugin-state`、`localization`、`mods`、`game-lifecycle` |
+| [生命周期与 Core 服务](lifecycle-and-core.md) | 插件入口、Host API、描述符、`anomaly.core`、`plugin-state`、`localization`、`mods`、`game-lifecycle`、`camera-control` |
 | [平台作用域服务](platform-services.md) | `config`、`storage`、`json`、`profile`、`runtime-info`、`diagnostics`、`scheduler`、`commands`、`notifications` |
 | [Interop 与内存](interop-and-memory.md) | `interop.signature`、`interop.hook`、`interop.patch`、内存 grant |
 | [插件间 IPC](ipc.md) | `anomaly.ipc` |
@@ -110,6 +110,7 @@ void*    user;             // 调用每个函数时作为第一个参数回传
 | `anomaly.localization` | 1 | `ui` | [localization](lifecycle-and-core.md#anomalylocalization) |
 | `anomaly.mods` | 1 | `mods` | [mods](lifecycle-and-core.md#anomalymods) |
 | `anomaly.game-lifecycle` | 1 | `game-events` | [game-lifecycle](lifecycle-and-core.md#anomalygame-lifecycle) |
+| `anomaly.camera-control` | 1 | `game-events` | [camera-control](lifecycle-and-core.md#anomalycamera-control) |
 | `anomaly.config` | 1 | `configuration` | [config](platform-services.md#anomalyconfig) |
 | `anomaly.storage` | 1 | `storage` | [storage](platform-services.md#anomalystorage) |
 | `anomaly.json` | 1 | `json` | [json](platform-services.md#anomalyjson) |

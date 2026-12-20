@@ -10,7 +10,7 @@ For a workflow-oriented walkthrough, see [Plugin development](../developer-guide
 
 | Page | Contents |
 | --- | --- |
-| [Lifecycle and Core services](lifecycle-and-core.md) | Plugin entry, Host API, descriptors, `anomaly.core`, `plugin-state`, `localization`, `mods`, `game-lifecycle` |
+| [Lifecycle and Core services](lifecycle-and-core.md) | Plugin entry, Host API, descriptors, `anomaly.core`, `plugin-state`, `localization`, `mods`, `game-lifecycle`, `camera-control` |
 | [Platform scoped services](platform-services.md) | `config`, `storage`, `json`, `profile`, `runtime-info`, `diagnostics`, `scheduler`, `commands`, `notifications` |
 | [Interop and memory](interop-and-memory.md) | `interop.signature`, `interop.hook`, `interop.patch`, memory grants |
 | [Inter-plugin IPC](ipc.md) | `anomaly.ipc` |
@@ -110,6 +110,7 @@ Many functions that return variable-length data use a signature of the form `(..
 | `anomaly.localization` | 1 | `ui` | [localization](lifecycle-and-core.md#anomalylocalization) |
 | `anomaly.mods` | 1 | `mods` | [mods](lifecycle-and-core.md#anomalymods) |
 | `anomaly.game-lifecycle` | 1 | `game-events` | [game-lifecycle](lifecycle-and-core.md#anomalygame-lifecycle) |
+| `anomaly.camera-control` | 1 | `game-events` | [camera-control](lifecycle-and-core.md#anomalycamera-control) |
 | `anomaly.config` | 1 | `configuration` | [config](platform-services.md#anomalyconfig) |
 | `anomaly.storage` | 1 | `storage` | [storage](platform-services.md#anomalystorage) |
 | `anomaly.json` | 1 | `json` | [json](platform-services.md#anomalyjson) |

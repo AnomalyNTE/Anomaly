@@ -158,6 +158,8 @@ public:
     [[nodiscard]] std::vector<ScopedGameStopCleanup> GameStopCleanups(
         const ScopedPluginServiceOwner& owner) const;
 
+    [[nodiscard]] AnomalyStatusV1 RequestCameraControl(PluginScope& scope, std::uint32_t priority);
+
     [[nodiscard]] AnomalyStatusV1 RegisterCommand(
         const ScopedPluginServiceOwner& owner,
         std::string_view name,

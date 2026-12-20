@@ -174,6 +174,8 @@ std::string BuildSnapshot() {
     AppendUnsigned(output, ANOMALY_SCHEDULER_SERVICE_V1_VERSION);
     output.append(",\n    \"ANOMALY_GAME_LIFECYCLE_SERVICE_V1_VERSION\": ");
     AppendUnsigned(output, ANOMALY_GAME_LIFECYCLE_SERVICE_V1_VERSION);
+    output.append(",\n    \"ANOMALY_CAMERA_CONTROL_SERVICE_V1_VERSION\": ");
+    AppendUnsigned(output, ANOMALY_CAMERA_CONTROL_SERVICE_V1_VERSION);
     output.append(",\n    \"ANOMALY_IPC_SERVICE_V1_VERSION\": ");
     AppendUnsigned(output, ANOMALY_IPC_SERVICE_V1_VERSION);
     output.append(",\n    \"ANOMALY_WEBSOCKET_SERVICE_V1_VERSION\": ");
@@ -1074,6 +1076,16 @@ std::string BuildSnapshot() {
          {"user", offsetof(AnomalyGameLifecycleServiceV1, user)},
          {"register_stop_cleanup", offsetof(AnomalyGameLifecycleServiceV1, register_stop_cleanup)},
          {"unregister_stop_cleanup", offsetof(AnomalyGameLifecycleServiceV1, unregister_stop_cleanup)}},
+        false);
+    AppendStruct(
+        output,
+        "AnomalyCameraControlServiceV1",
+        sizeof(AnomalyCameraControlServiceV1),
+        alignof(AnomalyCameraControlServiceV1),
+        {{"struct_size", offsetof(AnomalyCameraControlServiceV1, struct_size)},
+         {"service_version", offsetof(AnomalyCameraControlServiceV1, service_version)},
+         {"user", offsetof(AnomalyCameraControlServiceV1, user)},
+         {"request", offsetof(AnomalyCameraControlServiceV1, request)}},
         false);
     AppendStruct(
         output,
@@ -2624,6 +2636,8 @@ std::string BuildSnapshot() {
         ANOMALY_DIAGNOSTICS_SERVICE_V1_VERSION, "AnomalyDiagnosticsServiceV1", false);
     AppendService(output, ANOMALY_GAME_LIFECYCLE_SERVICE_V1_ID,
         ANOMALY_GAME_LIFECYCLE_SERVICE_V1_VERSION, "AnomalyGameLifecycleServiceV1", false);
+    AppendService(output, ANOMALY_CAMERA_CONTROL_SERVICE_V1_ID,
+        ANOMALY_CAMERA_CONTROL_SERVICE_V1_VERSION, "AnomalyCameraControlServiceV1", false);
     AppendService(output, ANOMALY_SCHEDULER_SERVICE_V1_ID,
         ANOMALY_SCHEDULER_SERVICE_V1_VERSION, "AnomalySchedulerServiceV1", false);
     AppendService(output, ANOMALY_IPC_SERVICE_V1_ID,

@@ -237,3 +237,15 @@ C++ 侧直接用 SDK 的 `anomaly::sdk::Localizer`（`include/anomaly/sdk/locali
 版本 1 提供由插件 Scope 拥有的 `register_stop_cleanup` 与 `unregister_stop_cleanup` 回调，用于在 Stop / Unload 之前恢复游戏状态。插件应在 Load / Start 阶段注册；传入的 `user` 上下文指针必须在 `unregister_stop_cleanup` 成功返回或进入 Unload 之前保持有效。游戏状态只允许在 Game 线程访问。
 
 宿主会先冻结并排空普通回调，随后在生命周期租约保护下，于 Game dispatcher 上按**注册反序**调用已注册的清理回调。清理回调不得执行文件或网络 I/O。若清理失败或超时，宿主会将该插件 generation 置入 quarantine，并将其上下文与 DLL 保留至进程退出。Dispatcher 超时返回后，正在运行的回调仍可能尚未完全结束。
+
+---
+
+## `anomaly.camera-control`
+
+`AnomalyCameraControlServiceV1`（版本 1，需 `game-events`）协调多个插件对玩家视角的独占控制。每个插件 generation 只有一个请求，必须从该代插件自己的 Game 回调中调用，否则返回 `ANOMALY_STATUS_V1_UNAVAILABLE`。
+
+需要控制相机时，每次 Game 更新都调用 `request(user, priority)`，传入正的 `uint32_t` 优先级。数值越大越优先，同级按首次请求顺序处理。只有正优先级请求返回 `ANOMALY_STATUS_V1_OK` 时，插件才能接管视角、旋转、FOV 和相机跟随的场景加载。
+
+`ANOMALY_STATUS_V1_CONFLICT` 表示请求仍在等待。新请求即使优先级更高，也要等当前持有者下次调用时让出控制权。原持有者收到冲突后，必须在本次回调结束前停止覆盖并释放自己占用的相机资源。下次更新可再次请求。
+
+不再需要控制权时，停止覆盖并调用 `request(user, 0)` 撤销请求，等待中的请求也要撤销。宿主回收插件 Scope 时会自动撤销其请求。插件仍需自行恢复所修改的游戏状态，使用 Hook 或场景加载等服务也需要分别声明对应的 capability。

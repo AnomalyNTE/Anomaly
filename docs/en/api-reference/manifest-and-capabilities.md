@@ -94,6 +94,7 @@ Every required (non-optional) service needs the capability listed in the table b
 | `anomaly.plugin-state` | `configuration` |
 | `anomaly.mods` | `mods` |
 | `anomaly.game-lifecycle` | `game-events` |
+| `anomaly.camera-control` | `game-events` |
 | `anomaly.config` | `configuration` |
 | `anomaly.storage` | `storage` |
 | `anomaly.json` | `json` |

@@ -33,6 +33,7 @@ enum class PluginResourceKind : std::uint8_t {
     Json,
     Web,
     GameStopCleanup,
+    CameraControl,
 };
 
 struct PluginResourceRecord {

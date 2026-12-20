@@ -94,6 +94,7 @@ capability 约束**服务可见性与资源归属**（不是 native 代码沙箱
 | `anomaly.plugin-state` | `configuration` |
 | `anomaly.mods` | `mods` |
 | `anomaly.game-lifecycle` | `game-events` |
+| `anomaly.camera-control` | `game-events` |
 | `anomaly.config` | `configuration` |
 | `anomaly.storage` | `storage` |
 | `anomaly.json` | `json` |

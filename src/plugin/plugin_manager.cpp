@@ -1693,6 +1693,7 @@ struct PluginServiceContext {
     AnomalyDiagnosticsServiceV1 diagnostics{};
     AnomalySchedulerServiceV1 scheduler{};
     AnomalyGameLifecycleServiceV1 game_lifecycle{};
+    AnomalyCameraControlServiceV1 camera_control{};
     AnomalyModsServiceV1 mods{};
     std::mutex mods_reload_mutex;
     AnomalyGenerationHandleV1 mods_reload{};
@@ -2789,6 +2790,17 @@ AnomalyStatusV1 ANOMALY_CALL UnregisterGameStopCleanupV1(
     void* user, AnomalyGenerationHandleV1 handle) {
     return InvokeScopedPlatform(user, [&](PluginServiceContext& context) {
         return context.platform->UnregisterGameStopCleanup(ScopedPlatformOwner(context), handle);
+    });
+}
+
+AnomalyStatusV1 ANOMALY_CALL RequestCameraControlV1(void* user, std::uint32_t priority) noexcept {
+    return InvokeScopedPlatform(user, [&](PluginServiceContext& context) {
+        if (g_log_thread_domain.Get() != anomaly::LogThreadDomain::Game ||
+            g_callback_scope.Get() != context.scope.get() ||
+            g_callback_generation.Get() != context.generation) {
+            return StatusV1(ANOMALY_STATUS_V1_UNAVAILABLE, "camera control requires a Game callback");
+        }
+        return context.platform->RequestCameraControl(*context.scope, priority);
     });
 }
 
@@ -3989,6 +4001,11 @@ AnomalyStatusV1 ANOMALY_CALL QueryServiceV1(
         *service = &context->game_lifecycle;
         return StatusV1(ANOMALY_STATUS_V1_OK);
     }
+    if (id == ANOMALY_CAMERA_CONTROL_SERVICE_V1_ID &&
+        minimum_version <= context->camera_control.service_version) {
+        *service = &context->camera_control;
+        return StatusV1(ANOMALY_STATUS_V1_OK);
+    }
     if (id == ANOMALY_IPC_SERVICE_V1_ID &&
         minimum_version <= context->ipc_service.service_version) {
         *service = &context->ipc_service;
@@ -4262,6 +4279,14 @@ struct PluginManager::LoadedPlugin {
     std::shared_ptr<anomaly::PluginScope> scope;
     std::atomic<std::uint64_t> reconciled_window_generation{0};
     std::atomic<std::uint64_t> reconciled_persistence_epoch{0};
+
+    void MarkFaulted() {
+        faulted = true;
+        // This generation will no longer receive Game updates to yield its
+        // request. Withdraw only the host reservation, without calling the DLL.
+        if (scope && service_context.platform)
+            static_cast<void>(service_context.platform->RequestCameraControl(*scope, 0));
+    }
 };
 
 struct UiResourceWorkerGate final {
@@ -4986,6 +5011,9 @@ bool PluginManager::Activate(LoadedPlugin& plugin) {
     plugin.service_context.game_lifecycle = {
         sizeof(AnomalyGameLifecycleServiceV1), ANOMALY_GAME_LIFECYCLE_SERVICE_V1_VERSION,
         &plugin.service_context, RegisterGameStopCleanupV1, UnregisterGameStopCleanupV1};
+    plugin.service_context.camera_control = {
+        sizeof(AnomalyCameraControlServiceV1), ANOMALY_CAMERA_CONTROL_SERVICE_V1_VERSION,
+        &plugin.service_context, RequestCameraControlV1};
     plugin.service_context.ipc_service = {
         sizeof(AnomalyIpcServiceV1), ANOMALY_IPC_SERVICE_V1_VERSION,
         &plugin.service_context, RegisterIpcEndpointV1, UnregisterIpcEndpointV1,
@@ -5877,7 +5905,7 @@ bool PluginManager::UnloadIndicesWithDeadline(
 
         if (quarantine) {
             all_stopped = false;
-            plugin.faulted = true;
+            plugin.MarkFaulted();
             plugin.view.state = "quarantined";
             plugin.view.status_reason = quarantine_reason;
             const std::size_t in_flight = scope == nullptr ? 0 : scope->InFlightCallbacks();
@@ -6207,7 +6235,7 @@ void PluginManager::GameUpdate(double delta_seconds) {
         bool fault{};
         try { plugin->descriptor_v1.on_update(plugin->plugin_context, delta_seconds); } catch (...) {
             fault = true;
-            plugin->faulted = true;
+            plugin->MarkFaulted();
             plugin->view.status_reason = "Update callback raised an exception";
             Log(ANOMALY_CORE_LOG_LEVEL_V1_ERROR, "exception in ABI v1 update: " + plugin->view.id);
         }
@@ -6458,7 +6486,6 @@ void PluginManager::Draw(void* imgui_context) {
             }
         } catch (...) {
             fault = true;
-            plugin.faulted = true;
             plugin.view.status_reason =
                 kind == PluginCallbackEvidenceKind::Overlay
                     ? "Overlay callback raised an exception"
@@ -6469,10 +6496,10 @@ void PluginManager::Draw(void* imgui_context) {
         plugin.ui_proxy_context.overlay_only = false;
         if (ui_stack_fault) {
             fault = true;
-            plugin.faulted = true;
             plugin.view.status_reason =
                 "Render callback left the UI stack unbalanced";
         }
+        if (fault) plugin.MarkFaulted();
         const double elapsed = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - started).count();
         CallbackMetrics& metrics = kind == PluginCallbackEvidenceKind::Overlay
@@ -7101,6 +7128,8 @@ PluginRuntimeDiagnosticsSnapshot PluginManager::DiagnosticsSnapshot() const {
                     plugin.service_context.scheduler.service_version, true},
                 ServiceCandidate{ANOMALY_GAME_LIFECYCLE_SERVICE_V1_ID,
                     plugin.service_context.game_lifecycle.service_version, true},
+                ServiceCandidate{ANOMALY_CAMERA_CONTROL_SERVICE_V1_ID,
+                    plugin.service_context.camera_control.service_version, true},
                 ServiceCandidate{ANOMALY_IPC_SERVICE_V1_ID,
                     plugin.service_context.ipc_service.service_version, true},
                 ServiceCandidate{ANOMALY_COMMANDS_SERVICE_V1_ID,

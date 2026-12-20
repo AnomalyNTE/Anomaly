@@ -1,4 +1,5 @@
 #include "anomaly/scoped_platform_services.hpp"
+#include "camera_control.hpp"
 
 #include "anomaly/hook_manager.hpp"
 #include "anomaly/reliable_storage.hpp"
@@ -415,6 +416,7 @@ public:
     std::unordered_map<std::wstring, std::shared_ptr<SignatureUpdater>> signature_updaters_;
     std::shared_ptr<ResourceLedger> ledger_;
     std::unique_ptr<HookManager> hooks_;
+    CameraControlRegistry cameras_;
     std::chrono::steady_clock::time_point started_;
 
     mutable std::mutex mutex_;
@@ -1184,6 +1186,10 @@ AnomalyStatusV1 ScopedPlatformServices::UnregisterGameStopCleanup(
     if (!Owns(state, owner, handle)) return Status(ANOMALY_STATUS_V1_NOT_FOUND, "game cleanup handle is stale");
     return owner.scope->Release(handle.id)
         ? Status(ANOMALY_STATUS_V1_OK) : Status(ANOMALY_STATUS_V1_NOT_FOUND);
+}
+
+AnomalyStatusV1 ScopedPlatformServices::RequestCameraControl(PluginScope& scope, std::uint32_t priority) {
+    return Status(impl_->cameras_.Request(scope, priority));
 }
 
 std::vector<ScopedGameStopCleanup> ScopedPlatformServices::GameStopCleanups(

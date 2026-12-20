@@ -216,3 +216,15 @@ On the C++ side use the SDK's `anomaly::sdk::Localizer` (`include/anomaly/sdk/lo
 Version 1 provides scope-owned `register_stop_cleanup` and `unregister_stop_cleanup` callbacks for restoring game state before Stop/Unload. Register during Load/Start; the callback `user` pointer must remain valid until unregister succeeds or Unload begins. Game state may be accessed only on the Game thread.
 
 The host freezes and drains ordinary callbacks, then invokes cleanups in reverse registration order on the Game dispatcher under a lifecycle lease. Cleanup callbacks must not perform file or network I/O. Failure or timeout quarantines the plugin generation and retains its context and DLL until process teardown. A callback may still be finishing after a dispatcher timeout.
+
+---
+
+## `anomaly.camera-control`
+
+`AnomalyCameraControlServiceV1` (version 1, requires `game-events`) coordinates exclusive control of the player view. Each plugin generation has one request. Calls outside that generation's own Game callbacks return `ANOMALY_STATUS_V1_UNAVAILABLE`.
+
+Call `request(user, priority)` on every Game update while you need the camera. Supply a positive `uint32_t` priority. Higher values take precedence, with earlier requests first on ties. Only a positive request returning `ANOMALY_STATUS_V1_OK` grants control of the view, rotation, FOV and camera-based streaming.
+
+`ANOMALY_STATUS_V1_CONFLICT` keeps the request pending. Even a higher-priority requester must wait for the current owner to yield on its next call. An owner receiving a conflict must stop its overrides and release its own camera resources before returning from that callback. It can request control again on the next update.
+
+When you no longer need the camera, stop your overrides and call `request(user, 0)` to withdraw any active or pending request. Scope teardown automatically withdraws the request. The plugin remains responsible for restoring any game state it changed. Hooks and streaming services still require their own capabilities.
