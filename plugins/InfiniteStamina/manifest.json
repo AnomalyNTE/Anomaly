@@ -1,25 +1,74 @@
 {
   "schemaVersion": 2,
-  "id": "anomaly.infinite-stamina",
-  "name": "Infinite Stamina",
-  "description": "Keeps the local player's movement stamina full while enabled",
-  "author": "Anomaly",
+  "id": "nekoniko.infinite-stamina",
+  "name": "无限耐力",
+  "description": "真红常驻升腾之焰和无限冲刺",
+  "author": "NEKONIKO",
   "license": "AGPL-3.0-only",
-  "version": "1.0.0",
+  "version": "1.4.3",
   "entry": "plugin.dll",
-  "api": {"major": 1, "minMinor": 0, "maxMinor": 0},
-  "games": ["nte"],
-  "builds": ["nte-*"],
+  "api": {
+    "major": 1,
+    "minMinor": 0,
+    "maxMinor": 0
+  },
+  "games": [
+    "nte"
+  ],
+  "builds": [
+    "nte-*"
+  ],
   "loadPhase": "game-ready",
   "services": [
-    {"id": "anomaly.core", "minVersion": 1},
-    {"id": "anomaly.localization", "minVersion": 1},
-    {"id": "anomaly.ue5.names", "minVersion": 1},
-    {"id": "anomaly.ue5.objects", "minVersion": 1},
-    {"id": "anomaly.ue5.process-event", "minVersion": 1},
-    {"id": "anomaly.nte.player", "minVersion": 1},
-    {"id": "anomaly.profile", "minVersion": 1},
-    {"id": "anomaly.json", "minVersion": 1}
+    {
+      "id": "anomaly.core",
+      "minVersion": 1
+    },
+    {
+      "id": "anomaly.game-lifecycle",
+      "minVersion": 1
+    },
+    {
+      "id": "anomaly.localization",
+      "minVersion": 1
+    },
+    {
+      "id": "anomaly.ue5.names",
+      "minVersion": 1
+    },
+    {
+      "id": "anomaly.ue5.objects",
+      "minVersion": 1
+    },
+    {
+      "id": "anomaly.ue5.process-event",
+      "minVersion": 1
+    },
+    {
+      "id": "anomaly.nte.player",
+      "minVersion": 1
+    },
+    {
+      "id": "anomaly.profile",
+      "minVersion": 1
+    },
+    {
+      "id": "anomaly.json",
+      "minVersion": 1
+    },
+    {
+      "id": "anomaly.ui",
+      "minVersion": 1
+    }
   ],
-  "capabilities": ["ui", "memory-read", "memory-write", "ue5-names", "ue5-objects", "game-events", "nte-player-snapshot", "json"]
+  "capabilities": [
+    "ui",
+    "memory-read",
+    "memory-write",
+    "ue5-names",
+    "ue5-objects",
+    "game-events",
+    "nte-player-snapshot",
+    "json"
+  ]
 }
