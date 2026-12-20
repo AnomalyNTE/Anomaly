@@ -65,6 +65,8 @@ enum class StopCause {
     None = 0,
     Disabled = 2,
     Manual = 3,
+    Failed = 4,
+    Blocked = 5,
 };
 
 struct State {
@@ -163,7 +165,9 @@ struct State {
     std::uint32_t dungeon_log_runs{};
 
     // 一咖舍链路（RPC + 清弹窗）
-    int fons_chain{};
+    bool fons_running{};
+    bool fons_seen{};
+    int fons_clear_scans{};
     int fons_wait{};
     int fons_retries{};  // 等弹窗出现时的重扫次数
     std::uint64_t updates{};
@@ -172,6 +176,7 @@ struct State {
 
     // 领奖链（两条链路共用一套步骤游标，同一时刻只会跑一条）
     int reward_table{};  // 0 = 每日活跃奖励 1 = 环期任务奖励
+    bool reward_failed{};
     int reward_step{-1};
     int reward_wait{};
     int reward_retries{};

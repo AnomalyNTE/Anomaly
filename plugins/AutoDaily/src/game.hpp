@@ -59,9 +59,9 @@ bool HudReady();
 void LogWaitCandidates();
 
 // ---- 一咖舍链路（RPC 提取 + 清弹窗）----
-void StartFonsChain();
-void TickFonsChain();
-bool FonsChainBusy();
+bool StartFonsChain();
+enum class FonsResult { Pending, Closed, Failed };
+FonsResult TickFonsChain();
 void AbortFonsChain();
 
 // 「一键日常」：优先反射领取；控件没出现就发 F1 打开面板，等一会儿再领。
