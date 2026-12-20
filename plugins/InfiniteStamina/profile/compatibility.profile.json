@@ -3,7 +3,7 @@
   "game": "nte",
   "module": "HTGame.exe",
   "section": ".text",
-  "contract": "infinite-stamina-v1",
+  "contract": "infinite-stamina-v2",
   "layout": {
     "objectClass": 16,
     "objectName": 24,
@@ -17,13 +17,91 @@
     "propertyArrayDim": 48,
     "propertyElementSize": 52,
     "propertyOffset": 68,
+    "boolByteOffset": 113,
+    "boolByteMask": 114,
     "objectInternalIndex": 12,
     "objectOuter": 32,
     "structChildren": 72,
     "ufieldNext": 40,
     "functionNumParms": 180,
     "functionParmsSize": 182,
-    "functionReturnOffset": 184
+    "functionReturnOffset": 184,
+    "arrayNum": 8,
+    "attributeBaseValue": 8,
+    "attributeCurrentValue": 12,
+    "attributeDataSize": 16
   },
-  "symbols": []
+  "symbols": [
+    {
+      "name": "modify-strength-no-drain",
+      "candidates": [
+        {
+          "pattern": "0F 84 30 01 00 00 48 8B CB F3 0F 11 B3 ?? ?? 00 00 E8 ?? ?? ?? ?? 84 C0 74 0C 41 0F 28 C8 48 8B CB E8",
+          "entry": "0F 84 30 01 00 00 48 8B CB F3 0F 11 B3",
+          "values": {
+            "branchTargetDispOffset": 2,
+            "strengthCurrentDispOffset": 13
+          }
+        }
+      ]
+    },
+    {
+      "name": "show-strength-bar",
+      "candidates": [
+        {
+          "pattern": "40 53 48 83 EC 50 80 B9 C8 0F 00 00 00 48 8B D9 74 74 48 8B 91 A8 0F 00 00 E8 ?? ?? ?? ?? 48 8B 93 B0 0F 00 00 48 8B CB E8 ?? ?? ?? ?? 84 C0 75 55",
+          "entry": "40 53 48 83 EC 50 80 B9 C8 0F 00 00 00 48 8B D9",
+          "values": {}
+        }
+      ]
+    },
+    {
+      "name": "shinku-state-setter",
+      "candidates": [
+        {
+          "pattern": "33 C0 BA 02 00 00 00 45 85 C0 0F 4F C2 0F 9F C2 89 ?? 74 02 00 00 E9",
+          "entry": "33 C0 BA 02 00 00 00 45 85 C0 0F 4F C2 0F 9F C2 89",
+          "values": {
+            "stateOffset": 628,
+            "stateDispOffset": 18
+          }
+        }
+      ]
+    },
+    {
+      "name": "buff-remove",
+      "candidates": [
+        {
+          "pattern": "40 55 57 48 81 EC B8 00 00 00 48 83 79 18 00 48 8B EA 48 8B F9 75 2A 80 3D ?? ?? ?? ?? 02 0F 82",
+          "entry": "40 55 57 48 81 EC B8 00 00 00 48 83 79 18 00 48 8B EA",
+          "values": {
+            "elemDef": 24,
+            "containerOwner": 264
+          }
+        }
+      ]
+    },
+    {
+      "name": "update-tag-map",
+      "candidates": [
+        {
+          "pattern": "48 89 5C 24 08 48 89 74 24 10 55 57 41 54 41 56 41 57 48 8B EC 48 83 EC 50 45 8B E0 4C 8B FA 48 8B F1 45 85 C0 7E 5E 33 FF 8B DF 0F 1F 44 00 00 85 DB 0F 88",
+          "entry": "48 89 5C 24 08 48 89 74 24 10 55 57 41 54 41 56 41 57 48 8B EC 48 83 EC 50",
+          "values": {
+            "effectGrantedTags": 2592
+          }
+        }
+      ]
+    },
+    {
+      "name": "set-max-walk-speed",
+      "candidates": [
+        {
+          "pattern": "F3 0F 10 81 88 02 00 00 F3 0F 5C C1 0F 54 05 ?? ?? ?? ?? 0F 2F 05 ?? ?? ?? ?? 76 08 F3 0F 11 89 88 02 00 00 C3",
+          "entry": "F3 0F 10 81 88 02 00 00 F3 0F 5C C1 0F 54 05",
+          "values": {}
+        }
+      ]
+    }
+  ]
 }
