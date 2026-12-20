@@ -1768,6 +1768,17 @@ void CaptureSample(Context& c, Address pawn, Address state, float current, float
             s_prev_hold = hold; s_prev_always = always; s_prev_intent = intent;
             exit_hook::g_always.store(always, std::memory_order_relaxed);
             exit_hook::g_block.store(hold, std::memory_order_relaxed);
+            // Q ultimate also enters 升腾之焰; when ON is permanently in-form, the game's
+            // ultimate availability check fails. On a fresh Q press, leave the form for this
+            // instant so the Q cast can run and re-enter the form; ON resumes permanently after.
+            static bool s_q_prev = false;
+            const bool q_now = (GetAsyncKeyState('Q') & 0x8000) != 0;
+            if (always && in_form && q_now && !s_q_prev) {
+                exit_hook::g_block.store(false, std::memory_order_relaxed);
+                exit_hook::Log("Q_ULTRA_ESCAPE attempt");
+                static_cast<void>(exit_hook::ExitByTags());
+            }
+            s_q_prev = q_now;
             // OFF: always remove tags/exit form when state274==2, even after reload or short ON cycle
             // where no RageMove Remove has been preserved yet.
             if (!always && in_form && exit_hook::ReadState274() == 2 &&
@@ -2163,6 +2174,6 @@ ANOMALY_SDK_EXPORT AnomalyStatusV1 ANOMALY_CALL AnomalyPluginEntryV1(AnomalyPlug
     if (!out || out->struct_size < sizeof(*out)) return {ANOMALY_STATUS_V1_INVALID_ARGUMENT};
     *out = {sizeof(*out), ANOMALY_PLUGIN_API_V1_MAJOR, ANOMALY_PLUGIN_API_V1_MINOR,
         StringView("nekoniko.infinite-stamina"), StringView("无限耐力"), StringView("NEKONIKO"),
-        StringView("1.4.4"), Load, Start, Stop, Unload, Update, Draw, nullptr};
+        StringView("1.4.5"), Load, Start, Stop, Unload, Update, Draw, nullptr};
     return Ok();
 }
