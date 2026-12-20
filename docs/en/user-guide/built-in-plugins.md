@@ -301,6 +301,18 @@ Enable the plugin and press **`K`** to open the vehicle menu (no developer mode 
 - Tune speed (**0.05×–100×**), torque, and tire grip, keep land vehicles at full durability, and batch-tune nearby non-player vehicles.
 - Active only in verified local worlds — silently pauses in online PVP or multiplayer racing rooms and resumes automatically when you return. Click **Restore defaults** before disabling if you want your current car's handling reverted immediately.
 
+### AutoDrive
+
+`anomaly.auto-drive`
+
+In a local solo world, sit in the driver's seat, face along the route and turn off Vehicle Flight. AutoDrive steers, accelerates and brakes using the current car's controls. Routes are temporary and must be set again after reloading or changing worlds.
+
+- Call `anomaly.auto-drive.set_route` with `points` (an array of world-space `[x,y,z]` positions in centimeters), `speed_kmh` (10–260) and `loop`. For a high-performance car, `push: true` allows faster cornering and later braking. Actual speed depends on the car and the route.
+- Check `local_world`, `vehicle` and `on_route` in `anomaly.auto-drive.status`, then call `anomaly.auto-drive.start` with an optional `timeout_seconds` (1–600). Monitor distance along the route in `progress_cm` and lateral error in `error_cm`.
+- Use `anomaly.auto-drive.stop` to brake to a halt or pass `release: true` for immediate handover. W, A, S, D, Space or Esc also return control. Route following does not avoid obstacles.
+- Read position, yaw, speed and time with `anomaly.auto-drive.telemetry`. Interpret `rows` using `columns`, then pass `next_offset` as `offset` until it is null. Pages hold up to 256 rows. The first 60,000 position changes are retained until a new start, route or world. For lap timing, use the difference in `realtime_ms` between two crossings in the same direction with video export off. Frame-by-frame export increases elapsed wall time.
+- To film independently of the player view, enable `follow_vehicle` in [CameraDirector](../../../plugins/CameraDirector/assets/mcp-guide.md) and use vehicle-relative camera keyframes.
+
 ### CreativeMode
 
 `anomaly.creative-mode`

@@ -301,6 +301,18 @@ FF14 风格的只读实时 DPS 统计工具，开启后会启动随包的独立�
 - 支持将车速调至 **0.05×～100×**、调节扭矩与轮胎抓地力、保持陆地载具满耐久，以及批量调校附近非玩家载具。
 - 仅在本地世界生效，进入联机 PVP 或多人竞速房间时会自动静默暂停，返回本地世界自动恢复。停用插件前如需恢复当前车辆手感，请先点 **恢复默认设置**。
 
+### 自动驾驶
+
+`anomaly.auto-drive`
+
+在本地单人世界坐进汽车驾驶位，车头对准行驶方向，关闭载具飞行，再通过 MCP 下发路线。插件使用油门、刹车和转向驾驶当前车辆。路线只在当前场景有效，重载后需要重新下发。
+
+- 先调用 `anomaly.auto-drive.set_route`，传入 `points`（世界厘米坐标 `[x,y,z]` 的数组）、`speed_kmh`（10–260）、`loop`（闭环）和可选的 `push`。高性能车可设 `push: true` 提高过弯速度并推迟制动，实际速度受车辆和弯道限制。
+- 用 `anomaly.auto-drive.status` 确认 `local_world`、`vehicle` 和 `on_route` 为真，再调用 `anomaly.auto-drive.start`。可用 `timeout_seconds` 将驾驶时限设为 1–600 秒。状态中的 `progress_cm` 是沿路线的里程，`error_cm` 是横向偏差。
+- 调用 `anomaly.auto-drive.stop` 刹停，传入 `release: true` 则立即交还控制。按 W、A、S、D、空格或 Esc 也可接管。车辆只跟随路线，不会主动避让障碍物。
+- 用 `anomaly.auto-drive.telemetry` 读取最近一次驾驶的位置、朝向、车速和时间。每页最多 256 行，按 `columns` 解析 `rows`，将 `next_offset` 传给下一次的 `offset`，直到返回 null。单次最多保留 60,000 条位置变化，重新启动、设置路线或离开地图会清空。要测圈速，请在未导出视频时用同方向两次过线的 `realtime_ms` 差值，逐帧导出会延长现实用时。
+- 拍摄时可使用[镜头导演](../../plugins/CameraDirector/assets/mcp-guide.md)的 `follow_vehicle`，在车身局部坐标系中独立运镜。
+
 ### 创造模式
 
 `anomaly.creative-mode`

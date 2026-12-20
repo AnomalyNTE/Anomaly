@@ -1,0 +1,27 @@
+{
+  "schemaVersion": 1,
+  "locale": "zh-CN",
+  "messages": {
+    "window.title": "自动驾驶",
+    "plugin.description": "沿 MCP 下发的路线驾驶本地玩家的汽车，使用正常转向、油门和制动",
+    "mcp.status": "驾驶状态",
+    "mcp.status_help": "读取当前车辆位置、朝向、车速、路线进度和转向控制量，位置单位为世界厘米",
+    "mcp.telemetry": "驾驶轨迹",
+    "mcp.telemetry_help": "分页读取最近一次驾驶的位置变化，最多保留前六万条，时间为自起步开始的单调实时时间毫秒与插件累计秒数，重新设置路线、启动或切换世界会清空记录",
+    "mcp.route": "设置路线",
+    "mcp.route_help": "按世界厘米提交路线，限速单位为千米每小时，闭环行驶到停止或超时，驾驶高性能跑车可传 push=true 提高弯速并推迟刹车，仅本次路线有效",
+    "mcp.start": "开始驾驶",
+    "mcp.start_help": "从当前车辆附近的路线位置开始，需先驾驶本地汽车朝向路线前方，按 W、A、S、D、空格或 Esc 可接管",
+    "mcp.stop": "停止驾驶",
+    "mcp.stop_help": "减速停车后交还控制，传入 release=true 可立即交还控制",
+    "error.invalid": "请检查坐标、速度、时间和路线参数",
+    "error.busy": "请先停止自动驾驶",
+    "error.route": "请先在当前地图设置路线",
+    "error.vehicle": "请先在路线附近驾驶本地汽车",
+    "error.world": "自动驾驶仅限通过校验的本地单人世界",
+    "error.direction": "车辆偏离路线、方向不符或车身翻转，请先调整车辆",
+    "error.api": "车辆控制接口未通过校验，请查看 unavailable 字段",
+    "error.manual": "请先松开驾驶按键",
+    "error.release": "未能释放车辆控制，请手动接管"
+  }
+}
