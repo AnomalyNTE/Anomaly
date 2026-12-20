@@ -42,10 +42,10 @@ constexpr const char* kIngameMarkers[] = {
 };
 // 弹窗有打开动画，每一步最多重扫这么多次再放弃。
 constexpr int kFonsDialogTries = 20;
-// 第 2 步的 ButtonDeactivate 已经把领奖弹窗连同外层窗口一起关掉了，所以第 3 步要找的
-// WB_CommonDeactivate 通常并不存在。日志里三次运行都等满 20 次重扫才跳过（27–33 秒），
-// 这里只留两次探测：动画还没播完时仍能等到，窗口已经关掉时立刻结束。
-constexpr int kFonsExitTries = 2;
+// The income details are a non-blocking subwindow. The HUD can still be clickable.
+constexpr char kIncomeWindow[] = "UI_StoreBrandIncomeDetails_C";
+constexpr char kAwardsWindow[] = "UI_CommonAwardsPopUpWindows_C";
+constexpr char kAwardsLayer[] = "AwardsPreview_Stack";
 
 struct ClaimTarget {
     const char* base;
@@ -148,9 +148,7 @@ constexpr int kRewardRetries = 5;
 // 奖励确认框的探测次数。奖励已领完时游戏不弹「获得奖励」，这一步每次都重试满 5 次才放弃，
 // 日志里三次运行都是这样白等 9–10 秒。确认框在同一次点击后很快就出现，两次探测足够。
 constexpr int kRewardConfirmTries = 2;
-// 关窗步骤的点击预算。宿主的窗口可见性字段在面板收起后仍报 VISIBLE（实测 flags 全程
-// 不变），所以这一步无法靠状态判断「关掉了没有」，只能点满预算后收手。实际上一两次点击
-// 窗口就已收起，余下的点击都是白等，因此把预算降到 4 次。
+// Bound repeated closing attempts even when the host accepts a click without dismissing the window.
 constexpr int kRewardCloseRetries = 4;
 
 // ---------------------------------------------------------------------------
@@ -376,7 +374,7 @@ bool CallNoArg(const std::uintptr_t object, const std::uintptr_t function) {
 
 const AnomalyNteUiButtonsServiceV1* Buttons() {
     const AnomalyNteUiButtonsServiceV1* service = S().uibuttons;
-    if (service == nullptr || service->request_scan == nullptr) return nullptr;
+    if (!service || service->struct_size < sizeof(*service) || !service->request_scan || !service->request_snapshot) return nullptr;
     return service;
 }
 
@@ -583,8 +581,11 @@ bool SubmitScan() {
     if (service == nullptr) return false;
     State& state = S();
     if (state.pending_request.id != 0) return true;
-    return service->request_scan(service->user, &state.pending_request).code ==
-           ANOMALY_STATUS_V1_OK;
+    if (service->request_scan(service->user, &state.pending_request).code != ANOMALY_STATUS_V1_OK) {
+        state.pending_request = {};
+        return false;
+    }
+    return true;
 }
 
 bool PollRequestDone(AnomalyNteUiButtonRequestSnapshotV1* done) {
@@ -1449,7 +1450,9 @@ void AdvanceRewardStep(const std::uint32_t clicked_in, const bool blocked) {
     const std::uint32_t clicked = clicked_in;
     if (clicked) {
         state.reward_blocked_step = -1;
-        state.reward_tab_rounds = 0;
+        if (table.steps[state.reward_step].mode != 8) {
+            state.reward_tab_rounds = 0;
+        }
         ++state.reward_step;
         if (state.reward_step >= table.count) {
             state.reward_step = -1;
@@ -1463,6 +1466,7 @@ void AdvanceRewardStep(const std::uint32_t clicked_in, const bool blocked) {
         WinLogf("reward step done: %s", table.steps[state.reward_step - 1].label);
         BeginRetryBudget();
         if (!SubmitScan()) {
+            state.reward_failed = true;
             state.reward_step = -1;
             WinLog("reward chain aborted: scan request rejected");
             SetStatus(TextLocalized("status.reward_broken", "The reward chain stopped because the scan was rejected."));
@@ -1496,14 +1500,19 @@ void AdvanceRewardStep(const std::uint32_t clicked_in, const bool blocked) {
         return;
     }
     if (failed.required && state.reward_tab_rounds < kRewardTabRounds) {
-        // 面板没开出来或页面没切过去：退回切页那一步重来，别把后面的领取步骤空点掉。
         ++state.reward_tab_rounds;
-        WinLogf("reward step %s not actionable; back to the tab step %d (%d/%d)", failed.label,
-                table.tab_step, state.reward_tab_rounds, kRewardTabRounds);
-        state.reward_step = table.tab_step;
+        state.reward_step = failed.mode == 8 ? 0 : table.tab_step;
+        WinLogf("reward step %s not actionable; retry step %d (%d/%d)", failed.label,
+                state.reward_step, state.reward_tab_rounds, kRewardTabRounds);
         BeginRetryBudget();
         state.reward_blocked_step = -1;
         if (SubmitScan()) state.reward_wait = 30;
+        return;
+    }
+    if (failed.required) {
+        WinLogf("reward prerequisite failed: %s", failed.label);
+        state.reward_failed = true;
+        state.reward_step = -1;
         return;
     }
     WinLogf("reward step skipped: %s", failed.label);
@@ -1517,6 +1526,7 @@ void AdvanceRewardStep(const std::uint32_t clicked_in, const bool blocked) {
     }
     BeginRetryBudget();
     if (!SubmitScan()) {
+        state.reward_failed = true;
         state.reward_step = -1;
         WinLog("reward chain aborted: scan request rejected");
         SetStatus(TextLocalized("status.reward_broken", "The reward chain stopped because the scan was rejected."));
@@ -1548,11 +1558,12 @@ void StartRewardChain(const RewardGroup group) {
     State& state = S();
     // 控件链由宿主 ui-buttons 服务完成反射，插件自身不需要引擎签名：
     // profile 不可用时这条链路仍然可用。
+    if (state.reward_step >= 0) return;
+    state.reward_failed = true;
     if (Buttons() == nullptr) {
         SetStatus(TextLocalized("status.ui_buttons_missing", "The ui-buttons service is unavailable."));
         return;
     }
-    if (state.reward_step >= 0) return;
     const int table_index = group == RewardGroup::Periodic ? kRewardTablePeriodic : kRewardTableDaily;
     const RewardTableDef& table = RewardTableFor(table_index);
     CancelPendingRequest();
@@ -1560,10 +1571,12 @@ void StartRewardChain(const RewardGroup group) {
         SetStatus(TextLocalized("status.scan_rejected", "The scan request was rejected; try again later."));
         return;
     }
+    state.reward_failed = false;
     state.reward_table = table_index;
     state.reward_step = 0;
     state.reward_retries = kRewardRetries;
     state.reward_close_clicks = 0;
+    state.reward_logged_click = 0;
     state.reward_window_name.clear();
     state.reward_window_scope.clear();
     state.reward_windows.clear();
@@ -1585,9 +1598,13 @@ void TickRewardChain() {
         --state.reward_wait;
         return;
     }
+    if (!state.pending_request.id) {
+        if (!SubmitScan()) state.reward_wait = 15;
+        return;
+    }
     if (!PollRequestDone(&done)) return;
     const RewardStep& step = RewardTable().steps[state.reward_step];
-    if (step.mode == 7 && done.kind == ANOMALY_NTE_UI_BUTTON_REQUEST_V1_CLICK &&
+    if (step.mode == 7 && state.reward_close_clicks && done.kind == ANOMALY_NTE_UI_BUTTON_REQUEST_V1_CLICK &&
         done.request.id != 0 && state.reward_logged_click != state.reward_close_clicks) {
         // 宿主到底有没有真的执行这次点击：被拒绝会带 reasons，被接受则是 CLICK_ACCEPTED。
         state.reward_logged_click = state.reward_close_clicks;
@@ -1596,6 +1613,42 @@ void TickRewardChain() {
                 done.status, done.outcome, done.reasons,
                 done.detail[0] != '\0' ? done.detail : "-");
 
+    }
+    if (done.kind != ANOMALY_NTE_UI_BUTTON_REQUEST_V1_SCAN || done.status != ANOMALY_STATUS_V1_OK) {
+        if (done.kind == ANOMALY_NTE_UI_BUTTON_REQUEST_V1_CLICK) {
+            if (done.status != ANOMALY_STATUS_V1_OK &&
+                state.reward_step == 1 && RewardTable().steps[0].mode == 8) {
+                if (state.reward_tab_rounds < kRewardTabRounds && state.reward_retries > 0) {
+                    ++state.reward_tab_rounds;
+                    --state.reward_retries;
+                    state.reward_step = 0;
+                    WinLogf("reward step %s click rejected (status=%u); retry step 0 (%d/%d)",
+                            step.label, done.status, state.reward_tab_rounds, kRewardTabRounds);
+                    static_cast<void>(SubmitScan());
+                    state.reward_wait = 15;
+                    return;
+                }
+                WinLogf("reward step %s click failed (status=%u); retry budget exhausted",
+                        step.label, done.status);
+                state.reward_failed = true;
+                state.reward_step = -1;
+                return;
+            }
+            // SubmitScan cannot replace an outstanding click. Refresh only after polling it.
+            if (!SubmitScan()) state.reward_wait = 15;
+            return;
+        }
+        if (state.reward_retries > 0) {
+            --state.reward_retries;
+            static_cast<void>(SubmitScan());
+            state.reward_wait = 15;
+            return;
+        }
+        WinLogf("reward chain aborted: scan failed repeatedly (status=%u)", done.status);
+        state.reward_failed = true;
+        state.reward_step = -1;
+        SetStatus(TextLocalized("status.reward_broken", "The reward chain stopped because the scan was rejected."));
+        return;
     }
     if (step.mode == 3) {
         AdvanceRewardStep(ButtonPresent(step.target) ? 1u : 0u, false);
@@ -1636,7 +1689,6 @@ void TickRewardChain() {
             AdvanceRewardStep(1u, false);
             return;
         }
-        const StepOutcome outcome = RewardClickStep(step);
         if (state.reward_close_clicks >= kRewardCloseRetries) {
             // 点满预算还没确认关掉：记一条警告就往下走。奖励已经在面板里领完，
             // 后面没有任何需要 HUD 的步骤，没必要为这个窗口把整条链卡死。
@@ -1646,6 +1698,7 @@ void TickRewardChain() {
             AdvanceRewardStep(1u, false);
             return;
         }
+        const StepOutcome outcome = RewardClickStep(step);
         if (outcome.clicked > 0) {
             // 点到了就等它收起来，再看目录确认关没关掉。
             if (SubmitScan()) state.reward_wait = 20;
@@ -1671,6 +1724,7 @@ bool RewardChainBusy() { return S().reward_step >= 0; }
 
 void AbortRewardChain() {
     State& state = S();
+    state.reward_failed = false;
     state.reward_step = -1;
     state.reward_wait = 0;
     state.reward_retries = 0;
@@ -1681,96 +1735,131 @@ void AbortRewardChain() {
 // 一咖舍链路
 // ---------------------------------------------------------------------------
 
-void StartFonsChain() {
+bool StartFonsChain() {
     State& state = S();
-    if (state.fons_chain != 0) return;
-    CancelPendingRequest();
-    if (!ExtractFons()) {
-        state.fons_chain = 0;
-        return;
+    const auto* service = Buttons();
+    if (!service || !service->status || !service->window_at || !service->button_at || !service->request_click) {
+        WinLog("fons: ui-buttons service is unavailable");
+        SetStatus(TextLocalized("status.ui_buttons_missing", "The ui-buttons service is unavailable."));
+        return false;
     }
-    state.fons_chain = 1;
+    CancelPendingRequest();
+    if (!ExtractFons()) return false;
+    state.fons_running = true;
+    state.fons_seen = false;
+    state.fons_clear_scans = 0;
+    state.fons_retries = 0;
     state.fons_wait = 20;
+    return true;
 }
 
-void TickFonsChain() {
+FonsResult TickFonsChain() {
     State& state = S();
-    if (state.fons_chain == 0) return;
+    if (!state.fons_running) return FonsResult::Failed;
     if (state.fons_wait > 0) {
         --state.fons_wait;
-        return;
+        return FonsResult::Pending;
     }
-    // 必须有在飞的扫描请求：RPC 发完之后目录还没扫过，PollRequestDone 会一直返回 false，
-    // 链条就永远停在第一步（就是「一咖舍没反应」的现场）。
-    if (state.pending_request.id == 0) {
-        if (SubmitScan()) state.fons_wait = 15;
-        return;
+    if (!state.pending_request.id) {
+        if (++state.fons_retries > kFonsDialogTries) {
+            WinLog("fons: closure not verified; stopping before rewards");
+            AbortFonsChain();
+            return FonsResult::Failed;
+        }
+        if (!SubmitScan()) state.fons_wait = 15;
+        return FonsResult::Pending;
     }
     AnomalyNteUiButtonRequestSnapshotV1 done{sizeof(done)};
-    if (!PollRequestDone(&done)) return;
-
-    // 弹窗逐层关：确定 -> ButtonDeactivate -> WB_CommonDeactivate（最外层窗口）。
-    // 每一步先等它出现（重扫 kFonsDialogTries 次），还没出现就跳过并留日志。
-    const auto advance = [&state](int next) {
-        state.fons_chain = next;
-        state.fons_retries = 0;
-        state.fons_wait = 30;
-    };
-    const auto wait_or_skip = [&state](int next, const char* what, int tries = kFonsDialogTries) {
-        if (state.fons_retries < tries) {
-            ++state.fons_retries;
-            if (SubmitScan()) state.fons_wait = 30;
-            return false;
-        }
-        WinLogf("fons: %s never showed up; skipping", what);
-        state.fons_retries = 0;
-        state.fons_chain = next;
-        state.fons_wait = 30;
-        return false;
-    };
-
-    switch (state.fons_chain) {
-        case 1:
-            if (TryClickWidget(kAwardSureName)) {
-                WinLog("fons: award dialog confirmed");
-                advance(2);
-            } else {
-                static_cast<void>(wait_or_skip(2, "the award confirm button"));
-            }
-            break;
-        case 2:
-            if (TryClickWidget(kAwardCloseName)) {
-                WinLog("fons: award dialog dismissed");
-                advance(3);
-            } else {
-                static_cast<void>(wait_or_skip(3, "the award dialog close button"));
-            }
-            break;
-        case 3:
-            if (TryClickWidget(kAwardExitName)) {
-                WinLog("fons: common awards window closed");
-                advance(4);
-            } else {
-                static_cast<void>(wait_or_skip(4, "the common awards window", kFonsExitTries));
-            }
-            break;
-        case 4:
-            state.fons_chain = 0;
-            state.fons_wait = 0;
-            WinLog("fons chain finished");
-            SetStatus(TextLocalized("status.fons_done", "The one-shop withdrawal is done; confirm it in game."));
-            break;
-        default:
-            state.fons_chain = 0;
-            break;
+    if (!PollRequestDone(&done)) return FonsResult::Pending;
+    state.fons_wait = 15;
+    // A click completion still describes the pre-click catalog. Always rescan.
+    if (done.kind == ANOMALY_NTE_UI_BUTTON_REQUEST_V1_CLICK) {
+        WinLogf("fons: click completed status=%u reasons=0x%x", done.status, done.reasons);
+        return FonsResult::Pending;
     }
-}
+    const auto* service = Buttons();
+    AnomalyNteUiButtonsStatusV1 status{sizeof(status)};
+    if (!service || done.kind != ANOMALY_NTE_UI_BUTTON_REQUEST_V1_SCAN || done.status != ANOMALY_STATUS_V1_OK ||
+        service->status(service->user, &status).code != ANOMALY_STATUS_V1_OK ||
+        status.catalog_sequence != done.catalog_sequence) return FonsResult::Pending;
 
-bool FonsChainBusy() { return S().fons_chain != 0; }
+    std::string income, popup;
+    for (std::uint32_t i = 0; i < status.window_count; ++i) {
+        AnomalyNteUiWindowSnapshotV1 window{sizeof(window)};
+        if (service->window_at(service->user, status.catalog_sequence, i, &window).code != ANOMALY_STATUS_V1_OK)
+            return FonsResult::Pending;
+        if (!(window.flags & ANOMALY_NTE_UI_WINDOW_V1_VISIBLE) ||
+            !(window.flags & (ANOMALY_NTE_UI_WINDOW_V1_ACTIVE | ANOMALY_NTE_UI_WINDOW_V1_CLOSING))) continue;
+        if (std::strncmp(window.window, kIncomeWindow, sizeof(kIncomeWindow)-1) == 0) {
+            income = window.window;
+        } else if (std::strcmp(window.layer, kAwardsLayer) == 0 ||
+                   std::strncmp(window.window, kAwardsWindow, sizeof(kAwardsWindow)-1) == 0) {
+            popup = window.window;
+        } else continue;
+        state.fons_seen = true;
+        state.fons_clear_scans = 0;
+        if (window.flags & ANOMALY_NTE_UI_WINDOW_V1_CLOSING) return FonsResult::Pending;
+    }
+
+    // Handle the topmost award first if it overlaps the income details.
+    const auto& current = popup.empty() ? income : popup;
+    bool hud_ready = false;
+    AnomalyNteUiButtonSnapshotV1 target{};
+    int priority = 6;
+    for (std::uint32_t i = 0; i < status.button_count; ++i) {
+        AnomalyNteUiButtonSnapshotV1 button{sizeof(button)};
+        if (service->button_at(service->user, status.catalog_sequence, i, &button).code != ANOMALY_STATUS_V1_OK)
+            return FonsResult::Pending;
+        const bool clickable = ButtonClickable(button);
+        if (clickable && MatchWidget(button, kHudMarkerName)) hud_ready = true;
+        // ButtonDeactivate is also a claim button in the daily task list.
+        if (current.empty() || current != button.window) continue;
+        if (popup.empty() && !MatchWidget(button, kAwardSureName)) continue;
+        const bool close = MatchWidget(button, kAwardCloseName);
+        const bool owned = close && std::strcmp(button.owner, kAwardExitName) == 0;
+        int rank = 6;
+        if (clickable) {
+            if (MatchWidget(button, kAwardSureName)) rank = 1;
+            else if (owned) rank = 2;
+            else if (MatchWidget(button, kAwardExitName)) rank = 3;
+            else if (close) rank = 4;
+        } else if (owned && button.reasons == ANOMALY_NTE_UI_BUTTON_REASON_V1_TRANSPARENT &&
+                   state.fons_retries > 2) {
+            // Only the transparent dismiss surface of the current award window.
+            rank = 5;
+        }
+        if (rank < priority) { target = button; priority = rank; }
+    }
+    if (!current.empty()) {
+        if (priority < 6) {
+            AnomalyNteUiButtonClickRequestV1 click{sizeof(click)};
+            if (priority == 5) click.flags = ANOMALY_NTE_UI_BUTTON_CLICK_V1_FORCE;
+            click.button = target.button;
+            const auto sent = service->request_click(service->user, &click, &state.pending_request);
+            if (sent.code != ANOMALY_STATUS_V1_OK) {
+                state.pending_request = {};
+            }
+            WinLogf("fons: %s window=%s submitted status=%u scan=%d", target.name, current.c_str(),
+                    sent.code, state.fons_retries);
+        }
+        return FonsResult::Pending;
+    }
+    // Allow a delayed RPC popup, including a second layer after confirmation.
+    if (!hud_ready || !status.window_count) state.fons_clear_scans = 0;
+    else if (++state.fons_clear_scans >= (state.fons_seen ? 2 : 4)) {
+        WinLog("fons: income details and award window clear; HUD ready");
+        AbortFonsChain();
+        SetStatus(TextLocalized("status.fons_done", "The one-shop withdrawal is done; confirm it in game."));
+        return FonsResult::Closed;
+    }
+    return FonsResult::Pending;
+}
 
 void AbortFonsChain() {
     State& state = S();
-    state.fons_chain = 0;
+    state.fons_running = false;
+    state.fons_seen = false;
+    state.fons_clear_scans = 0;
     state.fons_wait = 0;
     state.fons_retries = 0;
 }
