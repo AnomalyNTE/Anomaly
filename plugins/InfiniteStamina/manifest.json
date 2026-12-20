@@ -5,7 +5,7 @@
   "description": "真红常驻升腾之焰和无限冲刺",
   "author": "NEKONIKO",
   "license": "AGPL-3.0-only",
-  "version": "1.4.3",
+  "version": "1.4.4",
   "entry": "plugin.dll",
   "api": {
     "major": 1,

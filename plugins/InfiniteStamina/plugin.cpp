@@ -770,7 +770,10 @@ static void ANOMALY_CALL HookSetter(void* self, void* /*a2*/, int arg) noexcept 
             static_cast<unsigned long long>(reinterpret_cast<Address>(self)));
         Flow(fb);
     }
-    if (g_block.load(std::memory_order_relaxed) && arg <= 0 &&
+    // Q ultimate also enters/form-transitions through Shinku state; do not suppress
+    // its state/remove while the Q key is physically held.
+    const bool q_ultra = (GetAsyncKeyState('Q') & 0x8000) != 0;
+    if (g_block.load(std::memory_order_relaxed) && arg <= 0 && !q_ultra &&
         reinterpret_cast<Address>(self) == g_logic_addr) {
         const unsigned n = g_blocked.fetch_add(1, std::memory_order_relaxed);
         if (n < 8) LogStack("BLOCK_SET0", self, arg);
@@ -1076,7 +1079,10 @@ static void ANOMALY_CALL HookRemove(void* elem, void* ctx) noexcept {
             g_rage_asc = *reinterpret_cast<Address*>(reinterpret_cast<std::uint8_t*>(ctx) + 0x108);
         }
     }
-    const bool preserve = block && is_rage;
+    // Allow the Q ultimate to remove/re-enter the RageMove buff while ON; normal
+    // sprint-exit removals stay preserved/swallowed.
+    const bool q_ultra = (GetAsyncKeyState('Q') & 0x8000) != 0;
+    const bool preserve = block && is_rage && !q_ultra;
     const bool swallow = preserve; // keep the buff/GE/tag intact; replay full Remove on OFF
     if (preserve) {
         g_saved_elem = e;
@@ -2157,6 +2163,6 @@ ANOMALY_SDK_EXPORT AnomalyStatusV1 ANOMALY_CALL AnomalyPluginEntryV1(AnomalyPlug
     if (!out || out->struct_size < sizeof(*out)) return {ANOMALY_STATUS_V1_INVALID_ARGUMENT};
     *out = {sizeof(*out), ANOMALY_PLUGIN_API_V1_MAJOR, ANOMALY_PLUGIN_API_V1_MINOR,
         StringView("nekoniko.infinite-stamina"), StringView("无限耐力"), StringView("NEKONIKO"),
-        StringView("1.4.3"), Load, Start, Stop, Unload, Update, Draw, nullptr};
+        StringView("1.4.4"), Load, Start, Stop, Unload, Update, Draw, nullptr};
     return Ok();
 }
