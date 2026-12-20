@@ -1,9 +1,9 @@
 {
   "schemaVersion": 2,
-  "id": "nekoniko.infinite-stamina",
-  "name": "无限耐力",
-  "description": "真红常驻升腾之焰和无限冲刺",
-  "author": "NEKONIKO",
+  "id": "anomaly.infinite-stamina",
+  "name": "Infinite Stamina",
+  "description": "Keeps the local player's movement stamina full and optionally maintains Shinku's Rising Flame sprint state",
+  "author": "Anomaly",
   "license": "AGPL-3.0-only",
   "version": "1.4.6",
   "entry": "plugin.dll",
@@ -33,6 +33,42 @@
       "minVersion": 1
     },
     {
+      "id": "anomaly.config",
+      "minVersion": 1
+    },
+    {
+      "id": "anomaly.scheduler",
+      "minVersion": 1
+    },
+    {
+      "id": "anomaly.input",
+      "minVersion": 1
+    },
+    {
+      "id": "anomaly.ui",
+      "minVersion": 1
+    },
+    {
+      "id": "anomaly.profile",
+      "minVersion": 1
+    },
+    {
+      "id": "anomaly.json",
+      "minVersion": 1
+    },
+    {
+      "id": "anomaly.interop.signature",
+      "minVersion": 1
+    },
+    {
+      "id": "anomaly.interop.hook",
+      "minVersion": 1
+    },
+    {
+      "id": "anomaly.interop.patch",
+      "minVersion": 1
+    },
+    {
       "id": "anomaly.ue5.names",
       "minVersion": 1
     },
@@ -47,28 +83,22 @@
     {
       "id": "anomaly.nte.player",
       "minVersion": 1
-    },
-    {
-      "id": "anomaly.profile",
-      "minVersion": 1
-    },
-    {
-      "id": "anomaly.json",
-      "minVersion": 1
-    },
-    {
-      "id": "anomaly.ui",
-      "minVersion": 1
     }
   ],
   "capabilities": [
     "ui",
+    "input",
+    "configuration",
+    "scheduler",
+    "json",
     "memory-read",
     "memory-write",
+    "interop-signature",
+    "interop-hook",
+    "interop-patch",
     "ue5-names",
     "ue5-objects",
     "game-events",
-    "nte-player-snapshot",
-    "json"
+    "nte-player-snapshot"
   ]
 }

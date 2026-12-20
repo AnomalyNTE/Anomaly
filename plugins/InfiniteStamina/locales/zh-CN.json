@@ -3,6 +3,20 @@
   "locale": "zh-CN",
   "messages": {
     "window.title": "无限耐力",
-    "plugin.description": "真红常驻升腾之焰和无限冲刺"
+    "plugin.description": "启用后持续补满本地角色耐力，并可选开启真红常驻升腾之焰与无限冲刺",
+    "settings.shinku_always_on": "真红常驻升腾之焰和无限冲刺",
+    "help.shinku_controls": "开启后：Shift 冲刺无限，Ctrl 切换慢走/普通跑；关闭恢复原生行为",
+    "status.shinku_unavailable": "真红形态挂钩未就绪，仅保持基础无限耐力",
+    "status.unavailable": "无法补充耐力：玩家布局、数值或内存访问未通过校验",
+    "status.player": "等待本地玩家（状态 {0}）",
+    "status.lookup": "无法找到耐力玩家查询函数（状态 {0}）",
+    "status.invoke": "无法查询当前受控角色（状态 {0}）",
+    "status.no_pawn": "等待受控角色",
+    "status.pawn_class": "无法读取受控角色类型",
+    "status.no_state": "等待角色的玩家状态",
+    "status.state_class": "无法读取玩家状态类型",
+    "status.write": "无法补充耐力（状态 {0}）",
+    "status.active": "耐力补充已运行",
+    "status.updating": "耐力 Game 更新已开始"
   }
 }
