@@ -14,6 +14,7 @@
   "loadPhase": "game-ready",
   "dependencies": [{ "id": "anomaly.creative-mode", "version": ">=1.6.3", "optional": true }],
   "services": [
+    { "id": "anomaly.camera-control", "minVersion": 1 },
     { "id": "anomaly.ipc", "minVersion": 1 },
     { "id": "anomaly.mcp", "minVersion": 1 },
     { "id": "anomaly.ui", "minVersion": 1 },

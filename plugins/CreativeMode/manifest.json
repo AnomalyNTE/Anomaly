@@ -68,6 +68,10 @@
       "minVersion": 1
     },
     {
+      "id": "anomaly.camera-control",
+      "minVersion": 1
+    },
+    {
       "id": "anomaly.profile",
       "minVersion": 1
     },

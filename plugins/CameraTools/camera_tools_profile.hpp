@@ -29,12 +29,16 @@ struct Layout {
 };
 inline Layout native_layout;
 inline anomaly::sdk::ProfileSnapshot compatibility;
+inline constexpr std::string_view kCameraViewPointPattern = "kCameraViewPointPattern";
 // Optional: a missing/unsupported rotation path must not disable the existing tools.
 inline std::uint32_t process_view_rotation_slot{};
 inline constexpr std::string_view kProcessViewRotation = "processViewRotation";
 inline bool LoadCompatibility(const AnomalyHostApiV1* host) noexcept {
     try {
-        if (!compatibility.Load(host, "compatibility.profile.json", {"nte", "HTGame.exe", ".text", "camera-tools-v1"})) return false;
+        // BetterPose can own the getter while we load. Validate the manager's
+        // vtable entry against the profile only after taking control on Game.
+        if (!compatibility.Load(host, "compatibility.profile.json", {"nte", "HTGame.exe", ".text", "camera-tools-v1"},
+                                {kCameraViewPointPattern})) return false;
         Layout parsed;
         parsed.kWorldGameInstanceOffset = compatibility.Value("kWorldGameInstanceOffset", 16384);
         parsed.kGameInstanceLocalPlayersOffset = compatibility.Value("kGameInstanceLocalPlayersOffset", 16384);
@@ -69,12 +73,7 @@ inline bool LoadCompatibility(const AnomalyHostApiV1* host) noexcept {
 }
 
 
-// These contracts match the currently validated NTE camera-manager path used
-// by FreeCamera. The active manager's vtable must match the resolved hook target
-// before the returned camera location is adjusted.
 inline constexpr std::string_view kGWorldPattern = "kGWorldPattern";
-
-inline constexpr std::string_view kCameraViewPointPattern = "kCameraViewPointPattern";
 
 inline constexpr std::string_view kFNamePoolPattern = "kFNamePoolPattern";
 

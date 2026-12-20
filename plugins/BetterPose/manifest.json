@@ -25,6 +25,10 @@
       "minVersion": 1
     },
     {
+      "id": "anomaly.camera-control",
+      "minVersion": 1
+    },
+    {
       "id": "anomaly.config",
       "minVersion": 1
     },
@@ -81,6 +85,7 @@
     }
   ],
   "capabilities": [
+    "game-events",
     "configuration",
     "storage",
     "scheduler",

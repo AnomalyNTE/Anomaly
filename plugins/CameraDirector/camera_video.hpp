@@ -100,6 +100,11 @@ public:
         const auto frame = frame_.load();
         return (job && !job->done) || (frame && frame->phase.load() != finished);
     }
+    // Cancellation can leave readback work draining without another shot.
+    bool Capturing() const {
+        const auto job = current_.load();
+        return job && !job->cancel && !job->done;
+    }
     // Game only. File creation and codec initialization happen asynchronously.
     void Start(Engine& engine,Handle world,CameraPath path,CameraVideoSettings video) {
         if (!Available() || !encoder_thread_.joinable()) throw std::runtime_error(unavailable_);

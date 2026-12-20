@@ -20,6 +20,7 @@ using Microsoft::WRL::ComPtr;
 #include "anomaly/sdk/services/ui.h"
 #include "anomaly/sdk/services/ui_resources.h"
 #include <nlohmann/json.hpp>
+#include "../common/camera_control.hpp"
 #include "better_pose_profile.hpp"
 #include "accessory_dynamics.hpp"
 #include "accessory_storage.hpp"
@@ -1640,10 +1641,9 @@ struct Context final {
   // Camera hook and character anchor. The hook rewrites the POV at view-build time (see
   // CameraPovDetour); the manager is cached to notice a camera swap, and the shot's angle
   // relative to the character is captured on the first driven frame.
+  anomaly::plugins::CameraControl camera_control;
   AnomalyGenerationHandleV1 camera_pov_hook{};
   std::uintptr_t camera_pov_original{};
-  std::uintptr_t camera_pov_target{};
-  std::uintptr_t camera_pov_resolved_target{};
   // The accessor's own struct (manager + its `lea` displacement). Only the lens is written there
   // now: the camera itself travels through the getter's out-parameters.
   std::uintptr_t camera_pov_struct{};
@@ -6669,8 +6669,6 @@ void MmdCameraBasis(const double rotation[3], double right[3], double up[3],
   }
 }
 
-// Camera basis of a game view rotation in degrees (X forward, Y right, Z up): the same
-// decomposition the view-point rotation itself carries.
 std::atomic<Context *> g_camera_pov{};
 
 using CameraPovFn = void *(ANOMALY_CALL *)(void *, void *, void *);
@@ -6695,36 +6693,8 @@ bool ResolveCameraManager(Context &context, std::uintptr_t &manager) noexcept {
          manager != 0;
 }
 
-// The manager's own vtable slot holds the view-point getter. Before it becomes a hook
-// target its body is checked: the getter reads the manager's vtable (`mov rax,[rcx]`) and
-// calls the POV accessor (`call [rax+0x7A0]`) before copying the POV into the caller's
-// outputs. This is what keeps a wrong or stale slot (and another camera implementation)
-// from being hooked, which on a stale offset would mean detouring an unrelated function.
-// Replace the game's view point with the loaded camera track. The track is applied as a
-// movement away from the pose the game produced on the first driven frame: the MMD
-// camera's displacement is expressed in that first frame's own camera basis and rebuilt
-// in the anchor's basis, which reproduces the shot without having to know how MMD's axes
-// line up with this rig's (the mapping is applied to the basis and to the offsets, so it
-// cancels). Both sides use the same Y-X-Z triple, so the rotation deltas simply add.
-// Drive the game's camera from the loaded track: read the manager's cached POV, let
-// ApplyCameraTrack turn the track's movement into a world pose relative to the anchor, and
-// write it back. Nothing else in the frame rewrites the cache, and the getter (owned by the
-// other plugin) copies from it, so the write reaches the view.
-void *ANOMALY_CALL CameraPovDetour(void *self, void *first, void *second) noexcept;
-
-// The view-point getter (manager vtable +0x850) belongs to the free-camera plugin, so it is not
-// available as a hook target here. Its own body names the accessor that produces the POV through
-// a second vtable slot, and that slot is read out of the getter's bytes rather than hardcoded:
-//     48 8b 01            mov rax, [rcx]       ; the manager's vtable
-//     ff 90 a0 07 00 00   call [rax+0x7A0]     ; -> the POV accessor
-// Hooking the accessor and returning a patched copy of its result is the same edit the getter
-// would have received, made one call closer to the source.
-// The view-point getter (manager vtable +0x850) is the function the view is actually built from:
-// it fills its two out-parameters with the camera's location and rotation, which is how the
-// free-camera plugin drives the camera and the only place a write has been seen to reach the
-// screen. Its own body names the accessor that produces the POV member, and that is still resolved
-// -- for the struct the file's lens has to be written into -- from the `call [rax+slot]` and the
-// accessor's `lea rax,[rcx+disp32]`, rather than hardcoded.
+// The getter supplies the output transform. Validate its call to the POV
+// accessor and resolve the lens storage for this manager before installing it.
 bool ResolveCameraPovTarget(Context &context, const std::uintptr_t manager,
                             std::uintptr_t &target) noexcept {
   target = 0;
@@ -6755,109 +6725,86 @@ bool ResolveCameraPovTarget(Context &context, const std::uintptr_t manager,
                                        (static_cast<std::uint32_t>(body[5]) << 16U) |
                                        (static_cast<std::uint32_t>(body[6]) << 24U);
     std::uintptr_t structure{};
-    if (AddAddress(manager, displacement, structure) && structure != 0)
-      context.camera_pov_struct = structure;
+    if (!AddAddress(manager, displacement, structure) || structure == 0)
+      return false;
+    context.camera_pov_struct = structure;
     target = getter;
     return true;
   }
   return false;
 }
 
-bool RefreshCameraPovTarget(Context &context) noexcept {
-  std::uintptr_t manager{};
-  if (!ResolveCameraManager(context, manager)) {
-    context.camera_manager.store(0, std::memory_order_release);
-    context.camera_manager_resolved.store(false, std::memory_order_release);
-    return false;
-  }
-  // Once this plugin's detour owns the accessor, its first bytes are that detour's stub rather
-  // than the plain getter, so the shape gate must not be asked again. A swapped camera is caught
-  // by the manager pointer changing.
-  if (context.camera_pov_hook.id != 0 &&
-      context.camera_manager.load(std::memory_order_acquire) == manager)
-    return true;
-  std::uintptr_t target{};
-  if (!ResolveCameraPovTarget(context, manager, target)) {
-    context.camera_manager.store(0, std::memory_order_release);
-    context.camera_manager_resolved.store(false, std::memory_order_release);
-    return false;
-  }
-  const std::uintptr_t previous =
-      context.camera_manager.exchange(manager, std::memory_order_acq_rel);
-  context.camera_pov_resolved_target = target;
-  context.camera_manager_resolved.store(true, std::memory_order_release);
-  // A different camera taking over does *not* drop the anchor: the shot's angle is a world
-  // direction, the placement is relative to the character, so the shot survives the swap. Clearing
-  // it here is what left the modes writing nothing at all, because the replacement reading the
-  // re-anchor waits for is often a placeholder the distance test then rejects.
-  static_cast<void>(previous);
-  return true;
-}
-
 bool ReleaseCameraPovHook(Context &context) noexcept {
-  g_camera_pov.store(nullptr, std::memory_order_release);
+  // Stop overrides immediately, but keep forwarding the game's getter until
+  // the host has disabled the hook and drained the last callback.
+  context.camera_hook_ready.store(false, std::memory_order_release);
   context.camera_manager.store(0, std::memory_order_release);
   context.camera_manager_resolved.store(false, std::memory_order_release);
-  context.camera_hook_ready.store(false, std::memory_order_release);
-  // The anchor is deliberately left alone: releasing the hook happens on every pause now, and the
-  // yaw was captured from wherever the game camera happened to look, so dropping it here would make
-  // the shot re-orient itself each time playback resumes.
-  if (!HookReady(context.hook) || context.camera_pov_hook.id == 0) {
-    context.camera_pov_hook = {};
-    context.camera_pov_original = 0;
-    context.camera_pov_target = 0;
+  if (context.camera_pov_hook.id == 0)
     return true;
-  }
-  AnomalyStatusV1 status{};
-  for (int attempt{}; attempt != 25; ++attempt) {
-    status =
-        context.hook->release(context.hook->user, context.camera_pov_hook);
-    if (status.code == ANOMALY_STATUS_V1_OK)
-      break;
-    Sleep(2);
-  }
-  if (status.code != ANOMALY_STATUS_V1_OK)
+  const auto status = context.hook->release(context.hook->user, context.camera_pov_hook);
+  if (status.code != ANOMALY_STATUS_V1_OK && status.code != ANOMALY_STATUS_V1_NOT_FOUND)
     return false;
+  g_camera_pov.store(nullptr, std::memory_order_release);
   context.camera_pov_hook = {};
   context.camera_pov_original = 0;
-  context.camera_pov_target = 0;
+  context.camera_pov_struct = 0;
+  // Preserve the shot anchor across handoffs. The next owner supplies its
+  // own lens, so never restore a stale value on a later acquisition.
+  context.orbit_game_fov.store(0.0F, std::memory_order_release);
+  context.orbit_fov_restore.store(false, std::memory_order_release);
   return true;
 }
 
-bool EnsureCameraPovHook(Context &context) noexcept {
-  if (context.stopping.load(std::memory_order_acquire) ||
-      !HookReady(context.hook) ||
-      !context.camera_manager_resolved.load(std::memory_order_acquire))
-    return false;
-  const std::uintptr_t target = context.camera_pov_resolved_target;
-  if (target == 0)
-    return false;
-  if (context.camera_pov_hook.id != 0 && context.camera_pov_target == target &&
-      context.camera_pov_original != 0)
-    return true;
-  if (context.camera_pov_hook.id != 0 && !ReleaseCameraPovHook(context))
-    return false;
-  context.camera_pov_target = target;
+void ReleaseCameraControl(Context &context) noexcept {
+  static_cast<void>(ReleaseCameraPovHook(context));
+  context.camera_control.Release();
+}
+
+void SyncCameraControl(Context &context, bool requested) noexcept {
+  std::uintptr_t manager{};
+  if (!requested || context.stopping.load(std::memory_order_acquire) ||
+      !ResolveCameraManager(context, manager)) {
+    ReleaseCameraControl(context);
+    return;
+  }
+  if (!context.camera_control.Request(anomaly::plugins::CameraPriority::Pose)) {
+    // Stay in the queue while the other camera owns the view.
+    static_cast<void>(ReleaseCameraPovHook(context));
+    return;
+  }
+  if (context.camera_pov_hook.id != 0) {
+    if (context.camera_manager.load(std::memory_order_acquire) == manager)
+      return;
+    // A replacement manager can share the getter. Remove our detour before
+    // validating its original instructions and resolving the new POV.
+    if (!ReleaseCameraPovHook(context))
+      return;
+  }
+  std::uintptr_t target{};
+  if (!ResolveCameraPovTarget(context, manager, target)) {
+    ReleaseCameraControl(context);
+    return;
+  }
+  context.camera_manager.store(manager, std::memory_order_release);
+  context.camera_manager_resolved.store(true, std::memory_order_release);
   g_camera_pov.store(&context, std::memory_order_release);
   AnomalyHookRequestV1 request{sizeof(request)};
   request.kind = ANOMALY_HOOK_V1_FUNCTION;
   request.target = target;
   request.detour = reinterpret_cast<void *>(&CameraPovDetour);
   request.label = anomaly::sdk::StringView("better-pose-camera-pov");
-  std::uintptr_t original{};
-  AnomalyGenerationHandleV1 handle{};
-  const auto status =
-      context.hook->create(context.hook->user, &request, &original, &handle);
-  if (status.code != ANOMALY_STATUS_V1_OK || handle.id == 0 || original == 0) {
+  const auto status = context.hook->create(context.hook->user, &request,
+                                          &context.camera_pov_original, &context.camera_pov_hook);
+  if (status.code != ANOMALY_STATUS_V1_OK || context.camera_pov_hook.id == 0 ||
+      context.camera_pov_original == 0) {
     g_camera_pov.store(nullptr, std::memory_order_release);
     context.camera_pov_hook = {};
     context.camera_pov_original = 0;
-    context.camera_pov_target = 0;
-    return false;
+    context.camera_control.Release();
+    return;
   }
-  context.camera_pov_hook = handle;
-  context.camera_pov_original = original;
-  return true;
+  context.camera_hook_ready.store(true, std::memory_order_release);
 }
 
 void LogCameraDrive(Context &context, const bool follow_mode, const double location[3],
@@ -7418,8 +7365,7 @@ void DriveCameraTrack(Context &context, const double feet[3], const double centr
   }
 }
 
-// Rewrite the POV the view is built from. Patching the game's struct in place and returning its
-// pointer unchanged is deliberate -- handing back a substitute buffer is what crashed the game once.
+// The getter can also run for another manager while a world is changing.
 void *ANOMALY_CALL CameraPovDetour(void *self, void *first, void *second) noexcept {
   Context *context = g_camera_pov.load(std::memory_order_acquire);
   AnomalyGenerationHandleV1 lease{};
@@ -7449,7 +7395,10 @@ void *ANOMALY_CALL CameraPovDetour(void *self, void *first, void *second) noexce
   // sources. Plugin-owned writes are valid only while this invocation owns a
   // callback lease and the plugin has not entered on_stop.
   if (!leased || context == nullptr ||
-      context->stopping.load(std::memory_order_acquire)) {
+      context->stopping.load(std::memory_order_acquire) ||
+      !context->camera_hook_ready.load(std::memory_order_acquire) ||
+      context->camera_manager.load(std::memory_order_acquire) !=
+          reinterpret_cast<std::uintptr_t>(self)) {
     if (leased && HookReady(context->hook))
       static_cast<void>(context->hook->end_callback(context->hook->user, lease));
     return pov;
@@ -7552,11 +7501,7 @@ void *ANOMALY_CALL CameraPovDetour(void *self, void *first, void *second) noexce
     const bool track_mode =
         context != nullptr && context->camera_enabled.load(std::memory_order_acquire) &&
         context->camera_loaded.load(std::memory_order_acquire);
-    // The getter's two out-parameters are the camera the view is built from: a location and a
-    // rotation, three doubles each -- the free-camera plugin hooks this same function and reads and
-    // writes the same two, which is why this plugin now drives them instead of the POV member the
-    // accessor returns. Writes to that member were measured to be reverted inside the same call,
-    // with the view left under the game's own (mouse-rotatable) camera.
+    // The view uses the getter's two output vectors. Only the lens lives in the cached POV.
     auto *out_location = static_cast<double *>(first);
     auto *out_rotation = static_cast<double *>(second);
     if (context != nullptr && (direct_mode || correction_mode || follow_mode || track_mode) &&
@@ -8224,13 +8169,6 @@ void LogCameraDrive(Context &context, const bool follow_mode, const double locat
   LogDiagnostic(context, line);
 }
 
-// Where the camera should look: the character's chest, from the mesh's world bounds (the box is
-// centred on them, so the chest sits above its origin). False when the character is not readable
-// -- loading screens and menus -- in which case the track's own rotation is left in place.
-// The accessor returns a pointer to the POV the view is built from. While driving, that POV is
-// rewritten in place: the same edit the getter's output would have received, made where nothing
-// can run between this call and the view build to undo it, and with the pointer itself left
-// alone so the rest of the struct keeps whatever the engine put there.
 bool ResolveGObjects(Context &context) noexcept {
   std::uintptr_t instruction{};
   std::int32_t displacement{};
@@ -18414,7 +18352,7 @@ void StepKeyframes(Context &context, const double delta_seconds) noexcept {
   }
 }
 
-void UpdateRuntime(Context &context, const double delta_seconds) noexcept {
+void UpdateRuntime(Context &context, const double delta_seconds) {
   ApplyRequestedPoseTarget(context);
   {
     // Cheap liveness check on the bound component: a removed actor keeps its memory mapped, so
@@ -18485,6 +18423,7 @@ void UpdateRuntime(Context &context, const double delta_seconds) noexcept {
     }
   }
   if (!RefreshRuntime(context)) {
+    ReleaseCameraControl(context);
     PublishSnapshot(context, "local player character is unavailable");
     return;
   }
@@ -18887,8 +18826,6 @@ void UpdateRuntime(Context &context, const double delta_seconds) noexcept {
           true, std::memory_order_release);
     }
   }
-  // The camera write rides the same mesh tick as the pose, so the hook is installed for it
-  // too: that tick is the one that lands after the game has computed its own camera.
   const bool hook_ok =
       !(pose_requested || cached_pose_requested) || EnsurePoseTickHook(context);
   if (context.motion_loaded.load(std::memory_order_acquire)) {
@@ -18959,14 +18896,9 @@ void UpdateRuntime(Context &context, const double delta_seconds) noexcept {
       LogDiagnostic(context, message);
     }
   }
-  // The camera owns the POV only while the dance is playing, so pausing hands the game's camera
-  // straight back. Installing it restarts the shot: the anchor (the yaw captured from the game
-  // camera's direction to the character) is dropped once, on the first play after a mode goes on,
-  // and kept across every later pause so the shot never re-orients itself.
-  bool camera_hook_ok = !camera_requested;
+  // Advance the timeline even while another camera is driving the view.
+  SyncCameraControl(context, camera_requested);
   if (camera_requested) {
-    if (RefreshCameraPovTarget(context))
-      camera_hook_ok = EnsureCameraPovHook(context);
     if (!context.camera_was_enabled && camera_configured && motion_playing_now) {
       context.camera_was_enabled = true;
       context.camera_anchored.store(false, std::memory_order_release);
@@ -18993,15 +18925,11 @@ void UpdateRuntime(Context &context, const double delta_seconds) noexcept {
         (std::max)(0.0, (source_seconds - camera_offset) * 30.0),
         std::memory_order_release);
   } else {
-    if (context.camera_pov_hook.id != 0)
-      static_cast<void>(ReleaseCameraPovHook(context));
     // Switching everything off (or unloading the file) clears the "already started" flag, so
     // turning a mode back on re-anchors the shot instead of resuming one the user abandoned.
     if (!camera_configured && !direct_blender_camera)
       context.camera_was_enabled = false;
   }
-  context.camera_hook_ready.store(camera_requested && camera_hook_ok,
-                                  std::memory_order_release);
   const bool lod_ok = EnsurePoseForcedLod(context, pose_requested);
   const bool freeze = freeze_enabled || pose_requested;
   const bool freeze_ok = ApplyPause(context, freeze);
@@ -22400,7 +22328,8 @@ bool JointWorldPosition(Context &context, const std::uint32_t bone,
 // projection (which already sees the pose camera), whether or not the
 // skeleton overlay is drawn.
 void MeasureOrbitFocal(Context &context, const AnomalyUe5AhudFrameV1 *frame) noexcept {
-  if (!context.orbit_enabled.load(std::memory_order_acquire))
+  if (!context.orbit_enabled.load(std::memory_order_acquire) ||
+      !context.camera_hook_ready.load(std::memory_order_acquire))
     return;
   better_pose::orbit::View view;
   {
@@ -24574,7 +24503,8 @@ void UpdateSkeletonOverlayPicking(Context &context,
 // the menu is open, so nothing here can make the character move.
 void UpdateOrbitCameraInput(Context &context, const AnomalyUiServiceV1 *ui,
                             const bool timeline_owns_mouse) noexcept {
-  if (!context.orbit_enabled.load(std::memory_order_acquire) || !InputReady(context.input)) {
+  if (!context.orbit_enabled.load(std::memory_order_acquire) ||
+      !context.camera_hook_ready.load(std::memory_order_acquire) || !InputReady(context.input)) {
     context.orbit_right_dragging = false;
     context.orbit_middle_was_down = false;
     return;
@@ -24877,6 +24807,7 @@ AnomalyStatusV1 ANOMALY_CALL Load(const AnomalyHostApiV1 *host,
   if (!InputReady(context->input))
     context->input = nullptr;
   if (!CoreReady(context->core) || !SignatureReady(context->signature) ||
+      !context->camera_control.Initialize(host) ||
       !NamesReady(context->names) ||
       !ObjectsReady(context->objects) ||
       !UiReady(context->ui) || !HookReady(context->hook) ||
@@ -24919,7 +24850,7 @@ AnomalyStatusV1 ANOMALY_CALL Start(void *plugin_context) {
   // skipping that call when the lease is refused crashed the game on reload-in-world.
   static_cast<void>(render_pose_bridge::Install(*context));
   BlenderStartServer(*context);
-  UpdateRuntime(*context, 0.0);
+  // The first runtime refresh and camera request belong to Game Update.
   context->reflection_action_requested.store(5, std::memory_order_release);
   // Optional: without the AHUD the skeleton overlay is simply unavailable.
   if (!SubscribeSkeletonOverlay(*context) && context->ahud != nullptr)
@@ -24943,7 +24874,7 @@ AnomalyStatusV1 ANOMALY_CALL Stop(void *plugin_context, std::uint32_t) {
   context->orbit_enabled.store(false, std::memory_order_release);
   context->orbit_initialized.store(false, std::memory_order_release);
   static_cast<void>(ReleasePoseTickHook(*context));
-  static_cast<void>(ReleaseCameraPovHook(*context));
+  const bool camera_released = ReleaseCameraPovHook(*context);
   context->t_pose_calibration_active.store(false, std::memory_order_release);
   context->t_pose_calibration_request.store(0, std::memory_order_release);
   context->t_pose_session = Context::TPoseCalibrationSession{};
@@ -24973,6 +24904,8 @@ AnomalyStatusV1 ANOMALY_CALL Stop(void *plugin_context, std::uint32_t) {
   RenderSnapshot empty{};
   std::scoped_lock lock(context->state_mutex);
   context->snapshot = empty;
+  if (!camera_released)
+    return Status(ANOMALY_STATUS_V1_FAILED, "camera callbacks did not drain");
   return anomaly::sdk::Ok();
 }
 
@@ -25031,6 +24964,7 @@ void ANOMALY_CALL Update(void *plugin_context, const double delta_seconds) {
       UnsubscribeCollisionDebugOverlay(*context);
     }
   } catch (...) {
+    ReleaseCameraControl(*context);
     RestoreAll(*context);
     RestoreSharedEntityPoses(*context);
     RestoreParkedEntityAnimations(*context);
@@ -29040,9 +28974,7 @@ void ANOMALY_CALL Draw(void *plugin_context, const AnomalyUiServiceV1 *ui) {
       ui->text(ui->user, anomaly::sdk::StringView(motion_status));
     }
 
-    // Camera VMD: load the file, then report the key range and the frame the motion is on. The
-    // camera itself is driven by the view-point hook below (ported from the free-camera plugin),
-    // which reads this track from the render thread.
+    // Camera VMD file controls and the current motion frame.
     {
       if (blender_owns_camera) {
         ui->text(ui->user, anomaly::sdk::StringView(

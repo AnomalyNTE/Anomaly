@@ -400,8 +400,11 @@ bool SceneInput(Context& c, const AnomalyUiServiceV1& ui) {
     if (r.free_cam_active && (!captured || !view->ready || view->free_cam_failed || !Same(r.free_cam_world, view->world))) {
         ExitFreeCam(c);
     }
+    // Render intent survives a handoff. Do not move the parked editor camera
+    // with input intended for the owner currently on screen.
+    const bool driving_camera = r.free_cam_active && view->free_cam_active;
     bool rmb_short_click{};
-    if (r.free_cam_active && captured && !r.drag.Active() && !r.selecting && r.dragging_asset.empty()) {
+    if (driving_camera && captured && !r.drag.Active() && !r.selecting && r.dragging_asset.empty()) {
         const bool rmb_down = (input.mouse_buttons & 2) != 0;
         const bool mmb_down = (input.mouse_buttons & 4) != 0;
         const bool rmb_released = !rmb_down && (r.previous_input.mouse_buttons & 2) != 0;
@@ -468,11 +471,11 @@ bool SceneInput(Context& c, const AnomalyUiServiceV1& ui) {
         r.free_cam_moved = false;
         r.free_cam_wheel_sequence = input.sequence;
     }
-    const bool full_kb = !typing && (ui_kb || (captured && r.free_cam_active));
+    const bool full_kb = !typing && (ui_kb || (captured && driving_camera));
     const bool chord_kb = !typing && (ui_kb || captured);
     if (full_kb) {
-        if (!control && r.free_cam_active && edge('F')) FocusFreeCam(c, frame.get(), *view);
-        if (r.free_cam_active) {
+        if (!control && driving_camera && edge('F')) FocusFreeCam(c, frame.get(), *view);
+        if (driving_camera) {
             for (std::size_t slot = 0; slot < r.cam_bookmarks.size(); ++slot) {
                 if (edge(static_cast<unsigned>('1' + slot))) {
                     if (control) {

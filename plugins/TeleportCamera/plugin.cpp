@@ -1,6 +1,7 @@
 #include <anomaly/sdk/localization.hpp>
 #include "capture.hpp"
 #include "clouds.hpp"
+#include "../common/camera_control.hpp"
 
 namespace teleport_camera {
 using namespace anomaly::sdk;
@@ -40,6 +41,7 @@ struct Context {
     explicit Context(const AnomalyHostApiV1* api) : host(api), localizer(api) {}
     Host host;
     Localizer localizer;
+    anomaly::plugins::CameraControl camera_control;
     const AnomalyGameLifecycleServiceV1* lifecycle{};
     const AnomalyNtePlayerServiceV1* player{};
     const AnomalyUe5WorldServiceV1* worlds{};
@@ -214,11 +216,15 @@ struct Context {
     bool RestoreView(Ref pc) {
         auto& f = flight;
         if (!f.owns_view || !pc) return true;
+        // During a blend either end can still be the current target. Leave a
+        // third party's replacement alone, including on a delayed cleanup.
+        const auto current = game.Actor(pc, game.get_view);
+        if (!current) return false;
+        if (current.address != f.camera.address && current.address != f.next.address) return true;
         Ref target{};
         if (!game.Recover(f.restore, target)) return false;
         if (!target) target = game.Actor(pc, game.get_pawn);
         if (!target) return false;
-        if (f.stage == Stage::Return && game.Actor(pc, game.get_view).address == target.address) return true;
         return game.ViewTarget(pc, target, 0.f, 0.f) && game.Actor(pc, game.get_view).address == target.address;
     }
 
@@ -226,6 +232,7 @@ struct Context {
     // Retain resources whose restoration could not be confirmed.
     bool Restore() {
         detector.Reset();
+        camera_control.Release();
         auto& f = flight;
         if (f.stage == Stage::Idle) return true;
         restoring = true;
@@ -315,7 +322,7 @@ struct Context {
             Move(pc, Stage::RiseLow, f.origin.Above(3000.));
     }
 
-    bool Detect() {
+    bool Detect(bool& requesting) {
         AnomalyNtePlayerSnapshotV1 pawn{sizeof(pawn)};
         AnomalyNteCameraSnapshotV1 camera{sizeof(camera)};
         if (!Succeeded(player->snapshot(player->user, &pawn)) ||
@@ -343,6 +350,8 @@ struct Context {
         const auto pc = game.Resolve(controller);
         std::optional<bool> visible;
         if (!pc || !WidgetsOfClass(pc, game.transfer_class, false, visible) || visible != true) return true;
+        requesting = true;
+        if (!camera_control.Request(anomaly::plugins::CameraPriority::Teleport)) return true;
         const auto departure = detector.Departure();
         detector.Reset();
         return StartFlight(pc, departure, view.pawn);
@@ -461,7 +470,13 @@ struct Context {
             return Restore();
         }
         auto& f = flight;
-        if (f.stage == Stage::Idle) return Detect();
+        if (f.stage == Stage::Idle) {
+            bool requesting = false;
+            const bool ok = Detect(requesting);
+            if (!requesting) camera_control.Release();
+            return ok;
+        }
+        if (!camera_control.Request(anomaly::plugins::CameraPriority::Teleport)) return Restore();
         Handle world{};
         const auto pc = game.Resolve(f.controller.handle);
         if (!pc || !Succeeded(worlds->current(worlds->user, &world)) || world.generation != f.world)
@@ -521,7 +536,7 @@ AnomalyStatusV1 ANOMALY_CALL Load(const AnomalyHostApiV1* api, void** output) no
         auto c = std::make_unique<Context>(api);
         c->game.core = Service<AnomalyCoreServiceV1>(c->host, ANOMALY_CORE_SERVICE_V1_ID);
         c->lifecycle = Service<AnomalyGameLifecycleServiceV1>(c->host, ANOMALY_GAME_LIFECYCLE_SERVICE_V1_ID);
-        if (!c->game.core || !c->lifecycle || !c->lifecycle->register_stop_cleanup ||
+        if (!c->camera_control.Initialize(api) || !c->game.core || !c->lifecycle || !c->lifecycle->register_stop_cleanup ||
             !c->lifecycle->unregister_stop_cleanup) return {ANOMALY_STATUS_V1_UNAVAILABLE};
         const auto profile = LoadProfile(c->host, "compatibility.profile.json",
             {"nte", "HTGame.exe", ".text", "teleport-camera-v1"});

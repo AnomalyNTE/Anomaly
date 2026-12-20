@@ -14,6 +14,7 @@
   "services": [
     {"id": "anomaly.core", "minVersion": 1},
     {"id": "anomaly.game-lifecycle", "minVersion": 1},
+    {"id": "anomaly.camera-control", "minVersion": 1},
     {"id": "anomaly.localization", "minVersion": 1},
     {"id": "anomaly.profile", "minVersion": 1},
     {"id": "anomaly.json", "minVersion": 1},

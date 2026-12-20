@@ -5,6 +5,7 @@
 #include "route_files.hpp"
 #include "file_picker.hpp"
 #include "creative_client.hpp"
+#include "../common/camera_control.hpp"
 #include <anomaly/sdk/config_save_queue.hpp>
 #include <atomic>
 #include <deque>
@@ -54,6 +55,7 @@ struct Context {
     RouteFiles files;
     FilePicker picker;
     CreativeClient creative;
+    anomaly::plugins::CameraControl camera_control;
     Json creative_status;
     Settings settings;
     std::uint64_t revision{},file_id{},build_total{},build_visible{},next_ipc{},stream_at{};
@@ -190,6 +192,11 @@ void ReleasePreview(Context& c) {
         c.engine->Destroy(c.preview); c.preview={}; c.saved_target={};
     }
 }
+void ReleaseCameraControl(Context& c) noexcept {
+    if(c.stream_at && c.streaming) c.streaming->clear_override(c.streaming->user);
+    c.stream_at=0;
+    c.camera_control.Release();
+}
 void End(Context& c) {
     c.arming.clear(); c.active=false; c.paused=false; c.time=0; c.elapsed=0;
     if(c.engine && c.ready) ReleasePreview(c);
@@ -222,7 +229,6 @@ void Arm(Context& c,std::string action,double time=0) {
     if(action=="seek" && c.active) { c.time=time; c.elapsed=time/route.playback_rate; c.paused=true; return; }
     c.error.clear(); c.message.clear(); c.arming=std::move(action); c.armed_time=time;
     c.releasing=false;
-    if(!c.acquired && !c.creative.Busy()) c.creative.Send({{"action","acquire"}});
 }
 void BeginFile(Context& c,bool importing,std::string path,Handle request={},std::optional<RouteOrigin> anchor={},bool overwrite=false) {
     Require(!c.files.Busy() && (!importing || !Busy(c)),c,"error.busy","Finish the current camera operation first");
@@ -339,11 +345,7 @@ void PumpCreative(Context& c) {
             }
         } else if(reply->action=="acquire") {
             c.acquired=reply->available && data.value("acquired",false);
-            if(!c.acquired) {
-                Require(c.arming!="video" || !c.settings.build_enabled,c,"error.creative","CreativeMode is unavailable or busy");
-                if(c.arming=="video") VideoNow(c);
-                else if(c.arming=="play" || c.arming=="seek") PlayNow(c);
-            }
+            Require(c.acquired || c.arming!="video",c,"error.creative","CreativeMode is unavailable or busy");
         } else if(reply->action=="build.begin") {
             Require(reply->available,c,"error.creative","CreativeMode is unavailable or busy");
             c.building=true; c.build_total=data.at("total").get<std::uint64_t>(); c.build_visible=c.build_total;
@@ -361,38 +363,36 @@ void PumpCreative(Context& c) {
     }
     if(c.creative.Busy()) return;
     if(c.releasing) { c.creative.Send({{"action","release"}}); return; }
-    if((c.arming=="play" || c.arming=="seek" || c.arming=="video") && !c.building) {
+    if(c.arming=="video" && c.settings.build_enabled && !c.building) {
         if(!c.acquired) c.creative.Send({{"action","acquire"}});
-        else if(c.arming=="play" || c.arming=="seek") PlayNow(c);
-        else if(c.settings.build_enabled) c.creative.Send({{"action","build.begin"},{"order",c.settings.build_order},{"selected_only",c.settings.build_selected}});
-        else VideoNow(c);
+        else c.creative.Send({{"action","build.begin"},{"order",c.settings.build_order},{"selected_only",c.settings.build_selected}});
         return;
     }
     const auto now=GetTickCount64();
     if(now>=c.next_ipc) { c.next_ipc=now+1000; c.creative.Send({{"action",c.acquired?"heartbeat":"status"}}); }
 }
+bool NeedsCameraControl(const Context& c) {
+    return c.active || c.arming=="play" || c.arming=="seek" ||
+        c.arming=="video" || c.video.Capturing();
+}
 void SyncStreaming(Context& c) {
-    if(!c.streaming) return;
-    if(!c.active && !c.video.Busy()) {
-        if(c.stream_at) c.streaming->clear_override(c.streaming->user);
-        c.stream_at=0; return;
-    }
+    if(!c.streaming || !c.arming.empty()) return;
     const auto now=GetTickCount64(); if(now<c.stream_at) return;
     const auto sample=SampleCameraPath(c.active_path,c.active?c.time:c.video.State()->route_time);
     AnomalyUe5StreamingSourceOverrideV1 request{sizeof(request)};
     request.flags=ANOMALY_UE5_STREAMING_SOURCE_OVERRIDE_V1_ROTATION; request.duration_milliseconds=1500;
     std::copy(sample.position.begin(),sample.position.end(),request.position); std::copy(sample.rotation.begin(),sample.rotation.end(),request.rotation);
-    c.streaming->set_override(c.streaming->user,&request); c.stream_at=now+100;
+    c.stream_at=Succeeded(c.streaming->set_override(c.streaming->user,&request))?now+100:0;
 }
 AnomalyStatusV1 ANOMALY_CALL Cleanup(void* raw) noexcept {
     auto& c=*static_cast<Context*>(raw);
+    ReleaseCameraControl(c);
     try {
         if(c.engine) {
             const auto warning=c.video.StopGame(*c.engine,c.world,c.ready);
             if(!warning.empty()) Warning(c,warning);
             if(c.ready) ReleasePreview(c);
         }
-        if(c.streaming && c.stream_at) c.streaming->clear_override(c.streaming->user);
         c.active=false; return Ok();
     } catch(...) { return {ANOMALY_STATUS_V1_FAILED}; }
 }
@@ -415,7 +415,7 @@ AnomalyStatusV1 ANOMALY_CALL Load(const AnomalyHostApiV1* host,void** output) no
         c->config=Query<AnomalyConfigServiceV1>(host,ANOMALY_CONFIG_SERVICE_V1_ID);
         // NTE snapshot services can be published after plugin discovery at boot.
         // Let the host retry service admission instead of rejecting the package.
-        if(!core || !core->read_memory || !core->write_memory || !objects || !names || !c->framework || !c->player || !c->session || !c->lifecycle || !c->mcp || !c->windows || !c->config)
+        if(!core || !core->read_memory || !core->write_memory || !objects || !names || !c->framework || !c->player || !c->session || !c->lifecycle || !c->mcp || !c->windows || !c->config || !c->camera_control.Initialize(host))
             return {ANOMALY_STATUS_V1_UNAVAILABLE};
         c->engine=std::make_unique<Engine>(*core,*objects,*names,*c->framework,c->localizer); c->engine->Initialize(host);
         c->creative.Initialize(host); c->files.Initialize(host,c->localizer); Publish(*c); *output=c.release(); return Ok();
@@ -530,6 +530,15 @@ void ANOMALY_CALL Update(void* raw,double) noexcept {
         std::optional<Json> command;
         { std::scoped_lock lock(c.commands_mutex); if(!c.commands.empty()) { command=std::move(c.commands.front()); c.commands.pop_front(); } }
         if(command) Dispatch(c,command->at("command").get<std::string>(),command->at("args"));
+        if(NeedsCameraControl(c) && !c.camera_control.Request(anomaly::plugins::CameraPriority::Director)) {
+            Require(!c.active && !c.video.Busy(),c,"error.preview","The camera view target is unavailable");
+            Publish(c);
+            return;
+        }
+        // Start the route clock only after the previous camera has yielded.
+        // CreativeMode IPC is needed for construction visibility only.
+        if(c.arming=="play" || c.arming=="seek") PlayNow(c);
+        else if(c.arming=="video" && !c.settings.build_enabled) VideoNow(c);
         PumpCreative(c);
         if(c.active && c.ready) {
             if(!c.paused) {
@@ -540,13 +549,16 @@ void ANOMALY_CALL Update(void* raw,double) noexcept {
             const auto key=SampleCameraPath(c.active_path,c.time); Pose pose; pose.position=key.position; pose.rotation=key.rotation;
             if(!c.preview.actor.id) { c.saved_target=c.engine->GetViewTarget(c.controller); c.preview=c.engine->SpawnFreeCamera(pose,static_cast<float>(key.fov)); }
             c.engine->Renew(c.preview); c.engine->Move(c.preview,pose); c.engine->SetFreeCameraFov(c.preview,static_cast<float>(key.fov));
-            Require(c.engine->SetViewTarget(c.controller,c.preview.actor),c,"error.preview","The camera view target is unavailable");
+            if(!Same(c.engine->GetViewTarget(c.controller),c.preview.actor))
+                Require(c.engine->SetViewTarget(c.controller,c.preview.actor),c,"error.preview","The camera view target is unavailable");
         }
         c.video.Tick(*c.engine,c.world,c.ready);
         if(!c.video.Busy() && !c.active && c.arming.empty() && (c.acquired || c.building)) c.releasing=true;
-        SyncStreaming(c); Publish(c); PumpRender(c);
-    } catch(const std::exception& e) { c.error=OperationError(c,e.what()); c.video.Cancel(); try { End(c); } catch(...) {} Publish(c); }
-      catch(...) { c.error=Text(c,"error.update","The camera operation failed"); c.video.Cancel(); try { End(c); } catch(...) {} Publish(c); }
+        if(NeedsCameraControl(c)) SyncStreaming(c);
+        else ReleaseCameraControl(c);
+        Publish(c); PumpRender(c);
+    } catch(const std::exception& e) { c.error=OperationError(c,e.what()); c.video.Cancel(); try { End(c); } catch(...) {} ReleaseCameraControl(c); Publish(c); }
+      catch(...) { c.error=Text(c,"error.update","The camera operation failed"); c.video.Cancel(); try { End(c); } catch(...) {} ReleaseCameraControl(c); Publish(c); }
 }
 void Send(Context& c,std::string_view command,Json args=Json::object()) {
     std::scoped_lock lock(c.commands_mutex); c.commands.push_back({{"command",command},{"args",std::move(args)}});

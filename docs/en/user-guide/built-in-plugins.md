@@ -127,6 +127,8 @@ Adjusts camera distance and FOV, blocks forced camera turns, and provides a free
 - **Block forced camera turns**: off by default; ignores auto-tracking, recentering, lock-on interpolation, and recoil rotation while keeping your manual look input (does not skip cutscenes or override menu input locks).
 - **Free camera**: toggled with `F6` by default; optionally enable **Stream world around camera** so distant areas load around the free cam's position.
 
+When several plugins request the camera, priority runs from **Camera Director → CreativeMode free camera → Teleport Camera → BetterPose → Camera Tools**. Lower-priority cameras suspend view, FOV and streaming overrides. When the current camera stops, the highest-priority camera still enabled resumes.
+
 ### Camera Director
 
 `anomaly.camera-director`

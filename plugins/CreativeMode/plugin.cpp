@@ -1,6 +1,7 @@
 #include "engine.hpp"
 #include "plugins/common/creative_selection.hpp"
 #include "plugins/common/camera_creative_ipc.hpp"
+#include "plugins/common/camera_control.hpp"
 #include "persistence.hpp"
 #include "model_preview.hpp"
 #include "asset_catalog.hpp"
@@ -434,6 +435,7 @@ struct Context {
     const AnomalyInputServiceV1* input{};
     const AnomalyUe5AhudServiceV1* ahud{};
     const AnomalyUe5StreamingSourceServiceV1* streaming_source{};
+    anomaly::plugins::CameraControl camera_control;
     const AnomalyNtePlayerTeleportServiceV1* player_teleport{};
     const AnomalyGameLifecycleServiceV1* game_lifecycle{};
     AnomalyGenerationHandleV1 game_stop_cleanup{};
@@ -531,7 +533,7 @@ struct Context {
     bool pending_expand_group{true};
     LiveItem load_anchor;
     LiveItem free_cam_actor;
-    Handle saved_view_target{};
+    Handle saved_view_target{}, free_cam_controller{}, free_cam_pawn{};
     Handle session_world{};
     bool free_cam_active{}, free_cam_failed{}, streaming_override_armed{};
     Pose streaming_pose;
@@ -561,6 +563,7 @@ struct Context {
     bool active{}, prepared{}, bindings_valid{}, scanning{}, ready{}, camera_valid{}, preview_follow{};
 };
 namespace camera_bridge { void Stop(Context& c) noexcept; }
+void StopFreeCamera(Context& c) noexcept;
 bool RestoreTrackedNative(Context& c) noexcept {
     bool success = true;
     if (!c.engine) return true;
@@ -574,6 +577,7 @@ AnomalyStatusV1 ANOMALY_CALL RestoreTrackedNativeOnStop(void* raw) noexcept {
     if (!raw) return {ANOMALY_STATUS_V1_INVALID_ARGUMENT, 0, {}};
     auto& c = *static_cast<Context*>(raw);
     camera_bridge::Stop(c);
+    StopFreeCamera(c);
     return RestoreTrackedNative(c)
         ? anomaly::sdk::Ok()
         : AnomalyStatusV1{ANOMALY_STATUS_V1_FAILED, 0, StringView("CreativeMode native restoration failed")};
@@ -3111,7 +3115,7 @@ void UpdateReservedEditorKey(Context& c) {
     open = open && (c.render.input.capture_flags&ANOMALY_INPUT_CAPTURE_V1_MOUSE) != 0;
     c.editor_interactive = open;
     const std::uint8_t mode = !open ? 0u
-        : (c.render.free_cam_active ? 3u
+        : (c.render.free_cam_active && c.view.load()->free_cam_active ? 3u
             : ((c.render.brush_mode || c.render.dragging_live) ? 2u : 1u));
     if (mode == c.render.reserve_keys_mode) return;
     c.render.reserve_keys_mode = mode;
@@ -3171,57 +3175,63 @@ void UpdateReservedEditorKey(Context& c) {
         }
     }
 }
+void ClearFreeCameraStreaming(Context& c) noexcept {
+    if (!c.streaming_override_armed) return;
+    if (c.streaming_source && c.streaming_source->clear_override) {
+        static_cast<void>(c.streaming_source->clear_override(c.streaming_source->user));
+    }
+    c.streaming_override_armed = false;
+}
+void RetireFreeCamera(Context& c) noexcept {
+    ClearFreeCameraStreaming(c);
+    if (!c.free_cam_actor.actor.id) return;
+    try {
+        if (Same(c.engine->GetViewTarget(c.free_cam_controller), c.free_cam_actor.actor)) {
+            const auto target = c.engine->Resolve(c.saved_view_target) ? c.saved_view_target : c.free_cam_pawn;
+            if (target.id) c.engine->SetViewTarget(c.free_cam_controller, target);
+        }
+    } catch (...) {}
+    try { c.engine->Destroy(c.free_cam_actor); } catch (...) {}
+    c.free_cam_actor = {};
+    c.saved_view_target = {};
+    c.free_cam_controller = {};
+    c.free_cam_pawn = {};
+    c.free_cam_active = false;
+}
+void StopFreeCamera(Context& c) noexcept {
+    RetireFreeCamera(c);
+    c.camera_control.Release();
+}
 void SyncFreeCamera(Context& c, Handle controller, Handle pawn) {
-    const auto clear_streaming = [&] {
-        if (!c.streaming_override_armed) return;
-        if (c.streaming_source && c.streaming_source->clear_override) {
-            static_cast<void>(c.streaming_source->clear_override(c.streaming_source->user));
-        }
-        c.streaming_override_armed = false;
-    };
-    const auto release_camera = [&] {
-        if (c.free_cam_active || c.free_cam_actor.actor.id) {
-            try {
-                const auto restore_target = (c.saved_view_target.id && c.engine->Resolve(c.saved_view_target)) ? c.saved_view_target : pawn;
-                if (restore_target.id) c.engine->SetViewTarget(controller, restore_target);
-            } catch (...) {}
-            try { if (c.free_cam_actor.actor.id) c.engine->Destroy(c.free_cam_actor); } catch (...) {}
-            c.free_cam_actor = {};
-            c.saved_view_target = {};
-            c.free_cam_active = false;
-        }
-    };
     const auto intent = c.free_cam_intent.load();
     const bool want = !c.external_camera && intent && intent->active && Same(intent->world, c.world) && c.editor_interactive.load() && intent->pose.Valid();
     if (want) {
-        if (c.free_cam_failed) { clear_streaming(); return; }
+        if (c.free_cam_failed) return;
+        if (!c.camera_control.Request(anomaly::plugins::CameraPriority::Creative)) {
+            // Keep our intent pending while a higher-priority camera has the view.
+            RetireFreeCamera(c);
+            return;
+        }
         try {
+            if (c.free_cam_active && !Same(c.free_cam_controller, controller)) RetireFreeCamera(c);
             if (!c.free_cam_actor.actor.id || !c.engine->Alive(c.free_cam_actor)) {
-                if (!c.engine->EnsureFreeCamera()) {
-                    c.free_cam_failed = true;
-                    clear_streaming();
-                    Status(c, c.localizer.Text("error.free_cam", "Free camera could not be initialized in the current world"), true);
-                    return;
-                }
-                c.saved_view_target = c.engine->GetViewTarget(controller);
-                if (!c.saved_view_target.id) c.saved_view_target = pawn;
+                if (!c.engine->EnsureFreeCamera())
+                    throw std::runtime_error(c.localizer.Text("error.free_cam", "Free camera could not be initialized in the current world"));
+                const auto current_target = c.engine->GetViewTarget(controller);
                 const float fov = c.camera_valid ? c.camera.horizontal_fov_degrees : 0.0f;
                 c.free_cam_actor = c.engine->SpawnFreeCamera(intent->pose, fov);
-                if (!c.engine->SetViewTarget(controller, c.free_cam_actor.actor)) {
-                    c.engine->Destroy(c.free_cam_actor);
-                    c.free_cam_actor = {};
-                    c.saved_view_target = {};
-                    c.free_cam_failed = true;
-                    clear_streaming();
-                    Status(c, c.localizer.Text("error.free_cam", "Free camera could not be initialized in the current world"), true);
-                    return;
-                }
+                c.free_cam_controller = controller;
+                c.saved_view_target = current_target.id ? current_target : pawn;
+                if (!c.engine->SetViewTarget(controller, c.free_cam_actor.actor))
+                    throw std::runtime_error(c.localizer.Text("error.free_cam", "Free camera could not be initialized in the current world"));
                 c.free_cam_active = true;
             } else {
                 if (!SamePose(c.free_cam_actor.item.pose, intent->pose)) c.engine->Move(c.free_cam_actor, intent->pose, false);
                 const auto current_target = c.engine->GetViewTarget(controller);
-                if (!current_target.id || !Same(current_target, c.free_cam_actor.actor)) c.engine->SetViewTarget(controller, c.free_cam_actor.actor);
+                if (!Same(current_target, c.free_cam_actor.actor) && !c.engine->SetViewTarget(controller, c.free_cam_actor.actor))
+                    throw std::runtime_error(c.localizer.Text("error.free_cam", "Free camera could not be initialized in the current world"));
             }
+            c.free_cam_pawn = pawn;
             if (intent->stream) {
                 if (!c.streaming_source || !c.streaming_source->set_override || !c.streaming_source->clear_override) {
                     c.streaming_source = Query<AnomalyUe5StreamingSourceServiceV1>(c.host, ANOMALY_UE5_STREAMING_SOURCE_SERVICE_V1_ID);
@@ -3237,8 +3247,7 @@ void SyncFreeCamera(Context& c, Handle controller, Handle pawn) {
                     req.rotation[0] = intent->pose.rotation[0];
                     req.rotation[1] = intent->pose.rotation[1];
                     req.rotation[2] = intent->pose.rotation[2];
-                    // Stop runs outside Game and cannot call clear_override. A short
-                    // renewable lease also releases the shared slot after unload.
+                    // Bound the override even if Game cleanup cannot run.
                     req.duration_milliseconds = 1500;
                     c.streaming_override_armed = c.streaming_source->set_override(c.streaming_source->user, &req).code == 0;
                     if (c.streaming_override_armed) {
@@ -3247,30 +3256,28 @@ void SyncFreeCamera(Context& c, Handle controller, Handle pawn) {
                     }
                 }
             } else {
-                clear_streaming();
+                ClearFreeCameraStreaming(c);
             }
         } catch (const std::exception& error) {
-            release_camera();
+            StopFreeCamera(c);
             c.free_cam_failed = true;
-            clear_streaming();
             Status(c, error.what(), true);
         } catch (...) {
-            release_camera();
+            StopFreeCamera(c);
             c.free_cam_failed = true;
-            clear_streaming();
             Status(c, c.localizer.Text("error.free_cam", "Free camera could not be initialized in the current world"), true);
         }
         return;
     }
-    clear_streaming();
     c.free_cam_failed = false;
-    release_camera();
+    StopFreeCamera(c);
 }
 AnomalyStatusV1 ANOMALY_CALL Load(const AnomalyHostApiV1* host, void** output) noexcept {
     if (!output) return {ANOMALY_STATUS_V1_INVALID_ARGUMENT, 0, {}};
     *output = nullptr;
     try {
         auto c = std::make_unique<Context>(); c->host = host; c->localizer = anomaly::sdk::Localizer(host);
+        if (!c->camera_control.Initialize(host)) return {ANOMALY_STATUS_V1_UNAVAILABLE};
         c->names = std::make_unique<CatalogNames>(c->localizer);
         c->core = Query<AnomalyCoreServiceV1>(host, ANOMALY_CORE_SERVICE_V1_ID);
         c->framework = Query<AnomalyUe5FrameworkServiceV1>(host, ANOMALY_UE5_FRAMEWORK_SERVICE_V1_ID);
@@ -3416,7 +3423,7 @@ void ANOMALY_CALL Update(void* raw, double delta) noexcept {
         }
         const bool ready = world.id != 0;
         const bool world_changed = !Same(world, c.world);
-        if (world_changed) { camera_bridge::Stop(c); RestoreTrackedNative(c); }
+        if (world_changed) { camera_bridge::Stop(c); StopFreeCamera(c); RestoreTrackedNative(c); }
         c.engine->SetWorld(world,controller);
         if (world_changed) {
             if (c.mcp) c.mcp->ResetGuide();
@@ -3428,11 +3435,7 @@ void ANOMALY_CALL Update(void* raw, double delta) noexcept {
             c.group_names.clear(); c.locked_ids.clear(); c.hidden_ids.clear();
             c.native_edits.clear(); c.selected_native_ids.clear(); c.native_drag = {}; c.native_drag_clone = {}; c.next_native_group_id = 1;
             c.load_anchor = {}; c.loading_path.clear(); c.asset_inspection_timeout.clear(); c.asset_inspection_loading = false; c.world = world; c.world_path.clear();
-            c.free_cam_actor = {}; c.saved_view_target = {}; c.free_cam_active = false; c.free_cam_failed = false; c.free_cam_intent.store({});
-            if (c.streaming_override_armed && c.streaming_source && c.streaming_source->clear_override) {
-                static_cast<void>(c.streaming_source->clear_override(c.streaming_source->user));
-            }
-            c.streaming_override_armed = false;
+            c.free_cam_failed = false; c.free_cam_intent.store({});
             c.focus = 0; c.highlight = 0; ClearGroundSnap(c); c.scanning = false; c.prepared = false; c.bindings_valid = false;
             c.pending_pick.reset(); c.pending_rect_end.reset(); c.editor_frame.store({}); c.drag_intent.store({}); c.drop_preview_intent.store({}); ++c.edit_revision; ++c.scene_revision;
             c.model_preview.ResetWorld(); c.gpu_capture.store({}); c.gpu_ack = 0;
@@ -3661,12 +3664,13 @@ void ANOMALY_CALL Update(void* raw, double delta) noexcept {
         TickGroundSnap(c, pawn);
         Publish(c);
     } catch (const std::exception& error) {
-        if (c.engine->Faulted()) { c.bindings_valid = false; c.ready = false; c.restore_queue.clear(); }
+        if (c.engine->Faulted()) { StopFreeCamera(c); c.bindings_valid = false; c.ready = false; c.restore_queue.clear(); }
         try {
             if (!HistoryBatch(c)) FinishEdit(c);
             EditFeedback(c,error.what()); Status(c,error.what(),true); Publish(c);
         } catch (...) {}
     } catch (...) {
+        StopFreeCamera(c);
         try { Status(c, c.localizer.Text("error.update", "The editor operation failed"), true); Publish(c); } catch (...) {}
     }
 }

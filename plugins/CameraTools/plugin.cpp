@@ -1,6 +1,7 @@
 #include "anomaly/sdk/localization.hpp"
 #include "anomaly/sdk/cpp.hpp"
 #include "camera_tools_profile.hpp"
+#include "../common/camera_control.hpp"
 
 #include <Windows.h>
 #include <nlohmann/json.hpp>
@@ -83,6 +84,8 @@ struct Context final {
   AnomalyGenerationHandleV1 toggle_hotkey{};
   AnomalyGenerationHandleV1 teleport_hotkey{};
   AnomalyGenerationHandleV1 view_point_hook{};
+  anomaly::plugins::CameraControl camera_control;
+  std::atomic_bool controls_view{};
   AnomalyGenerationHandleV1 input_key_hook{};
   AnomalyGenerationHandleV1 process_rotation_hook{};
   std::uintptr_t process_rotation_original{};
@@ -420,13 +423,15 @@ bool ResolveActiveCameraManager(Context &context,
   std::uintptr_t controller{};
   std::uintptr_t vtable{};
   std::uintptr_t view_point{};
-  return ResolveLocalPlayerController(context, controller) &&
-         ReadPointerAtOffset(context, controller,
-                             native_layout.kControllerCameraManagerOffset, manager) &&
-         Read(context, manager, vtable) && vtable != 0 &&
-         ReadPointerAtOffset(context, vtable, native_layout.kCameraViewPointVtableOffset,
-                             view_point) &&
-         view_point == context.view_point_target;
+  if (!ResolveLocalPlayerController(context, controller) ||
+      !ReadPointerAtOffset(context, controller,
+                           native_layout.kControllerCameraManagerOffset, manager) ||
+      !Read(context, manager, vtable) || !vtable ||
+      !ReadPointerAtOffset(context, vtable, native_layout.kCameraViewPointVtableOffset, view_point))
+    return false;
+  if (context.view_point_hook.id) return view_point == context.view_point_target;
+  context.view_point_target = view_point;
+  return true;
 }
 
 bool ResolveInputController(Context &context,
@@ -456,6 +461,7 @@ bool StreamingSourceMethodsAvailable(
 
 void SyncStreamingSourceOverride(Context &context) noexcept {
   const bool follows =
+      context.controls_view.load(std::memory_order_acquire) &&
       context.enabled.load(std::memory_order_acquire) &&
       context.active.load(std::memory_order_acquire) &&
       context.streaming_source_follows_camera.load(std::memory_order_acquire);
@@ -1184,14 +1190,16 @@ void ANOMALY_CALL ProcessViewRotationDetour(void *object, float delta_seconds,
     const bool local = object != nullptr && reinterpret_cast<std::uintptr_t>(object) ==
         context->rotation_manager.load(std::memory_order_acquire);
     const bool unclamp = context->unclamp_view.load(std::memory_order_acquire);
-    const bool block = leased && local && rotation != nullptr && delta_rotation != nullptr &&
+    const bool controls = context->controls_view.load(std::memory_order_acquire);
+    const bool block = leased && local && controls &&
+        rotation != nullptr && delta_rotation != nullptr &&
         (context->block_forced_rotation.load(std::memory_order_acquire) ||
          unclamp);
     std::array<double, 3> manual{}, input{};
     if (block) {
       std::copy_n(rotation, 3, manual.begin());
       std::copy_n(delta_rotation, 3, input.begin());
-    } else if (leased && local) {
+    } else if (leased && local && (controls || !context->active.load(std::memory_order_acquire))) {
       context->manual_rotation_valid.store(false, std::memory_order_release);
     }
     // Keep camera state/timers running, then discard only their angular result.
@@ -1241,13 +1249,13 @@ void ANOMALY_CALL CameraViewPointDetour(void *object, double *location,
   try {
     if (original != nullptr) {
       original(object, location, rotation);
-      if (context != nullptr && location != nullptr && rotation != nullptr &&
+      if (leased && context->controls_view.load(std::memory_order_acquire) &&
+          location != nullptr && rotation != nullptr &&
           object == reinterpret_cast<void *>(context->camera_manager.load(
                         std::memory_order_acquire))) {
         // Late camera effects can still replace the POV after control rotation.
         // Publish the same manual orientation to rendering and the free camera.
-        if (leased &&
-            (context->block_forced_rotation.load(std::memory_order_acquire) ||
+        if ((context->block_forced_rotation.load(std::memory_order_acquire) ||
              context->unclamp_view.load(std::memory_order_acquire)) &&
             reinterpret_cast<std::uintptr_t>(object) ==
                 context->rotation_manager.load(std::memory_order_acquire) &&
@@ -1323,11 +1331,10 @@ bool ANOMALY_CALL ControllerInputKeyDetour(void *object,
 
   bool handled = false;
   try {
-    const bool mouse_axis = IsMouseAxisInput(parameters);
-    if (context != nullptr &&
+    if (leased && context->controls_view.load(std::memory_order_acquire) &&
         object == reinterpret_cast<void *>(
                       context->input_controller.load(std::memory_order_acquire)) &&
-        context->enabled.load(std::memory_order_acquire) && !mouse_axis) {
+        context->enabled.load(std::memory_order_acquire) && !IsMouseAxisInput(parameters)) {
       handled = true;
     } else if (original != nullptr) {
       handled = original(object, parameters);
@@ -1528,7 +1535,8 @@ AnomalyStatusV1 ANOMALY_CALL Load(const AnomalyHostApiV1 *host,
   if (!CoreReady(context->core) || !ConfigReady(context->config) ||
       !InputReady(context->input) ||
       !UiReady(context->ui) || !SignatureReady(context->signature) ||
-      !HookReady(context->hook) || !SchedulerReady(context->scheduler)) {
+      !HookReady(context->hook) || !SchedulerReady(context->scheduler) ||
+      !context->camera_control.Initialize(host)) {
     delete context;
     return Status(ANOMALY_STATUS_V1_UNAVAILABLE,
                   "required plugin services are unavailable");
@@ -1562,8 +1570,6 @@ AnomalyStatusV1 ANOMALY_CALL Start(void *plugin_context) {
                           kFNamePoolInstructionSize,
                           context->f_name_pool_address) ||
       !MouseAxisNamesValid(*context) ||
-      !ResolveSignature(*context, kCameraViewPointPattern,
-                        context->view_point_target) ||
       !ResolveSignature(*context, kControllerInputKeyPattern,
                         context->input_key_target)) {
     return Status(ANOMALY_STATUS_V1_UNAVAILABLE,
@@ -1571,25 +1577,7 @@ AnomalyStatusV1 ANOMALY_CALL Start(void *plugin_context) {
   }
   context->process_rotation_target = process_view_rotation_slot != 0
       ? compatibility.Address(kProcessViewRotation) : 0;
-  RefreshCameraManager(*context);
-  RefreshInputController(*context);
-  AnomalyHookRequestV1 view_point_request{sizeof(view_point_request)};
-  view_point_request.kind = ANOMALY_HOOK_V1_FUNCTION;
-  view_point_request.target = context->view_point_target;
-  view_point_request.detour = reinterpret_cast<void *>(&CameraViewPointDetour);
-  view_point_request.label =
-      anomaly::sdk::StringView("camera-tools-get-camera-view-point");
   g_active.store(context, std::memory_order_release);
-  const auto hook_status = context->hook->create(
-      context->hook->user, &view_point_request, &context->view_point_original,
-      &context->view_point_hook);
-  if (hook_status.code != ANOMALY_STATUS_V1_OK ||
-      context->view_point_hook.id == 0 || context->view_point_original == 0) {
-    g_active.store(nullptr, std::memory_order_release);
-    context->view_point_hook = {};
-    return Status(ANOMALY_STATUS_V1_FAILED,
-                  "GetCameraViewPoint hook creation failed");
-  }
 
   AnomalyHookRequestV1 input_key_request{sizeof(input_key_request)};
   input_key_request.kind = ANOMALY_HOOK_V1_FUNCTION;
@@ -1602,11 +1590,7 @@ AnomalyStatusV1 ANOMALY_CALL Start(void *plugin_context) {
       &context->input_key_hook);
   if (input_hook_status.code != ANOMALY_STATUS_V1_OK ||
       context->input_key_hook.id == 0 || context->input_key_original == 0) {
-    static_cast<void>(
-        context->hook->release(context->hook->user, context->view_point_hook));
     g_active.store(nullptr, std::memory_order_release);
-    context->view_point_hook = {};
-    context->view_point_original = 0;
     context->input_key_hook = {};
     return Status(ANOMALY_STATUS_V1_FAILED,
                   "PlayerController InputKey hook creation failed");
@@ -1617,13 +1601,9 @@ AnomalyStatusV1 ANOMALY_CALL Start(void *plugin_context) {
           context->toggle_hotkey)) {
     static_cast<void>(
         context->hook->release(context->hook->user, context->input_key_hook));
-    static_cast<void>(
-        context->hook->release(context->hook->user, context->view_point_hook));
     g_active.store(nullptr, std::memory_order_release);
     context->input_key_hook = {};
-    context->view_point_hook = {};
     context->input_key_original = 0;
-    context->view_point_original = 0;
     return Status(ANOMALY_STATUS_V1_FAILED,
                   "free camera hotkey registration failed");
   }
@@ -1633,13 +1613,9 @@ AnomalyStatusV1 ANOMALY_CALL Start(void *plugin_context) {
     ReleaseToggleHotkey(*context);
     static_cast<void>(
         context->hook->release(context->hook->user, context->input_key_hook));
-    static_cast<void>(
-        context->hook->release(context->hook->user, context->view_point_hook));
     g_active.store(nullptr, std::memory_order_release);
     context->input_key_hook = {};
-    context->view_point_hook = {};
     context->input_key_original = 0;
-    context->view_point_original = 0;
     return Status(ANOMALY_STATUS_V1_FAILED,
                   "camera teleport hotkey registration failed");
   }
@@ -1665,10 +1641,56 @@ AnomalyStatusV1 ANOMALY_CALL Start(void *plugin_context) {
   return anomaly::sdk::Ok();
 }
 
+AnomalyStatusV1 ReleaseViewPoint(Context &context) noexcept {
+  context.controls_view.store(false, std::memory_order_release);
+  if (!context.view_point_hook.id) return anomaly::sdk::Ok();
+  const auto result = context.hook->release(context.hook->user, context.view_point_hook);
+  if (result.code != ANOMALY_STATUS_V1_OK && result.code != ANOMALY_STATUS_V1_NOT_FOUND)
+    return result;
+  context.view_point_hook = {};
+  context.view_point_original = 0;
+  // A pending "game default" must not replace the next owner's lens when
+  // the user changes settings while this camera is parked.
+  context.fov_restore.store(false, std::memory_order_release);
+  context.fov_game_pov.store(0, std::memory_order_release);
+  context.camera_position_valid.store(false, std::memory_order_release);
+  context.teleport_pending.store(false, std::memory_order_release);
+  return anomaly::sdk::Ok();
+}
+
+void SyncCameraControl(Context &context) noexcept {
+  // Keep the user's free-camera pose while another plugin owns the view.
+  // The shared getter itself must be unhooked so BetterPose can validate it.
+  const bool available = context.camera_manager.load(std::memory_order_acquire) != 0;
+  if (!available || !context.camera_control.Request(anomaly::plugins::CameraPriority::Tools)) {
+    static_cast<void>(ReleaseViewPoint(context));
+    if (!available) context.camera_control.Release();
+    return;
+  }
+  if (!context.view_point_hook.id) {
+    AnomalyHookRequestV1 request{sizeof(request)};
+    request.kind = ANOMALY_HOOK_V1_FUNCTION;
+    request.target = context.view_point_target;
+    request.detour = reinterpret_cast<void *>(&CameraViewPointDetour);
+    request.label = anomaly::sdk::StringView("camera-tools-get-camera-view-point");
+    if (!compatibility.MatchesEntry(context.core, kCameraViewPointPattern, request.target) ||
+        !anomaly::sdk::Succeeded(context.hook->create(context.hook->user, &request,
+            &context.view_point_original, &context.view_point_hook)) ||
+        !context.view_point_hook.id || !context.view_point_original) {
+      context.view_point_hook = {};
+      context.view_point_original = 0;
+      context.camera_control.Release();
+      return;
+    }
+  }
+  context.controls_view.store(true, std::memory_order_release);
+}
+
 AnomalyStatusV1 ANOMALY_CALL Stop(void *plugin_context, std::uint32_t) {
   auto *context = static_cast<Context *>(plugin_context);
   if (context == nullptr)
     return Status(ANOMALY_STATUS_V1_INVALID_ARGUMENT);
+  context->controls_view.store(false, std::memory_order_release);
   context->enabled.store(false, std::memory_order_release);
   context->active.store(false, std::memory_order_release);
   context->camera_position_valid.store(false, std::memory_order_release);
@@ -1705,16 +1727,8 @@ AnomalyStatusV1 ANOMALY_CALL Stop(void *plugin_context, std::uint32_t) {
     context->input_key_hook = {};
     result = anomaly::sdk::Ok();
   }
-  if (context->view_point_hook.id != 0 && HookReady(context->hook)) {
-    result =
-        context->hook->release(context->hook->user, context->view_point_hook);
-    if (result.code != ANOMALY_STATUS_V1_OK &&
-        result.code != ANOMALY_STATUS_V1_NOT_FOUND) {
-      return result;
-    }
-    context->view_point_hook = {};
-    result = anomaly::sdk::Ok();
-  }
+  result = ReleaseViewPoint(*context);
+  if (!anomaly::sdk::Succeeded(result)) return result;
   Context *expected = context;
   static_cast<void>(g_active.compare_exchange_strong(
       expected, nullptr, std::memory_order_acq_rel));
@@ -1760,11 +1774,14 @@ void ANOMALY_CALL Update(void *plugin_context, const double delta_seconds) {
   try {
     RefreshCameraManager(*context);
     RefreshInputController(*context);
+    SyncCameraControl(*context);
+    if (context->controls_view.load(std::memory_order_acquire)) {
+      UpdateFreeCamera(*context, delta_seconds);
+      ProcessTeleport(*context);
+    }
     SyncStreamingSourceOverride(*context);
-    UpdateFreeCamera(*context, delta_seconds);
     context->developer_mode.store(DeveloperModeEnabled(context->ui),
                                   std::memory_order_release);
-    ProcessTeleport(*context);
     const auto revision =
         context->settings_revision.load(std::memory_order_acquire);
     if (revision != context->persisted_settings_revision.load(
@@ -1793,7 +1810,10 @@ void ANOMALY_CALL Update(void *plugin_context, const double delta_seconds) {
   } catch (...) {
     context->camera_manager.store(0, std::memory_order_release);
     context->camera_position_valid.store(false, std::memory_order_release);
-    }
+    static_cast<void>(ReleaseViewPoint(*context));
+    SyncStreamingSourceOverride(*context);
+    context->camera_control.Release();
+  }
 }
 
 void ANOMALY_CALL Draw(void *plugin_context, const AnomalyUiServiceV1 *ui) {
