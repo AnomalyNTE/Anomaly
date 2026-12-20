@@ -271,6 +271,7 @@ void ChainStop(const StopCause cause, const char* note_key, const char* note_fal
     const Stage previous = state.stage;
     AbortRewardChain();
     AbortFonsChain();
+    CancelPendingRequest();
     AbortClaimAll();
     DungeonCancelPending();
     if (previous == Stage::Dungeon) {
@@ -487,12 +488,17 @@ void ChainTick(const double delta_seconds) {
         case Stage::Cafe: {
             if (!state.stage_entered) {
                 state.stage_entered = true;
-                StartFonsChain();
+                if (!StartFonsChain())
+                    ChainStop(StopCause::Manual, "stage.cafe_failed", "Could not start the one-shop withdrawal");
                 return;
             }
-            TickFonsChain();
-            if (FonsChainBusy()) return;
-            // 一条龙顺序固定：副本 -> 一咖舍 -> 每日活跃奖励 -> 环期任务奖励。
+            const auto result = TickFonsChain();
+            if (result == FonsResult::Failed || (result == FonsResult::Pending && StageTimedOut())) {
+                ChainStop(StopCause::Manual, "stage.cafe_blocked",
+                          "Could not verify the award window closed. Close it and run the remaining rewards.");
+                return;
+            }
+            if (result == FonsResult::Pending) return;
             WinLog("cafe stage finished");
             SetNote("stage.cafe_done", "One-shop withdrawal finished");
             EnterNext(Stage::Cafe);
@@ -516,6 +522,10 @@ void ChainTick(const double delta_seconds) {
                 }
                 return;
             }
+            if (state.reward_failed) {
+                ChainStop(StopCause::Manual, "stage.reward_blocked", "Reward panel unavailable. Close any popups and retry.");
+                return;
+            }
             WinLog("daily reward stage finished");
             SetNote("stage.daily_rewards_done", "Daily rewards finished");
             EnterNext(Stage::DailyRewards);
@@ -534,6 +544,10 @@ void ChainTick(const double delta_seconds) {
                     ChainStop(StopCause::Manual, "stage.periodic_timeout",
                               "The periodic quest stage timed out");
                 }
+                return;
+            }
+            if (state.reward_failed) {
+                ChainStop(StopCause::Manual, "stage.reward_blocked", "Reward panel unavailable. Close any popups and retry.");
                 return;
             }
             WinLog("periodic reward stage finished");

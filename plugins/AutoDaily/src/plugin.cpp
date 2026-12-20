@@ -179,7 +179,7 @@ void ConsumeRequests() {
         static_cast<void>(ClaimDaily(-1));
     }
     if (state.request_fons.exchange(0) != 0) {
-        StartFonsChain();
+        ChainStartSingle(Stage::Cafe);
     }
     const int reward_run = state.request_reward_run.exchange(0);
     if (reward_run != 0) {
