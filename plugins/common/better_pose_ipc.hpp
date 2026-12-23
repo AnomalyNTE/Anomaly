@@ -130,6 +130,13 @@ struct FaceStatus {
 };
 static_assert(sizeof(FaceQuery)==16 && sizeof(FaceStatus)==16);
 
+// Optional per-track override, in receipt order. Zero restores native-first routing.
+struct FaceModeRequest {
+    std::array<std::uint64_t,2> requests{};
+    std::array<std::uint32_t,2> bones_only{};
+};
+static_assert(sizeof(FaceModeRequest)==24);
+
 static_assert(sizeof(PrepareClip) == 16 && sizeof(Handoff) == 1616 && sizeof(HandoffResult) == 40);
 
 inline constexpr std::uint32_t kMaximumMotionBytes = 4U * 1024U * 1024U;
@@ -154,6 +161,8 @@ inline constexpr Endpoint kLegacyTuning{
     "anomaly.better-pose.duet-tuning", 17, sizeof(LegacyTuningRequest), sizeof(TuningResult)};
 inline constexpr Endpoint kFaceStatus{
     "anomaly.better-pose.duet-face-status", 18, sizeof(FaceQuery), sizeof(FaceStatus)};
+inline constexpr Endpoint kFaceMode{
+    "anomaly.better-pose.duet-face-mode", 24, sizeof(FaceModeRequest), sizeof(FaceStatus)};
 inline constexpr Endpoint kTuning{
     "anomaly.better-pose.duet-tuning-v2", 19, sizeof(TuningRequest), sizeof(TuningResult)};
 inline constexpr Endpoint kPrepareClip{

@@ -1257,6 +1257,7 @@ struct Context final {
     std::uint64_t duet_request{};
     std::optional<double> duet_minimum_cm;
     std::shared_ptr<const DuetBoneFace> duet_bone_face;
+    bool duet_bones_only{};
     double duet_lift_cm{};
     pose_ipc::PoseTuning duet_tuning{};
     std::array<std::int32_t,4> duet_reach{};
@@ -1740,7 +1741,7 @@ struct Context final {
   // plugin first.
   std::atomic<std::uintptr_t> camera_unit_mesh{};
   std::atomic_bool motion_baseline_logged{};
-  pose_ipc::EndpointSet<12> endpoints;
+  pose_ipc::EndpointSet<13> endpoints;
   // Game thread only. Never write the host player's saved speed or loop settings.
   struct DuetClock {
     std::array<std::uint64_t, 2> requests{};
@@ -9375,14 +9376,13 @@ struct DuetBoneFace {
     Vec3d delta{};
   };
   static constexpr size_t channel_count = anomaly::plugins::face::Count;
-  static constexpr std::uint32_t channel_mask =
-      ((1u << channel_count) - 1) & ~(1u << anomaly::plugins::face::Blush);
   std::array<std::vector<Adjustment>,channel_count> channels;
   std::uint32_t supported{};
 
   void Apply(const better_pose::morph::DuetFace::Values &values,
              const std::vector<std::string> &names, std::vector<Transformd> &locals,
-             const better_pose::morph::BoneExpression *editor = nullptr) const noexcept;
+             const better_pose::morph::BoneExpression *editor = nullptr,
+             std::uint32_t native_channels = 0) const noexcept;
 };
 
 // Inactive motions swap the runtime rig but leave the selected editor in place.
@@ -9428,6 +9428,7 @@ void PublishLiveExpression(Context &context) {
 
 struct MotionSample {
   std::shared_ptr<const DuetBoneFace> duet_bone_face;
+  std::uint32_t duet_native_channels{};
   double duet_lift_cm{};
   std::uint64_t duet_request{};
   pose_ipc::PoseTuning duet_tuning{};
@@ -9608,6 +9609,8 @@ bool SampleMotion(Context &context, const double seconds,
   out.duet_lift_cm = motion.duet_lift_cm;
   out.duet_request = motion.duet_request;
   out.duet_bone_face = motion.duet_bone_face;
+  out.duet_native_channels = !motion.duet_bones_only && motion.duet_skeleton
+      ? motion.duet_skeleton->morph_mask : 0;
   out.duet_tuning = motion.duet_tuning;
   out.has_visibility = false;
   out.visible = true;
@@ -10260,7 +10263,8 @@ void ApplyMotionPoseDirect(Context &context,
     if (sample.duet_request)
       ApplyDuetPose(sample.duet_tuning, locals, context.bone_names, root);
     if (sample.duet_bone_face)
-      sample.duet_bone_face->Apply(sample.duet_tuning.expressions, context.bone_names, locals);
+      sample.duet_bone_face->Apply(sample.duet_tuning.expressions, context.bone_names, locals,
+                                   nullptr, sample.duet_native_channels);
   }
   if (!sample.duet_request) ApplyEditorFace(context, locals);
 
@@ -17908,7 +17912,7 @@ void StepDuetExpressions(Context &context) {
   Face::Values active{};
   {
     std::lock_guard lock(context.motion_mutex);
-    if (context.motion.duet_request)
+    if (context.motion.duet_request && !context.motion.duet_bones_only)
       active = context.motion.duet_tuning.expressions;
   }
   std::vector<MorphWrite> writes;
@@ -17932,7 +17936,9 @@ void StepDuetExpressions(Context &context) {
     apply(context.runtime.mesh, context.runtime.character, active);
   for (auto &[mesh, entity] : context.entity_motion_states) {
     if (!entity.runtime.external_target || !entity.track.duet_request) continue;
-    apply(mesh, entity.runtime.character, entity.track.duet_tuning.expressions);
+    // A neutral sample releases previously driven native targets exactly once.
+    apply(mesh, entity.runtime.character,
+          entity.track.duet_bones_only ? Face::Values{} : entity.track.duet_tuning.expressions);
   }
 }
 
@@ -20330,8 +20336,7 @@ Quatd QuatFromRotationVector(const std::array<double, 3> &omega) noexcept {
 // skeleton and express the deltas in each joint's parent space.
 std::shared_ptr<const DuetBoneFace> BuildDuetBoneFace(const DuetRig &rig) {
   const auto count = rig.names.size();
-  if ((rig.morph_mask & DuetBoneFace::channel_mask) == DuetBoneFace::channel_mask ||
-      !count || count != rig.reference.size() || count != rig.parents.size())
+  if (!count || count != rig.reference.size() || count != rig.parents.size())
     return {};
   std::map<std::string, std::uint32_t> bones;
   for (std::uint32_t i = 0; i < count; ++i)
@@ -20384,7 +20389,7 @@ std::shared_ptr<const DuetBoneFace> BuildDuetBoneFace(const DuetRig &rig) {
   using Channel = anomaly::plugins::face::Channel;
   auto face = std::make_shared<DuetBoneFace>();
   const auto add = [&](unsigned slot, std::uint32_t bone, Vec3d delta) {
-    if (bone >= count || (rig.morph_mask & (1u << slot))) return;
+    if (bone >= count) return;
     const auto parent = static_cast<std::uint32_t>(rig.parents[bone]);
     if (parent >= count) return;
     const auto frame = ComputeBoneComponent(parent, locals, rig.parents, world, marks);
@@ -20682,7 +20687,8 @@ std::shared_ptr<const DuetBoneFace> BuildDuetBoneFace(const DuetRig &rig) {
 
 void DuetBoneFace::Apply(const better_pose::morph::DuetFace::Values &values,
                          const std::vector<std::string> &names, std::vector<Transformd> &locals,
-                         const better_pose::morph::BoneExpression *editor) const noexcept {
+                         const better_pose::morph::BoneExpression *editor,
+                         std::uint32_t native_channels) const noexcept {
   using Channel = anomaly::plugins::face::Channel;
   auto weights = values;
   // Bound overlapping controls without reducing unrelated expression channels.
@@ -20708,6 +20714,7 @@ void DuetBoneFace::Apply(const better_pose::morph::DuetFace::Values &values,
   normalize({Channel::Smile, Channel::Frown});
   normalize({Channel::Pucker, Channel::VowelU, Channel::VowelO, Channel::WideLips});
   for (size_t i = 0; i < channels.size(); ++i) {
+    if (native_channels & (1u << i)) continue;
     const auto *eyes = i == Channel::Blink ? &blink : i == Channel::SmileEyes ? &smile :
                        i == Channel::WideEyes ? &wide : nullptr;
     if (eyes ? ((*eyes)[0] <= 0 && (*eyes)[1] <= 0) : weights[i] <= 0) continue;
@@ -26305,17 +26312,14 @@ AnomalyStatusV1 ANOMALY_CALL DuetGround(void *user, const AnomalyIpcRequestConte
 
 }
 
-AnomalyStatusV1 ANOMALY_CALL DuetFaceStatus(void *user, const AnomalyIpcRequestContextV1 *,
-    AnomalyByteSpanV1 request, AnomalyMutableByteSpanV1 response, std::size_t *size) noexcept {
-  if (size) *size = 0;
-  pose_ipc::FaceQuery query{};
-  if (!user || !size || !pose_ipc::Read(request, query) || !query.requests[0] ||
-      !query.requests[1] || query.requests[0] == query.requests[1])
+AnomalyStatusV1 ReadDuetFaces(Context &c, const pose_ipc::FaceQuery &query,
+    AnomalyMutableByteSpanV1 response, std::size_t *size,
+    const pose_ipc::FaceModeRequest *mode = nullptr) noexcept {
+  if (!query.requests[0] || !query.requests[1] || query.requests[0] == query.requests[1])
     return Status(ANOMALY_STATUS_V1_INVALID_ARGUMENT);
-  auto &c = *static_cast<Context *>(user);
   if (!DuetTargetReady(c)) return Status(ANOMALY_STATUS_V1_UNAVAILABLE);
   std::lock_guard lock(c.motion_mutex);
-  const auto *other = DuetPartnerTrack(c, query.requests);
+  auto *other = DuetPartnerTrack(c, query.requests);
   if (!other) return Status(ANOMALY_STATUS_V1_NOT_FOUND);
   pose_ipc::FaceStatus result{};
   const auto describe = [&](size_t role, std::uintptr_t mesh, std::uintptr_t owner) {
@@ -26328,9 +26332,40 @@ AnomalyStatusV1 ANOMALY_CALL DuetFaceStatus(void *user, const AnomalyIpcRequestC
   describe(selected, c.runtime.mesh, c.runtime.character);
   for (const auto &[mesh, entity] : c.entity_motion_states)
     if (&entity.track == other) describe(1-selected, mesh, entity.runtime.character);
-  if (c.motion.duet_bone_face) result.supported[selected] |= c.motion.duet_bone_face->supported;
-  if (other->duet_bone_face) result.supported[1-selected] |= other->duet_bone_face->supported;
-  return pose_ipc::Write(response, size, result);
+  std::array<Context::MotionTrack *,2> tracks{&c.motion, other};
+  if (selected) std::swap(tracks[0], tracks[1]);
+  for (size_t i = 0; i < tracks.size(); ++i) {
+    const auto &track = *tracks[i];
+    const bool forced = mode ? mode->bones_only[i] != 0 : track.duet_bones_only;
+    const auto bones = track.duet_bone_face ? track.duet_bone_face->supported : 0u;
+    const auto native = track.duet_skeleton ? track.duet_skeleton->morph_mask : 0u;
+    if (forced) result.supported[i] = bones;
+    else result.supported[i] |= bones & ~native;
+  }
+  const auto status = pose_ipc::Write(response, size, result);
+  if (!status.code && mode) {
+    for (size_t i = 0; i < tracks.size(); ++i)
+      tracks[i]->duet_bones_only = mode->bones_only[i] != 0;
+  }
+  return status;
+}
+
+AnomalyStatusV1 ANOMALY_CALL DuetFaceStatus(void *user, const AnomalyIpcRequestContextV1 *,
+    AnomalyByteSpanV1 request, AnomalyMutableByteSpanV1 response, std::size_t *size) noexcept {
+  if (size) *size = 0;
+  pose_ipc::FaceQuery query{};
+  if (!user || !size || !pose_ipc::Read(request, query))
+    return Status(ANOMALY_STATUS_V1_INVALID_ARGUMENT);
+  return ReadDuetFaces(*static_cast<Context *>(user), query, response, size);
+}
+
+AnomalyStatusV1 ANOMALY_CALL DuetFaceMode(void *user, const AnomalyIpcRequestContextV1 *,
+    AnomalyByteSpanV1 request, AnomalyMutableByteSpanV1 response, std::size_t *size) noexcept {
+  if (size) *size = 0;
+  pose_ipc::FaceModeRequest mode{};
+  if (!user || !size || !pose_ipc::Read(request, mode) || mode.bones_only[0] > 1 || mode.bones_only[1] > 1)
+    return Status(ANOMALY_STATUS_V1_INVALID_ARGUMENT);
+  return ReadDuetFaces(*static_cast<Context *>(user), {mode.requests}, response, size, &mode);
 }
 
 AnomalyStatusV1 ANOMALY_CALL DuetTuning(void *user, const AnomalyIpcRequestContextV1 *,
@@ -26581,6 +26616,7 @@ AnomalyStatusV1 ANOMALY_CALL DuetHandoff(void *user, const AnomalyIpcRequestCont
   for (size_t i = 0; i < slots.size(); ++i) {
     slots[i].track.duet_lift_cm = height;
     slots[i].track.duet_tuning = command.poses[i];
+    slots[i].track.duet_bones_only = tracks[i]->duet_bones_only;
     std::swap(*tracks[i], slots[i].track);
     slots[i].receipt = 0;
   }
@@ -26599,6 +26635,7 @@ void RegisterEndpoints(Context &c) noexcept {
     {pose_ipc::kMotionPlayback, DuetMotionPlayback},
     {pose_ipc::kSelect, DuetSelect},
     {pose_ipc::kFaceStatus, DuetFaceStatus},
+    {pose_ipc::kFaceMode, DuetFaceMode},
     {pose_ipc::kLegacyTuning, DuetLegacyTuning},
     {pose_ipc::kTuning, DuetTuning},
     {pose_ipc::kTimeline, DuetTimeline},
