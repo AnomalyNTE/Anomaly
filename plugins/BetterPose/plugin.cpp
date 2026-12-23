@@ -17827,10 +17827,7 @@ std::vector<MorphWrite> SampleExpression(Context::ExpressionState &state,
     if (!std::equal(state.mapping.begin(), state.mapping.end(),
                     track->morph_names.begin(), track->morph_names.end(),
                     [](const auto &item, const auto &name) { return item.mmd == name; })) {
-      std::vector<std::string> names;
-      names.reserve(entries.size());
-      for (const auto &entry : entries) names.push_back(entry.name);
-      state.mapping = better_pose::mmd_morph::Resolve(track->morph_names, names);
+      state.mapping = better_pose::mmd_morph::ResolveEntries(track->morph_names, entries);
     }
     const double frame = track->first_frame + seconds * (track->fps > 0 ? track->fps : 30.0);
     std::vector<float> samples;

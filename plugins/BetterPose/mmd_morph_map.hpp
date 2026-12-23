@@ -42,6 +42,7 @@ struct Target {
 struct Rule {
   std::string_view mmd;  // UTF-8
   std::vector<Target> targets;
+  std::string_view bone_override{}; // A distinct simulated shape, e.g. a smiling wink.
 };
 
 // Builders keep the table readable: T(scale, candidates...) is one target,
@@ -77,12 +78,12 @@ inline const std::vector<Rule> &Rules() {
       // Eyes.
       R("まばたき", {T({"biyan", C("TD_EyesClo", 0.5F), "eyeBlink"})}),
       R("ウィンク", {T({"biyan_L"})}),
-      R("ウィンク２", {T({"EL_Smile_01_CLO_L", "biyan_L"})}),
-      R("ウィンク2", {T({"EL_Smile_01_CLO_L", "biyan_L"})}),
+      Rule{"ウィンク２", {T({"biyan_L", "EL_Smile_01_CLO_L"})}, "EL_Smile_01_CLO_L"},
+      Rule{"ウィンク2", {T({"biyan_L", "EL_Smile_01_CLO_L"})}, "EL_Smile_01_CLO_L"},
       R("ウィンク右", {T({"biyan_R"})}),
-      R("ｳｨﾝｸ２右", {T({"EL_Smile_01_CLO_R", "biyan_R"})}),
-      R("ウィンク２右", {T({"EL_Smile_01_CLO_R", "biyan_R"})}),
-      R("ウィンク2右", {T({"EL_Smile_01_CLO_R", "biyan_R"})}),
+      Rule{"ｳｨﾝｸ２右", {T({"biyan_R", "EL_Smile_01_CLO_R"})}, "EL_Smile_01_CLO_R"},
+      Rule{"ウィンク２右", {T({"biyan_R", "EL_Smile_01_CLO_R"})}, "EL_Smile_01_CLO_R"},
+      Rule{"ウィンク2右", {T({"biyan_R", "EL_Smile_01_CLO_R"})}, "EL_Smile_01_CLO_R"},
       R("笑い", {T({"EL_Smile_01_CLO", "EL_Happy_01", "eyeSmile"})}),
       R("にこり", {T({"EB_Smile_01", "EB_Happy_01"})}),
       R("喜び", {T({"EB_Happy_01"})}),
@@ -93,7 +94,7 @@ inline const std::vector<Rule> &Rules() {
       R("困る", {T({"EB_Sad_01"})}),
       R("怒り", {T({"EB_Angry_01"})}),
       R("真面目", {T({"EB_Serious_01", "jiangmei"})}),
-      R("上", {T({"EB_UD_L", "EB_Surprised_01"}), T({"EB_UD_R"})}),
+      R("上", {T({"EB_UD_L"}), T({"EB_UD_R"})}),
       R("下", {T(0.5F, {"EB_Sad_01"})}),
       // Blush.
       R("照れ", {T({"TDS_lianhong", "TDS_haixiu"})}),
@@ -113,45 +114,49 @@ struct Resolved {
   std::vector<Drive> drives;  // empty: no NTE morph for it on this character
 };
 
-// `names` is the character's morph list (catalogue order). Returns one entry
-// per MMD morph in `mmd_names`, in that order.
-inline std::vector<Resolved> Resolve(const std::vector<std::string> &mmd_names,
-                                     const std::vector<std::string> &names) {
-  const auto find = [&](const std::string_view name) -> std::int64_t {
-    const auto it = std::find(names.begin(), names.end(), name);
-    return it == names.end() ? -1 : static_cast<std::int64_t>(it - names.begin());
-  };
+// Resolve a complete expression against native morphs first. A synthetic
+// vowel must never displace an authored fallback such as jawOpen at 60%.
+inline std::vector<Resolved> ResolveEntries(const std::vector<std::string> &mmd_names,
+                                            const std::vector<morph::Entry> &entries) {
   std::vector<Resolved> out;
   out.reserve(mmd_names.size());
   for (const auto &mmd : mmd_names) {
-    Resolved resolved{mmd, {}};
-    // Blender's .bpmotion export records the character's own face-target
-    // names. Those are already final targets, so they bypass the VMD name
-    // table and drive the matching catalogue entry directly.
-    const std::int64_t direct = find(mmd);
-    if (direct >= 0) {
-      resolved.drives.push_back(
-          {static_cast<std::uint32_t>(direct), 1.0F});
-      out.push_back(std::move(resolved));
-      continue;
-    }
+    auto &resolved = out.emplace_back(Resolved{mmd, {}});
     const auto rule = std::find_if(Rules().begin(), Rules().end(),
                                    [&](const Rule &r) { return r.mmd == mmd; });
-    if (rule != Rules().end()) {
+    const auto resolve = [&](bool simulated) {
+      const auto drive = [&](std::string_view name, float scale) {
+        const auto it = std::find_if(entries.begin(), entries.end(), [&](const auto &entry) {
+          return entry.name == name && (entry.bone_control != morph::Native) == simulated;
+        });
+        if (it == entries.end()) return false;
+        const auto index = static_cast<std::uint32_t>(it - entries.begin());
+        resolved.drives.push_back({index, scale});
+        return true;
+      };
+      // Blender exports the actual target name.
+      if (drive(mmd, 1.0F) || rule == Rules().end()) return;
+      if (simulated && !rule->bone_override.empty() && drive(rule->bone_override, 1.0F)) return;
       for (const auto &target : rule->targets) {
-        for (const auto &candidate : target.candidates) {
-          const std::int64_t index = find(candidate.name);
-          if (index >= 0) {
-            resolved.drives.push_back(
-                {static_cast<std::uint32_t>(index), target.scale * candidate.scale});
-            break;
-          }
-        }
+        for (const auto &candidate : target.candidates)
+          if (drive(candidate.name, target.scale * candidate.scale)) break;
       }
-    }
-    out.push_back(std::move(resolved));
+      // A bilateral fallback would double the surviving authored brow.
+      if (resolved.drives.empty() && mmd == "上")
+        drive("EB_Surprised_01", 1.0F);
+    };
+    resolve(false);
+    if (resolved.drives.empty()) resolve(true);
   }
   return out;
+}
+
+inline std::vector<Resolved> Resolve(const std::vector<std::string> &mmd_names,
+                                     const std::vector<std::string> &names) {
+  std::vector<morph::Entry> entries;
+  entries.reserve(names.size());
+  for (const auto &name : names) entries.push_back({name});
+  return ResolveEntries(mmd_names, entries);
 }
 
 // Sample a sparse morph track: linear between keys, held at the ends.
