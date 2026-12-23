@@ -369,13 +369,6 @@ void* __fastcall EncounterDetour(void* player,void* output) noexcept {
                 if(encounter_pending.compare_exchange_strong(request,{})) {
                     written=WriteEncounterName(slot,request->character);
                     if(!written) EncounterStatus(localizer.Text("encounter.read_failed","Could not verify the encounter list. No character preference was applied."));
-                    else {
-                        // 0.2.1 维护者 review 修复:消费在 detour 里只做标记,
-                        // 队列移除与落盘由 Game 线程 Update 与 worker 完成。
-                        std::scoped_lock consume_lock(encounter_consume_mutex);
-                        encounter_consumed_label=request->label;
-                        encounter_consume_requested.store(true,std::memory_order_release);
-                    }
                 }
                 } else {
                     encounter_pending.compare_exchange_strong(request,{});
@@ -393,6 +386,12 @@ void* __fastcall EncounterDetour(void* player,void* output) noexcept {
             const auto data_offset=Field(r,reinterpret_cast<uintptr_t>(player),"TaxiGamePlaySaveData",sizeof(SaveData),"StructProperty");
             SaveData actual{};
             if(data_offset>=0 && r.Read(reinterpret_cast<uintptr_t>(player)+data_offset,actual) && Pack(actual.character)==Pack(request->character)) {
+                // Only consume a queue item after the game confirms the passenger.
+                {
+                    std::scoped_lock consume_lock(encounter_consume_mutex);
+                    encounter_consumed_label=request->label;
+                    encounter_consume_requested.store(true,std::memory_order_release);
+                }
                 const auto label=request->label.empty()?r.Name(actual.character):request->label;
                 EncounterStatus(localizer.Format("encounter.generated","Game selected passenger: {0}. Confirm the NPC and finish the encounter in the game.",std::array<std::string_view,1>{label}));
                 EncounterLog("Native passenger selected: "+label+"; encounter completion remains unverified");
@@ -453,8 +452,6 @@ void StartEncounters() {
         encounter_hook={};encounter_original=0;
         EncounterStatus(localizer.Text("encounter.unsupported","Character selection is unavailable for this game interface. Automatic taxi completion remains available."));return;
     }
-    // 0.2.0 自动队列:加载持久化的勾选角色并在渲染层发布(独立于钩子成败)。
-    LoadEncounterQueue();PublishEncounterQueue();
     EncounterStatus(localizer.Text("encounter.instructions","Drive a taxi, then refresh and tick characters to build the auto queue. Queued characters are used in order, one per order, together with automatic completion."));
 }
 bool StopEncounters() {
@@ -615,11 +612,11 @@ void DrawEncounters(const AnomalyUiServiceV1* ui) {
         {
             std::string queue_text;
             const bool armed_exists=pending && !pending->label.empty();
-            if(armed_exists) queue_text+=pending->label+localizer.Text("encounter.armed_tag","(armed)")+" -> ";
+            if(armed_exists) queue_text+=pending->label+localizer.Text("encounter.armed_tag","(armed)");
             if(queue_view) {
                 for(std::size_t i=0;i<queue_view->size();++i) {
                     if(queue_view->at(i)==(armed_exists?pending->label:std::string())) continue;
-                    if(!queue_text.empty() && queue_text.back()!=' ') queue_text+=" -> ";
+                    if(!queue_text.empty()) queue_text+=" -> ";
                     queue_text+=queue_view->at(i);
                 }
             }

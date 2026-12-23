@@ -381,7 +381,7 @@ void ANOMALY_CALL Update(void*, double) noexcept {
         }
         // 0.2.0 自动队列:无预选且队列非空时,自动武装队列中第一个今日可遇
         // 的勾选角色(每单消耗一个,实现多角色逐单自动完成)。
-        if(!encounter_pending.load() && !value.data.character.id &&
+        if(encounter_hook.id && !encounter_pending.load() && !value.data.character.id &&
            (value.data.stage==taxi::Stage::Idle || value.data.stage==taxi::Stage::Waiting) &&
            !encounter_queue.empty())
             AutoArmNextFromQueue(r,value);
@@ -469,6 +469,6 @@ void ANOMALY_CALL Draw(void*, const AnomalyUiServiceV1* ui) noexcept {
 ANOMALY_SDK_EXPORT AnomalyStatusV1 ANOMALY_CALL AnomalyPluginEntryV1(AnomalyPluginDescriptorV1* descriptor) {
     if (!descriptor || descriptor->struct_size < sizeof(*descriptor)) return {ANOMALY_STATUS_V1_INVALID_ARGUMENT, 0, {}};
     *descriptor = {sizeof(*descriptor), ANOMALY_PLUGIN_API_V1_MAJOR, ANOMALY_PLUGIN_API_V1_MINOR,
-        StringView("b1ank.autotaxi"), StringView("AutoTaxi"), StringView("b1ank"), StringView("0.2.1"), Load, Start, Stop, Unload, Update, Draw};
+        StringView("b1ank.autotaxi"), StringView("AutoTaxi"), StringView("b1ank"), StringView("0.2.2"), Load, Start, Stop, Unload, Update, Draw};
     return Ok();
 }

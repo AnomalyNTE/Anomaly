@@ -71,11 +71,22 @@ inline Resolved ValidateSelection(const AnomalyCoreServiceV1* core,const anomaly
             !anomaly::sdk::MatchesProfileEntry(core,doc,"Encounter.freeDispatch",free+value("EncounterFreeDispatch"))) return {};
         const auto slot=RipSlot(core,free+value("EncounterFreeAllocatorLoadA"));
         if(!slot || RipSlot(core,free+value("EncounterFreeAllocatorLoadB"))!=slot) return {};
-        const auto offset=doc.Value("EncounterOverride",0x20000,alignof(std::uint64_t));
-        if(!offset || !Displacement(core,selector+value("EncounterOffsetProbeA"),{0x41,0x8B,0x86},offset) ||
-            !Displacement(core,selector+value("EncounterOffsetProbeB"),{0x4D,0x39,0xA6},offset) ||
-            !Displacement(core,selector+value("EncounterOffsetProbeC"),{0x49,0x83,0xBE},offset,true) ||
-            !Displacement(core,selector+value("EncounterOffsetProbeD"),{0x49,0x89,0x86},offset)) return {};
+        // The getter is identical across two player layouts. Only accept a
+        // declared member when the selector reads, tests and stores that member.
+        const auto matches=[&](std::uint32_t field) {
+            return field &&
+                Displacement(core,selector+value("EncounterOffsetProbeA"),{0x41,0x8B,0x86},field) &&
+                Displacement(core,selector+value("EncounterOffsetProbeB"),{0x4D,0x39,0xA6},field) &&
+                Displacement(core,selector+value("EncounterOffsetProbeC"),{0x49,0x83,0xBE},field,true) &&
+                Displacement(core,selector+value("EncounterOffsetProbeD"),{0x49,0x89,0x86},field);
+        };
+        auto offset=doc.Value("EncounterOverride",0x20000,alignof(std::uint64_t));
+        if(!offset) return {};
+        if(!matches(offset)) {
+            if(!doc.layout.contains("EncounterOverrideLegacy")) return {};
+            offset=doc.Value("EncounterOverrideLegacy",0x20000,alignof(std::uint64_t));
+            if(!matches(offset)) return {};
+        }
         Resolved resolved{0,getter,selector,free,offset};
         // Optional direct selection ABI: the selector constructs a soft-class
         // path at this LEA, matching the native caller's temporary and cleanup.
