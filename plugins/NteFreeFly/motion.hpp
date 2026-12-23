@@ -10,6 +10,13 @@ inline constexpr int MinSpeed=1,DefaultSpeed=12,MaxSpeed=1000;
 enum Keys : unsigned { Forward=1,Back=2,Left=4,Right=8,Up=16,Down=32,Boost=64 };
 inline bool Finite(const Vector& v) {return std::ranges::all_of(v,[](double n){return std::isfinite(n);});}
 inline double Length(const Vector& v) {return std::hypot(v[0],v[1],v[2]);}
+inline Vector FlightTarget(const Vector& observed,const Vector& anchor,const Vector& delta) {
+    // Moving follows the engine's latest accepted position; hover alone holds
+    // the previous anchor. Replaying an old moving anchor fights native settling.
+    Vector target=Length(delta)>0 ? observed : anchor;
+    for (size_t i=0;i<target.size();++i) target[i]+=delta[i];
+    return target;
+}
 inline Vector Direction(unsigned keys,const Vector& rotation,bool pitch) {
     if ((keys & 15) && !Finite(rotation)) return {};
     const double yaw=rotation[1]*std::numbers::pi/180.0;
