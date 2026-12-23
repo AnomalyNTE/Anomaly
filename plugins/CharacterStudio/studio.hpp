@@ -264,6 +264,7 @@ public:
                 "ObjectProperty", sizeof(Address));
             const auto body = ue_.Read<Address>(actor + body_field.offset);
             Configure(body, appearance.parts.front().mesh);
+            SyncOutfitFromPlayer(world, body, appearance.parts.front().mesh);
             Playback playback;
             playback.body_offset = body_field.offset;
             playback.idle.duration = appearance.duration;
@@ -299,6 +300,7 @@ public:
                     throw std::runtime_error(localizer.Text("error.attached_mesh_failed",
                         "Creating an attached model mesh failed"));
                 Configure(added, part.mesh);
+                SyncOutfitFromPlayer(world, added, part.mesh);
                 const auto attached = ue_.Call(
                     "/Script/Engine.SceneComponent.K2_AttachToComponent", added,
                     [&](Engine::Parameters& p) {
@@ -859,6 +861,188 @@ private:
         if (got != mesh)
             throw std::runtime_error(localizer.Text("error.mesh_verify_failed",
                 "The mesh failed validation after construction"));
+    }
+    bool HasMaterialOverride(Address component, std::int32_t index) {
+        try {
+            const auto& layout = ue_.data_layout();
+            const auto prop = ue_.Expect(ue_.Class(component), "OverrideMaterials", "ArrayProperty", layout.array_size);
+            const auto array = component + prop.offset;
+            const auto count = ue_.Read<std::int32_t>(array + layout.array_count);
+            const auto capacity = ue_.Read<std::int32_t>(array + layout.array_capacity);
+            const auto data = ue_.Read<Address>(array + layout.array_data);
+            if (count <= 0 || count > 512 || capacity < count || !data || index < 0 || index >= count) return false;
+            return ue_.Read<Address>(data + sizeof(Address) * static_cast<std::size_t>(index)) != 0;
+        } catch (...) {
+            return false;
+        }
+    }
+    Address StaticMaterial(Address mat) {
+        for (int depth = 0; mat && depth < 4 && ue_.IsA(mat, "MaterialInstanceDynamic"); ++depth) {
+            try {
+                const auto parent = ue_.ObjectField(mat, "Parent");
+                if (!parent || !ue_.IsA(parent, "MaterialInterface")) break;
+                mat = parent;
+            } catch (...) {
+                break;
+            }
+        }
+        return mat;
+    }
+    Address FindMatchingPlayerMesh(Address world, Address wanted_mesh) {
+        const auto pawn = ue_.Call("/Script/Engine.GameplayStatics.GetPlayerPawn",
+            ue_.Find("/Script/Engine.Default__GameplayStatics"), [&](Engine::Parameters& p) {
+                p.Put("WorldContextObject", world);
+                p.Put("PlayerIndex", std::int32_t{0});
+            }).Get<Address>("ReturnValue");
+        if (!ue_.IsA(pawn, "Character")) return 0;
+        const auto mesh_of = [&](Address comp) -> Address {
+            if (!comp || !ue_.IsA(comp, "SkeletalMeshComponent")) return 0;
+            return ue_.Call("/Script/Engine.SkeletalMeshComponent.GetSkeletalMeshAsset", comp)
+                .Get<Address>("ReturnValue");
+        };
+        const auto match_character = [&](Address body) -> Address {
+            if (!body) return 0;
+            if (mesh_of(body) == wanted_mesh) return body;
+            if (!ue_.IsA(body, "SceneComponent")) return 0;
+            try {
+                for (const auto child : AttachedChildren(body)) {
+                    if (mesh_of(child) == wanted_mesh) return child;
+                }
+            } catch (...) {
+            }
+            return 0;
+        };
+        const auto player_body = ue_.ObjectField(pawn, "Mesh");
+        if (const auto hit = match_character(player_body)) return hit;
+
+        // Tier 2: check background party / cached Character actors in the same PersistentLevel.
+        if (!player_body) return 0;
+        const auto persistent_level = ue_.Layout<Address>(pawn, "object.outer");
+        const auto mesh_name = ue_.Layout<Name>(player_body, "object.nameOffset");
+        if (!persistent_level || !mesh_name.index) return 0;
+        Address matched{};
+        ue_.ForEachNamedObject(mesh_name.index, [&](Address obj) {
+            if (obj == player_body) return true;
+            const auto outer = ue_.Layout<Address>(obj, "object.outer");
+            if (!outer || outer == pawn) return true;
+            if (ue_.Layout<Address>(outer, "object.outer") != persistent_level) return true;
+            if (!ue_.IsA(outer, "Character")) return true;
+            if (ue_.Call("/Script/Engine.Actor.IsActorBeingDestroyed", outer).Get<bool>("ReturnValue")) return true;
+            if (const auto hit = match_character(obj)) {
+                matched = hit;
+                return false;
+            }
+            return true;
+        });
+        return matched;
+    }
+    // Inherit live per-component material overrides, section visibility, and morph weights
+    // from the active player or background party character when spawning the same mesh asset.
+    void EnsureOutfitSyncBindings() {
+        ue_.BindReflected("/Script/Engine.PrimitiveComponent.GetNumMaterials", {{"ReturnValue", "IntProperty", 4}});
+        ue_.BindReflected("/Script/Engine.PrimitiveComponent.GetMaterial",
+            {{"ElementIndex", "IntProperty", 4}, {"ReturnValue", "ObjectProperty", sizeof(Address)}});
+        ue_.BindReflected("/Script/Engine.PrimitiveComponent.SetMaterial",
+            {{"ElementIndex", "IntProperty", 4}, {"Material", "ObjectProperty", sizeof(Address)}});
+        ue_.BindReflected("/Script/Engine.SkinnedMeshComponent.IsMaterialSectionShown",
+            {{"MaterialID", "IntProperty", 4}, {"LODIndex", "IntProperty", 4}, {"ReturnValue", "BoolProperty", 1}});
+        ue_.BindReflected("/Script/Engine.SkinnedMeshComponent.ShowMaterialSection",
+            {{"MaterialID", "IntProperty", 4}, {"SectionIndex", "IntProperty", 4},
+             {"bShow", "BoolProperty", 1}, {"LODIndex", "IntProperty", 4}});
+        ue_.BindReflected("/Script/Engine.SkeletalMeshComponent.GetMorphTarget",
+            {{"MorphTargetName", "NameProperty", sizeof(Name)}, {"ReturnValue", "FloatProperty", 4}});
+        ue_.BindReflected("/Script/Engine.SkeletalMeshComponent.SetMorphTarget",
+            {{"MorphTargetName", "NameProperty", sizeof(Name)}, {"Value", "FloatProperty", 4},
+             {"bRemoveZeroWeight", "BoolProperty", 1}});
+    }
+    void SyncOutfitFromPlayer(Address world, Address stage_comp, Address mesh) noexcept {
+        try {
+            const auto player_comp = FindMatchingPlayerMesh(world, mesh);
+            if (!player_comp) return;
+            EnsureOutfitSyncBindings();
+            const auto num_stage = ue_.Call("/Script/Engine.PrimitiveComponent.GetNumMaterials", stage_comp)
+                .Get<std::int32_t>("ReturnValue");
+            const auto num_player = ue_.Call("/Script/Engine.PrimitiveComponent.GetNumMaterials", player_comp)
+                .Get<std::int32_t>("ReturnValue");
+            const auto slots = std::clamp(std::min(num_stage, num_player), std::int32_t{0}, std::int32_t{256});
+            for (std::int32_t i = 0; i < slots; ++i) {
+                const bool player_has = HasMaterialOverride(player_comp, i);
+                const auto player_raw = player_has
+                    ? ue_.Call("/Script/Engine.PrimitiveComponent.GetMaterial", player_comp,
+                        [&](Engine::Parameters& p) { p.Put("ElementIndex", i); }).Get<Address>("ReturnValue")
+                    : Address{};
+                const auto player_mat = StaticMaterial(player_raw);
+                const auto stage_raw = ue_.Call("/Script/Engine.PrimitiveComponent.GetMaterial", stage_comp,
+                    [&](Engine::Parameters& p) { p.Put("ElementIndex", i); }).Get<Address>("ReturnValue");
+                const auto stage_mat = StaticMaterial(stage_raw);
+                if (player_has) {
+                    if (!player_mat || player_mat == stage_mat) continue;
+                    ue_.Call("/Script/Engine.PrimitiveComponent.SetMaterial", stage_comp, [&](Engine::Parameters& p) {
+                        p.Put("ElementIndex", i);
+                        p.Put("Material", player_mat);
+                    });
+                } else if (HasMaterialOverride(stage_comp, i)) {
+                    ue_.Call("/Script/Engine.PrimitiveComponent.SetMaterial", stage_comp, [&](Engine::Parameters& p) {
+                        p.Put("ElementIndex", i);
+                        p.Put("Material", Address{});
+                    });
+                }
+            }
+            for (std::int32_t lod = 0; lod < 4; ++lod) {
+                for (std::int32_t i = 0; i < slots; ++i) {
+                    const bool player_shown = ue_.Call("/Script/Engine.SkinnedMeshComponent.IsMaterialSectionShown",
+                        player_comp, [&](Engine::Parameters& p) {
+                            p.Put("MaterialID", i);
+                            p.Put("LODIndex", lod);
+                        }).Get<bool>("ReturnValue");
+                    const bool stage_shown = ue_.Call("/Script/Engine.SkinnedMeshComponent.IsMaterialSectionShown",
+                        stage_comp, [&](Engine::Parameters& p) {
+                            p.Put("MaterialID", i);
+                            p.Put("LODIndex", lod);
+                        }).Get<bool>("ReturnValue");
+                    if (player_shown == stage_shown) continue;
+                    ue_.Call("/Script/Engine.SkinnedMeshComponent.ShowMaterialSection", stage_comp,
+                        [&](Engine::Parameters& p) {
+                            p.Put("MaterialID", i);
+                            p.Put("SectionIndex", std::int32_t{0});
+                            p.Put("bShow", player_shown);
+                            p.Put("LODIndex", lod);
+                        });
+                }
+            }
+            const auto& layout = ue_.data_layout();
+            const auto morph_field = ue_.Expect(ue_.Class(mesh), "MorphTargets", "ArrayProperty", layout.array_size);
+            const auto array = mesh + morph_field.offset;
+            const auto count = ue_.Read<std::int32_t>(array + layout.array_count);
+            const auto capacity = ue_.Read<std::int32_t>(array + layout.array_capacity);
+            const auto data = ue_.Read<Address>(array + layout.array_data);
+            if (count > 0 && count <= 512 && capacity >= count && data) {
+                std::vector<Address> morphs(static_cast<std::size_t>(count));
+                ue_.Bytes(data, morphs.data(), morphs.size() * sizeof(Address));
+                for (const auto morph_obj : morphs) {
+                    if (!morph_obj) continue;
+                    const auto name = ue_.Layout<Name>(morph_obj, "object.nameOffset");
+                    if (!name.index) continue;
+                    const float player_val = ue_.Call("/Script/Engine.SkeletalMeshComponent.GetMorphTarget",
+                        player_comp, [&](Engine::Parameters& p) { p.Put("MorphTargetName", name); })
+                        .Get<float>("ReturnValue");
+                    if (!std::isfinite(player_val)) continue;
+                    const float stage_val = ue_.Call("/Script/Engine.SkeletalMeshComponent.GetMorphTarget",
+                        stage_comp, [&](Engine::Parameters& p) { p.Put("MorphTargetName", name); })
+                        .Get<float>("ReturnValue");
+                    if (std::abs(player_val - stage_val) <= 0.0001f) continue;
+                    const float clamped = std::clamp(player_val, -10.0f, 10.0f);
+                    const bool remove = std::abs(clamped) <= 0.0001f;
+                    ue_.Call("/Script/Engine.SkeletalMeshComponent.SetMorphTarget", stage_comp,
+                        [&](Engine::Parameters& p) {
+                            p.Put("MorphTargetName", name);
+                            p.Put("Value", remove ? 0.0f : clamped);
+                            p.Put("bRemoveZeroWeight", remove);
+                        });
+                }
+            }
+        } catch (...) {
+        }
     }
     Address ClassDefault(Address type, std::string_view base) {
         if (!type || !ue_.Derived(type, base)) return 0;
