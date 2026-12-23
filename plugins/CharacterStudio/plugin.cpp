@@ -1,5 +1,8 @@
 #include "studio.hpp"
 #include "follow_config.hpp"
+#include "parts_config.hpp"
+#include "../common/outfit_labels.hpp"
+#include "../common/character_studio_ipc.hpp"
 #include <Windows.h>
 #include <array>
 #include <atomic>
@@ -12,6 +15,7 @@
 namespace {
 using namespace character_studio;
 using anomaly::sdk::StringView;
+namespace studio_ipc = anomaly::plugins::character_ipc;
 
 template<class T> const T* Query(const AnomalyHostApiV1* host, const char* id,
                                  std::size_t minimum = sizeof(T)) {
@@ -140,7 +144,7 @@ struct LiveProcess final : Process {
         return true;
     }
 };
-enum class Action { refresh, spawn, destroy, clear, move, cancel };
+enum class Action { refresh, spawn, destroy, clear, move, cancel, set_part };
 inline constexpr double DefaultSpacing = 120.0; // Unreal world units: centimeters.
 struct Command {
     Action action{};
@@ -152,6 +156,11 @@ struct Command {
     double yaw{};
     double spacing{DefaultSpacing};
     Name fashion{};
+    std::uint64_t spawn_request{};
+    bool recast{};
+    std::uint64_t part_asset{};
+    studio_ipc::PartMode part_mode{};
+    std::string owner_plugin;
 };
 struct Batch {
     Name character{};
@@ -161,6 +170,8 @@ struct Batch {
     Vector right{}, forward{};
     std::uint32_t placed{};
     Name fashion{};
+    std::uint64_t spawn_request{};
+    std::string owner_plugin;
 };
 struct View {
     Handle world{};
@@ -199,8 +210,10 @@ struct Context {
     std::unique_ptr<Engine> engine;
     std::unique_ptr<Studio> studio;
     FollowConfig config;
+    PartsConfig parts_config;
     const AnomalyGameLifecycleServiceV1* lifecycle{};
     Handle cleanup{};
+    studio_ipc::EndpointSet<11> endpoints;
     std::atomic<std::shared_ptr<const FollowSettings>> follow{
         std::make_shared<const FollowSettings>()};
     std::shared_ptr<const FollowSettings> applied_follow;
@@ -215,6 +228,7 @@ struct Context {
         std::make_shared<const std::vector<Character>>();
     std::string status;
     bool status_failed{};
+    bool outfit_error{};
     double until_refresh{};
     bool needs_catalog{true}, active{}, player_ready{};
     RenderState render;
@@ -232,6 +246,320 @@ void Publish(Context& c, bool ready) {
     view->status = c.status;
     c.view.store(std::move(view));
 }
+// IPC can only address this plugin's local model snapshots. Moving a model
+// is queued through the same world-checked path as Apply in the editor.
+void Request(Context& c, Command command);
+
+studio_ipc::StudioModel DescribeModel(const Model& model, std::uint64_t generation) {
+    studio_ipc::StudioModel result{};
+    result.generation = generation;
+    result.id = model.id;
+    result.position_cm = {model.position.x, model.position.y, model.position.z};
+    result.yaw_degrees = model.yaw;
+    if (model.label.size() < result.label.size())
+        std::memcpy(result.label.data(), model.label.data(), model.label.size());
+    return result;
+}
+
+AnomalyStatusV1 ANOMALY_CALL HandleCatalog(void* user, const AnomalyIpcRequestContextV1*,
+    AnomalyByteSpanV1 request, AnomalyMutableByteSpanV1 response, std::size_t* size) noexcept {
+    if (size) *size = 0;
+    std::uint32_t start{};
+    if (!user || !size || !studio_ipc::Read(request, start)) return {ANOMALY_STATUS_V1_INVALID_ARGUMENT};
+    const auto& c = *static_cast<Context*>(user);
+    const auto view = c.view.load();
+    if (!view->ready) return {ANOMALY_STATUS_V1_UNAVAILABLE};
+    studio_ipc::CatalogPage page{};
+    page.generation = c.endpoints.Generation();
+    const auto& catalog = *view->characters;
+    while (start < catalog.size() && page.count < page.entries.size()) {
+        const auto& item = catalog[start++];
+        auto& entry = page.entries[page.count++];
+        if (item.code.empty() || item.code.size() >= entry.code.size())
+            return {ANOMALY_STATUS_V1_FAILED};
+        std::memcpy(entry.code.data(), item.code.data(), item.code.size());
+        if (item.display_name.size() < entry.name.size())
+            std::memcpy(entry.name.data(), item.display_name.data(), item.display_name.size());
+    }
+    page.more = start < catalog.size();
+    return studio_ipc::Write(response, size, page);
+}
+
+const Model* FindStudioModel(const std::vector<Model>& models, std::uint64_t id) {
+    for (const auto& model : models)
+        if (model.id == id) return &model;
+    return nullptr;
+}
+
+AnomalyStatusV1 ANOMALY_CALL HandleFashions(void* user, const AnomalyIpcRequestContextV1*,
+    AnomalyByteSpanV1 request, AnomalyMutableByteSpanV1 response, std::size_t* size) noexcept {
+    if (size) *size = 0;
+    studio_ipc::FashionQuery query{};
+    if (!user || !size || !studio_ipc::Read(request, query) || query.character.code.back() || query.reserved)
+        return {ANOMALY_STATUS_V1_INVALID_ARGUMENT};
+    const auto& c = *static_cast<Context*>(user);
+    const auto view = c.view.load();
+    if (!view->ready || query.character.generation != c.endpoints.Generation())
+        return {ANOMALY_STATUS_V1_UNAVAILABLE};
+    const auto* model = FindStudioModel(view->models, query.model_id);
+    if (query.model_id && !model) return {ANOMALY_STATUS_V1_NOT_FOUND};
+    const auto& catalog = *view->characters;
+    const auto found = std::find_if(catalog.begin(), catalog.end(), [&](const Character& item) {
+        return model ? item.id == model->character : item.code == query.character.code.data();
+    });
+    if (found == catalog.end()) return {ANOMALY_STATUS_V1_NOT_FOUND};
+    studio_ipc::FashionPage page{};
+    if (found->code.size() >= page.code.size() || (model && model->appearance.size() >= page.current.size()))
+        return {ANOMALY_STATUS_V1_FAILED};
+    std::memcpy(page.code.data(), found->code.data(), found->code.size());
+    if (model) std::memcpy(page.current.data(), model->appearance.data(), model->appearance.size());
+    auto start = query.offset;
+    while (start < found->fashions.size() && page.count < page.options.size()) {
+        const auto& label = found->fashions[start++].label;
+        auto& option = page.options[page.count++];
+        if (label.empty() || label.size() >= option.size()) return {ANOMALY_STATUS_V1_FAILED};
+        std::memcpy(option.data(), label.data(), label.size());
+    }
+    page.more = start < found->fashions.size();
+    return studio_ipc::Write(response, size, page);
+}
+
+std::string_view CallerId(const AnomalyIpcRequestContextV1* call) noexcept {
+    if (!call || !call->caller_plugin_id.data) return {};
+    return {call->caller_plugin_id.data, call->caller_plugin_id.size};
+}
+
+// Both IPC handlers and batch processing run on Game. Only the incoming
+// command list also has a UI producer.
+bool SpawnPending(Context& c, std::string_view caller, std::uint64_t request = 0) {
+    const auto matches = [&](const auto& item) {
+        return item.owner_plugin == caller && (!request || item.spawn_request == request);
+    };
+    if (std::any_of(c.batches.begin(), c.batches.end(), matches)) return true;
+    std::scoped_lock lock(c.mutex);
+    return std::any_of(c.requests.begin(), c.requests.end(), matches);
+}
+
+AnomalyStatusV1 QueueStudioSpawn(void* user, const AnomalyIpcRequestContextV1* call,
+    const studio_ipc::FashionSpawn& choice, AnomalyMutableByteSpanV1 response, std::size_t* size,
+    bool recast = false) noexcept {
+    const auto& spawn = choice.character;
+    const auto caller = CallerId(call);
+    if (!user || caller.empty() || !call->request_id || !size || spawn.code.back() || choice.fashion.back())
+        return {ANOMALY_STATUS_V1_INVALID_ARGUMENT};
+    auto& c = *static_cast<Context*>(user);
+    const auto view = c.view.load();
+    if (!view->ready || !c.player_ready || spawn.generation != c.endpoints.Generation())
+        return {ANOMALY_STATUS_V1_UNAVAILABLE};
+    if (c.follow.load()->enabled)
+        return {ANOMALY_STATUS_V1_CONFLICT};
+    const auto& catalog = *view->characters;
+    const auto found = std::find_if(catalog.begin(), catalog.end(), [&](const Character& item) {
+        return item.code == spawn.code.data();
+    });
+    if (found == catalog.end()) return {ANOMALY_STATUS_V1_NOT_FOUND};
+    auto replace_id = choice.replace_id;
+    if (replace_id) {
+        const auto* old = FindStudioModel(view->models, replace_id);
+        if (!old || (!recast && old->character != found->id)) return {ANOMALY_STATUS_V1_NOT_FOUND};
+        if (recast && old->owner_plugin != caller) replace_id = 0;
+        if (!recast && !old->owner_plugin.empty() && old->owner_plugin != caller)
+            return {ANOMALY_STATUS_V1_CONFLICT};
+    }
+    Name fashion{};
+    if (choice.fashion[0]) {
+        const auto& options = found->fashions;
+        const auto selected = std::find_if(options.begin(), options.end(), [&](const Fashion& item) {
+            return item.label == choice.fashion.data();
+        });
+        if (selected == options.end()) return {ANOMALY_STATUS_V1_NOT_FOUND};
+        fashion = selected->id;
+    }
+    const studio_ipc::SpawnReceipt receipt{spawn.generation, call->request_id};
+    const auto result = recast ? studio_ipc::Write(response, size, studio_ipc::RecastReceipt{receipt, replace_id})
+                               : studio_ipc::Write(response, size, receipt);
+    if (result.code) return result;
+    try {
+        if (SpawnPending(c, caller)) return {ANOMALY_STATUS_V1_CONFLICT};
+        Command command{Action::spawn, view->world, found->id, 0, 1, {200,0,-90}};
+        command.model = replace_id;
+        command.recast = recast;
+        command.fashion = fashion;
+        command.spawn_request = call->request_id;
+        command.owner_plugin = caller;
+        Request(c, std::move(command));
+        return result;
+    } catch (...) { return {ANOMALY_STATUS_V1_FAILED}; }
+}
+
+AnomalyStatusV1 ANOMALY_CALL HandleSpawn(void* user, const AnomalyIpcRequestContextV1* call,
+    AnomalyByteSpanV1 request, AnomalyMutableByteSpanV1 response, std::size_t* size) noexcept {
+    if (size) *size = 0;
+    studio_ipc::FashionSpawn choice{};
+    if (!studio_ipc::Read(request, choice.character)) return {ANOMALY_STATUS_V1_INVALID_ARGUMENT};
+    return QueueStudioSpawn(user, call, choice, response, size);
+}
+
+AnomalyStatusV1 ANOMALY_CALL HandleSpawnFashion(void* user, const AnomalyIpcRequestContextV1* call,
+    AnomalyByteSpanV1 request, AnomalyMutableByteSpanV1 response, std::size_t* size) noexcept {
+    if (size) *size = 0;
+    studio_ipc::FashionSpawn choice{};
+    if (!studio_ipc::Read(request, choice)) return {ANOMALY_STATUS_V1_INVALID_ARGUMENT};
+    return QueueStudioSpawn(user, call, choice, response, size);
+}
+
+AnomalyStatusV1 ANOMALY_CALL HandleRecast(void* user, const AnomalyIpcRequestContextV1* call,
+    AnomalyByteSpanV1 request, AnomalyMutableByteSpanV1 response, std::size_t* size) noexcept {
+    if (size) *size = 0;
+    studio_ipc::FashionSpawn choice{};
+    if (!studio_ipc::Read(request, choice) || !choice.replace_id) return {ANOMALY_STATUS_V1_INVALID_ARGUMENT};
+    return QueueStudioSpawn(user, call, choice, response, size, true);
+}
+
+AnomalyStatusV1 ANOMALY_CALL HandleSpawnResult(void* user, const AnomalyIpcRequestContextV1* call,
+    AnomalyByteSpanV1 request, AnomalyMutableByteSpanV1 response, std::size_t* size) noexcept {
+    if (size) *size = 0;
+    const auto caller = CallerId(call);
+    studio_ipc::SpawnReceipt receipt{};
+    if (!user || caller.empty() || !size || !studio_ipc::Read(request, receipt) || !receipt.request)
+        return {ANOMALY_STATUS_V1_INVALID_ARGUMENT};
+    auto& c = *static_cast<Context*>(user);
+    if (receipt.generation != c.endpoints.Generation()) return {ANOMALY_STATUS_V1_NOT_FOUND};
+    try {
+        const auto view = c.view.load();
+        for (const auto& model : view->models)
+            if (model.origin.request == receipt.request && model.origin.caller == caller)
+                return studio_ipc::Write(response, size, DescribeModel(model, receipt.generation));
+        if (SpawnPending(c, caller, receipt.request))
+            return studio_ipc::Write(response, size, studio_ipc::StudioModel{});
+        return {ANOMALY_STATUS_V1_NOT_FOUND};
+    } catch (...) { return {ANOMALY_STATUS_V1_FAILED}; }
+}
+
+AnomalyStatusV1 ANOMALY_CALL HandleParts(void* user, const AnomalyIpcRequestContextV1*,
+    AnomalyByteSpanV1 request, AnomalyMutableByteSpanV1 response, std::size_t* size) noexcept {
+    if (size) *size = 0;
+    studio_ipc::PartsRequest query{};
+    if (!user || !size || !studio_ipc::Read(request, query) || !query.model.id)
+        return {ANOMALY_STATUS_V1_INVALID_ARGUMENT};
+    auto& c = *static_cast<Context*>(user);
+    if (!c.studio || !c.view.load()->ready || query.model.generation != c.endpoints.Generation())
+        return {ANOMALY_STATUS_V1_UNAVAILABLE};
+    studio_ipc::PartsPage page{};
+    if (!response.data || response.size < sizeof(page)) {
+        *size = sizeof(page);
+        return {ANOMALY_STATUS_V1_BUFFER_TOO_SMALL};
+    }
+    try {
+        if (!c.studio->Parts(query, page)) return {ANOMALY_STATUS_V1_NOT_FOUND};
+        if (query.count) Publish(c, true);
+        return studio_ipc::Write(response, size, page);
+    } catch (...) { return {ANOMALY_STATUS_V1_FAILED}; }
+}
+
+AnomalyStatusV1 ANOMALY_CALL HandleReset(void* user, const AnomalyIpcRequestContextV1* call,
+    AnomalyByteSpanV1 request, AnomalyMutableByteSpanV1 response, std::size_t* size) noexcept {
+    if (size) *size = 0;
+    const auto caller = CallerId(call);
+    if (!user || caller.empty() || request.size != 0 || response.size != 0)
+        return {ANOMALY_STATUS_V1_INVALID_ARGUMENT};
+    auto& c = *static_cast<Context*>(user);
+    if (!c.studio) return {ANOMALY_STATUS_V1_UNAVAILABLE};
+    try {
+        // Cancel queued work too, so a reload cannot spawn an orphan on the next tick.
+        const auto cancel = [&](const auto& pending) {
+            return pending.owner_plugin == caller;
+        };
+        {
+            std::scoped_lock lock(c.mutex);
+            std::erase_if(c.requests, cancel);
+        }
+        std::erase_if(c.batches, cancel);
+        if (c.studio->DestroyOwned(caller)) c.status.clear();
+        c.status_failed = false;
+        Publish(c, !c.catalog->empty());
+        return anomaly::sdk::Ok();
+    } catch (...) { return {ANOMALY_STATUS_V1_FAILED}; }
+}
+
+AnomalyStatusV1 ANOMALY_CALL HandleActor(void* user, const AnomalyIpcRequestContextV1*,
+    AnomalyByteSpanV1 request, AnomalyMutableByteSpanV1 response, std::size_t* size) noexcept {
+    if (size) *size = 0;
+    studio_ipc::ModelRef ref{};
+    if (!user || !size || !studio_ipc::Read(request, ref)) return {ANOMALY_STATUS_V1_INVALID_ARGUMENT};
+    const auto& c = *static_cast<Context*>(user);
+    const auto view = c.view.load();
+    if (!view->ready || ref.generation != c.endpoints.Generation())
+        return {ANOMALY_STATUS_V1_UNAVAILABLE};
+    for (const auto& model : view->models)
+        if (model.id == ref.id) return studio_ipc::Write(response, size, model.actor);
+    return {ANOMALY_STATUS_V1_NOT_FOUND};
+}
+
+AnomalyStatusV1 ANOMALY_CALL HandleModel(void* user, const AnomalyIpcRequestContextV1*,
+    AnomalyByteSpanV1 request, AnomalyMutableByteSpanV1 response, std::size_t* size) noexcept {
+    if (size) *size = 0;
+    studio_ipc::StudioModelQuery query;
+    if (!user || !size || !studio_ipc::Read(request, query))
+        return {ANOMALY_STATUS_V1_INVALID_ARGUMENT, 0, {}};
+    const auto& c = *static_cast<Context*>(user);
+    const auto view = c.view.load();
+    if (!view->ready) return {ANOMALY_STATUS_V1_UNAVAILABLE, 0, {}};
+    const Model* next{};
+    for (const auto& model : view->models) {
+        if (model.id > query.after_id && (!next || model.id < next->id)) next = &model;
+    }
+    if (!next) return {ANOMALY_STATUS_V1_NOT_FOUND, 0, {}};
+    const auto result = DescribeModel(*next, c.endpoints.Generation());
+    return studio_ipc::Write(response, size, result);
+}
+
+AnomalyStatusV1 ANOMALY_CALL HandlePlace(void* user, const AnomalyIpcRequestContextV1*,
+    AnomalyByteSpanV1 request, AnomalyMutableByteSpanV1, std::size_t* size) noexcept {
+    if (size) *size = 0;
+    studio_ipc::StudioPlacement move;
+    if (!user || !size || !studio_ipc::Read(request, move) || !move.id ||
+        !std::isfinite(move.yaw_degrees) ||
+        !std::all_of(move.position_cm.begin(), move.position_cm.end(),
+                     [](double v) { return std::isfinite(v); }))
+        return {ANOMALY_STATUS_V1_INVALID_ARGUMENT, 0, {}};
+
+    auto& c = *static_cast<Context*>(user);
+    const auto view = c.view.load();
+    if (!view->ready) return {ANOMALY_STATUS_V1_UNAVAILABLE, 0, {}};
+    if (move.generation != c.endpoints.Generation())
+        return {ANOMALY_STATUS_V1_NOT_FOUND, 0, {}};
+    const auto found = std::find_if(view->models.begin(), view->models.end(), [&](const Model& model) {
+        return model.id == move.id;
+    });
+    if (found == view->models.end()) return {ANOMALY_STATUS_V1_NOT_FOUND, 0, {}};
+    if (found->can_follow && c.follow.load()->enabled)
+        return {ANOMALY_STATUS_V1_CONFLICT, 0, {}};
+    try {
+        Request(c, {Action::move, view->world, {}, found->id, 1,
+            {move.position_cm[0], move.position_cm[1], move.position_cm[2]}, move.yaw_degrees});
+        return anomaly::sdk::Ok();
+    } catch (...) { return {ANOMALY_STATUS_V1_FAILED, 0, {}}; }
+}
+
+void RegisterEndpoints(Context& c) noexcept {
+    static constexpr studio_ipc::Binding bindings[]{
+        {studio_ipc::kStudioModel, HandleModel},
+        {studio_ipc::kStudioPlacement, HandlePlace},
+        {studio_ipc::kCatalog, HandleCatalog},
+        {studio_ipc::kSpawn, HandleSpawn},
+        {studio_ipc::kSpawnResult, HandleSpawnResult},
+        {studio_ipc::kRecast, HandleRecast},
+        {studio_ipc::kFashions, HandleFashions},
+        {studio_ipc::kSpawnFashion, HandleSpawnFashion},
+        {studio_ipc::kParts, HandleParts},
+        {studio_ipc::kClearOwned, HandleReset},
+        {studio_ipc::kActor, HandleActor},
+    };
+    const auto* service = Query<AnomalyIpcServiceV1>(c.host, ANOMALY_IPC_SERVICE_V1_ID);
+    c.endpoints.Start(service, &c, bindings);
+}
+
 void Status(Context& c, std::string text, bool warning = false) {
     if (c.status == text && c.status_failed == warning) return;
     c.status = std::move(text);
@@ -368,8 +696,10 @@ AnomalyStatusV1 ANOMALY_CALL Start(void* context) noexcept {
     if (!context) return {ANOMALY_STATUS_V1_INVALID_ARGUMENT, 0, {}};
     try {
         auto& c = *static_cast<Context*>(context);
-        if (!c.config.Load(c.host, c.render.follow))
+        if (!c.config.Load(c.host, c.render.follow) || !c.parts_config.Initialize(c.host))
             return {ANOMALY_STATUS_V1_UNAVAILABLE, 0, {}};
+        if (!c.parts_config.LoadDefaults())
+            Status(c, c.localizer.Text("parts.load_failed", "Could not read accessory settings. Using defaults"), true);
         c.lifecycle = Query<AnomalyGameLifecycleServiceV1>(c.host, ANOMALY_GAME_LIFECYCLE_SERVICE_V1_ID);
         if (!c.lifecycle || !c.lifecycle->register_stop_cleanup || !c.lifecycle->unregister_stop_cleanup)
             return {ANOMALY_STATUS_V1_UNAVAILABLE, 0, {}};
@@ -378,6 +708,7 @@ AnomalyStatusV1 ANOMALY_CALL Start(void* context) noexcept {
         if (!anomaly::sdk::Succeeded(registered)) return registered;
         c.follow.store(std::make_shared<const FollowSettings>(c.render.follow));
         c.active = true;
+        RegisterEndpoints(c);
         return anomaly::sdk::Ok();
     } catch (...) { return {ANOMALY_STATUS_V1_FAILED, 0, {}}; }
 }
@@ -387,12 +718,15 @@ AnomalyStatusV1 ANOMALY_CALL Stop(void* context, std::uint32_t) noexcept {
     // entering Stop. Never call UE or schedule new game work on Lifecycle here.
     auto& c = *static_cast<Context*>(context);
     c.active = false;
+    c.endpoints.Stop();
     if (c.studio && !c.studio->models().empty()) return {ANOMALY_STATUS_V1_FAILED, 0, {}};
-    return c.config.Flush() ? anomaly::sdk::Ok() : AnomalyStatusV1{ANOMALY_STATUS_V1_FAILED, 0, {}};
+    const bool parts_saved = c.parts_config.Flush();
+    return c.config.Flush() && parts_saved ? anomaly::sdk::Ok() : AnomalyStatusV1{ANOMALY_STATUS_V1_FAILED, 0, {}};
 }
 void ANOMALY_CALL Unload(void* context) noexcept {
     auto* c = static_cast<Context*>(context);
     if (!c) return;
+    c->endpoints.Stop();
     if (c->cleanup.id) static_cast<void>(c->lifecycle->unregister_stop_cleanup(c->lifecycle->user, c->cleanup));
     delete c;
 }
@@ -542,6 +876,24 @@ void ANOMALY_CALL Update(void* context, double delta) noexcept {
                     !std::isfinite(cmd.spacing) || cmd.spacing <= 0)
                     throw std::runtime_error(c.localizer.Text("error.spawn_arguments_invalid",
                         "The count, position, angle or spacing is not valid"));
+                if (cmd.spawn_request && cmd.model) {
+                    const auto* previous = FindStudioModel(c.studio->models(), cmd.model);
+                    if (!previous || follow->enabled ||
+                        (cmd.recast ? previous->owner_plugin != cmd.owner_plugin : previous->character != cmd.character)) {
+                        break;
+                    }
+                    // Spawn may reallocate the model list. Only use the id afterwards.
+                    const auto id = c.studio->Spawn(cmd.character, cmd.fashion, previous->position,
+                                                    previous->yaw, previous->owner_plugin,
+                                                    {cmd.spawn_request, cmd.owner_plugin});
+                    try {
+                        c.studio->Destroy(cmd.model);
+                    } catch (...) {
+                        c.studio->Destroy(id);
+                        throw;
+                    }
+                    break;
+                }
                 AnomalyNteCameraSnapshotV1 camera{sizeof(camera)};
                 if (!c.player->camera_snapshot ||
                     c.player->camera_snapshot(c.player->user, &camera).code != 0 ||
@@ -583,10 +935,24 @@ void ANOMALY_CALL Update(void* context, double delta) noexcept {
                      player.position[1] + sine * cmd.position.x + cosine * cmd.position.y,
                      player.position[2] + cmd.position.z}, yaw,
                     {-sine * cmd.spacing, cosine * cmd.spacing, 0},
-                    {cosine * cmd.spacing, sine * cmd.spacing, 0}, 0, cmd.fashion});
+                    {cosine * cmd.spacing, sine * cmd.spacing, 0}, 0, cmd.fashion, cmd.spawn_request, cmd.owner_plugin});
                 c.status_failed = false;
                 c.status = c.localizer.Text("status.spawning",
                     "Spawning frame by frame; the plugin sets no total limit");
+                break;
+            }
+            case Action::set_part: {
+                const auto* model = FindStudioModel(c.studio->models(), cmd.model);
+                if (!model || !model->part_names.contains(cmd.part_asset)) break;
+                if (!c.studio->SetPart(cmd.model, cmd.part_asset, cmd.part_mode)) {
+                    Status(c, c.localizer.Text("parts.failed", "Could not update this accessory"), true);
+                    break;
+                }
+                const auto key = model->body_name + "/" + model->part_names.at(cmd.part_asset);
+                if (!c.parts_config.Save(key, cmd.part_mode))
+                    Status(c, c.localizer.Text("parts.save_failed", "Applied, but could not save the accessory setting"), true);
+                else
+                    Status(c, c.localizer.Text("parts.applied", "Accessory updated"));
                 break;
             }
             case Action::destroy:
@@ -623,7 +989,8 @@ void ANOMALY_CALL Update(void* context, double delta) noexcept {
                 batch.position.x + column * batch.right.x + row * batch.forward.x,
                 batch.position.y + column * batch.right.y + row * batch.forward.y,
                 batch.position.z};
-            c.studio->Spawn(batch.character, batch.fashion, position, batch.yaw);
+            c.studio->Spawn(batch.character, batch.fashion, position, batch.yaw, batch.owner_plugin,
+                             {batch.spawn_request, batch.owner_plugin}, &c.parts_config.defaults);
             ++batch.placed;
             if (!--batch.remaining) c.batches.pop_front();
             changed = true;
@@ -635,6 +1002,20 @@ void ANOMALY_CALL Update(void* context, double delta) noexcept {
             }
         }
         if (std::isfinite(delta) && delta > 0) c.until_refresh -= delta;
+        if (player_ready && (c.until_refresh <= 0 || changed)) {
+            try {
+                const auto report = c.studio->SyncOutfit(native_world);
+                if (!report.empty() && c.process.core && c.process.core->log)
+                    c.process.core->log(c.process.core->user, ANOMALY_CORE_LOG_LEVEL_V1_INFO,
+                        StringView("Character Studio: outfit " + report));
+                c.outfit_error = false;
+            } catch (const std::exception& error) {
+                if (!c.outfit_error && c.process.core && c.process.core->log)
+                    c.process.core->log(c.process.core->user, ANOMALY_CORE_LOG_LEVEL_V1_WARNING,
+                        StringView(std::string("Character Studio: outfit sync: ") + error.what()));
+                c.outfit_error = true;
+            }
+        }
         if (c.until_refresh <= 0) {
             const auto removed = c.studio->RefreshModels();
             if (removed) {
@@ -695,7 +1076,7 @@ void ANOMALY_CALL Update(void* context, double delta) noexcept {
 }
 void Request(Context& c, Command command) {
     std::scoped_lock lock(c.mutex);
-    c.requests.push_back(command);
+    c.requests.push_back(std::move(command));
 }
 void Text(const AnomalyUiServiceV1* ui, const std::string& text) {
     ui->text(ui->user, StringView(text));
@@ -950,6 +1331,41 @@ void ANOMALY_CALL Draw(void* context, const AnomalyUiServiceV1* ui) noexcept {
                         const std::array arguments{std::string_view(model_id),
                                                    std::string_view(pose)};
                         Text(ui, c.localizer.Format("text.editing", "Edit #{0}{1}", arguments));
+                        Text(ui, c.localizer.Text("parts.title", "Outfit accessories"));
+                        if (selected->part_names.empty()) {
+                            Text(ui, c.localizer.Text("parts.empty", "This outfit has no separate accessories"));
+                        } else {
+                            std::map<std::string, unsigned> counts;
+                            std::map<std::uint64_t, std::string> labels;
+                            for (const auto& [key, asset] : selected->part_names) {
+                                labels[key] = anomaly::plugins::outfit::PartLabel(c.localizer, asset);
+                                ++counts[labels[key]];
+                            }
+                            for (const auto& [key, asset] : selected->part_names) {
+                                const auto found = selected->manual_visibility.find(key);
+                                const auto mode = found == selected->manual_visibility.end() ? studio_ipc::PartMode::automatic :
+                                    (found->second ? studio_ipc::PartMode::show : studio_ipc::PartMode::hide);
+                                const auto suffix = "##part-" + model_id + "-" + std::to_string(key);
+                                const auto option = [&](const std::string& label, studio_ipc::PartMode choice) {
+                                    int checked = mode == choice;
+                                    if (ui->checkbox(ui->user, StringView(label + suffix), &checked) && checked) {
+                                        Command command{Action::set_part, view->world, {}, selected->id};
+                                        command.part_asset = key;
+                                        command.part_mode = choice;
+                                        Request(c, command);
+                                    }
+                                };
+                                option(c.localizer.Text("parts.auto", "Auto"), studio_ipc::PartMode::automatic);
+                                same_line();
+                                option(c.localizer.Text("parts.show", "Show"), studio_ipc::PartMode::show);
+                                same_line();
+                                option(c.localizer.Text("parts.hide", "Hide"), studio_ipc::PartMode::hide);
+                                same_line();
+                                const auto& label = labels.at(key);
+                                Text(ui, counts.at(label) > 1 ? asset : label);
+                            }
+                        }
+                        if (ui->separator) ui->separator(ui->user);
                         if (!selected->follow_error.empty()) Text(ui, selected->follow_error);
                         if (!selected->can_follow)
                             Text(ui, c.localizer.Text("hint.follow_unavailable",

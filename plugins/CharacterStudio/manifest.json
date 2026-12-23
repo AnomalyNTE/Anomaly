@@ -21,6 +21,11 @@
   "loadPhase": "game-ready",
   "services": [
     {
+      "id": "anomaly.ipc",
+      "minVersion": 1,
+      "optional": true
+    },
+    {
       "id": "anomaly.game-lifecycle",
       "minVersion": 1
     },
@@ -78,6 +83,7 @@
     }
   ],
   "capabilities": [
+    "ipc",
     "configuration",
     "scheduler",
     "memory-read",

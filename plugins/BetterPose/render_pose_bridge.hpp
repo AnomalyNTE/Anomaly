@@ -61,8 +61,7 @@ inline void SynchronizeOwnership(Context &context) noexcept {
     const auto mesh = it->first;
     bool owned{};
     if (mesh == context.runtime.mesh) {
-      // Both the manual pose and a loaded motion publish a snapshot now, so both own it.
-      owned = context.pose_override_enabled.load(std::memory_order_acquire) ||
+      owned = HasLiveExpression(context) || context.pose_override_enabled.load(std::memory_order_acquire) ||
           context.motion_loaded.load(std::memory_order_acquire);
     } else {
       const auto track = context.entity_motion_states.find(mesh);

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "morph_catalog.hpp"
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -55,25 +56,35 @@ inline Rule R(const std::string_view mmd, std::initializer_list<Target> targets)
 }
 
 inline const std::vector<Rule> &Rules() {
+  const auto smile = [](float scale) {
+    Target target{{}, scale};
+    for (const auto name : morph::DuetFace::candidates[anomaly::plugins::face::Smile])
+      if (!name.empty()) target.candidates.emplace_back(name);
+    return target;
+  };
   static const std::vector<Rule> rules{
       // Mouth: the vowel shapes MMD lip sync is built from.
-      R("あ", {T({"jawOpen_a", "jawOpen"})}),
+      R("あ", {T({"jawOpen_a", "jawOpen", "mouthOpen"})}),
       R("い", {T({"jawOpen_yi", C("jawOpen", 0.6F)})}),
       R("う", {T({"jawOpen_wu", "mouthPucker"})}),
       R("え", {T({"jawOpen_ei", C("jawOpen", 0.7F)})}),
       R("お", {T({"jawOpen_o", "mouthFunnel"})}),
-      R("ワ", {T({"jawOpen_a", "jawOpen"})}),
+      R("ワ", {T({"jawOpen_a", "jawOpen", "mouthOpen"})}),
+      R("口横広げ", {T({"LPSmouthSmile", "mouthStretch"})}),
       R("ω", {T({"mouthPucker"})}),
-      R("口角上げ", {T(0.5F, {"jawOpen_Smile_01_CLO", "jawOpen_Happy_01_CLO"})}),
-      R("にやり", {T({"jawOpen_Smile_01_CLO", "jawOpen_Happy_01_CLO"})}),
+      R("口角上げ", {smile(0.5F)}),
+      R("にやり", {smile(1.0F)}),
       // Eyes.
-      R("まばたき", {T({"biyan", C("TD_EyesClo", 0.5F)})}),
+      R("まばたき", {T({"biyan", C("TD_EyesClo", 0.5F), "eyeBlink"})}),
       R("ウィンク", {T({"biyan_L"})}),
-      R("ウィンク２", {T({"biyan_L"})}),
+      R("ウィンク２", {T({"EL_Smile_01_CLO_L", "biyan_L"})}),
+      R("ウィンク2", {T({"EL_Smile_01_CLO_L", "biyan_L"})}),
       R("ウィンク右", {T({"biyan_R"})}),
-      R("ｳｨﾝｸ２右", {T({"biyan_R"})}),
-      R("笑い", {T({"EL_Smile_01_CLO"})}),
-      R("にこり", {T({"EB_Smile_01"})}),
+      R("ｳｨﾝｸ２右", {T({"EL_Smile_01_CLO_R", "biyan_R"})}),
+      R("ウィンク２右", {T({"EL_Smile_01_CLO_R", "biyan_R"})}),
+      R("ウィンク2右", {T({"EL_Smile_01_CLO_R", "biyan_R"})}),
+      R("笑い", {T({"EL_Smile_01_CLO", "EL_Happy_01", "eyeSmile"})}),
+      R("にこり", {T({"EB_Smile_01", "EB_Happy_01"})}),
       R("喜び", {T({"EB_Happy_01"})}),
       R("びっくり", {T({"EL_Surprised_01", "EL_Surprised_01_OP"})}),
       R("怒り目", {T({"EL_Angry_01_OP"})}),
@@ -81,8 +92,8 @@ inline const std::vector<Rule> &Rules() {
       // Brows.
       R("困る", {T({"EB_Sad_01"})}),
       R("怒り", {T({"EB_Angry_01"})}),
-      R("真面目", {T({"EB_Serious_01"})}),
-      R("上", {T({"EB_UD_L"}), T({"EB_UD_R"})}),
+      R("真面目", {T({"EB_Serious_01", "jiangmei"})}),
+      R("上", {T({"EB_UD_L", "EB_Surprised_01"}), T({"EB_UD_R"})}),
       R("下", {T(0.5F, {"EB_Sad_01"})}),
       // Blush.
       R("照れ", {T({"TDS_lianhong", "TDS_haixiu"})}),

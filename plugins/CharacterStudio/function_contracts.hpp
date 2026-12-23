@@ -8,6 +8,13 @@ struct FunctionContract { std::uint32_t size{}; std::vector<FieldContract> field
 using FunctionContracts = std::map<std::string,FunctionContract,std::less<>>;
 inline FunctionContracts LoadFunctionContracts(const anomaly::sdk::ProfileValues& layout) {
     FunctionContracts result;
+    result.emplace("/Script/Engine.SceneComponent.IsVisible", FunctionContract{layout.at("function.IsVisible.size"), {
+        {"ReturnValue","BoolProperty",layout.at("function.IsVisible.ReturnValue.offset"),layout.at("function.IsVisible.ReturnValue.size")},
+    }});
+    result.emplace("/Script/Engine.SceneComponent.SetHiddenInGame", FunctionContract{layout.at("function.SetHiddenInGame.size"), {
+        {"NewHidden","BoolProperty",layout.at("function.SetHiddenInGame.NewHidden.offset"),layout.at("function.SetHiddenInGame.NewHidden.size")},
+        {"bPropagateToChildren","BoolProperty",layout.at("function.SetHiddenInGame.bPropagateToChildren.offset"),layout.at("function.SetHiddenInGame.bPropagateToChildren.size")},
+    }});
     result.emplace("/Script/Engine.AnimSingleNodeInstance.SetAnimationAsset", FunctionContract{layout.at("function.SetAnimationAsset.size"), {
         {"NewAsset","ObjectProperty",layout.at("function.SetAnimationAsset.NewAsset.offset"),layout.at("function.SetAnimationAsset.NewAsset.size")},
         {"bIsLooping","BoolProperty",layout.at("function.SetAnimationAsset.bIsLooping.offset"),layout.at("function.SetAnimationAsset.bIsLooping.size")},
