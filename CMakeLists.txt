@@ -2272,6 +2272,13 @@ if(ANOMALY_BUILD_BUILTIN_PLUGINS)
         MANIFEST plugins/Nailong/manifest.json
         PACKAGE_NAME Nailong
         OUTPUT_DIRECTORY "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/builtin-plugins/Nailong")
+    # Custom Phone replaces the controlled character's held phone with a
+    # validated local mesh and restores the original component on stop.
+    anomaly_add_plugin(anomaly_builtin_custom_phone
+        SOURCES plugins/CustomPhone/plugin.cpp
+        MANIFEST plugins/CustomPhone/manifest.json
+        PACKAGE_NAME CustomPhone
+        OUTPUT_DIRECTORY "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/builtin-plugins/CustomPhone")
     if(ANOMALY_BUILD_TEST_FIXTURES)
         # 离线夹具：只解析随包模型与骨架绑定，确认顶点、权重和骨数自洽，不需要游戏。
         add_executable(anomaly_nailong_model_fixture
@@ -2399,6 +2406,7 @@ if(ANOMALY_BUILD_BUILTIN_PLUGINS)
         anomaly_builtin_deserted anomaly_builtin_jelly anomaly_builtin_night999
         anomaly_builtin_npc_summon anomaly_builtin_training_dummy
         anomaly_builtin_summon_lab anomaly_builtin_health_display anomaly_builtin_memory_dump anomaly_builtin_nailong
+        anomaly_builtin_custom_phone
         anomaly_builtin_better_tv anomaly_builtin_nte_combat_tracker anomaly_builtin_godmode anomaly_builtin_time_of_day
         anomaly_builtin_infinite_stamina anomaly_builtin_object_inspector anomaly_builtin_time_accel)
 
