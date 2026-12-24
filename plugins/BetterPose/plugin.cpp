@@ -20,6 +20,7 @@ using Microsoft::WRL::ComPtr;
 #include "anomaly/sdk/services/ui.h"
 #include "anomaly/sdk/services/ui_resources.h"
 #include <nlohmann/json.hpp>
+#include "../common/better_pose_ipc.hpp"
 #include "../common/camera_control.hpp"
 #include "better_pose_profile.hpp"
 #include "accessory_dynamics.hpp"
@@ -77,6 +78,7 @@ namespace {
 
 using namespace better_pose_profile;
 namespace amp = better_pose::motion_amplitude;
+namespace pose_ipc = anomaly::plugins::character_ipc;
 namespace travel = better_pose::motion_travel;
 namespace joint_cal = better_pose::motion_joint;
 namespace blender_motion = better_pose::blender_motion;
@@ -197,6 +199,7 @@ constexpr std::string_view kPoseSettingsSchema = R"json(
       "maxItems": 3,
       "items": {"type": "number"}
     },
+    "motionExpressions": {"type": "boolean"},
     "musicVolume": {
       "type": "integer",
       "minimum": 0,
@@ -298,6 +301,8 @@ struct EntityPoseState {
   // pointer would corrupt whatever now lives there.
   std::uintptr_t object_class{};
   std::uintptr_t object_asset{};
+  std::string profile_id;
+  joint_cal::Settings motion_joints;
   std::vector<std::array<double, 3>> angles;
   std::vector<std::string> bone_names;
   std::map<std::string, std::array<double, 12>> library_pose_locals;
@@ -609,6 +614,14 @@ class AtomicSecondaryTuning final {
   std::array<std::atomic<float>,
              better_pose::secondary::kMotionMaterialCount>
       self_collision_damping_{};
+};
+
+struct DuetBoneFace;
+struct DuetSkeleton {
+  std::vector<std::string> names;
+  std::vector<std::int32_t> parents;
+  std::vector<std::array<double,12>> reference;
+  std::uint32_t morph_mask{};
 };
 
 struct Context final {
@@ -1047,6 +1060,14 @@ struct Context final {
     std::string document;
     std::string character_id;
   };
+  // Game submits one read at a time. Worker publishes its result before clearing busy.
+  struct ProfileRead {
+    std::atomic_bool busy{};
+    std::string id, legacy_id, document;
+    bool failed{};
+  } profile_read;
+  std::mutex profile_save_mutex;
+  std::deque<PoseSettingsSaveRequest> profile_saves;
   std::atomic_bool pose_settings_save_queued{};
   std::atomic_bool pose_settings_save_failed{};
   std::atomic<std::uint64_t> pose_settings_retry_after_ms{};
@@ -1058,6 +1079,11 @@ struct Context final {
   // Discovery is read-only and chunked over the UE object registry.
   std::vector<PoseTarget> pose_targets;
   std::vector<PoseTarget> pose_target_scan_results;
+  // Game only. Child meshes supply facial targets and independently rigged accessories.
+  std::map<std::uintptr_t, std::vector<std::uintptr_t>> studio_children_pending;
+  // Player parts are diagnostic only. Never add them to the Studio target list.
+  std::vector<std::uintptr_t> player_parts_pending;
+  std::map<std::uintptr_t, better_pose::morph::StudioFace> studio_faces;
   std::atomic<std::uintptr_t> requested_pose_target{
       (std::numeric_limits<std::uintptr_t>::max)()};
   std::uintptr_t selected_pose_target_mesh{};
@@ -1148,19 +1174,30 @@ struct Context final {
   // game's own face animation writes the same morphs, so a single write would
   // be undone by the next blink). Everything else is game-thread only.
   std::mutex morph_mutex;
-  better_pose::morph::Catalog morph_catalog;
-  better_pose::morph::Weights morph_weights;
-  std::vector<std::string> blender_driven_morphs;
+  struct ExpressionState {
+    std::uintptr_t owner{};
+    bool external{};
+    better_pose::morph::Catalog catalog;
+    better_pose::morph::DuetFace preset_controls;
+    std::shared_ptr<const DuetBoneFace> bone_face;
+    better_pose::morph::BoneExpression sampled_bones;
+    size_t face_rig_size{};
+    better_pose::morph::Weights weights;
+    std::vector<std::uint8_t> was_driven;
+    std::vector<std::string> keyframe_driven;
+    std::vector<std::string> blender_driven;
+    bool motion_enabled{true};
+    std::vector<better_pose::mmd_morph::Resolved> mapping;
+  };
+  // Only the editor is shared with Render. Other models keep their own
+  // catalogue and overrides even when they have no motion loaded.
+  ExpressionState expression;
+  std::uint64_t morph_revision{}; // Invalidates edits from an older selection or catalogue.
+  std::map<std::uintptr_t, ExpressionState> parked_expressions;
   std::array<char, 64> morph_filter{};
-  std::atomic_bool morph_release_all{};       // panel: hand every morph back
   std::atomic_bool morph_rescan_requested{};  // panel: read the list again
-  std::string morph_status;                   // guarded by morph_mutex
   std::uintptr_t morph_mesh{};
-  std::uint32_t morph_array_offset{};  // USkeletalMesh::MorphTargets, found once
   std::uintptr_t morph_set_function{};
-  std::uintptr_t morph_process_event{};
-  std::vector<std::uint32_t> morph_released;  // written back to 0 once, then left alone
-  std::vector<std::uint8_t> morph_was_driven;
 
   // Expression file: name typed in the panel; export/import run on the game
   // thread, which owns the catalogue's FNames.
@@ -1175,6 +1212,8 @@ struct Context final {
   bool pose_redo_key_was_down{};  // render thread
   std::atomic<std::uint32_t> pose_file_action_requested{0};
   std::string active_character_id;
+  std::uintptr_t profile_mesh{}, profile_asset{};
+  bool profile_motion_enabled{true};
   bool character_profiles_initialized{};
   std::array<char, 128> pose_export_name{};
   std::string pose_export_folder;
@@ -1214,6 +1253,14 @@ struct Context final {
   // every driven bone gets an absolute local rotation, everything else keeps the
   // captured base pose.
   struct MotionTrack {
+    std::shared_ptr<const DuetSkeleton> duet_skeleton;
+    std::uint64_t duet_request{};
+    std::optional<double> duet_minimum_cm;
+    std::shared_ptr<const DuetBoneFace> duet_bone_face;
+    bool duet_bones_only{};
+    double duet_lift_cm{};
+    pose_ipc::PoseTuning duet_tuning{};
+    std::array<std::int32_t,4> duet_reach{};
     struct VisibilityKey {
       std::uint32_t frame{};
       bool visible{true};
@@ -1270,6 +1317,17 @@ struct Context final {
     std::vector<VisibilityKey> visibility_keys;
     std::vector<ArmIkTarget> arm_ik_targets;
   };
+  // Stable slots outlive scheduled callbacks. The worker owns the document
+  // and result until its release-store, even if the original actors disappear.
+  struct PreparedClip {
+    std::atomic_bool busy{};
+    std::uint64_t source{}, receipt{};
+    std::shared_ptr<const DuetSkeleton> skeleton;
+    std::string document;
+    MotionTrack track;
+  };
+  std::array<PreparedClip,2> prepared_clips;
+  struct ExtraMesh;
   // Each Character Studio body owns its own imported motion and skeleton
   // mapping. The selected body's copy is active in `motion`; switching targets
   // parks it here and restores the incoming body's independent clip.
@@ -1293,22 +1351,15 @@ struct Context final {
     std::uintptr_t ref_pose_object{};
     std::string ref_pose_status;
     MotionTrack track;
+    std::vector<ExtraMesh> accessories;
+    bool accessories_pending{true};
     better_pose::keyframes::Track keyframe_track;
     bool keyframe_driving_released{};
     std::string file;
   };
   std::map<std::uintptr_t, EntityMotionState> entity_motion_states;
-  // MMD morphs -> this character's morph catalogue, rebuilt when either the
-  // motion or the catalogue changes. Game thread only.
-  std::vector<better_pose::mmd_morph::Resolved> motion_morph_map;
-  std::uintptr_t motion_morph_map_asset{};
-  std::string motion_morph_map_path;
-  std::atomic_bool motion_expression_enabled{true};  // panel: play the VMD's facial keys
   std::atomic<std::uint32_t> motion_morph_mapped{};   // for the panel: MMD morphs with a target
   std::atomic<std::uint32_t> motion_morph_total{};
-  // NTE morphs the motion is driving right now, so they can be handed back
-  // to the game when playback stops. Game thread only.
-  std::vector<std::uint8_t> motion_morph_driving;
   std::mutex motion_mutex;
   MotionTrack motion;
   // Guarded by motion_mutex: a worker started before unload/switch cannot
@@ -1331,6 +1382,9 @@ struct Context final {
   AtomicMotionAmplitude motion_amplitude;
   AtomicSecondaryTuning secondary_tuning;
   std::mutex motion_joint_mutex;
+  // Protected together. Zero while switching profiles, so an old render
+  // snapshot cannot commit its sliders to the newly selected model.
+  std::uintptr_t motion_joint_mesh{};
   joint_cal::Settings motion_joint_calibration;
   std::mutex motion_limb_mutex;
   limb_cal::AllSettings motion_limb_calibration;
@@ -1498,9 +1552,6 @@ struct Context final {
   bool keyframe_auto_baseline_valid{};
   better_pose::keyframes::TrackState keyframe_auto_user_state;
   bool keyframe_auto_user_state_valid{};
-  // Morphs the track drove last time it wrote, so they are handed back to the
-  // game when a later sample no longer drives them. Game thread only.
-  std::vector<std::string> keyframe_driven_morphs;
   // Undo/redo of the track (adding, moving, deleting keys). Game thread.
 
   // On-screen timeline (AHUD canvas). The game thread draws it and publishes
@@ -1690,6 +1741,28 @@ struct Context final {
   // plugin first.
   std::atomic<std::uintptr_t> camera_unit_mesh{};
   std::atomic_bool motion_baseline_logged{};
+  pose_ipc::EndpointSet<13> endpoints;
+  // Game thread only. Never write the host player's saved speed or loop settings.
+  struct DuetClock {
+    std::array<std::uint64_t, 2> requests{};
+    float speed{1};
+    std::uint32_t repeats{}, completed{};
+    bool ended{};
+
+    bool Wrap(double seconds, double duration) noexcept {
+      if (!repeats) return true;
+      const double passes = std::floor(seconds / duration);
+      if (passes >= repeats - completed) {
+        ended = true;
+        return false;
+      }
+      completed += static_cast<std::uint32_t>(passes);
+      return true;
+    }
+  } duet_clock;
+  // Guarded by motion_mutex; the Worker completes the Game thread's receipt.
+  std::uint64_t duet_import_request{};
+  pose_ipc::ImportState duet_import_state{};
   std::atomic<double> motion_seconds{0.0};
   std::atomic<double> motion_seek{-1.0};
   // Bumped every time a seek is applied. The music follower watches it so that moving the progress
@@ -2073,7 +2146,7 @@ nlohmann::json BlenderScene(Context &context) {
   nlohmann::json face_names = nlohmann::json::array();
   {
     std::lock_guard<std::mutex> lock(context.morph_mutex);
-    for (const auto &entry : context.morph_catalog.entries)
+    for (const auto &entry : context.expression.catalog.entries)
       face_names.push_back(entry.name);
   }
   nlohmann::json camera_track = nullptr;
@@ -2111,40 +2184,40 @@ nlohmann::json BlenderScene(Context &context) {
 
 void ReleaseBlenderMorphs(Context &context) noexcept {
   std::lock_guard<std::mutex> lock(context.morph_mutex);
-  for (const auto &name : context.blender_driven_morphs) {
+  for (const auto &name : context.expression.blender_driven) {
     const auto found = std::find_if(
-        context.morph_catalog.entries.begin(), context.morph_catalog.entries.end(),
+        context.expression.catalog.entries.begin(), context.expression.catalog.entries.end(),
         [&](const auto &entry) { return entry.name == name; });
-    if (found != context.morph_catalog.entries.end())
-      context.morph_weights.Release(
-          static_cast<std::size_t>(found - context.morph_catalog.entries.begin()));
+    if (found != context.expression.catalog.entries.end())
+      context.expression.weights.Release(
+          static_cast<std::size_t>(found - context.expression.catalog.entries.begin()));
   }
-  context.blender_driven_morphs.clear();
+  context.expression.blender_driven.clear();
 }
 
 void ApplyBlenderMorphs(
     Context &context,
     const std::vector<std::pair<std::string, float>> &values) noexcept {
   std::lock_guard<std::mutex> lock(context.morph_mutex);
-  for (const auto &name : context.blender_driven_morphs) {
+  for (const auto &name : context.expression.blender_driven) {
     const auto found = std::find_if(
-        context.morph_catalog.entries.begin(), context.morph_catalog.entries.end(),
+        context.expression.catalog.entries.begin(), context.expression.catalog.entries.end(),
         [&](const auto &entry) { return entry.name == name; });
-    if (found != context.morph_catalog.entries.end())
-      context.morph_weights.Release(
-          static_cast<std::size_t>(found - context.morph_catalog.entries.begin()));
+    if (found != context.expression.catalog.entries.end())
+      context.expression.weights.Release(
+          static_cast<std::size_t>(found - context.expression.catalog.entries.begin()));
   }
-  context.blender_driven_morphs.clear();
+  context.expression.blender_driven.clear();
   for (const auto &[name, weight] : values) {
     const auto found = std::find_if(
-        context.morph_catalog.entries.begin(), context.morph_catalog.entries.end(),
+        context.expression.catalog.entries.begin(), context.expression.catalog.entries.end(),
         [&](const auto &entry) { return entry.name == name; });
-    if (found == context.morph_catalog.entries.end())
+    if (found == context.expression.catalog.entries.end())
       continue;
-    context.morph_weights.Set(
-        static_cast<std::size_t>(found - context.morph_catalog.entries.begin()),
+    context.expression.weights.Set(
+        static_cast<std::size_t>(found - context.expression.catalog.entries.begin()),
         std::clamp(weight, 0.0F, 1.0F));
-    context.blender_driven_morphs.push_back(name);
+    context.expression.blender_driven.push_back(name);
   }
 }
 
@@ -3677,18 +3750,25 @@ bool JointCalibrationEnabled(Context &context) noexcept {
   return context.motion_joint_calibration.enabled;
 }
 
-void SetJointCalibrationEnabled(Context &context, const bool enabled,
-                                const bool mark_dirty = true) noexcept {
-  {
-    std::lock_guard<std::mutex> lock(context.motion_joint_mutex);
-    context.motion_joint_calibration.enabled = enabled;
-  }
-  if (mark_dirty)
-    context.pose_settings_dirty.store(true, std::memory_order_release);
+bool CommitJointCalibration(Context &context, std::uintptr_t mesh,
+                            joint_cal::Settings settings) noexcept {
+  std::lock_guard lock(context.motion_joint_mutex);
+  if (!mesh || mesh != context.motion_joint_mesh)
+    return false;
+  context.motion_joint_calibration = std::move(settings);
+  context.pose_settings_dirty.store(true, std::memory_order_release);
+  return true;
 }
 
 bool ApplyPoseDocument(Context &context, const nlohmann::json &json,
-                       PoseApplyReport *report = nullptr) noexcept {  try {
+                       PoseApplyReport *report = nullptr,
+                       std::uintptr_t import_mesh = 0) noexcept {
+  try {
+    if (import_mesh) {
+      std::lock_guard lock(context.motion_joint_mutex);
+      if (import_mesh != context.motion_joint_mesh)
+        return false;
+    }
     if (!json.is_object() || !json.contains("bones") ||
         !json.at("bones").is_array())
       return false;
@@ -4413,6 +4493,13 @@ bool ApplyPoseDocument(Context &context, const nlohmann::json &json,
       if (motion_joint_calibration)
         motion_joint_calibration->enabled = false;
     }
+    if (motion_joint_calibration || import_mesh) {
+      std::lock_guard lock(context.motion_joint_mutex);
+      if (import_mesh && import_mesh != context.motion_joint_mesh)
+        return false;
+      if (motion_joint_calibration)
+        context.motion_joint_calibration = std::move(*motion_joint_calibration);
+    }
     if (motion_speed)
       context.motion_speed.store(*motion_speed, std::memory_order_release);
     if (motion_reference_mode)
@@ -4458,12 +4545,6 @@ bool ApplyPoseDocument(Context &context, const nlohmann::json &json,
       context.secondary_tuning.Store(*secondary_tuning);
     if (secondary_tuning_migrated)
       context.pose_settings_dirty.store(true, std::memory_order_release);
-    if (motion_joint_calibration) {
-      {
-        std::lock_guard<std::mutex> joint_lock(context.motion_joint_mutex);
-        context.motion_joint_calibration = std::move(*motion_joint_calibration);
-      }
-    }
     if (motion_limb_calibration) {
       std::lock_guard<std::mutex> limb_lock(context.motion_limb_mutex);
       context.motion_limb_calibration = *motion_limb_calibration;
@@ -4497,8 +4578,14 @@ bool ApplyPoseDocument(Context &context, const nlohmann::json &json,
 // used to ride along in the plugin's own saved settings, which meant a reload came back with
 // whatever shot was last picked -- including one picked for a different character or a different
 // scene. They are runtime state now: pick the file again when it is wanted.
-std::string BuildPoseDocument(Context &context) noexcept {
+std::string BuildPoseDocument(Context &context, bool settings = false) {
   nlohmann::json root = nlohmann::json::object();
+  if (settings) {
+    std::lock_guard lock(context.morph_mutex);
+    const bool selected = context.profile_mesh && context.morph_mesh == context.profile_mesh &&
+                          context.expression.catalog.asset == context.profile_asset;
+    root["motionExpressions"] = selected ? context.expression.motion_enabled : context.profile_motion_enabled;
+  }
   auto bones = nlohmann::json::array();
   nlohmann::json local_pose = nlohmann::json::object();
   {
@@ -4826,7 +4913,7 @@ bool PersistPoseSettings(Context &context) noexcept {
     return false;
   };
   try {
-    const std::string document = BuildPoseDocument(context);
+    const std::string document = BuildPoseDocument(context, true);
     std::string error;
     if (!WritePoseSettingsDocument(context, document, context.active_character_id, error))
       return fail(error);
@@ -4840,96 +4927,130 @@ bool PersistPoseSettings(Context &context) noexcept {
   }
 }
 
-struct PoseSettingsTaskData {
-  Context *context{};
-  Context::PoseSettingsSaveRequest request;
-};
-
-void ANOMALY_CALL PoseSettingsTask(void *user,
-                                   AnomalyGenerationHandleV1) noexcept {
-  std::unique_ptr<PoseSettingsTaskData> task(
-      static_cast<PoseSettingsTaskData *>(user));
-  if (!task || task->context == nullptr)
-    return;
-  auto &context = *task->context;
-  std::string error;
-  const bool ok = WritePoseSettingsDocument(
-      context, task->request.document, task->request.character_id, error);
-  if (ok) {
-    context.pose_settings_save_failed.store(false, std::memory_order_release);
-    context.pose_settings_save_error_log_ms.store(0,
-                                                  std::memory_order_release);
-    context.pose_settings_retry_after_ms.store(0, std::memory_order_release);
-  } else {
-    context.pose_settings_save_failed.store(true, std::memory_order_release);
-    context.pose_settings_dirty.store(true, std::memory_order_release);
-    const std::uint64_t now = GetTickCount64();
-    context.pose_settings_retry_after_ms.store(now + 2000,
-                                               std::memory_order_release);
-    const std::uint64_t last =
-        context.pose_settings_save_error_log_ms.load(std::memory_order_acquire);
-    if (last == 0 || now - last >= 2000) {
-      context.pose_settings_save_error_log_ms.store(now,
-                                                    std::memory_order_release);
-      LogDiagnostic(context, "betterpose settings save failed: " + error);
+// One writer preserves switch order. Keep the in-flight snapshot available
+// to a quick re-selection until the atomic write has completed.
+bool FlushPoseProfiles(Context &context) {
+  for (;;) {
+    Context::PoseSettingsSaveRequest request;
+    {
+      std::lock_guard lock(context.profile_save_mutex);
+      if (context.profile_saves.empty()) {
+        context.pose_settings_save_queued.store(false, std::memory_order_release);
+        return true;
+      }
+      request = context.profile_saves.front();
     }
+    std::string error;
+    if (!WritePoseSettingsDocument(context, request.document, request.character_id, error)) {
+      LogDiagnostic(context, "betterpose settings save failed: " + error);
+      return false;
+    }
+    std::lock_guard lock(context.profile_save_mutex);
+    context.profile_saves.pop_front();
+    context.pose_settings_save_failed.store(false, std::memory_order_release);
+    context.pose_settings_retry_after_ms.store(0, std::memory_order_release);
   }
+}
+
+void PoseSaveFailed(Context &context) noexcept {
+  context.pose_settings_save_failed.store(true, std::memory_order_release);
+  context.pose_settings_dirty.store(true, std::memory_order_release);
+  context.pose_settings_retry_after_ms.store(GetTickCount64() + 2000, std::memory_order_release);
   context.pose_settings_save_queued.store(false, std::memory_order_release);
 }
 
-bool QueuePoseSettingsSave(Context &context) noexcept {
-  bool expected = false;
-  if (!context.pose_settings_save_queued.compare_exchange_strong(
-          expected, true, std::memory_order_acq_rel))
-    return true;
-  context.pose_settings_dirty.exchange(false, std::memory_order_acq_rel);
-  const auto fail = [&context](const std::string_view reason) {
-    context.pose_settings_save_queued.store(false, std::memory_order_release);
-    context.pose_settings_save_failed.store(true, std::memory_order_release);
-    context.pose_settings_dirty.store(true, std::memory_order_release);
-    const std::uint64_t now = GetTickCount64();
-    context.pose_settings_retry_after_ms.store(now + 2000,
-                                               std::memory_order_release);
-    const std::uint64_t last =
-        context.pose_settings_save_error_log_ms.load(std::memory_order_acquire);
-    if (last == 0 || now - last >= 2000) {
-      context.pose_settings_save_error_log_ms.store(now,
-                                                    std::memory_order_release);
-      LogDiagnostic(context, "betterpose settings save failed: " +
-                                 std::string(reason));
-    }
-    return false;
-  };
-  if (!SchedulerReady(context.scheduler))
-    return fail("scheduler service unavailable");
+void ANOMALY_CALL PoseSettingsTask(void *user, AnomalyGenerationHandleV1) noexcept {
+  auto &context = *static_cast<Context *>(user);
   try {
-    Context::PoseSettingsSaveRequest request;
-    request.document = BuildPoseDocument(context);
-    request.character_id = context.active_character_id;
-    if (request.document.size() > kMaximumPoseSettingsBytes)
-      return fail("document too large");
-    auto *data = new (std::nothrow) PoseSettingsTaskData{
-        &context, std::move(request)};
-    if (data == nullptr)
-      return fail("save task allocation failed");
-    AnomalyGenerationHandleV1 handle{};
-    const auto status = context.scheduler->schedule(
-        context.scheduler->user, 0, PoseSettingsTask, data, &handle);
-    if (status.code != ANOMALY_STATUS_V1_OK || handle.id == 0) {
-      context.pose_settings_save_queued.store(false, std::memory_order_release);
-      delete data;
-      return fail("save task scheduling failed");
-    }
-    return true;
+    if (FlushPoseProfiles(context)) return;
   } catch (...) {
-    return fail("save task preparation failed");
+    LogDiagnostic(context, "betterpose settings writer failed");
   }
+  PoseSaveFailed(context);
 }
 
-int LoadCharacterPoseProfile(Context &context,
-                             const std::string &character_id) noexcept {
-  if (!StorageReady(context.storage))
-    return -1;
+bool QueuePoseSettingsSave(Context &context) noexcept {
+  context.pose_settings_dirty.exchange(false, std::memory_order_acq_rel);
+  try {
+    Context::PoseSettingsSaveRequest request{BuildPoseDocument(context, true), context.active_character_id};
+    if (request.document.size() > kMaximumPoseSettingsBytes) {
+      context.pose_settings_dirty.store(true, std::memory_order_release);
+      LogDiagnostic(context, "betterpose settings document too large");
+      return false;
+    }
+    {
+      std::lock_guard lock(context.profile_save_mutex);
+      auto &queue = context.profile_saves;
+      // The first entry may already be on the worker. Coalesce later edits only.
+      auto pending = queue.begin();
+      if (pending != queue.end() && context.pose_settings_save_queued.load()) ++pending;
+      const auto previous = std::find_if(pending, queue.end(), [&](const auto &item) {
+        return item.character_id == request.character_id;
+      });
+      if (previous != queue.end()) queue.erase(previous);
+      queue.push_back(std::move(request));
+      if (context.pose_settings_save_queued.exchange(true)) return true;
+    }
+  } catch (...) {
+    context.pose_settings_dirty.store(true, std::memory_order_release);
+    return false;
+  }
+  if (SchedulerReady(context.scheduler)) {
+    AnomalyGenerationHandleV1 handle{};
+    const auto status = context.scheduler->schedule(
+        context.scheduler->user, 0, PoseSettingsTask, &context, &handle);
+    if (status.code == ANOMALY_STATUS_V1_OK && handle.id) return true;
+  }
+  PoseSaveFailed(context);
+  LogDiagnostic(context, "betterpose settings writer unavailable");
+  return false;
+}
+
+void ANOMALY_CALL ReadPoseProfile(void *user, AnomalyGenerationHandleV1) noexcept {
+  auto &context = *static_cast<Context *>(user);
+  auto &read = context.profile_read;
+  try {
+    bool missing{};
+    bool ok = StorageReadFile(context.storage, PoseProfilePath(read.id), read.document, &missing);
+    if (missing && !read.legacy_id.empty())
+      ok = StorageReadFile(context.storage, PoseProfilePath(read.legacy_id), read.document, &missing);
+    read.failed = !missing && (!ok || read.document.empty() || read.document.size() > kMaximumPoseSettingsBytes);
+  } catch (...) {
+    read.failed = true;
+  }
+  read.busy.store(false, std::memory_order_release);
+}
+
+// A quick respawn can select the model before its last save reaches disk.
+bool PrepareProfileRead(Context &context, const std::string &id) {
+  auto &read = context.profile_read;
+  if (read.busy.load(std::memory_order_acquire)) return false;
+  // An old component-keyed file cannot distinguish multiple outfits.
+  // Only migrate on initial binding, never while swapping an existing skin.
+  const auto legacy = context.active_character_id.empty() ? Hex(context.runtime.mesh) : std::string{};
+  if (read.id == id && read.legacy_id == legacy) return true;
+  read.id = id;
+  read.legacy_id = legacy;
+  read.document.clear();
+  read.failed = false;
+  {
+    std::lock_guard lock(context.profile_save_mutex);
+    for (const auto &pending : context.profile_saves)
+      if (pending.character_id == id) read.document = pending.document;
+  }
+  if (!read.document.empty()) return true;
+  if (SchedulerReady(context.scheduler)) {
+    AnomalyGenerationHandleV1 task{};
+    read.busy.store(true, std::memory_order_release);
+    const auto status = context.scheduler->schedule(context.scheduler->user, 0, ReadPoseProfile, &context, &task);
+    if (status.code == ANOMALY_STATUS_V1_OK && task.id) return false;
+    read.busy.store(false, std::memory_order_release);
+  }
+  read.failed = true;
+  return true;
+}
+
+int LoadCharacterPoseProfile(Context &context) noexcept {
   {
     std::lock_guard<std::mutex> lock(context.pose_angles_mutex);
     context.manual_motion_reference.clear();
@@ -4958,33 +5079,18 @@ int LoadCharacterPoseProfile(Context &context,
     std::lock_guard<std::mutex> lock(context.motion_limb_mutex);
     context.motion_limb_calibration = limb_cal::AllSettings{};
   }
-  const std::string path = PoseProfilePath(character_id);
-  std::size_t size{};
-  const auto probe = context.storage->read(
-      context.storage->user, anomaly::sdk::StringView(path), {nullptr, 0},
-      &size);
-  if (probe.code == ANOMALY_STATUS_V1_NOT_FOUND)
-    return 0;
-  if (probe.code != ANOMALY_STATUS_V1_OK || size == 0 ||
-      size > kMaximumPoseSettingsBytes)
-    return -1;
-  std::string document(size, '\0');
-  std::size_t copied = size;
-  if (context.storage
-          ->read(context.storage->user, anomaly::sdk::StringView(path),
-                 {reinterpret_cast<std::uint8_t *>(document.data()),
-                  document.size()},
-                 &copied)
-          .code != ANOMALY_STATUS_V1_OK ||
-      copied == 0 || copied > document.size())
-    return -1;
+  auto &read = context.profile_read;
+  read.id.clear();
+  if (read.failed) return -1;
+  if (read.document.empty()) return 0;
   try {
-    const auto json =
-        nlohmann::json::parse(document.begin(), document.begin() + copied);
+    const auto json = nlohmann::json::parse(read.document);
     const auto defaults_version =
         json.value("motionCalibrationDefaultsVersion", 0U);
     if (!ApplyPoseDocument(context, json))
       return -1;
+    const auto enabled = json.find("motionExpressions");
+    context.profile_motion_enabled = enabled == json.end() || !enabled->is_boolean() || enabled->get<bool>();
     if (defaults_version < kMotionCalibrationDefaultsVersion)
       context.pose_settings_dirty.store(true, std::memory_order_release);
     return 1;
@@ -5017,6 +5123,11 @@ void CaptureEntityPose(Context &context, const std::uintptr_t mesh) noexcept {
 
   try {
     EntityPoseState captured;
+    captured.profile_id = context.active_character_id;
+    {
+      std::lock_guard lock(context.motion_joint_mutex);
+      captured.motion_joints = context.motion_joint_calibration;
+    }
     {
       std::lock_guard<std::mutex> lock(context.pose_angles_mutex);
       captured.angles = context.bone_angles;
@@ -5108,6 +5219,11 @@ bool RestoreEntityPose(Context &context, const std::uintptr_t mesh) noexcept {
 
   try {
     const EntityPoseState &saved = found->second;
+    if (saved.profile_id != context.active_character_id) return false;
+    {
+      std::lock_guard lock(context.motion_joint_mutex);
+      context.motion_joint_calibration = saved.motion_joints;
+    }
     {
       std::lock_guard<std::mutex> lock(context.pose_angles_mutex);
       context.bone_angles = saved.angles;
@@ -5192,6 +5308,11 @@ void ParkCurrentEntityMotion(Context &context,
       context.keyframe_applied_frame = -1.0;
       context.keyframe_applied_revision = context.keyframe_revision;
     }
+    if (saved.runtime.external_target && saved.track.frame_count && context.extra_mesh_owner == mesh) {
+      std::lock_guard lock(context.extra_mesh_mutex);
+      saved.accessories = std::move(context.extra_meshes);
+      saved.accessories_pending = context.extra_build_pending || saved.accessories.empty();
+    }
     context.motion_loaded.store(false, std::memory_order_release);
     LogDiagnostic(context, "betterpose motion slot parked mesh=" + Hex(mesh) +
                            " entities=" +
@@ -5253,9 +5374,6 @@ bool RestoreEntityMotion(Context &context,
       context.keyframe_selected.store(-1, std::memory_order_release);
     }
     const std::size_t keyframe_count = context.keyframe_track.Size();
-    context.motion_morph_map.clear();
-    context.motion_morph_map_asset = 0;
-    context.motion_morph_map_path.clear();
     const bool loaded = context.motion.frame_count != 0;
     context.motion_loaded.store(loaded, std::memory_order_release);
     // Retain the skeleton's asset identity and animation override ownership on reselection.
@@ -5263,6 +5381,22 @@ bool RestoreEntityMotion(Context &context,
     context.runtime.saved_multi_threaded_update = saved.runtime.saved_multi_threaded_update;
     context.runtime.multi_threaded_update_instance = saved.runtime.multi_threaded_update_instance;
     context.runtime.original_multi_threaded_update_flags = saved.runtime.original_multi_threaded_update_flags;
+    {
+      std::lock_guard lock(context.extra_mesh_mutex);
+      if (!saved.accessories.empty()) {
+        context.extra_meshes = std::move(saved.accessories);
+        context.extra_mesh_owner = mesh;
+        context.extra_build_pending = saved.accessories_pending;
+        if (!saved.accessories_pending) {
+          for (const auto &extra : context.extra_meshes) {
+            context.mesh_scan_candidates.emplace_back(extra.object, extra.bone_count);
+            context.extra_targets.push_back(extra.object);
+          }
+          context.mesh_scan_owner = mesh;
+          context.mesh_scan_requested.store(false, std::memory_order_release);
+        }
+      }
+    }
     context.entity_motion_states.erase(found);
     LogDiagnostic(context, "betterpose motion slot restored mesh=" + Hex(mesh) +
                            " frames=" + std::to_string(context.motion.frame_count) +
@@ -6192,7 +6326,8 @@ SkeletalMeshTickDetourFn PoseTickDetourForSlot(
   }
 }
 void ApplyPoseOverridesDirect(Context &context, bool write_auxiliary) noexcept;
-void ApplyMotionPoseDirect(Context &context, bool publish_auxiliary = true) noexcept;
+void ApplyMotionPoseDirect(Context &context,
+                           const joint_cal::Settings *parked_joints = nullptr) noexcept;
 
 // Two root references for the camera, published as atomics so the view-build thread never touches the
 // pose buffers.
@@ -6250,6 +6385,12 @@ std::string ClassNameOf(Context &context, std::uintptr_t object) noexcept;
 std::string ObjectNameOf(Context &context, std::uintptr_t object) noexcept;
 void LogDiagnostic(Context &context, const std::string &message) noexcept;
 void BuildExtraMeshes(Context &context) noexcept;
+using MeshCandidate = std::pair<std::uintptr_t, std::uint32_t>;
+std::vector<MeshCandidate> StudioAccessories(Context &context);
+bool StudioPartBelongsTo(Context &context, std::uintptr_t owner, std::uintptr_t body,
+                         std::uintptr_t part) noexcept;
+void WriteParkedAccessories(Context &context, const std::vector<PackedTransform> &packed) noexcept;
+void ReleaseParkedAccessories(Context &context, Context::EntityMotionState &entity) noexcept;
 void WriteExtraMeshes(Context &context,
                       const std::vector<PackedTransform> &packed) noexcept;
 bool ReadMeshComponentToWorld(Context &context, std::uintptr_t mesh,
@@ -6274,7 +6415,6 @@ bool EnsureExtraPoseAnimationMode(Context &context,
                                   bool enabled) noexcept;
 bool WritePoseableAccessoryPose(Context &context, Context::ExtraMesh &extra,
                                 const std::vector<std::array<double, 12>> &components) noexcept;
-void DestroyPoseableAccessories(Context &context) noexcept;
 void SyncParkedPlayerAnimation(Context &context) noexcept;
 void StashPlayerPoseableAccessories(Context &context, std::uintptr_t mesh) noexcept;
 void AdoptPlayerPoseableAccessories(Context &context, std::uintptr_t mesh) noexcept;
@@ -8634,7 +8774,17 @@ bool CapturePoseBase(Context &context) noexcept {
   return true;
 }
 
+bool HasLiveExpression(const Context &context) noexcept {
+  const auto &state = context.runtime;
+  const auto &editor = context.expression;
+  return state.mesh && context.morph_mesh == state.mesh && editor.owner == state.character &&
+         editor.catalog.asset == state.mesh_asset && editor.sampled_bones.active && editor.bone_face &&
+         !context.blender_active.load(std::memory_order_acquire);
+}
+
 #include "render_pose_bridge.hpp"
+
+bool ApplyEditorFace(Context &context, std::vector<Transformd> &locals);
 
 void ApplyPoseOverridesDirect(Context &context,
                               const bool write_auxiliary) noexcept {
@@ -8716,6 +8866,7 @@ void ApplyPoseOverridesDirect(Context &context,
   const bool hold_base =
       context.pose_hold_base.load(std::memory_order_acquire) &&
       !context.motion_loaded.load(std::memory_order_acquire);
+  if (ApplyEditorFace(context, locals)) any_override = true;
   if (!any_override && !has_root_offset && !calibration_reference && !hold_base &&
       library_pose.empty()) {
     render_pose_bridge::ClearSnapshot(context, state.mesh);
@@ -9218,7 +9369,69 @@ struct MotionArmIkSample {
   bool follow_wrist{};
 };
 
+struct DuetBoneFace {
+  struct Adjustment {
+    std::uint32_t bone{};
+    std::string name;
+    Vec3d delta{};
+  };
+  static constexpr size_t channel_count = anomaly::plugins::face::Count;
+  std::array<std::vector<Adjustment>,channel_count> channels;
+  std::uint32_t supported{};
+
+  void Apply(const better_pose::morph::DuetFace::Values &values,
+             const std::vector<std::string> &names, std::vector<Transformd> &locals,
+             const better_pose::morph::BoneExpression *editor = nullptr,
+             std::uint32_t native_channels = 0) const noexcept;
+};
+
+// Inactive motions swap the runtime rig but leave the selected editor in place.
+bool ApplyEditorFace(Context &context, std::vector<Transformd> &locals) {
+  const auto mesh = context.runtime.mesh;
+  const auto *state = &context.expression;
+  if (context.morph_mesh != mesh) {
+    const auto parked = context.parked_expressions.find(mesh);
+    if (parked == context.parked_expressions.end()) return false;
+    state = &parked->second;
+  }
+  if (!state->sampled_bones.active || !state->bone_face ||
+      state->owner != context.runtime.character || state->catalog.asset != context.runtime.mesh_asset ||
+      state->face_rig_size != locals.size()) return false;
+  state->bone_face->Apply(state->sampled_bones.values, context.bone_names, locals, &state->sampled_bones);
+  return true;
+}
+
+// Overlay the selected player or Studio model’s face on a fresh copy
+// of this frame. Never feed the edited transforms back into the next sample.
+void PublishLiveExpression(Context &context) {
+  render_pose_bridge::ProductionScope production(context);
+  const auto &runtime = context.runtime;
+  std::uintptr_t data{};
+  std::uint32_t count{};
+  if (!ReadArrayHeader(context, runtime.mesh + native_layout.kMeshLocalSpaceTransformsOffset, data, count) ||
+      !data || !count || count > kMaxBoneCount || context.expression.face_rig_size != count ||
+      context.bone_names.size() != count || context.bone_parents.size() != count ||
+      context.bone_names_mesh != runtime.mesh || context.bone_parents_mesh != runtime.mesh)
+    return;
+  std::vector<PackedTransform> packed(count);
+  if (!ReadBytes(context, data, packed.data(), count * sizeof(PackedTransform)))
+    return;
+  std::vector<Transformd> locals(count), components(count);
+  for (std::uint32_t bone = 0; bone < count; ++bone)
+    locals[bone] = UnpackTransform(packed[bone]);
+  if (!ApplyEditorFace(context, locals)) return;
+  std::vector<std::uint8_t> marks(count);
+  for (std::uint32_t bone = 0; bone < count; ++bone)
+    PackTransform(ComputeBoneComponent(bone, locals, context.bone_parents, components, marks), packed[bone]);
+  production.published = render_pose_bridge::Publish(context, packed);
+}
+
 struct MotionSample {
+  std::shared_ptr<const DuetBoneFace> duet_bone_face;
+  std::uint32_t duet_native_channels{};
+  double duet_lift_cm{};
+  std::uint64_t duet_request{};
+  pose_ipc::PoseTuning duet_tuning{};
   std::vector<std::uint32_t> indices;
   std::vector<amp::Part> parts;
   std::vector<float> joint_factors;
@@ -9244,6 +9457,60 @@ double MotionDuration(const Context::MotionTrack &motion) noexcept {
 // Maps the file's bone names onto this skeleton's bone indices. Needs the bone
 // name table, which can only be read on the game thread, so this runs from
 // Update rather than from the loading task.
+void BindMotionIndices(Context::MotionTrack &motion, const std::vector<std::string> &names,
+                       std::vector<std::uint32_t> indices) {
+  motion.bone_indices = std::move(indices);
+  motion.root_bone_index = (std::numeric_limits<std::uint32_t>::max)();
+  if (!motion.root_bone_name.empty()) {
+    for (std::size_t bone{}; bone != names.size(); ++bone) {
+      if (names[bone] == motion.root_bone_name) {
+        motion.root_bone_index = static_cast<std::uint32_t>(bone);
+        break;
+      }
+    }
+  }
+  motion.offset_indices.assign(motion.offset_names.size(),
+                               (std::numeric_limits<std::uint32_t>::max)());
+  for (std::size_t track{}; track != motion.offset_names.size(); ++track) {
+    for (std::size_t bone{}; bone != names.size(); ++bone) {
+      if (names[bone] == motion.offset_names[track]) {
+        motion.offset_indices[track] = static_cast<std::uint32_t>(bone);
+        break;
+      }
+    }
+  }
+  motion.offsets_ready = motion.offsets_ready &&
+                         motion.offset_indices.size() == motion.offset_names.size();
+  const auto resolve_name = [&names](const std::string &name)
+      -> std::uint32_t {
+    for (std::size_t bone{}; bone != names.size(); ++bone)
+      if (names[bone] == name)
+        return static_cast<std::uint32_t>(bone);
+    return (std::numeric_limits<std::uint32_t>::max)();
+  };
+  for (auto &target : motion.arm_ik_targets) {
+    std::string upper_name = target.hand_name;
+    std::string forearm_name = target.hand_name;
+    const std::size_t suffix = upper_name.rfind("-Hand");
+    if (suffix != std::string::npos) {
+      upper_name.replace(suffix, 5, "-UpperArm");
+      forearm_name.replace(suffix, 5, "-Forearm");
+    }
+    target.upper_arm = resolve_name(upper_name);
+    target.forearm = resolve_name(forearm_name);
+    target.hand = resolve_name(target.hand_name);
+    target.indices_ready =
+        target.upper_arm != (std::numeric_limits<std::uint32_t>::max)() &&
+        target.forearm != (std::numeric_limits<std::uint32_t>::max)() &&
+        target.hand != (std::numeric_limits<std::uint32_t>::max)() &&
+        target.offsets.size() >=
+            static_cast<std::size_t>(motion.frame_count) * 3 &&
+        target.rotations.size() >=
+            static_cast<std::size_t>(motion.frame_count) * 4;
+  }
+  motion.indices_ready = true;
+}
+
 bool ResolveMotionIndices(Context &context) noexcept {
   if (!context.motion_loaded.load(std::memory_order_acquire))
     return false;
@@ -9307,55 +9574,7 @@ bool ResolveMotionIndices(Context &context) noexcept {
       message += " missing";
     LogDiagnostic(context, message);
   }
-  motion.bone_indices = std::move(indices);
-  motion.root_bone_index = (std::numeric_limits<std::uint32_t>::max)();
-  if (!motion.root_bone_name.empty()) {
-    for (std::size_t bone{}; bone != context.bone_names.size(); ++bone) {
-      if (context.bone_names[bone] == motion.root_bone_name) {
-        motion.root_bone_index = static_cast<std::uint32_t>(bone);
-        break;
-      }
-    }
-  }
-  motion.offset_indices.assign(motion.offset_names.size(),
-                               (std::numeric_limits<std::uint32_t>::max)());
-  for (std::size_t track{}; track != motion.offset_names.size(); ++track) {
-    for (std::size_t bone{}; bone != context.bone_names.size(); ++bone) {
-      if (context.bone_names[bone] == motion.offset_names[track]) {
-        motion.offset_indices[track] = static_cast<std::uint32_t>(bone);
-        break;
-      }
-    }
-  }
-  motion.offsets_ready = motion.offsets_ready &&
-                         motion.offset_indices.size() == motion.offset_names.size();
-  const auto resolve_name = [&context](const std::string &name)
-      -> std::uint32_t {
-    for (std::size_t bone{}; bone != context.bone_names.size(); ++bone)
-      if (context.bone_names[bone] == name)
-        return static_cast<std::uint32_t>(bone);
-    return (std::numeric_limits<std::uint32_t>::max)();
-  };
-  for (auto &target : motion.arm_ik_targets) {
-    std::string upper_name = target.hand_name;
-    std::string forearm_name = target.hand_name;
-    const std::size_t suffix = upper_name.rfind("-Hand");
-    if (suffix != std::string::npos) {
-      upper_name.replace(suffix, 5, "-UpperArm");
-      forearm_name.replace(suffix, 5, "-Forearm");
-    }
-    target.upper_arm = resolve_name(upper_name);
-    target.forearm = resolve_name(forearm_name);
-    target.hand = resolve_name(target.hand_name);
-    target.indices_ready =
-        target.upper_arm != (std::numeric_limits<std::uint32_t>::max)() &&
-        target.forearm != (std::numeric_limits<std::uint32_t>::max)() &&
-        target.hand != (std::numeric_limits<std::uint32_t>::max)() &&
-        target.offsets.size() >=
-            static_cast<std::size_t>(motion.frame_count) * 3 &&
-        target.rotations.size() >=
-            static_cast<std::size_t>(motion.frame_count) * 4;
-  }
+  BindMotionIndices(motion, context.bone_names, std::move(indices));
   {
     std::array<std::uint32_t,
                better_pose::secondary::kMotionMaterialCount>
@@ -9379,14 +9598,20 @@ bool ResolveMotionIndices(Context &context) noexcept {
       context.motion_secondary_materials[index].store(
           materials[index], std::memory_order_release);
   }
-  motion.indices_ready = true;
   return true;
 }
 
 bool SampleMotion(Context &context, const double seconds,
-                  MotionSample &out) noexcept {
+                  MotionSample &out,
+                  const joint_cal::Settings *parked_joints = nullptr) noexcept {
   std::lock_guard<std::mutex> lock(context.motion_mutex);
   const auto &motion = context.motion;
+  out.duet_lift_cm = motion.duet_lift_cm;
+  out.duet_request = motion.duet_request;
+  out.duet_bone_face = motion.duet_bone_face;
+  out.duet_native_channels = !motion.duet_bones_only && motion.duet_skeleton
+      ? motion.duet_skeleton->morph_mask : 0;
+  out.duet_tuning = motion.duet_tuning;
   out.has_visibility = false;
   out.visible = true;
   if (!motion.indices_ready || motion.bone_count == 0 || motion.frame_count == 0)
@@ -9418,17 +9643,30 @@ bool SampleMotion(Context &context, const double seconds,
   out.joint_offsets.assign(motion.bone_count, {0.0, 0.0, 0.0});
   out.rotations.resize(motion.bone_count);
   {
-    std::lock_guard<std::mutex> joint_lock(context.motion_joint_mutex);
-    if (context.motion_joint_calibration.enabled) {
+    // Inactive tracks are sampled on Game while the editor still owns the
+    // selected model. Never swap editor settings into a background track.
+    std::unique_lock joint_lock(context.motion_joint_mutex, std::defer_lock);
+    if (!parked_joints)
+      joint_lock.lock();
+    const auto &settings = parked_joints ? *parked_joints : context.motion_joint_calibration;
+    if (settings.enabled) {
       for (std::size_t track{}; track != motion.bone_count; ++track) {
-        const auto found =
-            context.motion_joint_calibration.joints.find(motion.bone_names[track]);
-        if (found == context.motion_joint_calibration.joints.end())
+        const auto found = settings.joints.find(motion.bone_names[track]);
+        if (found == settings.joints.end())
           continue;
         out.joint_factors[track] = found->second.ratio;
         for (std::size_t axis{}; axis != 3; ++axis)
           out.joint_offsets[track][axis] = found->second.offset_degrees[axis];
       }
+    }
+  }
+  if (motion.duet_request) {
+    for (size_t i = 0; i < pose_ipc::kPoseBones.size(); ++i) {
+      const auto delta = motion.duet_tuning.joints[i][6];
+      if (delta == 0) continue;
+      const auto found = std::find(motion.bone_names.begin(), motion.bone_names.end(), pose_ipc::kPoseBones[i]);
+      if (found != motion.bone_names.end())
+        out.joint_factors[found - motion.bone_names.begin()] *= 1.0F + delta * 0.01F;
     }
   }
   for (std::size_t track{}; track != motion.bone_count; ++track) {
@@ -9618,7 +9856,8 @@ bool ApplyLimbCalibration(
     const std::vector<Transformd> &components,
     const std::vector<std::int32_t> &parents,
     const std::vector<std::string> &names,
-    std::array<limb_cal::Status, limb_cal::kLimbCount> *statuses = nullptr) noexcept;
+    std::array<limb_cal::Status, limb_cal::kLimbCount> *statuses = nullptr,
+    const pose_ipc::PoseTuning *stage = nullptr) noexcept;
 bool ApplyArmIkTargets(Context &context, const MotionSample &sample,
                        std::vector<Transformd> &locals,
                        std::vector<Transformd> &components) noexcept;
@@ -9772,8 +10011,39 @@ void StepAutomaticCalibrationStatus(Context &context) noexcept;
 void ApplyMotionVisibility(Context &context, bool visible) noexcept;
 void RestoreMotionVisibility(Context &context) noexcept;
 
+// Offsets are absolute edits over a fresh animation sample, including while paused.
+void ApplyDuetPose(const pose_ipc::PoseTuning &pose, std::vector<Transformd> &locals,
+                   const std::vector<std::string> &names, std::uint32_t root) noexcept {
+  if (root < locals.size() && pose.body != std::array<float,6>{}) {
+    auto &base = locals[root];
+    const auto &body = pose.body;
+    // The character faces +Y with its right hand on -X. Rotate the usual
+    // X-forward pitch/yaw/roll into this basis.
+    auto rotation = RotatorToQuat(body[3], body[4], body[5]);
+    rotation = {-rotation.y, rotation.x, rotation.z, rotation.w};
+    base.rotation = QuatNormalize(QuatMultiply(rotation, base.rotation));
+    base.translation.x -= body[1];
+    base.translation.y += body[0];
+    base.translation.z += body[2];
+  }
+  for (size_t i = 0; i < pose.joints.size(); ++i) {
+    const auto &joint = pose.joints[i];
+    if (joint == std::array<float,7>{}) continue;
+    const auto it = std::find(names.begin(), names.end(), pose_ipc::kPoseBones[i]);
+    const auto bone = static_cast<size_t>(it - names.begin());
+    if (it == names.end() || bone >= locals.size()) continue;
+    auto &local = locals[bone];
+    const auto q = joint_cal::RotationFromEulerDegreesYXZ({joint[0], joint[1], joint[2]});
+    local.rotation = QuatNormalize(QuatMultiply(local.rotation, Quatd{q[0], q[1], q[2], q[3]}));
+    local.translation.x += joint[3];
+    local.translation.y += joint[4];
+    local.translation.z += joint[5];
+  }
+}
+
 void ApplyMotionPoseDirect(Context &context,
-                           const bool publish_auxiliary) noexcept {
+                           const joint_cal::Settings *parked_joints) noexcept {
+  const bool publish_auxiliary = parked_joints == nullptr;
   render_pose_bridge::ProductionScope production(context);
   try {
   RuntimeState &state = context.runtime;
@@ -9794,7 +10064,7 @@ void ApplyMotionPoseDirect(Context &context,
   }
   MotionSample sample;
   if (!SampleMotion(context, context.motion_seconds.load(std::memory_order_acquire),
-                    sample)) {
+                    sample, parked_joints)) {
     publish_limb_status(limb_cal::Status::NotApplicable);
     return;
   }
@@ -9974,9 +10244,9 @@ void ApplyMotionPoseDirect(Context &context,
       PublishRootOffsets(context, applied, authored);
     }
   }
-  const double height_cm =
+  const double height_cm = sample.duet_lift_cm +
       static_cast<double>(context.motion_height_cm.load(std::memory_order_acquire));
-  if (std::abs(height_cm) > 1e-6) {
+  if (std::abs(height_cm) > 1e-6 || sample.duet_request) {
     std::uint32_t root = sample.root_index;
     if (root >= count) {
       root = (std::numeric_limits<std::uint32_t>::max)();
@@ -9990,7 +10260,13 @@ void ApplyMotionPoseDirect(Context &context,
     }
     if (root < count)
       locals[root].translation.z += height_cm;
+    if (sample.duet_request)
+      ApplyDuetPose(sample.duet_tuning, locals, context.bone_names, root);
+    if (sample.duet_bone_face)
+      sample.duet_bone_face->Apply(sample.duet_tuning.expressions, context.bone_names, locals,
+                                   nullptr, sample.duet_native_channels);
   }
+  if (!sample.duet_request) ApplyEditorFace(context, locals);
 
   if (context.motion_finger_preview_enabled.load(
           std::memory_order_acquire)) {
@@ -10256,12 +10532,13 @@ void ApplyMotionPoseDirect(Context &context,
   for (std::size_t limb{}; limb != limb_cal::kLimbCount; ++limb)
     context.motion_limb_status[limb].store(
         static_cast<int>(limb_statuses[limb]), std::memory_order_release);
-  if (limb_changed) {
+  const auto rebuild_components = [&]() {
     std::fill(marks.begin(), marks.end(), std::uint8_t{0});
     for (std::uint32_t bone{}; bone != count; ++bone)
       static_cast<void>(ComputeBoneComponent(bone, locals, context.bone_parents,
                                              components, marks));
-  }
+  };
+  if (limb_changed) rebuild_components();
   MotionSample arm_preview_sample;
   const MotionSample *arm_sample = &sample;
   context.motion_arm_preview_active_sides.store(
@@ -10314,11 +10591,20 @@ void ApplyMotionPoseDirect(Context &context,
         active_sides, std::memory_order_release);
     arm_sample = &arm_preview_sample;
   }
-  if (ApplyArmIkTargets(context, *arm_sample, locals, components)) {
-    std::fill(marks.begin(), marks.end(), std::uint8_t{0});
-    for (std::uint32_t bone{}; bone != count; ++bone)
-      static_cast<void>(ComputeBoneComponent(bone, locals, context.bone_parents,
-                                             components, marks));
+  if (ApplyArmIkTargets(context, *arm_sample, locals, components))
+    rebuild_components();
+
+  // Hand and foot edits are relative to the final animated endpoints. Keep
+  // them on their own track, separate from the regular Better Pose controls.
+  if (sample.duet_request && sample.duet_tuning.targets != decltype(sample.duet_tuning.targets){}) {
+    if (ApplyLimbCalibration(context, locals, components, context.bone_parents,
+                             context.bone_names, &limb_statuses, &sample.duet_tuning))
+      rebuild_components();
+    std::lock_guard lock(context.motion_mutex);
+    if (context.motion.duet_request == sample.duet_request) {
+      for (size_t i = 0; i < limb_statuses.size(); ++i)
+        context.motion.duet_reach[i] = static_cast<int>(limb_statuses[i]);
+    }
   }
   std::vector<PackedTransform> packed(count);
   std::vector<PackedTransform> local_packed(count);
@@ -10360,6 +10646,8 @@ void ApplyMotionPoseDirect(Context &context,
     production.published = render_pose_bridge::Publish(context, packed, true);
   if (publish_auxiliary)
     WriteExtraMeshes(context, packed);
+  else if ((wrote_buffer1 || wrote_buffer0) && state.external_target && state.mesh != context.local_mesh)
+    WriteParkedAccessories(context, packed);
   if (wrote_buffer1 || wrote_buffer0)
     DriveParkedPlayerPoseable(context, state.mesh, packed);
   static_cast<void>(ForcePoseMeshObjectUpdate(context));
@@ -10552,7 +10840,11 @@ bool ApplyInactiveEntityMotion(Context &context,
           Write(context, mesh + native_layout.kMeshAnimationModeOffset, kAnimationModeCustom));
       static_cast<void>(
           Write(context, mesh + native_layout.kMeshForcedLodModelOffset, std::int32_t{0}));
-      ApplyMotionPoseDirect(context, false);
+      static const joint_cal::Settings uncalibrated{};
+      const auto pose = context.entity_pose_states.find(mesh);
+      const auto &joints = pose == context.entity_pose_states.end()
+                               ? uncalibrated : pose->second.motion_joints;
+      ApplyMotionPoseDirect(context, &joints);
 
       context.bone_names.swap(entity.bone_names);
       context.bone_parents.swap(entity.bone_parents);
@@ -10607,10 +10899,15 @@ void StepInactiveEntityMotions(Context &context) noexcept {
     if (identity_known && class_mismatch) {
       LogDiagnostic(context, "betterpose dropped an inactive motion state: the component is gone "
                              "or was reused");
+      ReleaseParkedAccessories(context, found->second);
       context.entity_motion_states.erase(found);
+      context.studio_faces.erase(mesh);
+      context.parked_expressions.erase(mesh);
+      context.entity_pose_states.erase(mesh);
       continue;
     }
     if (found->second.object_asset != 0 && object_asset != found->second.object_asset) {
+      ReleaseParkedAccessories(context, found->second);
       // The motion and keyframe data stay; only what was derived from the old asset goes.
       found->second.pose_base_locals.clear();
       found->second.ref_locals.clear();
@@ -10631,6 +10928,31 @@ bool HasAnyEntityMotion(Context &context) noexcept {
   return std::any_of(
       context.entity_motion_states.begin(), context.entity_motion_states.end(),
       [](const auto &entry) { return entry.second.track.frame_count != 0; });
+}
+
+// The caller holds motion_mutex. Both receipts must still belong to external tracks.
+Context::MotionTrack *DuetPartnerTrack(Context &c, const std::array<std::uint64_t, 2> &ids) noexcept {
+  const auto active = c.motion.duet_request;
+  if (!c.runtime.external_target || !active || (active != ids[0] && active != ids[1]) ||
+      c.duet_import_state == pose_ipc::ImportState::pending)
+    return nullptr;
+  const auto parked = ids[active == ids[0] ? 1 : 0];
+  Context::MotionTrack *other = nullptr;
+  for (auto &entry : c.entity_motion_states) {
+    auto &entity = entry.second;
+    if (!entity.runtime.external_target && entity.track.frame_count) return nullptr;
+    if (entity.runtime.external_target && entity.track.duet_request == parked)
+      other = &entity.track;
+  }
+  return other;
+}
+
+double DuetDuration(Context &c, const std::array<std::uint64_t, 2> &ids) noexcept {
+  if (!ids[0]) return 0;
+  std::lock_guard lock(c.motion_mutex);
+  const auto *other = DuetPartnerTrack(c, ids);
+  if (!other) return 0;
+  return (std::max)(MotionDuration(c.motion), MotionDuration(*other));
 }
 
 double SharedEntityMotionDuration(Context &context) noexcept {
@@ -10665,15 +10987,28 @@ bool HasOtherEntityMotion(Context &context) noexcept {
       });
 }
 
-// Walks the GObjects registry a slice at a time (never more than a fraction of a
-// tick) and collects every object whose class pointer equals our mesh's and
-// whose bone array holds the same bone count. Strictly read-only.
+// Studio already collected its direct children during target selection. Reuse
+// that result even when a second import will switch targets on the next tick.
 void StepMeshScan(Context &context) noexcept {
   if (!context.mesh_scan_requested.load(std::memory_order_acquire))
     return;
   if (context.runtime.mesh == 0) {
     context.mesh_scan_requested.store(false, std::memory_order_release);
     context.mesh_scan_running = false;
+    return;
+  }
+  if (context.runtime.external_target && !context.pose_target_scan_running &&
+      context.studio_children_pending.contains(context.runtime.character)) {
+    context.mesh_scan_candidates = StudioAccessories(context);
+    context.mesh_scan_requested.store(false, std::memory_order_release);
+    context.mesh_scan_running = false;
+    context.mesh_scan_owner = context.runtime.mesh;
+    if (context.mesh_scan_candidates.empty()) {
+      static_cast<void>(DropExtraMeshes(context));
+    } else {
+      context.mesh_scan_empty_retries = 0;
+      BuildExtraMeshes(context);
+    }
     return;
   }
   if (!RefreshObjectRegistry(context)) {
@@ -10873,10 +11208,81 @@ void UnloadMotion(Context &context) noexcept {
         std::memory_order_release);
 }
 
-bool LoadMotionDocument(Context &context, const std::string &document,
-                        const std::string &path,
-                        const std::uint64_t load_epoch,
-                        const bool preserve_shared_timeline = false) {
+// Views into the import worker's snapshot, valid only while loading this track.
+struct DuetRig {
+  std::uint64_t request;
+  const std::vector<std::string> &names;
+  const std::vector<std::int32_t> &parents;
+  const std::vector<std::array<double, 12>> &reference;
+  std::uint32_t morph_mask{};
+};
+
+std::shared_ptr<const DuetBoneFace> BuildDuetBoneFace(const DuetRig &rig);
+
+// Use the converted track, including the target skeleton's absolute local
+// translations. Only animated joints count, never sockets or the model origin.
+std::optional<double> DuetMinimumHeight(const Context::MotionTrack &track,
+                                       const DuetRig &rig) {
+  const auto count = rig.names.size();
+  if (!count || rig.parents.size() != count || rig.reference.size() != count ||
+      !track.has_root || !track.roots_in_cm_delta)
+    return std::nullopt;
+  std::vector<Transformd> locals(count), components(count);
+  std::vector<std::uint8_t> marks(count);
+  for (std::size_t i = 0; i < count; ++i) {
+    const auto &t = rig.reference[i];
+    locals[i] = {{t[0],t[1],t[2],t[3]}, {t[4],t[5],t[6]}, {t[8],t[9],t[10]}};
+  }
+  const auto index = [&](const std::string &name) {
+    return static_cast<std::uint32_t>(std::find(rig.names.begin(), rig.names.end(), name) - rig.names.begin());
+  };
+  const auto root = index(track.root_bone_name);
+  if (root >= count) return std::nullopt;
+  std::vector<std::uint32_t> bones, offsets;
+  for (const auto &name : track.bone_names) {
+    const auto bone = index(name);
+    if (bone >= count) return std::nullopt;
+    // A missing parent turns a local translation into a false ground contact.
+    auto ancestor = bone;
+    for (std::size_t depth = 0; ancestor != root && depth < count; ++depth) {
+      ancestor = static_cast<std::uint32_t>(rig.parents[ancestor]);
+      if (ancestor >= count) return std::nullopt;
+    }
+    if (ancestor != root) return std::nullopt;
+    bones.push_back(bone);
+  }
+  for (const auto &name : track.offset_names) {
+    const auto bone = index(name);
+    if (bone >= count) return std::nullopt;
+    offsets.push_back(bone);
+  }
+  const auto origin = locals[root].translation;
+  double minimum = std::numeric_limits<double>::infinity();
+  for (std::size_t frame = 0; frame < track.frame_count; ++frame) {
+    locals[root].translation = origin;
+    for (std::size_t i = 0; i < bones.size(); ++i) {
+      const auto *q = track.rotations.data() + (frame * bones.size() + i) * 4;
+      locals[bones[i]].rotation = {q[0],q[1],q[2],q[3]};
+    }
+    for (std::size_t i = 0; i < offsets.size(); ++i) {
+      const auto *p = track.offsets.data() + (frame * offsets.size() + i) * 3;
+      locals[offsets[i]].translation = {p[0],p[1],p[2]};
+    }
+    locals[root].translation.z += track.roots[frame * 3 + 2];
+    std::fill(marks.begin(), marks.end(), std::uint8_t{});
+    for (const auto bone : bones) {
+      if (bone == root) continue;
+      const auto pose = ComputeBoneComponent(bone, locals, rig.parents, components, marks);
+      if (!std::isfinite(pose.translation.z)) return std::nullopt;
+      minimum = (std::min)(minimum, pose.translation.z);
+    }
+  }
+  if (!std::isfinite(minimum)) return std::nullopt;
+  return minimum;
+}
+
+Context::MotionTrack ParseMotionTrack(const std::string &document, const std::string &path,
+                                     const DuetRig *duet_rig) {
   const auto json = nlohmann::json::parse(document);
   if (json.value("kind", std::string()) != "better-pose-motion")
     throw std::runtime_error("not a better-pose motion document");
@@ -11041,11 +11447,33 @@ bool LoadMotionDocument(Context &context, const std::string &document,
       track.morph_keys.push_back(std::move(keys));
     }
   }
+  if (duet_rig && duet_rig->request) {
+    track.duet_request = duet_rig->request;
+    track.duet_minimum_cm = DuetMinimumHeight(track, *duet_rig);
+    track.duet_bone_face = BuildDuetBoneFace(*duet_rig);
+  }
+  return track;
+}
+
+bool LoadMotionDocument(Context &context, const std::string &document,
+                        const std::string &path,
+                        const std::uint64_t load_epoch,
+                        const bool preserve_shared_timeline = false,
+                        const DuetRig *duet_rig = nullptr) {
+  auto track = ParseMotionTrack(document, path, duet_rig);
+  if (duet_rig && duet_rig->request) {
+    track.duet_skeleton = std::make_shared<DuetSkeleton>(DuetSkeleton{
+        duet_rig->names, duet_rig->parents, duet_rig->reference, duet_rig->morph_mask});
+    LogDiagnostic(context, "betterpose duet face morph mask=" + std::to_string(duet_rig->morph_mask) +
+        " bone mask=" + std::to_string(track.duet_bone_face ? track.duet_bone_face->supported : 0));
+  }
   {
     std::lock_guard<std::mutex> lock(context.motion_mutex);
     if (load_epoch != context.motion_load_epoch)
       return false;
     context.motion = std::move(track);
+    if (path.empty())
+      context.motion_file.clear();
     if (!preserve_shared_timeline) {
       context.camera_session_active.store(false, std::memory_order_release);
       context.camera_anchored.store(false, std::memory_order_release);
@@ -11578,8 +12006,8 @@ void RestoreParkedPlayerPoseable(Context &context) noexcept {
   static_cast<void>(DropExtraMeshes(context));
 }
 
-void DestroyPoseableAccessories(Context &context) noexcept {
-  for (auto &extra : context.extra_meshes) {
+void DestroyPoseableAccessories(Context &context, std::vector<Context::ExtraMesh> &extras) noexcept {
+  for (auto &extra : extras) {
     if (extra.poseable_component == 0)
       continue;
     std::string detail;
@@ -11796,6 +12224,8 @@ void AutoRefreshPoseTargets(Context &context) noexcept {
   }
 }
 
+void RefreshStudioFaces(Context &context);
+
 void StepPoseTargetScan(Context &context) noexcept {
   if (!context.pose_target_scan_requested.load(std::memory_order_acquire))
     return;
@@ -11803,6 +12233,8 @@ void StepPoseTargetScan(Context &context) noexcept {
     context.pose_target_scan_running = true;
     context.pose_target_scan_cursor = 0;
     context.pose_target_scan_results.clear();
+    context.studio_children_pending.clear();
+    context.player_parts_pending.clear();
     if (context.local_character != 0 && context.local_mesh != 0)
       context.pose_target_scan_results.push_back(
           {context.local_character, context.local_mesh, "Player"});
@@ -11827,9 +12259,13 @@ void StepPoseTargetScan(Context &context) noexcept {
     if (class_name.find("SkeletalMeshComponent") == std::string::npos)
       continue;
     std::uintptr_t owner{};
-    if (!Read(context, object + native_layout.kObjectOuterOffset, owner) || owner == 0 ||
-        owner == context.local_character)
+    if (!Read(context, object + native_layout.kObjectOuterOffset, owner) || owner == 0)
       continue;
+    if (owner == context.local_character) {
+      if (object != context.local_mesh)
+        context.player_parts_pending.push_back(object);
+      continue;
+    }
     const std::string owner_class = ClassNameOf(context, owner);
     // Character Studio's generated body is the native SkeletalMeshActor.
     // HTSkeletalMeshActor_UID_* entries are transient helper actors and do not
@@ -11841,8 +12277,10 @@ void StepPoseTargetScan(Context &context) noexcept {
     // They are not independent pose targets: selecting one would bind
     // BetterPose to a partial skeleton and expose duplicate entries for one
     // generated character.
-    if (!IsPoseTargetRootComponent(context, object))
+    if (!IsPoseTargetRootComponent(context, object)) {
+      context.studio_children_pending[owner].push_back(object);
       continue;
+    }
     std::uintptr_t data{};
     std::uint32_t count{};
     if (!ReadArrayHeader(context, object + native_layout.kMeshComponentSpaceBuffer0Offset,
@@ -11867,6 +12305,11 @@ void StepPoseTargetScan(Context &context) noexcept {
   context.pose_target_scan_running = false;
   context.pose_target_scan_requested.store(false, std::memory_order_release);
   context.pose_targets = std::move(context.pose_target_scan_results);
+  for (auto &[mesh, entity] : context.entity_motion_states) {
+    if (entity.runtime.external_target && entity.accessories.empty())
+      entity.accessories_pending = true;
+  }
+  RefreshStudioFaces(context);
   context.pose_target_scan_last_ms = GetTickCount64();
   context.pose_target_scan_local_character = context.local_character;
   context.pose_target_scan_local_mesh = context.local_mesh;
@@ -13034,6 +13477,9 @@ void EnsurePoseHoldReleased(Context &context) noexcept {
                             std::uint8_t{0}));
 }
 
+void MapAccessories(Context &context, std::span<const MeshCandidate> candidates,
+                    std::vector<Context::ExtraMesh> &built, std::uint32_t &mapped_total) noexcept;
+
 void BuildExtraMeshes(Context &context) noexcept {
   // Never latch the result onto an empty mesh: runtime.mesh is zeroed on frames
   // where the local character cannot be resolved, and a build that ran on such a
@@ -13056,24 +13502,58 @@ void BuildExtraMeshes(Context &context) noexcept {
     context.extra_build_pending = true;
     return;
   }
+  const auto candidates = std::span(context.mesh_scan_candidates);
+  if (context.runtime.external_target && context.ref_locals.empty())
+    static_cast<void>(FindReferencePose(context));
   std::vector<Context::ExtraMesh> built;
   std::uint32_t mapped_total{};
+  MapAccessories(context, candidates, built, mapped_total);
+  static_cast<void>(RestoreExtraMeshes(context));
+  std::lock_guard<std::mutex> lock(context.extra_mesh_mutex);
+  context.extra_meshes = std::move(built);
+  context.extra_mesh_owner = context.runtime.mesh;
+  context.extra_mesh_mapped = mapped_total;
+  context.extra_targets.clear();
+  for (const auto &candidate : candidates)
+    context.extra_targets.push_back(candidate.first);
+  context.extra_build_pending = false;
+}
+
+std::vector<MeshCandidate> StudioAccessories(Context &context) {
+  std::vector<MeshCandidate> candidates;
+  const auto &body = context.runtime;
+  const auto parts = context.studio_children_pending.find(body.character);
+  if (parts == context.studio_children_pending.end()) return candidates;
+  for (const auto part : parts->second) {
+    if (part == body.mesh || !StudioPartBelongsTo(context, body.character, body.mesh, part) ||
+        !BodyMeshAsset(context, part)) continue;
+    std::uintptr_t data{};
+    std::uint32_t count{};
+    if (ReadArrayHeader(context, part + native_layout.kMeshComponentSpaceBuffer0Offset, data, count) &&
+        data && count && count <= 4096 && count != body.bone_space_count)
+      candidates.emplace_back(part, count);
+  }
+  return candidates;
+}
+
+void MapAccessories(Context &context, std::span<const MeshCandidate> candidates,
+                    std::vector<Context::ExtraMesh> &built, std::uint32_t &mapped_total) noexcept {
   std::uint32_t bone_total{};
   std::uint32_t position_total{};
   std::uint32_t bind_total{};
   std::string sample_name;
-  for (const auto &candidate : context.mesh_scan_candidates) {
+  for (const auto &candidate : candidates) {
     const std::uintptr_t object = candidate.first;
     const std::uint32_t bone_count = candidate.second;
-    if (bone_count == 0 || bone_count > 4096)
+    if (bone_count == 0 || bone_count > 4096 || object == context.runtime.mesh)
+      continue;
+    if (context.runtime.external_target &&
+        !StudioPartBelongsTo(context, context.runtime.character, context.runtime.mesh, object))
       continue;
     Context::ExtraMesh extra;
     extra.object = object;
-  {
-    std::uintptr_t object_class{};
-    extra.object_class =
-        Read(context, object + native_layout.kObjectClassOffset, object_class) ? object_class : 0;
-  }
+    if (!Read(context, object + native_layout.kObjectClassOffset, extra.object_class) || !extra.object_class)
+      continue;
     extra.bone_count = bone_count;
     std::uintptr_t component_data{};
     std::uint32_t component_count{};
@@ -13091,7 +13571,9 @@ void BuildExtraMeshes(Context &context) noexcept {
     // are additive prototypes, not source accessories for a new mapping pass.
     const std::string candidate_class = ClassNameOf(context, object);
     if (candidate_class == "PoseableMeshComponent") {
-      DestroyStalePoseableComponent(context, object);
+      if (std::none_of(context.extra_meshes.begin(), context.extra_meshes.end(),
+                       [object](const auto &owned) { return owned.poseable_component == object; }))
+        DestroyStalePoseableComponent(context, object);
       continue;
     }
     // Layout sanity check before we ever save or write this component: the first
@@ -13224,19 +13706,10 @@ void BuildExtraMeshes(Context &context) noexcept {
     extra.bind_map.assign(bone_count, (std::numeric_limits<std::uint32_t>::max)());
     std::uint32_t bind_mapped{};
     double bind_distance{};
-    std::uintptr_t extra_asset{};
-    for (std::uint32_t offset{}; offset + 8 <= 0x2000; offset += 8) {
-      std::uintptr_t asset_candidate{};
-      if (!ReadPointerAt(context, object, offset, asset_candidate) ||
-          asset_candidate == 0)
-        continue;
-      const std::string asset_class = ClassNameOf(context, asset_candidate);
-      if (asset_class.find("SkeletalMesh") == std::string::npos ||
-          asset_class.find("Component") != std::string::npos)
-        continue;
-      extra_asset = asset_candidate;
-      break;
-    }
+    // The outer of a Studio component is a SkeletalMeshActor. Use the same
+    // asset field as the bind skeleton reader and the per-frame identity check.
+    const auto extra_asset = BodyMeshAsset(context, object);
+    if (!extra_asset) continue;
     extra.asset = extra_asset;
     if (extra_asset != 0 && !context.ref_locals.empty() &&
         context.bone_parents.size() == context.ref_locals.size()) {
@@ -13493,7 +13966,12 @@ void BuildExtraMeshes(Context &context) noexcept {
     }
     if (extra.used_hierarchy) {
       const bool configured = extra.accessory_dynamics.Configure(extra.bind_world, extra.parents, extra_names);
-      static_cast<void>(ConfigureKawaiiPhysics(context, extra));
+      // Studio components have no character AnimBP. The existing accessory
+      // solver can drive them from their own bind skeleton and body socket.
+      if (context.runtime.external_target)
+        extra.kawaii_retry_exhausted = true;
+      else
+        static_cast<void>(ConfigureKawaiiPhysics(context, extra));
       const bool final_configured =
           configured || extra.accessory_dynamics.DrivenBones() != 0;
       LogDiagnostic(context, "betterpose accessory dynamics source=" + Hex(extra.object) +
@@ -13502,19 +13980,6 @@ void BuildExtraMeshes(Context &context) noexcept {
                              std::to_string(extra.accessory_dynamics.DrivenBones()));
     }
     built.push_back(std::move(extra));
-  }
-  {
-    // Put any previously written components back before replacing the set: a
-    // rescan that ends up skipping a component must not leave our pose in it.
-    static_cast<void>(RestoreExtraMeshes(context));
-    std::lock_guard<std::mutex> lock(context.extra_mesh_mutex);
-    context.extra_meshes = std::move(built);
-    context.extra_mesh_owner = context.runtime.mesh;
-    context.extra_mesh_mapped = mapped_total;
-    context.extra_targets.clear();
-    for (const auto &candidate : context.mesh_scan_candidates)
-      context.extra_targets.push_back(candidate.first);
-    context.extra_build_pending = false;
   }
 }
 
@@ -13616,6 +14081,9 @@ bool WriteExtraArray(Context &context, const std::uintptr_t object, const std::u
   return WriteBytes(context, address, bytes,
                     elements * sizeof(PackedTransform));
 }
+
+void DriveAccessories(Context &context, const std::vector<PackedTransform> &packed,
+                      std::vector<Context::ExtraMesh> &extras, bool &rebuild) noexcept;
 
 void WriteExtraMeshes(Context &context,
                       const std::vector<PackedTransform> &packed) noexcept {
@@ -13838,11 +14306,16 @@ void WriteExtraMeshes(Context &context,
     }
     return;
   }
+  DriveAccessories(context, packed, context.extra_meshes, context.extra_build_pending);
+}
+
+void DriveAccessories(Context &context, const std::vector<PackedTransform> &packed,
+                      std::vector<Context::ExtraMesh> &extras, bool &rebuild) noexcept {
   std::vector<PackedTransform> out;
   // The body's bind pose, needed to turn the anchor's current transform into a delta.
   // Read once per call and only when some mesh actually needs it.
   std::vector<Transformd> body_bind;
-  for (const auto &extra : context.extra_meshes) {
+  for (const auto &extra : extras) {
     if (extra.used_hierarchy && !context.ref_locals.empty() &&
         context.bone_parents.size() == context.ref_locals.size()) {
       body_bind = BindPoseTransforms(context.ref_locals, context.bone_parents);
@@ -13850,7 +14323,12 @@ void WriteExtraMeshes(Context &context,
     }
   }
   const auto secondary_tuning = context.secondary_tuning.Load();
-  for (auto &extra : context.extra_meshes) {
+  for (auto &extra : extras) {
+    if (context.runtime.external_target &&
+        !StudioPartBelongsTo(context, context.runtime.character, context.runtime.mesh, extra.object)) {
+      rebuild = true;
+      continue;
+    }
     if (extra.bone_count == 0)
       continue;
     if (extra.object_class != 0) {
@@ -13881,7 +14359,7 @@ void WriteExtraMeshes(Context &context,
       if (asset_state != better_pose::accessory_storage::Decision::Ready) {
         // Missing storage is temporary, not a new mapping. Keep Kawaii retry/configuration state.
         if (asset_state == better_pose::accessory_storage::Decision::Rebuild)
-          context.extra_build_pending = true;
+          rebuild = true;
         continue;
       }
       std::uintptr_t component_data{};
@@ -13897,7 +14375,7 @@ void WriteExtraMeshes(Context &context,
           arrays_readable, component_data, component_count, bone_data, bone_data_count, extra.bone_count);
       if (storage_state != better_pose::accessory_storage::Decision::Ready) {
         if (storage_state == better_pose::accessory_storage::Decision::Rebuild)
-          context.extra_build_pending = true;
+          rebuild = true;
         continue;
       }
       extra.component_space_data = component_data;
@@ -14195,10 +14673,9 @@ void WriteExtraMeshes(Context &context,
   }
 }
 
-bool RestoreExtraMeshes(Context &context) noexcept {
-  std::lock_guard<std::mutex> lock(context.extra_mesh_mutex);
-  DestroyPoseableAccessories(context);
-  for (auto &extra : context.extra_meshes) {
+void RestoreAccessories(Context &context, std::vector<Context::ExtraMesh> &extras) noexcept {
+  DestroyPoseableAccessories(context, extras);
+  for (auto &extra : extras) {
     static_cast<void>(EnsureExtraPoseAnimationMode(context, extra, false));
     if (extra.buffers_modified && !extra.saved_component.empty())
       static_cast<void>(WriteExtraArray(
@@ -14212,6 +14689,55 @@ bool RestoreExtraMeshes(Context &context) noexcept {
           extra.saved_bone.size() / sizeof(PackedTransform)));
     extra.buffers_modified = false;
   }
+}
+
+void ReleaseParkedAccessories(Context &context, Context::EntityMotionState &entity) noexcept {
+  entity.accessories_pending = true;
+  if (entity.accessories.empty()) return;
+  std::lock_guard lock(context.extra_mesh_mutex);
+  auto &extras = entity.accessories;
+  const auto &body = entity.runtime;
+  // Recasting a Studio character retires the whole actor. Never restore
+  // animation or visibility through a component now owned by another actor.
+  std::erase_if(extras, [&](const auto &extra) {
+    return !StudioPartBelongsTo(context, body.character, body.mesh, extra.object) ||
+           BodyMeshAsset(context, extra.object) != extra.asset;
+  });
+  RestoreAccessories(context, extras);
+  extras.clear();
+}
+
+void WriteParkedAccessories(Context &context, const std::vector<PackedTransform> &packed) noexcept {
+  const auto &body = context.runtime;
+  const auto found = context.entity_motion_states.find(body.mesh);
+  if (found == context.entity_motion_states.end() ||
+      !found->second.runtime.external_target ||
+      !StudioPartBelongsTo(context, body.character, body.mesh, body.mesh))
+    return;
+  auto &entity = found->second;
+  if (entity.accessories_pending) {
+    // Only construct components at the normal Game update, never inside
+    // another component's tick or while the child list is incomplete.
+    if (context.posing_from_tick || context.pose_target_scan_running ||
+        context.bone_names.empty() || context.bone_names_mesh != body.mesh)
+      return;
+    ReleaseParkedAccessories(context, entity);
+    const auto candidates = StudioAccessories(context);
+    std::uint32_t mapped{};
+    MapAccessories(context, candidates, entity.accessories, mapped);
+    entity.accessories_pending = false;
+    LogDiagnostic(context, "betterpose parked accessories body=" + Hex(body.mesh) +
+        " components=" + std::to_string(entity.accessories.size()) +
+        " mapped=" + std::to_string(mapped));
+  }
+  if (entity.accessories.empty()) return;
+  std::lock_guard lock(context.extra_mesh_mutex);
+  DriveAccessories(context, packed, entity.accessories, entity.accessories_pending);
+}
+
+bool RestoreExtraMeshes(Context &context) noexcept {
+  std::lock_guard<std::mutex> lock(context.extra_mesh_mutex);
+  RestoreAccessories(context, context.extra_meshes);
   ClearCollisionDebugStats(context);
   return true;
 }
@@ -15213,7 +15739,7 @@ void PublishMusicState(const bool opened, const bool playing, const double posit
 // was corrected in one audible lurch the moment the panel was drawn. A stall now forces the
 // correction, and the drift threshold is small enough to catch the device-start offset that the
 // old 1.5 s window never saw.
-void StepMusic(Context &context, const double delta_seconds) noexcept {
+void StepMusic(Context &context, const double delta_seconds, double motion_speed) noexcept {
   // Never block the game tick on the panel: skip this tick instead (its critical sections are
   // short, so the next tick gets through).
   std::unique_lock<std::mutex> lock(g_music_mutex, std::try_to_lock);
@@ -15302,9 +15828,6 @@ void StepMusic(Context &context, const double delta_seconds) noexcept {
 
   // ---- follow -------------------------------------------------------------------------------
   const bool motion_plays = context.motion_playing.load(std::memory_order_acquire);
-  const double motion_speed =
-      std::clamp(static_cast<double>(context.motion_speed.load(std::memory_order_acquire)),
-                 0.25, 2.0);
   static double logged_music_speed = 1.0;
   std::string speed_error;
   if (!g_music.SetSpeed(motion_speed, &speed_error)) {
@@ -15446,12 +15969,16 @@ std::string FindSiblingAudio(const std::string &motion_path) {
 
 struct PoseFileTaskData final {
   Context *context{};
+  std::uintptr_t pose_import_mesh{};
   std::uint32_t action{};
   std::uint64_t motion_load_epoch{};
   bool preserve_shared_timeline{};
+  std::uint64_t duet_import_request{};
   std::string document;
   std::string path;
   std::vector<std::string> blender_bone_names;
+  std::vector<std::int32_t> duet_parents;
+  std::uint32_t duet_morph_mask{};
   std::vector<std::array<double, 12>> blender_reference_locals;
   double blender_camera_unit_cm{8.0};
   // Action 5 (VMD -> motion) needs more than a path pair: the skeleton export is read on
@@ -15511,6 +16038,21 @@ std::string ReferenceBoneTablePath(const int mode) noexcept {
 }
 
 
+void CompleteDuetImport(Context &c, std::uint64_t request, pose_ipc::ImportState state) noexcept {
+  if (!request) return;
+  std::scoped_lock lock(c.motion_mutex);
+  if (c.duet_import_request == request)
+    c.duet_import_state = state;
+}
+
+struct DuetImportCompletion {
+  Context &context;
+  std::uint64_t request;
+  pose_ipc::ImportState state{pose_ipc::ImportState::failed};
+
+  ~DuetImportCompletion() { CompleteDuetImport(context, request, state); }
+};
+
 void ANOMALY_CALL PoseFileTask(void *value, AnomalyGenerationHandleV1) {
   auto *data = static_cast<PoseFileTaskData *>(value);
   if (data == nullptr)
@@ -15520,6 +16062,7 @@ void ANOMALY_CALL PoseFileTask(void *value, AnomalyGenerationHandleV1) {
     delete data;
     return;
   }
+  DuetImportCompletion completion{*context, data->duet_import_request};
   try {
     if (data->action == 1 || data->action == 3) {
       const bool skeleton = data->action == 3;
@@ -15555,7 +16098,7 @@ void ANOMALY_CALL PoseFileTask(void *value, AnomalyGenerationHandleV1) {
       } else {
         const auto json = nlohmann::json::parse(document);
         PoseApplyReport report;
-        if (!ApplyPoseDocument(*context, json, &report)) {
+        if (!ApplyPoseDocument(*context, json, &report, data->pose_import_mesh)) {
           SetReflectionStatus(*context, "pose import failed: invalid document");
         } else {
           context->keyframe_driving_released.store(false, std::memory_order_release);
@@ -15597,17 +16140,19 @@ void ANOMALY_CALL PoseFileTask(void *value, AnomalyGenerationHandleV1) {
         }
       }
     } else if (data->action == 7) {
-      std::ifstream file(Utf8ToWide(data->path), std::ios::binary);
-      if (!file) {
-        SetReflectionStatus(*context,
-                            "Blender motion import failed: cannot open file");
-        delete data;
-        return;
+      std::string source = std::move(data->document);
+      if (source.empty()) {
+        std::ifstream file(Utf8ToWide(data->path), std::ios::binary);
+        if (!file) {
+          SetReflectionStatus(*context,
+                              "Blender motion import failed: cannot open file");
+          delete data;
+          return;
+        }
+        source.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+        if (file.bad()) source.clear();
       }
-      std::string source((std::istreambuf_iterator<char>(file)),
-                         std::istreambuf_iterator<char>());
-      if (file.bad() || source.empty() ||
-          source.size() > kMaximumMotionBytes) {
+      if (source.empty() || source.size() > kMaximumMotionBytes) {
         SetReflectionStatus(*context,
                             "Blender motion import failed: unreadable or oversized file");
         delete data;
@@ -15635,13 +16180,17 @@ void ANOMALY_CALL PoseFileTask(void *value, AnomalyGenerationHandleV1) {
         return;
       }
       try {
+        const DuetRig rig{data->duet_import_request, data->blender_bone_names,
+                          data->duet_parents, data->blender_reference_locals, data->duet_morph_mask};
         if (!LoadMotionDocument(*context, converted, data->path,
                                 data->motion_load_epoch,
-                                data->preserve_shared_timeline)) {
+                                data->preserve_shared_timeline, &rig)) {
+          completion.state = pose_ipc::ImportState::cancelled;
           SetReflectionStatus(
               *context,
               "Blender motion load canceled: motion unloaded or character changed");
         } else {
+          completion.state = pose_ipc::ImportState::loaded;
           context->mmd_unit_cm.store(data->blender_camera_unit_cm,
                                      std::memory_order_release);
           if (!camera_keys.empty()) {
@@ -16128,11 +16677,12 @@ std::string BuildSkeletonDocument(Context &context) noexcept {
   return root.dump();
 }
 
-void ExecutePoseFileAction(Context &context) noexcept {
-  const std::uint32_t action =
+bool ExecutePoseFileAction(Context &context, std::string *ipc_motion = nullptr,
+                           std::uint64_t ipc_request = 0) noexcept {
+  const std::uint32_t action = ipc_motion ? 7 :
       context.pose_file_action_requested.exchange(0, std::memory_order_acquire);
   if (action == 0)
-    return;
+    return false;
   if ((action == 4 || action == 5 || action == 7) &&
       context.t_pose_calibration_active.load(std::memory_order_acquire))
     CancelTPoseCalibration(
@@ -16140,12 +16690,12 @@ void ExecutePoseFileAction(Context &context) noexcept {
         "A/T-pose calibration cancelled before loading an MMD motion");
   if (!SchedulerReady(context.scheduler)) {
     SetReflectionStatus(context, "pose file action failed: scheduler unavailable");
-    return;
+    return false;
   }
   auto *data = new (std::nothrow) PoseFileTaskData();
   if (data == nullptr) {
     SetReflectionStatus(context, "pose file action failed: out of memory");
-    return;
+    return false;
   }
   data->context = &context;
   data->action = action;
@@ -16168,7 +16718,7 @@ void ExecutePoseFileAction(Context &context) noexcept {
     if (folder.empty()) {
       delete data;
       fail("no folder selected");
-      return;
+      return false;
     }
     std::wstring path = folder;
     if (path.back() != L'\\' && path.back() != L'/')
@@ -16178,7 +16728,7 @@ void ExecutePoseFileAction(Context &context) noexcept {
     if (data->path.empty()) {
       delete data;
       fail("invalid path");
-      return;
+      return false;
     }
     data->document =
         skeleton ? BuildSkeletonDocument(context) : BuildPoseDocument(context);
@@ -16186,32 +16736,33 @@ void ExecutePoseFileAction(Context &context) noexcept {
       delete data;
       fail(skeleton ? "bone names or base pose unavailable; make the character visible first"
                     : "empty document");
-      return;
+      return false;
     }
     if (data->document.size() > kMaximumPoseSettingsBytes) {
       delete data;
       fail("document too large");
-      return;
+      return false;
     }
   } else if (action == 2) {
     if (context.pose_import_file.empty()) {
       delete data;
       SetReflectionStatus(context, "pose import failed: no file selected");
-      return;
+      return false;
     }
     data->path = context.pose_import_file;
+    data->pose_import_mesh = context.runtime.mesh;
   } else if (action == 4) {
     if (context.motion_file.empty()) {
       delete data;
       SetReflectionStatus(context, "motion load failed: no file selected");
-      return;
+      return false;
     }
     data->path = context.motion_file;
   } else if (action == 7) {
-    if (context.motion_file.empty()) {
+    if (!ipc_motion && context.motion_file.empty()) {
       delete data;
       SetReflectionStatus(context, "Blender motion import failed: no file selected");
-      return;
+      return false;
     }
     // An offline .bpmotion must replace the live Blender pose. Leaving the
     // editing session active makes the skeletal hook keep applying the last
@@ -16224,14 +16775,19 @@ void ExecutePoseFileAction(Context &context) noexcept {
           nlohmann::json{{"session", context.blender_session.load(
                                           std::memory_order_acquire)}}));
     }
-    data->path = context.motion_file;
+    if (ipc_motion) {
+      data->document = std::move(*ipc_motion);
+      data->duet_import_request = ipc_request;
+    } else {
+      data->path = context.motion_file;
+    }
     MaybeRefreshBoneNames(context);
     if (context.bone_names.empty()) {
       delete data;
       SetReflectionStatus(
           context,
           "Blender motion import failed: make the character visible before loading its skeleton");
-      return;
+      return false;
     }
     if (context.ref_locals.empty()) {
       context.ref_pose_attempted = true;
@@ -16252,9 +16808,15 @@ void ExecutePoseFileAction(Context &context) noexcept {
       SetReflectionStatus(
           context,
           "Blender motion import failed: current reference pose is not ready");
-      return;
+      return false;
     }
     data->blender_bone_names = context.bone_names;
+    if (ipc_motion) {
+      data->duet_parents = context.bone_parents;
+      const auto face = context.studio_faces.find(context.runtime.mesh);
+      if (face != context.studio_faces.end() && face->second.owner == context.runtime.character)
+        data->duet_morph_mask = face->second.controls.Supported();
+    }
     const double live_leg = LiveLegLength(context);
     if (live_leg > 1e-6) {
       data->blender_camera_unit_cm =
@@ -16269,14 +16831,14 @@ void ExecutePoseFileAction(Context &context) noexcept {
     if (context.motion_file.empty()) {
       delete data;
       SetReflectionStatus(context, "VMD inspect failed: no file selected");
-      return;
+      return false;
     }
     if (PathIsBlenderMotion(context.motion_file)) {
       delete data;
       SetReflectionStatus(
           context,
           "Blender motion converted directly to MMD; no VMD track mapping check is needed");
-      return;
+      return false;
     }
     data->path = context.motion_file;
     data->reference_mode = std::clamp(
@@ -16304,7 +16866,7 @@ void ExecutePoseFileAction(Context &context) noexcept {
     if (context.motion_file.empty()) {
       delete data;
       SetReflectionStatus(context, "motion convert failed: no vmd selected");
-      return;
+      return false;
     }
     data->path = context.motion_file;
     {
@@ -16322,7 +16884,7 @@ void ExecutePoseFileAction(Context &context) noexcept {
       delete data;
       SetReflectionStatus(
           context, "motion convert failed: skeleton unavailable (make the character visible)");
-      return;
+      return false;
     }
     {
       KawaiiPhysicsSnapshot snapshot;
@@ -16381,7 +16943,7 @@ void ExecutePoseFileAction(Context &context) noexcept {
                       "betterpose motion convert: reference bone table missing at " +
                           reference_path);
         SetReflectionStatus(context, "motion convert failed: reference bone table missing");
-        return;
+        return false;
       }
       data->reference_document.assign(std::istreambuf_iterator<char>(reference),
                                       std::istreambuf_iterator<char>());
@@ -16409,7 +16971,7 @@ void ExecutePoseFileAction(Context &context) noexcept {
     SetReflectionStatus(context,
                         "pose file action failed: schedule code=" +
                             std::to_string(status.code));
-    return;
+    return false;
   }
   SetReflectionStatus(context, action == 1   ? "pose export queued"
                                : action == 3 ? "skeleton export queued"
@@ -16418,25 +16980,86 @@ void ExecutePoseFileAction(Context &context) noexcept {
                                : action == 6 ? "VMD inspect queued"
                                : action == 7 ? "Blender motion import queued"
                                              : "pose import queued");
+  return true;
 }
-void EnsureActiveCharacterProfile(Context &context) noexcept {
-  if (context.runtime.mesh == 0)
-    return;
-  const std::string profile_id = Hex(context.runtime.mesh);
-  if (profile_id.empty() || profile_id == context.active_character_id)
-    return;
+// Body asset names include the character and outfit. Keep player and Studio
+// defaults separate even when they use the same asset.
+std::string PoseProfileId(std::string_view asset, bool external) {
+  if (asset.empty() || asset == "None") return {};
+  std::string id = external ? "studio-" : "player-";
+  constexpr char hex[] = "0123456789abcdef";
+  for (unsigned char c : asset) {
+    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+        (c >= '0' && c <= '9') || c == '_' || c == '-') {
+      id += static_cast<char>(c);
+    } else {
+      id += '~';
+      id += hex[c >> 4];
+      id += hex[c & 15];
+    }
+  }
+  return id;
+}
+
+bool EnsureActiveCharacterProfile(Context &context) {
+  const auto mesh = context.runtime.mesh;
+  const auto asset = context.runtime.mesh_asset;
+  if (!mesh) return false;
+  if (context.profile_mesh == mesh && context.profile_asset == asset &&
+      !context.active_character_id.empty()) return true;
+
+  const auto id = asset ? PoseProfileId(ObjectNameOf(context, asset), context.runtime.external_target)
+                        : std::string{};
+  if (context.profile_mesh == mesh && context.active_character_id == id) {
+    context.profile_asset = asset;
+    return true;
+  }
+  const bool same_mesh = context.profile_mesh == mesh;
+  if (same_mesh && !context.active_character_id.empty() &&
+      context.pose_settings_dirty.load(std::memory_order_acquire) &&
+      !context.t_pose_calibration_active.load(std::memory_order_acquire))
+    static_cast<void>(QueuePoseSettingsSave(context));
+
+  const auto existing = context.entity_pose_states.find(mesh);
+  // A parked snapshot belongs to a selection switch. During a skin change
+  // on the active component it can be older than the latest saved edits.
+  const bool cached = !same_mesh && existing != context.entity_pose_states.end() &&
+                      existing->second.profile_id == id;
+  const bool load = !cached && !id.empty() && StorageReady(context.storage);
+  if (load && !PrepareProfileRead(context, id)) return false;
+  if (!load && !context.profile_read.busy.load(std::memory_order_acquire))
+    context.profile_read.id.clear();
+
   const bool first_profile = !context.character_profiles_initialized;
-  context.active_character_id = profile_id;
-  const bool cached = RestoreEntityPose(context, context.runtime.mesh);
-  const int loaded = cached
-                         ? 0
-                         : StorageReady(context.storage)
-                               ? LoadCharacterPoseProfile(context, profile_id)
-                               : -1;
-  if (loaded <= 0 && !cached && !first_profile)
-    ResetPoseValues(context);
+  {
+    std::lock_guard lock(context.motion_joint_mutex);
+    context.motion_joint_mesh = 0;
+    if (!first_profile) context.motion_joint_calibration = {};
+  }
+  context.active_character_id = id;
+  context.profile_mesh = mesh;
+  context.profile_asset = asset;
+  context.profile_motion_enabled = true;
+  const bool restored = cached && RestoreEntityPose(context, mesh);
+  const int loaded = load ? LoadCharacterPoseProfile(context) : 0;
+  if (loaded <= 0 && !restored && !first_profile) ResetPoseValues(context);
+  if (loaded < 0) LogDiagnostic(context, "betterpose could not load profile " + id);
+  if (loaded > 0) {
+    // A delayed asset name can resolve after the catalogue was already bound.
+    std::lock_guard lock(context.morph_mutex);
+    if (context.morph_mesh == mesh && context.expression.catalog.asset == asset &&
+        context.expression.owner == context.runtime.character) {
+      context.expression.motion_enabled = context.profile_motion_enabled;
+      ++context.morph_revision;
+    }
+  }
+  {
+    std::lock_guard lock(context.motion_joint_mutex);
+    context.motion_joint_mesh = mesh;
+  }
   context.character_profiles_initialized = true;
-  context.pose_settings_dirty.store(true, std::memory_order_release);
+  if (load && loaded >= 0) context.pose_settings_dirty.store(true, std::memory_order_release);
+  return true;
 }
 
 void ExecuteReflectionAction(Context &context) noexcept {
@@ -16621,48 +17244,170 @@ std::uintptr_t BodyMeshAsset(Context &context, const std::uintptr_t mesh) noexce
   std::uintptr_t asset{};
   if (!mesh || !Read(context,mesh+native_layout.kMeshSkeletalMeshOffset,asset) || !asset) return 0;
   const auto name=ClassNameOf(context,asset);
-  return name.find("SkeletalMesh") != std::string::npos && name.find("Component") == std::string::npos ? asset : 0;
+  return name.find("SkeletalMesh") != std::string::npos &&
+         name.find("Component") == std::string::npos &&
+         name.find("Actor") == std::string::npos ? asset : 0;
 }
 
-bool ReadMorphCatalog(Context &context, const std::uintptr_t asset,
-                      std::vector<better_pose::morph::Entry> &entries) noexcept {
+// The panel only needs usable names. Keep the source counts separately so a
+// missing asset or unreadable catalogue cannot be mistaken for a zero count.
+struct MorphReadResult {
+  const char *state{"unreadable"};
+  std::int32_t count{}, capacity{};
+  std::size_t unreadable{}, empty{}, wrong_type{}, unnamed{};
+};
+
+MorphReadResult ReadMorphCatalog(Context &context, const std::uintptr_t asset,
+                                 std::vector<better_pose::morph::Entry> &entries) {
   entries.clear();
-  const auto read_at = [&](const std::uint32_t offset) {
-    std::uintptr_t data{};
-    std::int32_t count{};
-    std::int32_t capacity{};
-    if (!Read(context, asset + offset, data) || !Read(context, asset + offset + 8, count) ||
-        !Read(context, asset + offset + 12, capacity))
-      return false;
-    if (data == 0 || count <= 0 || count > 4096 || capacity < count || capacity > 65536)
-      return false;
-    std::uintptr_t first{};
-    if (!Read(context, data, first) || first == 0 ||
-        ClassNameOf(context, first).find("MorphTarget") == std::string::npos)
-      return false;
-    for (std::int32_t index{}; index != count; ++index) {
-      std::uintptr_t morph{};
-      if (!Read(context, data + static_cast<std::uintptr_t>(index) * 8U, morph) || morph == 0)
-        continue;
+  MorphReadResult result;
+  if (!asset) {
+    result.state = "asset-unavailable";
+    return result;
+  }
+  const auto offset = native_layout.kMeshMorphTargetsOffset;
+  std::uintptr_t data{};
+  if (!Read(context, asset + offset, data) || !Read(context, asset + offset + 8, result.count) ||
+      !Read(context, asset + offset + 12, result.capacity))
+    return result;
+  if (result.count < 0 || result.count > 4096 || result.capacity < result.count ||
+      result.capacity > 65536 || (!data && result.capacity != 0)) {
+    result.state = "invalid-header";
+    return result;
+  }
+  if (!result.count) {
+    result.state = "empty";
+    return result;
+  }
+  for (std::int32_t index{}; index != result.count; ++index) {
+    std::uintptr_t morph{};
+    if (!Read(context, data + static_cast<std::uintptr_t>(index) * 8U, morph)) {
+      ++result.unreadable;
+    } else if (!morph) {
+      ++result.empty;
+    } else if (ClassNameOf(context, morph).find("MorphTarget") == std::string::npos) {
+      ++result.wrong_type;
+    } else {
       better_pose::morph::Entry entry;
       entry.name = ObjectNameOf(context, morph);
       if (entry.name.empty() || !Read(context, morph + native_layout.kObjectNameOffset, entry.fname))
-        continue;
-      entries.push_back(std::move(entry));
+        ++result.unnamed;
+      else
+        entries.push_back(std::move(entry));
     }
-    return !entries.empty();
-  };
-  return read_at(native_layout.kMeshMorphTargetsOffset);
+  }
+  result.state = entries.size() == static_cast<size_t>(result.count) ? "complete" : "filtered";
+  return result;
+}
+
+bool StudioPartBelongsTo(Context &context, std::uintptr_t owner, std::uintptr_t body,
+                         std::uintptr_t part) noexcept {
+  if (!owner || !body || !part || owner == context.local_character || body == context.local_mesh)
+    return false;
+  std::uintptr_t actual_owner{}, parent{};
+  if (!Read(context, part + native_layout.kObjectOuterOffset, actual_owner) || actual_owner != owner)
+    return false;
+  return part == body || (Read(context, part + native_layout.kMeshAttachParentOffset, parent) &&
+                          parent == body);
+}
+
+std::string MorphSummary(const MorphReadResult &result, size_t accepted) {
+  std::string summary = std::string(result.state) + "(" + std::to_string(accepted) + "/" +
+      std::to_string(result.count) + ",cap=" + std::to_string(result.capacity) + ")";
+  if (result.unreadable || result.empty || result.wrong_type || result.unnamed)
+    summary += "[unread=" + std::to_string(result.unreadable) +
+               ",null=" + std::to_string(result.empty) +
+               ",type=" + std::to_string(result.wrong_type) +
+               ",name=" + std::to_string(result.unnamed) + "]";
+  return summary;
+}
+
+// A parked Studio selection can keep the expression panel on an external
+// model across a player swap. Compare the player's assets independently.
+void LogPlayerFace(Context &context, std::uintptr_t body_asset) {
+  if (!context.local_character || !context.local_mesh) return;
+  std::vector<better_pose::morph::Entry> entries;
+  const auto root = ReadMorphCatalog(context, body_asset, entries);
+  LogDiagnostic(context, "betterpose player face asset=" +
+      (body_asset ? ObjectNameOf(context, body_asset) : "-") +
+      " root=" + MorphSummary(root, entries.size()) +
+      " components=" + std::to_string(context.player_parts_pending.size()));
+  for (const auto part : context.player_parts_pending) {
+    std::uintptr_t owner{};
+    if (part == context.local_mesh || !Read(context, part + native_layout.kObjectOuterOffset, owner) ||
+        owner != context.local_character) continue;
+    const auto asset = BodyMeshAsset(context, part);
+    const auto result = ReadMorphCatalog(context, asset, entries);
+    LogDiagnostic(context, "betterpose player face part=" + ObjectNameOf(context, part) +
+        " asset=" + (asset ? ObjectNameOf(context, asset) : "-") +
+        " targets=" + MorphSummary(result, entries.size()));
+  }
+}
+
+void RefreshStudioFaces(Context &context) {
+  const auto player_asset = BodyMeshAsset(context, context.local_mesh);
+  LogPlayerFace(context, player_asset);
+  decltype(context.studio_faces) faces;
+  for (const auto &target : context.pose_targets) {
+    if (!StudioPartBelongsTo(context, target.character, target.mesh, target.mesh)) continue;
+    auto &face = faces[target.mesh];
+    face.owner = target.character;
+    const auto previous = context.studio_faces.find(target.mesh);
+    if (previous != context.studio_faces.end() && previous->second.owner == face.owner)
+      face.controls = previous->second.controls;
+    std::vector<better_pose::morph::Entry> entries;
+    std::string details;
+    const auto add_part = [&](std::uintptr_t part) {
+      const auto asset = BodyMeshAsset(context, part);
+      const auto result = ReadMorphCatalog(context, asset, entries);
+      face.Add(part, asset, entries);
+      details += part == target.mesh ? " root=" : " child=";
+      details += MorphSummary(result, entries.size());
+      if (asset) {
+        details += " asset=" + ObjectNameOf(context, asset);
+        if (player_asset) details += asset == player_asset ? " same-player=yes" : " same-player=no";
+      }
+      return asset;
+    };
+    const auto body_asset = add_part(target.mesh);
+    const auto body_count = face.catalog.entries.size();
+    const auto children = context.studio_children_pending.find(target.character);
+    if (children != context.studio_children_pending.end()) {
+      for (const auto part : children->second) {
+        if (StudioPartBelongsTo(context, target.character, target.mesh, part))
+          add_part(part);
+        else
+          details += " child=unrelated";
+      }
+    }
+    face.Finish(body_asset);
+    LogDiagnostic(context, "betterpose studio face body=" + std::to_string(body_count) +
+        " attached=" + std::to_string(children == context.studio_children_pending.end() ? 0 : children->second.size()) +
+        " combined=" + std::to_string(face.catalog.entries.size()) +
+        " parts=" + std::to_string(face.parts.size()) +
+        " mask=" + std::to_string(face.controls.Supported()) + " mesh=" + Hex(target.mesh) + details);
+    if (target.mesh == context.morph_mesh &&
+        (previous == context.studio_faces.end() || previous->second.catalog.asset != body_asset ||
+         previous->second.catalog.entries.size() != face.catalog.entries.size() ||
+         previous->second.controls.Supported() != face.controls.Supported()))
+      context.morph_rescan_requested.store(true, std::memory_order_release);
+  }
+  context.studio_faces.swap(faces);
+  std::erase_if(context.parked_expressions, [&](const auto &item) {
+    if (!item.second.external) return false;
+    const auto model = context.studio_faces.find(item.first);
+    return model == context.studio_faces.end() || model->second.owner != item.second.owner;
+  });
 }
 
 better_pose::history::ExpressionState CaptureExpression(Context &context) {
   std::lock_guard<std::mutex> lock(context.morph_mutex);
-  return {context.morph_weights.value, context.morph_weights.driven};
+  return {context.expression.weights.value, context.expression.weights.driven};
 }
 
 void RestoreExpression(Context &context, const better_pose::history::ExpressionState &state) {
   std::lock_guard<std::mutex> lock(context.morph_mutex);
-  auto &weights = context.morph_weights;
+  auto &weights = context.expression.weights;
   const std::size_t count = weights.value.size();
   for (std::size_t i{}; i != count; ++i) {
     const bool driven = i < state.driven.size() && state.driven[i] != 0;
@@ -16682,19 +17427,21 @@ nlohmann::json BuildLibraryExpression(Context &context) {
   std::vector<std::string> names;
   std::vector<float> weights;
   std::vector<std::uint8_t> driven;
+  bool motion_enabled{};
   {
     std::lock_guard<std::mutex> lock(context.morph_mutex);
-    names.reserve(context.morph_catalog.entries.size());
-    weights.assign(context.morph_weights.value.begin(),
-                   context.morph_weights.value.end());
-    driven = context.morph_weights.driven;
-    for (const auto &entry : context.morph_catalog.entries)
+    motion_enabled = context.expression.motion_enabled;
+    names.reserve(context.expression.catalog.entries.size());
+    weights.assign(context.expression.weights.value.begin(),
+                   context.expression.weights.value.end());
+    driven = context.expression.weights.driven;
+    for (const auto &entry : context.expression.catalog.entries)
       names.push_back(entry.name);
   }
   weights.resize(names.size(), 0.0F);
   driven.resize(names.size(), 0);
   if (context.motion_loaded.load(std::memory_order_acquire) &&
-      context.motion_expression_enabled.load(std::memory_order_acquire)) {
+      motion_enabled) {
     std::vector<float> motion_weights;
     std::vector<std::uint8_t> motion_touched;
     {
@@ -16710,7 +17457,7 @@ nlohmann::json BuildLibraryExpression(Context &context) {
           sampled[index] =
               better_pose::mmd_morph::Sample(motion.morph_keys[index], frame);
         better_pose::mmd_morph::Combine(
-            context.motion_morph_map, sampled, names.size(),
+            context.expression.mapping, sampled, names.size(),
             motion_weights, motion_touched);
       }
     }
@@ -16790,7 +17537,7 @@ bool ApplyLibraryExpression(Context &context, const nlohmann::json &morphs) {
   }
   std::vector<std::string> missing;
   std::lock_guard<std::mutex> lock(context.morph_mutex);
-  better_pose::morph::ApplySaved(context.morph_catalog, saved, context.morph_weights, missing);
+  better_pose::morph::ApplySaved(context.expression.catalog, saved, context.expression.weights, missing);
   return true;
 }
 
@@ -16811,7 +17558,11 @@ void StepExpressionFile(Context &context) noexcept {
   };
   try {
     if (request == 1) {
-      std::string name(context.morph_export_name.data());
+      std::string name;
+      {
+        std::lock_guard lock(context.morph_mutex);
+        name = context.morph_export_name.data();
+      }
       if (name.empty())
         name = "expression";
       if (name.size() < 5 || name.substr(name.size() - 5) != ".json")
@@ -16832,7 +17583,7 @@ void StepExpressionFile(Context &context) noexcept {
       {
         std::lock_guard<std::mutex> lock(context.morph_mutex);
         for (const auto &morph :
-             better_pose::morph::CollectDriven(context.morph_catalog, context.morph_weights))
+             better_pose::morph::CollectDriven(context.expression.catalog, context.expression.weights))
           morphs.push_back({{"name", morph.name}, {"weight", morph.weight}});
       }
       if (morphs.empty()) {
@@ -16897,8 +17648,8 @@ void StepExpressionFile(Context &context) noexcept {
     std::size_t matched{};
     {
       std::lock_guard<std::mutex> lock(context.morph_mutex);
-      matched = better_pose::morph::ApplySaved(context.morph_catalog, saved,
-                                              context.morph_weights, missing);
+      matched = better_pose::morph::ApplySaved(context.expression.catalog, saved,
+                                              context.expression.weights, missing);
     }
     if (missing.empty())
       set_status("morph.file.imported", "Imported {0} morphs", std::to_string(matched));
@@ -16916,12 +17667,12 @@ void StepExpressionFile(Context &context) noexcept {
 
 using MorphWrite = std::pair<std::array<std::uint8_t, 8>, float>;
 
-void ApplyMorphWritesToMesh(
+bool ApplyMorphWritesToMesh(
     Context &context, const std::uintptr_t mesh,
     const std::vector<MorphWrite> &writes) noexcept {
   if (mesh == 0 || writes.empty() ||
       context.morph_set_function == 0)
-    return;
+    return false;
   try {
     std::uintptr_t process_event{};
     std::uintptr_t vtable{};
@@ -16930,171 +17681,264 @@ void ApplyMorphWritesToMesh(
               vtable + static_cast<std::uint64_t>(native_layout.kProcessEventVtableSlot) * 8U,
               process_event) ||
         process_event == 0)
-      return;
+      return false;
     for (const auto &[fname, value] : writes) {
       std::array<std::uint8_t, 13> parameters{};
       std::memcpy(parameters.data(), fname.data(), fname.size());
       std::memcpy(parameters.data() + 8, &value, sizeof(value));
       parameters[12] = 0;
-      static_cast<void>(CallResolvedUFunction(context,
+      if (!CallResolvedUFunction(context,
           mesh, context.morph_set_function, process_event, parameters.data(),
-          parameters.size()));
+          parameters.size())) return false;
     }
+    return true;
   } catch (...) {
+    return false;
   }
 }
 
-// Game thread, every update: (re)load the catalogue for a new body mesh, and
-// write every driven weight. A morph the user released is written to 0 once
-// and then left to the game again.
-void StepExpression(Context &context) noexcept {
-  try {
-    const std::uintptr_t mesh = context.runtime.mesh;
-    if (mesh == 0)
-      return;
-    const bool rescan = context.morph_rescan_requested.exchange(false, std::memory_order_acq_rel);
-    if (mesh != context.morph_mesh || rescan) {
-      context.morph_mesh = mesh;
-      context.morph_set_function = 0;
-      context.morph_process_event = 0;
-      context.morph_released.clear();
-      const std::uintptr_t asset = BodyMeshAsset(context, mesh);
-      std::vector<better_pose::morph::Entry> entries;
-      const bool ok = asset != 0 && ReadMorphCatalog(context, asset, entries);
-      std::lock_guard<std::mutex> lock(context.morph_mutex);
-      const std::size_t count = entries.size();
-      context.morph_catalog.Build(asset, std::move(entries));
-      context.morph_weights.Resize(count);
-      context.morph_was_driven.assign(count, 0);
-      context.morph_status = ok ? "" : "no morph targets on this character";
-      // Every name into the log once per mesh, in chunks under the log's
-      // line limit: the MMD mapping table is written against these names.
-      if (ok) {
-        std::string line;
-        std::size_t chunk{};
-        const auto flush = [&]() {
-          if (line.empty())
-            return;
-          LogDiagnostic(context, "betterpose morph names " + Hex(asset) + " part " +
-                                     std::to_string(++chunk) + ": " + line);
-          line.clear();
-        };
-        for (const auto &entry : context.morph_catalog.entries) {
-          if (line.size() + entry.name.size() + 2 > 900)
-            flush();
-          line += (line.empty() ? "" : ", ") + entry.name;
-        }
-        flush();
-      }
-    }
+bool ApplyModelExpression(Context &context, std::uintptr_t body,
+                          const std::vector<MorphWrite> &writes) {
+  const auto found = context.studio_faces.find(body);
+  if (found == context.studio_faces.end()) return ApplyMorphWritesToMesh(context, body, writes);
+  const auto &face = found->second;
+  if (!StudioPartBelongsTo(context, face.owner, body, body) ||
+      BodyMeshAsset(context, body) != face.catalog.asset) return false;
+  return face.Route(writes, [&](const auto &part, const auto &selected) {
+    return StudioPartBelongsTo(context, face.owner, body, part.component) &&
+           BodyMeshAsset(context, part.component) == part.asset &&
+           ApplyMorphWritesToMesh(context, part.component, selected);
+  });
+}
 
-    // The loaded motion's facial keys, sampled at the playhead and mapped onto
-    // this character's morphs. Only while a motion with morphs is loaded and
-    // the page's switch is on; a morph the user set by hand wins over it.
-    std::vector<float> motion_weights;
-    std::vector<std::uint8_t> motion_touched;
-    const bool motion_drives =
-        context.motion_loaded.load(std::memory_order_acquire) &&
-        context.motion_expression_enabled.load(std::memory_order_acquire);
-    if (motion_drives) {
-      std::vector<std::string> catalogue_names;
-      std::uintptr_t catalogue_asset{};
-      {
-        std::lock_guard<std::mutex> lock(context.morph_mutex);
-        catalogue_asset = context.morph_catalog.asset;
-        catalogue_names.reserve(context.morph_catalog.entries.size());
-        for (const auto &entry : context.morph_catalog.entries)
-          catalogue_names.push_back(entry.name);
-      }
-      std::lock_guard<std::mutex> lock(context.motion_mutex);
-      const auto &motion = context.motion;
-      if (!motion.morph_names.empty() && !catalogue_names.empty()) {
-        if (context.motion_morph_map_asset != catalogue_asset ||
-            context.motion_morph_map_path != motion.path) {
-          context.motion_morph_map =
-              better_pose::mmd_morph::Resolve(motion.morph_names, catalogue_names);
-          context.motion_morph_map_asset = catalogue_asset;
-          context.motion_morph_map_path = motion.path;
-          std::uint32_t mapped{};
-          std::string unmapped;
-          for (const auto &resolved : context.motion_morph_map) {
-            if (!resolved.drives.empty())
-              ++mapped;
-            else
-              unmapped += (unmapped.empty() ? "" : ", ") + resolved.mmd;
-          }
-          context.motion_morph_mapped.store(mapped, std::memory_order_release);
-          context.motion_morph_total.store(
-              static_cast<std::uint32_t>(context.motion_morph_map.size()),
-              std::memory_order_release);
-          LogDiagnostic(context, "betterpose motion morphs: " + std::to_string(mapped) + "/" +
-                                     std::to_string(context.motion_morph_map.size()) +
-                                     " mapped" +
-                                     (unmapped.empty() ? "" : "; no target: " + unmapped));
-        }
-        // The same frame the bone sampler uses: seconds * fps from firstFrame.
-        const double fps = motion.fps > 0.0 ? motion.fps : 30.0;
-        const double frame = static_cast<double>(motion.first_frame) +
-                             context.motion_seconds.load(std::memory_order_acquire) * fps;
-        std::vector<float> sampled(motion.morph_keys.size());
-        for (std::size_t i{}; i != sampled.size(); ++i)
-          sampled[i] = better_pose::mmd_morph::Sample(motion.morph_keys[i], frame);
-        better_pose::mmd_morph::Combine(context.motion_morph_map, sampled, catalogue_names.size(),
-                                        motion_weights, motion_touched);
-      }
-    }
+// Called under morph_mutex. Move the outgoing state before publishing the
+// incoming mesh. Multiple instances of the same skin have separate editors.
+void SelectExpression(Context &context, std::uintptr_t mesh, std::uintptr_t owner,
+                      better_pose::morph::Catalog catalog) {
+  auto &active = context.expression;
+  if (mesh != context.morph_mesh || active.owner != owner) {
+    if (context.morph_mesh && context.morph_mesh != mesh)
+      context.parked_expressions.insert_or_assign(context.morph_mesh, std::move(active));
+    active = {};
+    auto incoming = context.parked_expressions.extract(mesh);
+    if (incoming && incoming.mapped().owner == owner)
+      active = std::move(incoming.mapped());
+    active.owner = owner;
+    active.external = context.runtime.external_target;
+    context.morph_mesh = mesh;
+    context.morph_file_request.store(0, std::memory_order_release);
+    context.morph_file_status.clear();
+    context.keyframe_auto_user_state_valid = false;
+  }
 
-    std::vector<MorphWrite> writes;
-    {
-      std::lock_guard<std::mutex> lock(context.morph_mutex);
-      const auto &entries = context.morph_catalog.entries;
-      auto &weights = context.morph_weights;
-      if (context.morph_release_all.exchange(false, std::memory_order_acq_rel))
-        for (std::size_t i{}; i != weights.driven.size(); ++i)
-          weights.Release(i);
-      const std::size_t count = (std::min)(entries.size(), weights.value.size());
-      context.morph_was_driven.resize(count, 0);
-      context.motion_morph_driving.resize(count, 0);
-      for (std::size_t i{}; i != count; ++i) {
-        const bool from_motion = i < motion_touched.size() && motion_touched[i] != 0;
-        if (weights.driven[i] != 0) {
-          writes.emplace_back(entries[i].fname, weights.value[i]);
-          context.morph_was_driven[i] = 1;
-        } else if (from_motion) {
-          writes.emplace_back(entries[i].fname, motion_weights[i]);
-          context.morph_was_driven[i] = 1;
-        } else if (context.morph_was_driven[i] != 0) {
-          writes.emplace_back(entries[i].fname, 0.0F);  // released: back to neutral once
-          context.morph_was_driven[i] = 0;
-        }
-        context.motion_morph_driving[i] = from_motion ? 1 : 0;
-      }
+  // Preserve a driven zero (e.g. open eyes) and remap edits by name after a rescan.
+  const auto saved = better_pose::morph::CollectDriven(active.catalog, active.weights);
+  std::vector<std::string> missing;
+  better_pose::morph::Weights restored;
+  better_pose::morph::ApplySaved(catalog, saved, restored, missing);
+  std::vector<std::uint8_t> previous(catalog.entries.size());
+  for (size_t i = 0; i < active.was_driven.size() && i < active.catalog.entries.size(); ++i) {
+    if (!active.was_driven[i]) continue;
+    const auto found = std::find_if(catalog.entries.begin(), catalog.entries.end(),
+        [&](const auto &entry) { return entry.name == active.catalog.entries[i].name; });
+    if (found != catalog.entries.end()) previous[found - catalog.entries.begin()] = 1;
+  }
+  ++context.morph_revision;
+  if (active.catalog.asset != catalog.asset)
+    active.motion_enabled = context.profile_motion_enabled;
+  active.catalog = std::move(catalog);
+  active.preset_controls.Bind(active.catalog);
+  active.weights = std::move(restored);
+  active.was_driven = std::move(previous);
+  active.mapping.clear();
+  context.motion_morph_mapped.store(0, std::memory_order_release);
+  context.motion_morph_total.store(0, std::memory_order_release);
+  context.edit_history_mesh = 0;
+}
+
+// Resolve the incoming catalogue before keyframes, file import or live edits
+// touch the weights. An unavailable asset during a switch is temporary.
+bool PrepareExpression(Context &context) {
+  const auto mesh = context.runtime.mesh;
+  const auto owner = context.runtime.character;
+  if (!mesh || !owner) return false;
+  const bool rescan = context.morph_rescan_requested.exchange(false, std::memory_order_acq_rel);
+  const bool selected = context.morph_mesh == mesh && context.expression.owner == owner;
+  const auto count = context.bone_names.size();
+  const bool ready = count && context.bone_names_mesh == mesh &&
+                     context.bone_parents.size() == count && context.bone_parents_ready;
+  const bool current = selected && context.expression.catalog.asset == context.runtime.mesh_asset;
+  const bool has_base = context.pose_base_mesh == mesh && context.pose_base_asset == context.runtime.mesh_asset &&
+                        context.pose_base_locals.size() == count;
+  if (current && !rescan && (!ready || context.expression.face_rig_size == count ||
+                             (context.ref_locals.size() != count && !has_base)))
+    return true;
+  const auto asset = BodyMeshAsset(context, mesh);
+  if (!asset) {
+    context.morph_rescan_requested.store(true, std::memory_order_release);
+    return false;
+  }
+  better_pose::morph::Catalog catalog;
+  const auto studio = context.studio_faces.find(mesh);
+  if (context.runtime.external_target && studio != context.studio_faces.end() &&
+      studio->second.owner == owner && studio->second.catalog.asset == asset) {
+    catalog = studio->second.catalog;
+    if (rescan && !context.pose_target_scan_running)
+      context.pose_target_scan_requested.store(true, std::memory_order_release);
+  } else {
+    std::vector<better_pose::morph::Entry> entries;
+    const auto result = ReadMorphCatalog(context, asset, entries);
+    if (entries.empty() && std::string_view(result.state) != "empty") {
+      context.morph_rescan_requested.store(true, std::memory_order_release);
+      return false;
     }
-    if (writes.empty())
+    catalog.Build(asset, std::move(entries));
+  }
+  std::shared_ptr<const DuetBoneFace> bone_face;
+  if (ready && context.ref_locals.empty()) static_cast<void>(FindReferencePose(context));
+  const bool has_reference = context.ref_locals.size() == count;
+  const bool can_build = ready && (has_reference || has_base);
+  if (can_build) {
+    // Keep bilateral channels available for unilateral winks and vowel blends.
+    const auto &rest = has_reference ? context.ref_locals : context.pose_base_locals;
+    bone_face = BuildDuetBoneFace({0, context.bone_names, context.bone_parents, rest, 0});
+    if (bone_face) better_pose::morph::AddBoneControls(catalog, bone_face->supported);
+  }
+  std::size_t restored{};
+  {
+    std::lock_guard lock(context.morph_mutex);
+    SelectExpression(context, mesh, owner, std::move(catalog));
+    context.expression.bone_face = std::move(bone_face);
+    context.expression.face_rig_size = can_build ? count : 0;
+    restored = context.expression.weights.DrivenCount();
+  }
+  if (context.expression.bone_face)
+    LogDiagnostic(context, "betterpose editor bone controls=" + std::to_string(std::count_if(
+        context.expression.catalog.entries.begin(), context.expression.catalog.entries.end(),
+        [](const auto &entry) { return entry.bone_control != better_pose::morph::Native; })));
+  if (restored)
+    LogDiagnostic(context, "betterpose expression restored controls=" + std::to_string(restored) +
+                           " targets=" + std::to_string(context.expression.catalog.entries.size()));
+  return true;
+}
+
+std::vector<MorphWrite> SampleExpression(Context::ExpressionState &state,
+                                         const Context::MotionTrack *track, double seconds) {
+  const auto &entries = state.catalog.entries;
+  std::vector<float> animated;
+  std::vector<std::uint8_t> touched;
+  if (track && state.motion_enabled && !track->morph_keys.empty() && !entries.empty()) {
+    if (!std::equal(state.mapping.begin(), state.mapping.end(),
+                    track->morph_names.begin(), track->morph_names.end(),
+                    [](const auto &item, const auto &name) { return item.mmd == name; })) {
+      state.mapping = better_pose::mmd_morph::ResolveEntries(track->morph_names, entries);
+    }
+    const double frame = track->first_frame + seconds * (track->fps > 0 ? track->fps : 30.0);
+    std::vector<float> samples;
+    samples.reserve(track->morph_keys.size());
+    for (const auto &keys : track->morph_keys)
+      samples.push_back(better_pose::mmd_morph::Sample(keys, frame));
+    better_pose::mmd_morph::Combine(state.mapping, samples, entries.size(), animated, touched);
+  } else if (!track || track->morph_keys.empty()) {
+    state.mapping.clear();
+  }
+  std::vector<MorphWrite> writes;
+  state.sampled_bones = {};
+  state.was_driven.resize(entries.size());
+  for (size_t i = 0; i < entries.size(); ++i) {
+    const bool manual = i < state.weights.driven.size() && state.weights.driven[i];
+    const bool playing = i < touched.size() && touched[i];
+    if (entries[i].bone_control != better_pose::morph::Native) {
+      if ((manual || playing) && !(track && track->duet_request))
+        state.sampled_bones.Set(entries[i].bone_control, manual ? state.weights.value[i] : animated[i]);
+      continue;
+    }
+    if (manual)
+      writes.emplace_back(entries[i].fname, state.weights.value[i]);
+    else if (playing)
+      writes.emplace_back(entries[i].fname, animated[i]);
+    else if (state.was_driven[i])
+      writes.emplace_back(entries[i].fname, 0.0F);
+    state.was_driven[i] = manual || playing;
+  }
+  return writes;
+}
+
+void StepExpression(Context &context) {
+  const double seconds = context.motion_seconds.load(std::memory_order_acquire);
+  std::vector<MorphWrite> writes;
+  {
+    std::scoped_lock lock(context.morph_mutex, context.motion_mutex);
+    auto &state = context.expression;
+    const auto *motion = context.motion_loaded.load(std::memory_order_acquire) ? &context.motion : nullptr;
+    writes = SampleExpression(state, motion, seconds);
+    const auto mapped = std::count_if(state.mapping.begin(), state.mapping.end(),
+                                     [](const auto &item) { return !item.drives.empty(); });
+    context.motion_morph_mapped.store(static_cast<uint32_t>(mapped), std::memory_order_release);
+    context.motion_morph_total.store(static_cast<uint32_t>(state.mapping.size()), std::memory_order_release);
+  }
+  const auto apply = [&](std::uintptr_t mesh, const std::vector<MorphWrite> &values) {
+    if (values.empty()) return;
+    if (!context.morph_set_function &&
+        !FindObjectAddressByPath(context, kFunctionSetMorphTargetPath, context.morph_set_function))
       return;
-    if (context.morph_set_function == 0 &&
-        (!FindObjectAddressByPath(context, kFunctionSetMorphTargetPath,
-                                  context.morph_set_function) ||
-         context.morph_set_function == 0))
-      return;
-    if (context.morph_process_event == 0) {
-      std::uintptr_t vtable{};
-      if (!Read(context, mesh, vtable) || vtable == 0 ||
-          !Read(context, vtable + static_cast<std::uint64_t>(native_layout.kProcessEventVtableSlot) * 8U,
-                context.morph_process_event) ||
-          context.morph_process_event == 0)
-        return;
+    ApplyModelExpression(context, mesh, values);
+  };
+  apply(context.morph_mesh, writes);
+  if (!writes.empty() && SharedEntityPoseRequested(context)) {
+    for (const auto &target : context.pose_targets)
+      if (target.mesh && target.mesh != context.local_mesh && target.mesh != context.morph_mesh)
+        apply(target.mesh, writes);
+  }
+  for (auto &[mesh, state] : context.parked_expressions) {
+    if (!state.external) {
+      if (mesh != context.local_mesh || state.owner != context.local_character) continue;
+    } else {
+      const auto studio = context.studio_faces.find(mesh);
+      if (studio == context.studio_faces.end() || studio->second.owner != state.owner) continue;
     }
-    ApplyMorphWritesToMesh(context, mesh, writes);
-    if (SharedEntityPoseRequested(context)) {
-      for (const PoseTarget &target : context.pose_targets) {
-        if (target.mesh == 0 || target.mesh == context.local_mesh ||
-            target.mesh == context.runtime.mesh)
-          continue;
-        ApplyMorphWritesToMesh(context, target.mesh, writes);
-      }
-    }
-  } catch (...) {
+    if (BodyMeshAsset(context, mesh) != state.catalog.asset) continue;
+    const auto parked = context.entity_motion_states.find(mesh);
+    const auto *motion = parked != context.entity_motion_states.end() &&
+                         parked->second.runtime.character == state.owner ? &parked->second.track : nullptr;
+    apply(mesh, SampleExpression(state, motion, seconds));
+  }
+}
+
+// Run after the normal expression pass. A stage slider must never be
+// broadcast to other entities, even when shared posing is enabled.
+void StepDuetExpressions(Context &context) {
+  using Face = better_pose::morph::DuetFace;
+  Face::Values active{};
+  {
+    std::lock_guard lock(context.motion_mutex);
+    if (context.motion.duet_request && !context.motion.duet_bones_only)
+      active = context.motion.duet_tuning.expressions;
+  }
+  std::vector<MorphWrite> writes;
+  const auto apply = [&](std::uintptr_t mesh, std::uintptr_t owner, const Face::Values &values) {
+    const auto it = context.studio_faces.find(mesh);
+    if (it == context.studio_faces.end() || it->second.owner != owner) return;
+    auto &face = it->second;
+    auto updated = face.controls;
+    writes.clear();
+    updated.Collect(values, writes);
+    if (writes.empty()) return;
+    const bool resolved = context.morph_set_function ||
+        FindObjectAddressByPath(context, kFunctionSetMorphTargetPath, context.morph_set_function);
+    const bool ok = resolved && ApplyModelExpression(context, mesh, writes);
+    if (ok) face.controls = updated;
+    if (!ok && !face.failed)
+      LogDiagnostic(context, "betterpose studio expression dispatch failed");
+    face.failed = !ok;
+  };
+  if (context.runtime.external_target && context.runtime.mesh == context.morph_mesh)
+    apply(context.runtime.mesh, context.runtime.character, active);
+  for (auto &[mesh, entity] : context.entity_motion_states) {
+    if (!entity.runtime.external_target || !entity.track.duet_request) continue;
+    // A neutral sample releases previously driven native targets exactly once.
+    apply(mesh, entity.runtime.character,
+          entity.track.duet_bones_only ? Face::Values{} : entity.track.duet_tuning.expressions);
   }
 }
 
@@ -17161,7 +18005,7 @@ kf::Key CaptureKey(Context &context, const std::uint32_t frame) {
     key.has_expression = true;
     std::lock_guard<std::mutex> lock(context.morph_mutex);
     for (const auto &morph :
-         better_pose::morph::CollectDriven(context.morph_catalog, context.morph_weights))
+         better_pose::morph::CollectDriven(context.expression.catalog, context.expression.weights))
       key.morphs.push_back({morph.name, morph.weight});
   }
   if (context.keyframe_record_camera.load(std::memory_order_acquire) &&
@@ -17213,10 +18057,10 @@ void ApplySample(Context &context, const kf::Sampled &sample,
     context.pose_override_enabled.store(false, std::memory_order_release);
     render_pose_bridge::ClearSnapshot(context, context.runtime.mesh);
   }
-  if (apply_expression && sample.has_expression) {
+  if (apply_expression && sample.has_expression && context.morph_mesh == context.runtime.mesh) {
     std::lock_guard<std::mutex> lock(context.morph_mutex);
-    auto &catalog = context.morph_catalog;
-    auto &weights = context.morph_weights;
+    auto &catalog = context.expression.catalog;
+    auto &weights = context.expression.weights;
     std::vector<std::string> driving;
     for (const auto &morph : sample.morphs) {
       const auto it = std::find_if(catalog.entries.begin(), catalog.entries.end(),
@@ -17227,7 +18071,7 @@ void ApplySample(Context &context, const kf::Sampled &sample,
       driving.push_back(morph.name);
     }
     // A morph the track drove before but not now goes back to the game.
-    for (const auto &name : context.keyframe_driven_morphs) {
+    for (const auto &name : context.expression.keyframe_driven) {
       if (std::find(driving.begin(), driving.end(), name) != driving.end())
         continue;
       const auto it = std::find_if(catalog.entries.begin(), catalog.entries.end(),
@@ -17235,7 +18079,7 @@ void ApplySample(Context &context, const kf::Sampled &sample,
       if (it != catalog.entries.end())
         weights.Release(static_cast<std::size_t>(it - catalog.entries.begin()));
     }
-    context.keyframe_driven_morphs = std::move(driving);
+    context.expression.keyframe_driven = std::move(driving);
   }
   if (apply_camera && sample.has_camera &&
       context.orbit_enabled.load(std::memory_order_acquire)) {
@@ -18431,7 +19275,7 @@ void UpdateRuntime(Context &context, const double delta_seconds) {
   StepPoseTargetScan(context);
   StepCameraFollowTarget(context);
 
-  EnsureActiveCharacterProfile(context);
+  if (!EnsureActiveCharacterProfile(context)) return;
   if (context.motion_unload_request.exchange(false, std::memory_order_acq_rel)) {
     if (context.motion_loaded.load(std::memory_order_acquire))
       UnloadMotion(context);
@@ -18459,10 +19303,10 @@ void UpdateRuntime(Context &context, const double delta_seconds) {
     static_cast<void>(ApplyReferencePoseBase(context));
   // Before the expression and pose steps: the keyframe sample is written into
   // the same weights and angles they then apply this frame.
+  const bool expression_ready = PrepareExpression(context);
   if (!context.blender_active.load(std::memory_order_acquire))
-  StepKeyframes(context, delta_seconds);
-  StepExpressionFile(context);
-  StepExpression(context);
+    StepKeyframes(context, delta_seconds);
+  if (expression_ready) StepExpressionFile(context);
   StepLibrary(context);
 
   const bool freeze_enabled =
@@ -18474,9 +19318,6 @@ void UpdateRuntime(Context &context, const double delta_seconds) {
       context.root_motion_override_enabled.load(std::memory_order_acquire);
   const float root = context.requested_root_motion_scale.load(
       std::memory_order_acquire);
-  const float motion_speed = std::clamp(
-      context.motion_speed.load(std::memory_order_acquire), 0.25F, 2.0F);
-
   ExecuteReflectionAction(context);
   ExecutePoseFileAction(context);
   StepMeshScan(context);
@@ -18487,11 +19328,18 @@ void UpdateRuntime(Context &context, const double delta_seconds) {
     RestoreMotionVisibility(context);
   // Retry the extra-component mapping until the bone table is readable.
   if (context.extra_build_pending && !context.mesh_scan_candidates.empty() &&
-      !context.mesh_scan_running)
-    BuildExtraMeshes(context);
+      !context.mesh_scan_running) {
+    if (context.runtime.external_target)
+      context.mesh_scan_requested.store(true, std::memory_order_release);
+    else
+      BuildExtraMeshes(context);
+  }
 
   // Motion playback: resolve the file's bone names once the mesh is known, then
   // advance the cursor. The tick detour does the actual pose write.
+  const double duet_duration = DuetDuration(context, context.duet_clock.requests);
+  const float motion_speed = duet_duration > 0 ? context.duet_clock.speed :
+      std::clamp(context.motion_speed.load(std::memory_order_acquire), 0.25F, 2.0F);
   bool motion_ready = false;
   if (HasAnyEntityMotion(context)) {
     const double seek = context.motion_seek.exchange(-1.0, std::memory_order_acquire);
@@ -18508,7 +19356,7 @@ void UpdateRuntime(Context &context, const double delta_seconds) {
     if (HasAnyEntityMotion(context) &&
         context.motion_playing.load(std::memory_order_acquire) &&
         delta_seconds > 0.0) {
-      const double duration = SharedEntityMotionDuration(context);
+      const double duration = duet_duration > 0 ? duet_duration : SharedEntityMotionDuration(context);
       seconds += delta_seconds * static_cast<double>(motion_speed);
       // Audio is the master clock while a track plays. The device's position cannot be resampled
       // (MCI has no rate control) and restarting the track every few seconds is exactly what the
@@ -18530,8 +19378,10 @@ void UpdateRuntime(Context &context, const double delta_seconds) {
           seconds += delta_seconds * adjust;
         }
       }
-      if (seconds > duration) {
-        if (context.motion_loop.load(std::memory_order_acquire) && duration > 0.0) {
+      if (seconds > duration || (duet_duration > 0 && seconds == duration)) {
+        const bool wrap = duet_duration > 0 ? context.duet_clock.Wrap(seconds, duration)
+                                           : context.motion_loop.load(std::memory_order_acquire);
+        if (wrap && duration > 0.0) {
           seconds = std::fmod(seconds, duration);
           // The track is the master clock and is usually longer than the motion, so without this the
           // loop wraps the animation while the song keeps playing where it was and the two only meet
@@ -18552,9 +19402,13 @@ void UpdateRuntime(Context &context, const double delta_seconds) {
     // The follower needs the value just stored, so it runs here rather than at the end of the
     // update: a tick's worth of latency is exactly what "the music lags the progress bar" is.
   }
+  // Sample facial keys after seek, loop and audio correction, using the same
+  // published cursor as the selected and parked body tracks.
+  if (expression_ready) StepExpression(context);
+  StepDuetExpressions(context);
   // Outside the motion block: picking a track or muting must work before a motion is loaded, and
   // the cursor the follower reads was just published above either way.
-  StepMusic(context, delta_seconds);
+  StepMusic(context, delta_seconds, motion_speed);
   const bool motion_active = motion_ready;
 
   // An initial scan can finish before modular components have usable pose arrays. Retry while
@@ -18699,6 +19553,7 @@ void UpdateRuntime(Context &context, const double delta_seconds) {
              })() ||
              (master_enabled &&
               (active_joints != 0 || has_root_offset || calibration_pose ||
+               (expression_ready && context.expression.sampled_bones.active) ||
                context.pose_hold_base.load(std::memory_order_acquire))));
   const bool pose_available = context.runtime.bone_space_data != 0 &&
                               context.runtime.bone_space_count != 0 &&
@@ -18990,6 +19845,7 @@ void UpdateRuntime(Context &context, const double delta_seconds) {
     if (identity_known && class_mismatch) {
       LogDiagnostic(context, "betterpose dropped a parked pose state: the component is gone or "
                              "was reused");
+      context.parked_expressions.erase(parked);
       context.entity_pose_states.erase(found);
       continue;
     }
@@ -19028,7 +19884,7 @@ void UpdateRuntime(Context &context, const double delta_seconds) {
     const std::uint64_t now = GetTickCount64();
     const std::uint64_t retry_after =
         context.pose_settings_retry_after_ms.load(std::memory_order_acquire);
-    if (context.pose_settings_dirty.load(std::memory_order_acquire) &&
+    if (!context.active_character_id.empty() && context.pose_settings_dirty.load(std::memory_order_acquire) &&
         !context.pose_settings_save_queued.load(std::memory_order_acquire) &&
         now >= retry_after) {
       if (!QueuePoseSettingsSave(context))
@@ -19198,7 +20054,8 @@ void SyncEntityAnimationState(Context &context) noexcept {
 }
 
 void RestoreParkedEntityAnimations(Context &context) noexcept {
-  for (const auto &entry : context.entity_motion_states) {
+  for (auto &entry : context.entity_motion_states) {
+    ReleaseParkedAccessories(context, entry.second);
     const auto &saved = entry.second.runtime;
     if (!saved.saved_multi_threaded_update || saved.multi_threaded_update_instance == 0)
       continue;
@@ -19223,7 +20080,7 @@ void RestoreParkedEntityAnimations(Context &context) noexcept {
   }
 }
 
-void RestoreAll(Context &context) noexcept {
+void RestoreAll(Context &context, bool keep_accessories = false) noexcept {
   auto& state = context.runtime;
   const auto active_character = state.character;
   const auto active_mesh = state.mesh;
@@ -19236,7 +20093,8 @@ void RestoreAll(Context &context) noexcept {
   if (state.saved_multi_threaded_update)
     state.anim_instance = state.multi_threaded_update_instance;
   static_cast<void>(RestorePose(context));
-  static_cast<void>(RestoreExtraMeshes(context));
+  if (!keep_accessories)
+    static_cast<void>(RestoreExtraMeshes(context));
   static_cast<void>(EnsurePoseAnimationMode(context, false));
   static_cast<void>(EnsurePoseForcedLod(context, false));
   static_cast<void>(RestoreMultiThreadedUpdate(context));
@@ -19261,10 +20119,37 @@ void BindRuntimeCharacter(Context &context, const std::uintptr_t character,
       previous_mesh != 0 && previous_mesh != mesh &&
       (state.external_target || external_target ||
        context.selected_pose_target_mesh != 0);
+  if (target_switch) {
+    // Parked tracks survive selection changes, but a pending conversion was
+    // built against the old selection and cannot publish into the new one.
+    std::scoped_lock lock(context.motion_mutex);
+    ++context.motion_load_epoch;
+  }
   // RestoreAll is still required for the old selected entity, but the local
   // player's pause/custom-mode override must survive while an external entity
   // is selected.  Capture it before RestoreAll clears the transient state.
-  CaptureEntityPose(context, previous_mesh);
+  if (previous_mesh && previous_mesh != mesh) {
+    {
+      std::lock_guard lock(context.morph_mutex);
+      ++context.morph_revision;
+    }
+    {
+      std::lock_guard lock(context.motion_joint_mutex);
+      context.motion_joint_mesh = 0;
+    }
+    // A slider edit and a switch can arrive in the same frame. Snapshot
+    // the outgoing profile while its name and bones still match the edit.
+    if (context.pose_settings_dirty.load(std::memory_order_acquire) &&
+        !context.t_pose_calibration_active.load(std::memory_order_acquire) &&
+        SchedulerReady(context.scheduler) && context.profile_mesh == previous_mesh &&
+        !context.active_character_id.empty())
+      static_cast<void>(QueuePoseSettingsSave(context));
+  }
+  if (context.profile_mesh == previous_mesh || !context.character_profiles_initialized)
+    CaptureEntityPose(context, previous_mesh);
+  context.profile_mesh = 0;
+  context.profile_asset = 0;
+  context.active_character_id.clear();
   CapturePlayerFreeze(context);
   if (target_switch && previous_mesh == context.local_mesh)
     StashPlayerPoseableAccessories(context, previous_mesh);
@@ -19293,7 +20178,9 @@ void BindRuntimeCharacter(Context &context, const std::uintptr_t character,
     state.saved_animation_mode = false;
     state.animation_mode_applied = false;
   }
-  RestoreAll(context);
+  const bool keep_accessories = target_switch && state.external_target &&
+      context.motion_loaded.load(std::memory_order_acquire) && context.extra_mesh_owner == previous_mesh;
+  RestoreAll(context, keep_accessories);
   if (target_switch)
     ParkCurrentEntityMotion(context, previous_mesh);
   RestoreSharedEntityPoses(context);
@@ -19443,6 +20330,409 @@ Quatd QuatFromRotationVector(const std::array<double, 3> &omega) noexcept {
     return QuatNormalize(Quatd{omega[0] * 0.5, omega[1] * 0.5, omega[2] * 0.5, 1.0});
   const double s = std::sin(angle * 0.5) / angle;
   return Quatd{omega[0] * s, omega[1] * s, omega[2] * s, std::cos(angle * 0.5)};
+}
+
+// Build once on the import worker. Derive the face axes from the reference
+// skeleton and express the deltas in each joint's parent space.
+std::shared_ptr<const DuetBoneFace> BuildDuetBoneFace(const DuetRig &rig) {
+  const auto count = rig.names.size();
+  if (!count || count != rig.reference.size() || count != rig.parents.size())
+    return {};
+  std::map<std::string, std::uint32_t> bones;
+  for (std::uint32_t i = 0; i < count; ++i)
+    bones.emplace(better_pose::secondary::Lower(rig.names[i]), i);
+  const auto index = [&](const std::string &name) {
+    const auto it = bones.find(name);
+    return it == bones.end() ? static_cast<std::uint32_t>(count) : it->second;
+  };
+  const auto left_eye = index("bon_eyeball_l"), right_eye = index("bon_eyeball_r");
+  const auto top = index("bon_uplip_m"), bottom = index("bon_lolip_m");
+  if (left_eye >= count || right_eye >= count) return {};
+  const bool has_lips = top < count && bottom < count;
+  std::vector<Transformd> locals(count), world(count);
+  std::vector<std::uint8_t> marks(count);
+  for (size_t i = 0; i < count; ++i) {
+    const auto &t = rig.reference[i];
+    locals[i] = {{t[0],t[1],t[2],t[3]}, {t[4],t[5],t[6]}, {t[8],t[9],t[10]}};
+  }
+  const auto point = [&](std::uint32_t i) {
+    return ComputeBoneComponent(i, locals, rig.parents, world, marks).translation;
+  };
+  const auto l = point(left_eye), r = point(right_eye);
+  const double width = V3Length(V3Sub(l, r));
+  if (!(width > 1 && width < 30)) return {};
+  const auto left = V3Scale(V3Sub(l, r), 1.0 / width);
+  // Eyeball pivots sit behind the face. Using them as surface points tilts
+  // the up axis into the forehead and pushes the lower lip out on opening.
+  const auto midpoint = [&](auto a, auto b) { return V3Scale(V3Add(point(a), point(b)), 0.5); };
+  const auto lid_l = index("bon_eyelid_up_l"), lid_r = index("bon_eyelid_up_r");
+  const auto lower_l = index("bon_eyelid_lo_l"), lower_r = index("bon_eyelid_lo_r");
+  const bool has_lids = lid_l < count && lid_r < count && lower_l < count && lower_r < count;
+  const auto eye_center = midpoint(left_eye, right_eye);
+  Vec3d vertical{};
+  if (has_lids) {
+    vertical = V3Sub(midpoint(lid_l, lid_r), midpoint(lower_l, lower_r));
+  } else if (has_lips) {
+    vertical = V3Sub(eye_center, midpoint(top, bottom));
+  } else {
+    return {};
+  }
+  const auto normal = V3Cross(vertical, left);
+  const double length = V3Length(normal);
+  if (!(length > 1e-4)) return {};
+  const auto up = V3Cross(left, V3Scale(normal, 1.0 / length));
+  auto forward = V3Scale(normal, 1.0 / length);
+  const auto front_point = has_lids ? midpoint(lid_l, lid_r) : midpoint(top, bottom);
+  if (V3Dot(forward, V3Sub(front_point, eye_center)) < 0) forward = V3Scale(forward, -1);
+  // Positive pitch rotates the resting gaze toward the upper eyelids.
+  const auto pitch_axis = V3Cross(forward, up);
+  using Channel = anomaly::plugins::face::Channel;
+  auto face = std::make_shared<DuetBoneFace>();
+  const auto add = [&](unsigned slot, std::uint32_t bone, Vec3d delta) {
+    if (bone >= count) return;
+    const auto parent = static_cast<std::uint32_t>(rig.parents[bone]);
+    if (parent >= count) return;
+    const auto frame = ComputeBoneComponent(parent, locals, rig.parents, world, marks);
+    const auto inverse = QuatConjugate(QuatNormalize(frame.rotation));
+    // Scale the entire opening, including jaw and teeth, on both rig paths.
+    if (slot == Channel::Open) {
+      delta = V3Scale(delta, 1.12);
+      delta = V3Add(delta, V3Scale(up, 0.12 * V3Dot(delta, up)));
+    }
+    face->channels[slot].push_back({bone, rig.names[bone], QuatRotateVector(inverse, delta)});
+    face->supported |= 1u << slot;
+  };
+  for (const std::string side : {"_l", "_r"}) {
+    const auto eye = side == "_l" ? left_eye : right_eye;
+    add(6, eye, V3Scale(up, -0.22));
+    add(7, eye, V3Scale(up, 0.22));
+    add(anomaly::plugins::face::Up, eye, V3Scale(pitch_axis, 0.18));
+    add(anomaly::plugins::face::Down, eye, V3Scale(pitch_axis, -0.18));
+    // Fitted to the native blink and smile-eye contours. Each paired segment
+    // uses its own rest gap, keeping upper and lower lids from crossing.
+    struct LidSegment {
+      const char *suffix;
+      Vec3d blink_upper, blink_lower, smile_upper, smile_lower;
+    };
+    // Outward, up, forward in units of lid separation. The two extra upper
+    // controls use the centre gap since there are no matching lower joints.
+    // Lower the upper crease with the blink. Recess the lower rim in both
+    // closed poses so it sits behind the upper contour at the centre.
+    static constexpr LidSegment lids[] = {
+        {"", {-0.002,-0.823,0.091}, {0.057,0.143,0.055}, {0.029,-0.348,0.025}, {0.071,0.605,-0.021}},
+        {"02", {0.031,-0.799,0.105}, {-0.039,0.151,0.105}, {0.117,-0.390,0.024}, {0.071,0.49,0.038}},
+        {"03", {-0.140,-0.889,0.286}, {0.044,-0.070,0.032}, {-0.155,-0.588,0.222}, {-0.027,0.22,-0.031}},
+        {"04", {0.102,-0.459,0.001}, {}, {0.084,-0.261,-0.023}, {}},
+        {"05", {0.035,-0.585,0.072}, {}, {0.036,-0.297,0.010}, {}},
+    };
+    const auto outward = V3Scale(left, side == "_l" ? 1.0 : -1.0);
+    const auto shape_lid = [&](std::uint32_t bone, double height, Vec3d blink, Vec3d smile) {
+      const auto offset = [&](Vec3d value) {
+        const auto plane = V3Add(V3Scale(outward, value.x), V3Scale(up, value.y));
+        return V3Scale(V3Add(plane, V3Scale(forward, value.z)), height);
+      };
+      add(Channel::Blink, bone, offset(blink));
+      add(Channel::SmileEyes, bone, offset(smile));
+    };
+    const auto lid = index("bon_eyelid_up" + side);
+    const auto base_lower = index("bon_eyelid_lo" + side);
+    const double centre_gap = lid < count && base_lower < count
+        ? V3Dot(V3Sub(point(lid), point(base_lower)), up) : 0;
+    for (const auto &segment : lids) {
+      const auto prefix = std::string("bon_eyelid") + segment.suffix;
+      const auto upper = index(prefix + "_up" + side);
+      const auto lower = index(prefix + "_lo" + side);
+      if (upper >= count) continue;
+      if (lower >= count && base_lower >= count) continue;
+      const bool paired = lower < count;
+      const auto gap = V3Sub(point(upper), point(paired ? lower : base_lower));
+      if (V3Length(gap) > width * 0.75) continue;
+      const double height = V3Dot(gap, up);
+      if (!(height > 0)) continue;
+      const bool extra_upper = segment.blink_lower.y == 0;
+      if (extra_upper && !paired && centre_gap > 0 && centre_gap < width * 0.75) {
+        shape_lid(upper, centre_gap, segment.blink_upper, segment.smile_upper);
+      } else if (!extra_upper && paired) {
+        shape_lid(upper, height, segment.blink_upper, segment.smile_upper);
+        shape_lid(lower, height, segment.blink_lower, segment.smile_lower);
+      } else {
+        // Alternate eyelid layouts keep the generic gap-based motion.
+        add(Channel::Blink, upper, V3Scale(up, -height * 0.69));
+        add(Channel::SmileEyes, upper, V3Scale(up, -height * 0.34));
+        if (paired) {
+          add(Channel::Blink, lower, V3Scale(up, height * 0.22));
+          add(Channel::SmileEyes, lower, V3Scale(up, height * 0.50));
+        }
+      }
+      const double widen = (std::min)(height * 0.14, width * 0.045);
+      add(Channel::WideEyes, upper, V3Scale(up, widen * 0.75));
+      if (paired) add(Channel::WideEyes, lower, V3Scale(up, -widen * 0.25));
+    }
+    if (centre_gap > 0 && centre_gap < width * 0.75) {
+      shape_lid(index("bon_eyeco_in" + side), centre_gap, {0.012,-0.142,0.073}, {0.061,0.048,0.063});
+      shape_lid(index("bon_eyeco_out" + side), centre_gap, {0.084,-0.214,0.021}, {0.054,-0.042,-0.01});
+    }
+    const auto middle = index("bon_eyebrow02" + side);
+    const double clearance = middle < count && lid < count
+        ? V3Dot(V3Sub(point(middle), point(lid)), up) : width * 0.15;
+    const double lift = std::clamp(clearance * 0.18, width * 0.012, width * 0.038);
+    const auto inward = V3Scale(left, side == "_l" ? -lift : lift);
+    for (const std::string brow : {"01", "02", "03"}) {
+      const auto bone = index("bon_eyebrow" + brow + side);
+      const bool inner = brow == "01", arch = brow == "02";
+      const auto shape = [&](Channel channel, double height, double squeeze) {
+        const auto vertical_delta = V3Scale(up, lift * height);
+        const auto surface_delta = V3Scale(forward, lift * std::abs(height) * 0.22);
+        add(channel, bone, V3Add(V3Add(vertical_delta, surface_delta), V3Scale(inward, squeeze)));
+      };
+      shape(Channel::Brows, arch ? 1.0 : 0.85, 0);
+      shape(Channel::Raised, arch ? 1.15 : 0.55, 0);
+      shape(Channel::Pressed, arch ? -0.85 : -0.65, 0);
+      shape(Channel::Angry, inner ? -1.0 : (arch ? -0.35 : 0.35), inner ? 0.65 : 0.15);
+      shape(Channel::Sad, inner ? 1.0 : (arch ? 0.15 : -0.65), inner ? 0.35 : 0);
+    }
+  }
+  if (!has_lips) return face->supported ? face : nullptr;
+
+  const auto corner_l = index("bon_colip_l"), corner_r = index("bon_colip_r");
+  const double span = corner_l < count && corner_r < count
+      ? V3Length(V3Sub(point(corner_l), point(corner_r))) : width * 0.32;
+  const double mouth_width = std::clamp(span, width * 0.2, width * 0.55);
+  const double gap = std::clamp(V3Dot(V3Sub(point(top), point(bottom)), up), 0.0, mouth_width * 0.15);
+  const double opening = std::clamp(mouth_width * 0.38 - gap, mouth_width * 0.2, width * 0.13);
+  const auto lower_teeth = index("bon_yachi_lo"), upper_teeth = index("bon_yachi_up");
+  const auto jaw = index("bon_jaw");
+  // Symmetric mouth fit from a 198-morph reference mesh. Values are fractions
+  // of corner-to-corner width in the outward, up and forward directions.
+  // Each row pairs corners/cheek, outer lips, inner lips, central lips and teeth.
+  struct MouthShape {
+    Channel channel;
+    std::array<Vec3d, 10> offsets;
+  };
+  static constexpr MouthShape shapes[] = {
+    {Channel::Smile, {{
+      {0.0182, 0.0462, 0.0187}, {0.0141, 0.0342, 0.0085},
+      {-0.0184, 0.0013, 0.0198}, {0.0116, 0.0366, 0.0102},
+      {0.0027, -0.0093, 0.0127}, {-0.0123, 0.0265, 0.0161},
+      {0, -0.0162, 0.0131}, {0, 0.0245, 0.0117},
+      {0, 0, -0.0302}, {0, 0, -0.0305},
+    }}},
+    // Fit jawOpen with a continuous lower arc from the centre to both corners.
+    {Channel::Open, {{
+      {-0.1140, -0.1058, -0.0434}, {-0.0045, 0.0090, 0.0046},
+      {-0.0540, -0.0101, -0.0352}, {-0.0175, -0.1742, -0.0604},
+      {-0.0170, 0.0525, -0.0163}, {-0.0030, -0.2393, -0.0575},
+      {0, 0.0590, -0.0142}, {0, -0.2629, -0.0514},
+      {0, 0.0510, -0.0374}, {0, -0.2445, -0.0402},
+    }}},
+    {Channel::Pucker, {{
+      {-0.0759, -0.0463, 0.0183}, {0.017, 0.0128, -0.0054},
+      {-0.0598, -0.023, 0.0234}, {-0.0466, -0.0137, 0.0285},
+      {-0.0027, 0.001, 0.0168}, {-0.0014, -0.0001, 0.0172},
+      {0, 0.0016, 0.0325}, {0, 0.0019, 0.0325},
+      {0, 0, 0}, {0, 0, 0},
+    }}},
+    // Keep the lower centre below both inner lip segments when vowels blend.
+    // Distribute the inward pull across the adjoining lip segments to
+    // avoid pinching the upper lip where it meets the corner.
+    {Channel::VowelU, {{
+      {-0.226, -0.0529, 0.0500}, {-0.0343, -0.0323, 0.0055},
+      {-0.1575, 0.0196, 0.0262}, {-0.1515, -0.0712, 0.0388},
+      {-0.0557, 0.0750, 0.0314}, {-0.0606, -0.1051, 0.0466},
+      {0, 0.0825, 0.0494}, {0, -0.132, 0.040},
+      {0, 0.0189, -0.0056}, {0, -0.1231, 0.017},
+    }}},
+    // Rounded O: open the inner segments with the centre and taper at the corners.
+    {Channel::VowelO, {{
+      {-0.1750, -0.0450, 0.0140}, {-0.0320, -0.0180, 0.0090},
+      {-0.1140, 0.0400, 0.0210}, {-0.1150, -0.0910, 0.0260},
+      {-0.0500, 0.1170, 0.0240}, {-0.0520, -0.1620, 0.0440},
+      {0, 0.1410, 0.0270}, {0, -0.1770, 0.0500},
+      {0, 0.0780, -0.0480}, {0, -0.2070, -0.0450},
+    }}},
+    {Channel::Frown, {{
+      {-0.0404, -0.0247, 0.0743}, {0.0017, -0.037, 0.0086},
+      {-0.0112, -0.0495, 0.0102}, {-0.0175, -0.0076, 0.0466},
+      {-0.0378, -0.0025, 0.0068}, {0.0085, 0.0435, 0.0265},
+      {0, 0.006, -0.007}, {0, 0.042, 0.0096},
+      {0, -0.0019, -0.0114}, {0, -0.0023, -0.0132},
+    }}},
+    {Channel::WideLips, {{
+      {0.1697, 0.1024, -0.0199}, {0.0929, 0.0438, -0.0094},
+      {0.0994, 0.0348, -0.0057}, {0.0134, -0.0081, 0.0031},
+      {-0.0046, -0.0102, 0.0054}, {0.0098, 0.005, 0.0002},
+      {0, 0.0034, 0.0012}, {0, -0.0029, 0.0007},
+      {0, 0, 0}, {0, 0, 0},
+    }}},
+  };
+  const auto mouth = index("mouth");
+  if (mouth < count && has_lids && jaw >= count && span >= width * 0.26 && span <= width * 0.38 &&
+      gap >= span * 0.04 && gap <= span * 0.14) {
+    const auto lip_bones = [&](const std::string &side) {
+      return std::array<std::uint32_t, 10>{
+          index("bon_colip" + side), index("bon_zuiba" + side),
+          index("bon_uplip02" + side), index("bon_lolip02" + side),
+          index("bon_uplip01" + side), index("bon_lolip01" + side),
+          top, bottom, upper_teeth, lower_teeth};
+    };
+    const auto left_lips = lip_bones("_l"), right_lips = lip_bones("_r");
+    const auto matches = [&](const auto &list) {
+      return std::all_of(list.begin(), list.end(), [&](auto bone) {
+        return bone < count && rig.parents[bone] == static_cast<std::int32_t>(mouth);
+      });
+    };
+    if (matches(left_lips) && matches(right_lips)) {
+      for (const auto &shape : shapes) {
+        for (size_t i = 0; i < shape.offsets.size(); ++i) {
+          const auto &offset = shape.offsets[i];
+          const auto center = V3Add(V3Scale(up, offset.y), V3Scale(forward, offset.z));
+          const auto side = V3Scale(left, offset.x);
+          add(shape.channel, left_lips[i], V3Scale(V3Add(center, side), span));
+          if (left_lips[i] != right_lips[i])
+            add(shape.channel, right_lips[i], V3Scale(V3Sub(center, side), span));
+        }
+      }
+      return face->supported ? face : nullptr;
+    }
+  }
+  const auto jaw_delta = V3Add(V3Scale(up, -opening * 0.52), V3Scale(forward, -opening * 0.09));
+  const bool rounded = corner_l < count && corner_r < count;
+  // Share the opening mechanics even when the ordinary Open channel is native.
+  const auto aperture = [&](std::uint32_t bone, const Vec3d &delta) {
+    add(Channel::Open, bone, delta);
+    if (!rounded) return;
+    add(Channel::VowelU, bone, V3Scale(delta, 0.32));
+    add(Channel::VowelO, bone, V3Scale(delta, 0.70));
+  };
+  if (jaw < count) aperture(jaw, jaw_delta);
+  // Desired displacements are in face space. A jaw child already inherits
+  // part of the opening, so only apply its residual translation.
+  const auto open = [&](std::uint32_t bone, Vec3d delta) {
+    if (bone >= count) return;
+    if (jaw < count) {
+      auto parent = static_cast<std::uint32_t>(rig.parents[bone]);
+      for (size_t depth = 0; depth < count && parent < count; ++depth) {
+        if (parent == jaw) {
+          delta = V3Sub(delta, jaw_delta);
+          break;
+        }
+        parent = static_cast<std::uint32_t>(rig.parents[parent]);
+      }
+    }
+    aperture(bone, delta);
+  };
+  const auto move_lips = [&](std::uint32_t high, std::uint32_t low, double edge) {
+    const double scale = 1.0 - edge * edge;
+    const auto smile = V3Add(V3Scale(up, mouth_width * 0.09 * edge * edge),
+                             V3Scale(forward, mouth_width * 0.025 * scale));
+    const auto seal = V3Scale(up, gap * 0.14 * scale);
+    add(3, high, V3Sub(smile, seal));
+    add(3, low, V3Add(smile, seal));
+    if (rounded) {
+      const auto downturn = V3Scale(up, -mouth_width * 0.085 * edge * edge);
+      add(Channel::Frown, high, V3Sub(downturn, seal));
+      add(Channel::Frown, low, V3Add(downturn, seal));
+      for (const auto lip : {high, low}) {
+        add(Channel::VowelU, lip, V3Scale(forward, mouth_width * 0.125 * scale));
+        add(Channel::VowelO, lip, V3Scale(forward, mouth_width * 0.06 * scale));
+      }
+    }
+    open(high, V3Scale(up, opening * 0.30 * scale));
+    open(low, V3Add(V3Scale(up, -opening * 0.70 * scale), V3Scale(forward, -opening * 0.06 * scale)));
+  };
+  move_lips(top, bottom, 0);
+  for (const auto lip : {top, bottom}) add(5, lip, V3Scale(forward, mouth_width * 0.14));
+  for (const std::string side : {"_l", "_r"}) {
+    const auto outward = V3Scale(left, side == "_l" ? mouth_width : -mouth_width);
+    add(3, index("bon_colip" + side), V3Add(V3Scale(up, mouth_width * 0.11), V3Scale(outward, 0.075)));
+    add(3, index("bon_zuiba" + side), V3Add(V3Scale(up, mouth_width * 0.08), V3Scale(outward, 0.05)));
+    const auto corner = index("bon_colip" + side);
+    add(5, corner, V3Scale(outward, -0.07));
+    const auto shape_width = [&](std::uint32_t bone, double edge) {
+      if (!rounded) return;
+      add(Channel::WideLips, bone, V3Scale(outward, 0.105 * edge));
+      add(Channel::VowelU, bone, V3Scale(outward, -0.168 * edge));
+      add(Channel::Open, bone, V3Scale(outward, -0.04 * edge));
+      add(Channel::VowelO, bone, V3Scale(outward, -0.15 * edge));
+    };
+    shape_width(corner, 1.0);
+    shape_width(index("bon_zuiba" + side), 0.5);
+    if (rounded) {
+      add(Channel::Frown, corner, V3Scale(up, -mouth_width * 0.105));
+      add(Channel::Frown, index("bon_zuiba" + side), V3Scale(up, -mouth_width * 0.055));
+    }
+    for (const std::string segment : {"01", "02"}) {
+      const auto high = index("bon_uplip" + segment + side);
+      const auto low = index("bon_lolip" + segment + side);
+      const double edge = segment == "02" ? 0.7 : 0.35;
+      move_lips(high, low, edge);
+      for (const auto bone : {high, low}) {
+        shape_width(bone, edge);
+        add(5, bone, V3Sub(V3Scale(forward, mouth_width * 0.11), V3Scale(outward, edge * 0.1)));
+      }
+    }
+  }
+  for (const auto tooth : {upper_teeth, lower_teeth}) {
+    if (tooth >= count) continue;
+    const bool upper = tooth == upper_teeth;
+    const double depth = V3Dot(V3Sub(point(upper ? top : bottom), point(tooth)), forward);
+    const double retreat = std::clamp(mouth_width * 0.09 - depth * 0.04,
+                                      mouth_width * 0.04, mouth_width * 0.12);
+    const auto back = V3Scale(forward, -retreat);
+    add(3, tooth, V3Scale(back, 0.55));
+    open(tooth, V3Add(back, V3Scale(up, opening * (upper ? 0.10 : -0.58))));
+  }
+  return face->supported ? face : nullptr;
+}
+
+void DuetBoneFace::Apply(const better_pose::morph::DuetFace::Values &values,
+                         const std::vector<std::string> &names, std::vector<Transformd> &locals,
+                         const better_pose::morph::BoneExpression *editor,
+                         std::uint32_t native_channels) const noexcept {
+  using Channel = anomaly::plugins::face::Channel;
+  auto weights = values;
+  // Bound overlapping controls without reducing unrelated expression channels.
+  const auto normalize = [&](std::initializer_list<Channel> group) {
+    float sum = 0;
+    for (const auto channel : group) sum += weights[channel];
+    if (sum > 100.f)
+      for (const auto channel : group) weights[channel] *= 100.f / sum;
+  };
+  // Each eye has its own closure budget when a wink overlaps a blink.
+  std::array<float, 2> blink{}, smile{}, wide{};
+  for (size_t side = 0; side < 2; ++side) {
+    blink[side] = weights[Channel::Blink] + (editor ? editor->wink[side] : 0.f);
+    smile[side] = weights[Channel::SmileEyes] + (editor ? editor->smile[side] : 0.f);
+    const float sum = blink[side] + smile[side];
+    const float scale = 100.f / (std::max)(100.f, sum);
+    blink[side] *= scale;
+    smile[side] *= scale;
+    wide[side] = weights[Channel::WideEyes] * (std::max)(0.f, 1.f - sum / 100.f);
+  }
+  normalize({Channel::Brows, Channel::Raised, Channel::Pressed, Channel::Angry, Channel::Sad});
+  normalize({Channel::Open, Channel::VowelU, Channel::VowelO});
+  normalize({Channel::Smile, Channel::Frown});
+  normalize({Channel::Pucker, Channel::VowelU, Channel::VowelO, Channel::WideLips});
+  for (size_t i = 0; i < channels.size(); ++i) {
+    if (native_channels & (1u << i)) continue;
+    const auto *eyes = i == Channel::Blink ? &blink : i == Channel::SmileEyes ? &smile :
+                       i == Channel::WideEyes ? &wide : nullptr;
+    if (eyes ? ((*eyes)[0] <= 0 && (*eyes)[1] <= 0) : weights[i] <= 0) continue;
+    for (const auto &edit : channels[i]) {
+      const bool right = edit.name.ends_with("_R") || edit.name.ends_with("_r");
+      const double weight = (eyes ? (*eyes)[right] : weights[i]) / 100.0;
+      if (weight <= 0) continue;
+      if (edit.bone >= locals.size() || edit.bone >= names.size() || names[edit.bone] != edit.name)
+        continue;
+      const auto delta = V3Scale(edit.delta, weight);
+      auto &local = locals[edit.bone];
+      if (i < Channel::Left || i > Channel::Down)
+        local.translation = V3Add(local.translation, delta);
+      else
+        local.rotation = QuatNormalize(QuatMultiply(
+            QuatFromRotationVector({delta.x, delta.y, delta.z}), local.rotation));
+    }
+  }
 }
 
 // The inverse of RotatorToQuat, in UE's FQuat::Rotator convention, so the
@@ -20067,16 +21357,22 @@ bool ApplyLimbCalibration(
     const std::vector<Transformd> &components,
     const std::vector<std::int32_t> &parents,
     const std::vector<std::string> &names,
-    std::array<limb_cal::Status, limb_cal::kLimbCount> *statuses) noexcept {
+    std::array<limb_cal::Status, limb_cal::kLimbCount> *statuses,
+    const pose_ipc::PoseTuning *stage) noexcept {
+  if (statuses != nullptr)
+    statuses->fill(limb_cal::Status::Original);
   limb_cal::AllSettings settings;
-  {
+  if (stage) {
+    for (size_t i = 0; i < settings.limbs.size(); ++i) {
+      settings.limbs[i].offset = stage->targets[i];
+      settings.limbs[i].enabled = !settings.limbs[i].IsNeutral();
+    }
+  } else {
+    if (!context.motion_limb_enabled.load(std::memory_order_acquire))
+      return false;
     std::lock_guard<std::mutex> lock(context.motion_limb_mutex);
     settings = context.motion_limb_calibration;
   }
-  if (statuses != nullptr)
-    statuses->fill(limb_cal::Status::Original);
-  if (!context.motion_limb_enabled.load(std::memory_order_acquire))
-    return false;
   if (components.size() != locals.size() || parents.size() != locals.size() ||
       names.size() != locals.size()) {
     if (statuses != nullptr)
@@ -20170,7 +21466,7 @@ bool ApplyLimbCalibration(
     const Vec3d target = V3Add(
         V3Add(root, V3Scale(upper, std::clamp(limb.upper, 0.5F, 1.5F))),
         V3Add(V3Scale(lower, std::clamp(limb.lower, 0.5F, 1.5F)),
-              V3Scale(anatomical, total)));
+              V3Scale(anatomical, stage ? 1.0 : total)));
     const double upper_length = V3Length(upper);
     const double lower_length = V3Length(lower);
     const double wanted = V3Length(V3Sub(target, root));
@@ -23444,17 +24740,21 @@ void ANOMALY_CALL DrawCollisionDebugOverlay(
 void FinalizeEntityPoses(Context &context) noexcept {
   const bool manual_pose =
       context.pose_override_enabled.load(std::memory_order_acquire);
+  const bool live_face = !manual_pose && HasLiveExpression(context);
   if (context.blender_active.load(std::memory_order_acquire) ||
-      (!manual_pose && !HasAnyEntityMotion(context) && !HasAnyEntityKeyframes(context)))
+      (!manual_pose && !live_face && !HasAnyEntityMotion(context) && !HasAnyEntityKeyframes(context)))
     return;
   try {
-    static_cast<void>(ReadPoseArrays(context));
+    const bool pose_ready = ReadPoseArrays(context);
     if (context.motion_loaded.load(std::memory_order_acquire)) {
       ApplyMotionPoseDirect(context);
     } else if (manual_pose) {
       // Manual edits need the same final body write as a recorded keyframe.
       // Accessories have already been updated by the normal pose path.
       ApplyPoseOverridesDirect(context, false);
+    } else if (live_face) {
+      if (pose_ready) PublishLiveExpression(context);
+      else render_pose_bridge::ClearSnapshot(context, context.runtime.mesh);
     }
     StepInactiveEntityMotions(context);
     StepInactiveEntityKeyframes(context);
@@ -24837,6 +26137,515 @@ AnomalyStatusV1 ANOMALY_CALL Load(const AnomalyHostApiV1 *host,
   return anomaly::sdk::Ok();
 }
 
+// Playback shares one clock; IPC is scoped to an explicitly selected
+// external pose model and must not control a parked local player track.
+bool DuetTargetReady(const Context &c) noexcept {
+  return !c.stopping.load(std::memory_order_acquire) &&
+      c.runtime.external_target && c.runtime.mesh &&
+      c.runtime.mesh == c.selected_pose_target_mesh;
+}
+
+void SetMotionPlayback(Context &c, bool playing) noexcept {
+  if (playing) {
+    c.keyframe_driving_released.store(false, std::memory_order_release);
+    c.camera_session_active.store(true, std::memory_order_release);
+  }
+  c.motion_playing.store(playing, std::memory_order_release);
+}
+
+void StopMotionPlayback(Context &c) noexcept {
+  c.camera_session_active.store(false, std::memory_order_release);
+  c.motion_playing.store(false, std::memory_order_release);
+  c.motion_seek.store(0.0, std::memory_order_release);
+  c.camera_anchored.store(false, std::memory_order_release);
+}
+
+AnomalyStatusV1 ANOMALY_CALL DuetMotionStatus(void *user, const AnomalyIpcRequestContextV1 *,
+    AnomalyByteSpanV1 request, AnomalyMutableByteSpanV1 response, std::size_t *size) noexcept {
+  if (size) *size = 0;
+  if (!user || !size || request.size != 0)
+    return Status(ANOMALY_STATUS_V1_INVALID_ARGUMENT);
+  auto &c = *static_cast<Context *>(user);
+  pose_ipc::MotionStatus status{};
+  {
+    std::scoped_lock lock(c.motion_mutex);
+    status.import_request = c.duet_import_request;
+    status.import_state = c.duet_import_state;
+  }
+  if (DuetTargetReady(c)) {
+    status.external_target = 1;
+    status.loaded = c.motion_loaded.load(std::memory_order_acquire);
+    status.playing = c.motion_playing.load(std::memory_order_acquire);
+    status.seconds = c.motion_display_seconds.load(std::memory_order_acquire);
+    status.duration = SharedEntityMotionDuration(c);
+  }
+  return pose_ipc::Write(response, size, status);
+}
+
+AnomalyStatusV1 ANOMALY_CALL DuetMotionImport(void *user, const AnomalyIpcRequestContextV1 *call,
+    AnomalyByteSpanV1 request, AnomalyMutableByteSpanV1 response, std::size_t *size) noexcept {
+  if (size) *size = 0;
+  if (!user || !call || !call->request_id || !size || !request.data ||
+      !request.size || request.size > pose_ipc::kMaximumMotionBytes)
+    return Status(ANOMALY_STATUS_V1_INVALID_ARGUMENT);
+  auto &c = *static_cast<Context *>(user);
+  if (!DuetTargetReady(c) || !SchedulerReady(c.scheduler))
+    return Status(ANOMALY_STATUS_V1_UNAVAILABLE);
+  const auto receipt = pose_ipc::Write(response, size, pose_ipc::ImportReceipt{call->request_id});
+  if (receipt.code != ANOMALY_STATUS_V1_OK) return receipt;
+  try {
+    std::string document(reinterpret_cast<const char *>(request.data), request.size);
+    {
+      std::scoped_lock lock(c.motion_mutex);
+      if (c.duet_import_state == pose_ipc::ImportState::pending)
+        return Status(ANOMALY_STATUS_V1_CONFLICT);
+      c.duet_import_request = call->request_id;
+      c.duet_import_state = pose_ipc::ImportState::pending;
+    }
+    if (ExecutePoseFileAction(c, &document, call->request_id)) return receipt;
+    CompleteDuetImport(c, call->request_id, pose_ipc::ImportState::failed);
+    return Status(ANOMALY_STATUS_V1_FAILED);
+  } catch (...) { return Status(ANOMALY_STATUS_V1_FAILED); }
+}
+
+// Resolve only a live SDK handle against the same external targets exposed
+// by the Skeleton tab. Neither addresses nor a list ordinal cross IPC.
+const PoseTarget *DuetPoseTarget(Context &c, pose_ipc::Actor actor) noexcept {
+  AnomalyUe5ObjectSnapshotV1 snapshot{sizeof(snapshot)};
+  if (!actor.id || !actor.generation || !c.objects || !c.objects->snapshot_by_handle ||
+      c.objects->snapshot_by_handle(c.objects->user, actor, &snapshot).code != ANOMALY_STATUS_V1_OK)
+    return nullptr;
+  std::uintptr_t owner{};
+  if (!ObjectAtIndex(c, ANOMALY_UE5_OBJECT_HANDLE_INDEX(actor), owner) ||
+      owner == c.local_character)
+    return nullptr;
+  for (const auto &target : c.pose_targets)
+    if (target.character == owner && target.mesh && target.mesh != c.local_mesh)
+      return &target;
+  return nullptr;
+}
+
+AnomalyStatusV1 ANOMALY_CALL DuetSelect(void *user, const AnomalyIpcRequestContextV1 *call,
+    AnomalyByteSpanV1 request, AnomalyMutableByteSpanV1 response, std::size_t *size) noexcept {
+  if (size) *size = 0;
+  pose_ipc::Actor actor{};
+  if (!user || !size || !pose_ipc::Read(request, actor) || !actor.id || !actor.generation)
+    return Status(ANOMALY_STATUS_V1_INVALID_ARGUMENT);
+  auto &c = *static_cast<Context *>(user);
+  if (c.stopping.load(std::memory_order_acquire)) return Status(ANOMALY_STATUS_V1_UNAVAILABLE);
+  {
+    std::scoped_lock lock(c.motion_mutex);
+    if (c.duet_import_state == pose_ipc::ImportState::pending)
+      return Status(ANOMALY_STATUS_V1_CONFLICT);
+  }
+  const auto *target = DuetPoseTarget(c, actor);
+  if (!target) {
+    // The existing target list may predate a spawn.
+    if (!c.pose_target_scan_running)
+      c.pose_target_scan_requested.store(true, std::memory_order_release);
+  } else if (DuetTargetReady(c) && c.runtime.mesh == target->mesh &&
+             c.runtime.character == target->character) {
+    return DuetMotionStatus(user, call, {}, response, size);
+  } else {
+    c.requested_pose_target.store(target->mesh, std::memory_order_release);
+  }
+  return pose_ipc::Write(response, size, pose_ipc::MotionStatus{});
+}
+
+AnomalyStatusV1 ANOMALY_CALL DuetBoundImport(void *user, const AnomalyIpcRequestContextV1 *call,
+    AnomalyByteSpanV1 request, AnomalyMutableByteSpanV1 response, std::size_t *size) noexcept {
+  if (size) *size = 0;
+  pose_ipc::Actor actor{};
+  if (!user || !size || !request.data || request.size <= sizeof(actor) ||
+      request.size > pose_ipc::kMaximumMotionBytes)
+    return Status(ANOMALY_STATUS_V1_INVALID_ARGUMENT);
+  std::memcpy(&actor, request.data, sizeof(actor));
+  auto &c = *static_cast<Context *>(user);
+  const auto *target = DuetPoseTarget(c, actor);
+  if (!target || !DuetTargetReady(c) || c.runtime.mesh != target->mesh ||
+      c.runtime.character != target->character)
+    return Status(ANOMALY_STATUS_V1_NOT_FOUND);
+  return DuetMotionImport(user, call, {request.data + sizeof(actor), request.size - sizeof(actor)},
+                          response, size);
+}
+
+pose_ipc::GroundResult DuetLift(Context &c, const Context::MotionTrack &lead,
+                            const Context::MotionTrack &partner, const pose_ipc::GroundRequest &ground) {
+  pose_ipc::GroundResult result{};
+  result.measured = lead.duet_minimum_cm && partner.duet_minimum_cm;
+  if (ground.automatic && result.measured) {
+    const double low = (std::min)(*lead.duet_minimum_cm,
+                                  *partner.duet_minimum_cm + ground.partner_height_cm);
+    const double base = c.motion_height_cm.load(std::memory_order_acquire);
+    result.lift_cm = (std::max)(0.0, -low - base);
+  }
+  return result;
+}
+
+AnomalyStatusV1 ANOMALY_CALL DuetGround(void *user, const AnomalyIpcRequestContextV1 *,
+    AnomalyByteSpanV1 request, AnomalyMutableByteSpanV1 response, std::size_t *size) noexcept {
+  if (size) *size = 0;
+  pose_ipc::GroundRequest ground{};
+  if (!user || !size || !pose_ipc::Read(request, ground) || ground.reserved || ground.automatic > 1 ||
+      !ground.requests[0] || !ground.requests[1] || ground.requests[0] == ground.requests[1] ||
+      !std::isfinite(ground.partner_height_cm) || !std::isfinite(ground.trim_cm))
+    return Status(ANOMALY_STATUS_V1_INVALID_ARGUMENT);
+  auto &c = *static_cast<Context *>(user);
+  if (!DuetTargetReady(c)) return Status(ANOMALY_STATUS_V1_UNAVAILABLE);
+  std::scoped_lock lock(c.motion_mutex);
+  if (c.duet_import_state == pose_ipc::ImportState::pending)
+    return Status(ANOMALY_STATUS_V1_CONFLICT);
+  // The selected track and the parked track move with their import ids.
+  auto &active = c.motion;
+  auto *parked = DuetPartnerTrack(c, ground.requests);
+  if (!parked) return Status(ANOMALY_STATUS_V1_NOT_FOUND);
+  auto &other = *parked;
+  const bool lead_active = active.duet_request == ground.requests[0];
+  const auto &lead = lead_active ? active : other;
+  const auto &partner = lead_active ? other : active;
+  const auto result = DuetLift(c, lead, partner, ground);
+  const double height = result.lift_cm + ground.trim_cm;
+  if (!std::isfinite(height)) return Status(ANOMALY_STATUS_V1_INVALID_ARGUMENT);
+  const auto status = pose_ipc::Write(response, size, result);
+  if (!status.code) active.duet_lift_cm = other.duet_lift_cm = height;
+  return status;
+
+}
+
+AnomalyStatusV1 ReadDuetFaces(Context &c, const pose_ipc::FaceQuery &query,
+    AnomalyMutableByteSpanV1 response, std::size_t *size,
+    const pose_ipc::FaceModeRequest *mode = nullptr) noexcept {
+  if (!query.requests[0] || !query.requests[1] || query.requests[0] == query.requests[1])
+    return Status(ANOMALY_STATUS_V1_INVALID_ARGUMENT);
+  if (!DuetTargetReady(c)) return Status(ANOMALY_STATUS_V1_UNAVAILABLE);
+  std::lock_guard lock(c.motion_mutex);
+  auto *other = DuetPartnerTrack(c, query.requests);
+  if (!other) return Status(ANOMALY_STATUS_V1_NOT_FOUND);
+  pose_ipc::FaceStatus result{};
+  const auto describe = [&](size_t role, std::uintptr_t mesh, std::uintptr_t owner) {
+    const auto it = c.studio_faces.find(mesh);
+    if (it == c.studio_faces.end() || it->second.owner != owner) return;
+    result.supported[role] = it->second.controls.Supported();
+    result.failed[role] = it->second.failed;
+  };
+  const size_t selected = c.motion.duet_request == query.requests[0] ? 0 : 1;
+  describe(selected, c.runtime.mesh, c.runtime.character);
+  for (const auto &[mesh, entity] : c.entity_motion_states)
+    if (&entity.track == other) describe(1-selected, mesh, entity.runtime.character);
+  std::array<Context::MotionTrack *,2> tracks{&c.motion, other};
+  if (selected) std::swap(tracks[0], tracks[1]);
+  for (size_t i = 0; i < tracks.size(); ++i) {
+    const auto &track = *tracks[i];
+    const bool forced = mode ? mode->bones_only[i] != 0 : track.duet_bones_only;
+    const auto bones = track.duet_bone_face ? track.duet_bone_face->supported : 0u;
+    const auto native = track.duet_skeleton ? track.duet_skeleton->morph_mask : 0u;
+    if (forced) result.supported[i] = bones;
+    else result.supported[i] |= bones & ~native;
+  }
+  const auto status = pose_ipc::Write(response, size, result);
+  if (!status.code && mode) {
+    for (size_t i = 0; i < tracks.size(); ++i)
+      tracks[i]->duet_bones_only = mode->bones_only[i] != 0;
+  }
+  return status;
+}
+
+AnomalyStatusV1 ANOMALY_CALL DuetFaceStatus(void *user, const AnomalyIpcRequestContextV1 *,
+    AnomalyByteSpanV1 request, AnomalyMutableByteSpanV1 response, std::size_t *size) noexcept {
+  if (size) *size = 0;
+  pose_ipc::FaceQuery query{};
+  if (!user || !size || !pose_ipc::Read(request, query))
+    return Status(ANOMALY_STATUS_V1_INVALID_ARGUMENT);
+  return ReadDuetFaces(*static_cast<Context *>(user), query, response, size);
+}
+
+AnomalyStatusV1 ANOMALY_CALL DuetFaceMode(void *user, const AnomalyIpcRequestContextV1 *,
+    AnomalyByteSpanV1 request, AnomalyMutableByteSpanV1 response, std::size_t *size) noexcept {
+  if (size) *size = 0;
+  pose_ipc::FaceModeRequest mode{};
+  if (!user || !size || !pose_ipc::Read(request, mode) || mode.bones_only[0] > 1 || mode.bones_only[1] > 1)
+    return Status(ANOMALY_STATUS_V1_INVALID_ARGUMENT);
+  return ReadDuetFaces(*static_cast<Context *>(user), {mode.requests}, response, size, &mode);
+}
+
+AnomalyStatusV1 ANOMALY_CALL DuetTuning(void *user, const AnomalyIpcRequestContextV1 *,
+    AnomalyByteSpanV1 request, AnomalyMutableByteSpanV1 response, std::size_t *size) noexcept {
+  if (size) *size = 0;
+  pose_ipc::TuningRequest edit{};
+  if (!user || !size || !pose_ipc::Read(request, edit) || edit.reserved || edit.query > 1 ||
+      !edit.requests[0] || !edit.requests[1] || edit.requests[0] == edit.requests[1] ||
+      !edit.poses[0].Valid() || !edit.poses[1].Valid())
+    return Status(ANOMALY_STATUS_V1_INVALID_ARGUMENT);
+  auto &c = *static_cast<Context *>(user);
+  if (!DuetTargetReady(c)) return Status(ANOMALY_STATUS_V1_UNAVAILABLE);
+  std::lock_guard lock(c.motion_mutex);
+  auto *other = DuetPartnerTrack(c, edit.requests);
+  if (!other) return Status(ANOMALY_STATUS_V1_NOT_FOUND);
+  std::array<Context::MotionTrack *,2> tracks{&c.motion, other};
+  if (tracks[0]->duet_request != edit.requests[0]) std::swap(tracks[0], tracks[1]);
+  pose_ipc::TuningResult result{{tracks[0]->duet_reach, tracks[1]->duet_reach}};
+  const auto status = pose_ipc::Write(response, size, result);
+  if (!status.code && !edit.query) {
+    for (size_t i = 0; i < tracks.size(); ++i) {
+      tracks[i]->duet_tuning = edit.poses[i];
+      tracks[i]->duet_reach = {};
+    }
+  }
+  return status;
+}
+
+AnomalyStatusV1 ANOMALY_CALL DuetLegacyTuning(void *user, const AnomalyIpcRequestContextV1 *ctx,
+    AnomalyByteSpanV1 request, AnomalyMutableByteSpanV1 response, std::size_t *size) noexcept {
+  if (size) *size = 0;
+  pose_ipc::LegacyTuningRequest legacy{};
+  if (!pose_ipc::Read(request, legacy)) return Status(ANOMALY_STATUS_V1_INVALID_ARGUMENT);
+  pose_ipc::TuningRequest edit{legacy.requests, {}, legacy.query, legacy.reserved};
+  for (size_t i = 0; i < legacy.poses.size(); ++i) {
+    const auto &pose = legacy.poses[i];
+    edit.poses[i] = {pose.body, pose.targets, pose.joints};
+    std::copy(pose.expressions.begin(), pose.expressions.end(), edit.poses[i].expressions.begin());
+  }
+  return DuetTuning(user, ctx, {reinterpret_cast<const std::uint8_t *>(&edit), sizeof(edit)},
+                    response, size);
+}
+
+AnomalyStatusV1 ANOMALY_CALL DuetTimeline(void *user, const AnomalyIpcRequestContextV1 *,
+    AnomalyByteSpanV1 request, AnomalyMutableByteSpanV1 response, std::size_t *size) noexcept {
+  if (size) *size = 0;
+  pose_ipc::TimelineRequest command{};
+  using Action = pose_ipc::TimelineAction;
+  if (!user || !size || !pose_ipc::Read(request, command) || !command.requests[0] ||
+      !command.requests[1] || command.requests[0] == command.requests[1] ||
+      command.action > Action::seek || !std::isfinite(command.speed) ||
+      command.speed < 0.5 || command.speed > 4 || command.repeats > 4 ||
+      !std::isfinite(command.seconds) || command.seconds < 0)
+    return Status(ANOMALY_STATUS_V1_INVALID_ARGUMENT);
+  auto &c = *static_cast<Context *>(user);
+  if (!DuetTargetReady(c)) return Status(ANOMALY_STATUS_V1_UNAVAILABLE);
+  const auto duration = DuetDuration(c, command.requests);
+  if (!(duration > 0)) return Status(ANOMALY_STATUS_V1_NOT_FOUND);
+  pose_ipc::TimelineResult state{};
+  const auto ready = pose_ipc::Write(response, size, state);
+  if (ready.code) return ready;
+  auto &clock = c.duet_clock;
+  if (command.action != Action::query) {
+    if (clock.requests != command.requests || clock.repeats != command.repeats)
+      clock = {command.requests, static_cast<float>(command.speed), command.repeats};
+    clock.speed = static_cast<float>(command.speed);
+  }
+  const auto seek = [&](double seconds) {
+    c.motion_seek.store(seconds, std::memory_order_release);
+    clock.ended = false;
+    clock.completed = 0;
+  };
+  switch (command.action) {
+  case Action::query:
+    if (clock.requests != command.requests) return Status(ANOMALY_STATUS_V1_NOT_FOUND);
+    break;
+  case Action::configure: break;
+  case Action::restart:
+    seek(0);
+    SetMotionPlayback(c, true);
+    break;
+  case Action::play:
+    if (clock.ended || c.motion_display_seconds.load() >= duration) seek(0);
+    SetMotionPlayback(c, true);
+    break;
+  case Action::pause:
+    clock.ended = false;
+    SetMotionPlayback(c, false);
+    break;
+  case Action::stop:
+    seek(0);
+    StopMotionPlayback(c);
+    break;
+  case Action::seek: seek((std::min)(command.seconds, duration)); break;
+  }
+  const auto pending = c.motion_seek.load(std::memory_order_acquire);
+  state.seconds = pending >= 0 ? pending : c.motion_display_seconds.load(std::memory_order_acquire);
+  state.duration = duration;
+  state.playing = c.motion_playing.load(std::memory_order_acquire);
+  state.ended = clock.ended;
+  return pose_ipc::Write(response, size, state);
+}
+
+AnomalyStatusV1 ANOMALY_CALL DuetMotionPlayback(void *user, const AnomalyIpcRequestContextV1 *,
+    AnomalyByteSpanV1 request, AnomalyMutableByteSpanV1, std::size_t *size) noexcept {
+  if (size) *size = 0;
+  pose_ipc::PlaybackRequest playback;
+  if (!user || !size || !pose_ipc::Read(request, playback) || playback.reserved ||
+      !std::isfinite(playback.seconds) || playback.seconds < 0)
+    return Status(ANOMALY_STATUS_V1_INVALID_ARGUMENT);
+  auto &c = *static_cast<Context *>(user);
+  if (!DuetTargetReady(c) || !HasAnyEntityMotion(c))
+    return Status(ANOMALY_STATUS_V1_UNAVAILABLE);
+  {
+    std::scoped_lock lock(c.motion_mutex);
+    if (c.duet_import_state == pose_ipc::ImportState::pending)
+      return Status(ANOMALY_STATUS_V1_CONFLICT);
+  }
+  for (const auto &entry : c.entity_motion_states) {
+    const auto &entity = entry.second;
+    if (entity.track.frame_count != 0 && !entity.runtime.external_target)
+      return Status(ANOMALY_STATUS_V1_CONFLICT);
+  }
+  switch (playback.action) {
+  case pose_ipc::PlaybackAction::play: SetMotionPlayback(c, true); break;
+  case pose_ipc::PlaybackAction::pause: SetMotionPlayback(c, false); break;
+  case pose_ipc::PlaybackAction::stop: StopMotionPlayback(c); break;
+  case pose_ipc::PlaybackAction::seek:
+    c.motion_seek.store((std::min)(playback.seconds, SharedEntityMotionDuration(c)),
+                       std::memory_order_release);
+    break;
+  default: return Status(ANOMALY_STATUS_V1_INVALID_ARGUMENT);
+  }
+  return anomaly::sdk::Ok();
+}
+
+void ANOMALY_CALL PrepareDuetTrack(void *raw, AnomalyGenerationHandleV1) noexcept {
+  auto &slot = *static_cast<Context::PreparedClip *>(raw);
+  try {
+    namespace blender = better_pose::blender_motion;
+    const auto &rig = *slot.skeleton;
+    blender::Document doc;
+    blender::MmdBuildReport report;
+    std::size_t ignored{};
+    std::string converted, error;
+    if (blender::Parse(slot.document, rig.names, doc, error, ignored) &&
+        blender::BuildMmdDocument(doc, rig.names, rig.reference, converted, report, error)) {
+      const DuetRig snapshot{slot.receipt, rig.names, rig.parents, rig.reference, rig.morph_mask};
+      auto track = ParseMotionTrack(converted, {}, &snapshot);
+      track.duet_skeleton = slot.skeleton;
+      std::vector<std::uint32_t> indices;
+      bool matched = false;
+      for (const auto &name : track.bone_names) {
+        const auto it = std::find(rig.names.begin(), rig.names.end(), name);
+        matched |= it != rig.names.end();
+        indices.push_back(it == rig.names.end() ? UINT32_MAX : static_cast<std::uint32_t>(it - rig.names.begin()));
+      }
+      if (matched) {
+        BindMotionIndices(track, rig.names, std::move(indices));
+        slot.track = std::move(track);
+      }
+    }
+  } catch (...) { slot.track = {}; }
+  slot.document.clear();
+  slot.busy.store(false, std::memory_order_release);
+}
+
+AnomalyStatusV1 ANOMALY_CALL DuetPrepare(void *user, const AnomalyIpcRequestContextV1 *call,
+    AnomalyByteSpanV1 request, AnomalyMutableByteSpanV1 response, std::size_t *size) noexcept {
+  if (size) *size = 0;
+  pose_ipc::PrepareClip header{};
+  if (!user || !size || !call || !call->request_id || !request.data ||
+      request.size <= sizeof(header) || request.size > pose_ipc::kMaximumMotionBytes)
+    return Status(ANOMALY_STATUS_V1_INVALID_ARGUMENT);
+  std::memcpy(&header, request.data, sizeof(header));
+  auto &c = *static_cast<Context *>(user);
+  if (header.role > 1 || !header.source || !DuetTargetReady(c) || !c.scheduler)
+    return Status(ANOMALY_STATUS_V1_UNAVAILABLE);
+  auto &slot = c.prepared_clips[header.role];
+  if (slot.busy.load(std::memory_order_acquire)) return Status(ANOMALY_STATUS_V1_CONFLICT);
+  {
+    std::lock_guard lock(c.motion_mutex);
+    const auto &ids = c.duet_clock.requests;
+    const auto *other = DuetPartnerTrack(c, ids);
+    if (!other || ids[header.role] != header.source) return Status(ANOMALY_STATUS_V1_NOT_FOUND);
+    const auto &source = c.motion.duet_request == header.source ? c.motion : *other;
+    if (!source.duet_skeleton) return Status(ANOMALY_STATUS_V1_NOT_FOUND);
+    slot.skeleton = source.duet_skeleton;
+  }
+  const auto status = pose_ipc::Write(response, size, pose_ipc::ImportReceipt{call->request_id});
+  if (status.code) return status;
+  try {
+    slot.document.assign(reinterpret_cast<const char *>(request.data + sizeof(header)), request.size - sizeof(header));
+  } catch (...) { return Status(ANOMALY_STATUS_V1_FAILED); }
+  slot.source = header.source;
+  slot.receipt = call->request_id;
+  slot.track = {};
+  slot.busy.store(true, std::memory_order_release);
+  AnomalyGenerationHandleV1 task{};
+  const auto scheduled = c.scheduler->schedule(c.scheduler->user, 0, PrepareDuetTrack, &slot, &task);
+  if (scheduled.code || !task.id) {
+    slot.busy.store(false, std::memory_order_release);
+    return Status(ANOMALY_STATUS_V1_FAILED);
+  }
+  return anomaly::sdk::Ok();
+}
+
+AnomalyStatusV1 ANOMALY_CALL DuetHandoff(void *user, const AnomalyIpcRequestContextV1 *,
+    AnomalyByteSpanV1 request, AnomalyMutableByteSpanV1 response, std::size_t *size) noexcept {
+  if (size) *size = 0;
+  pose_ipc::Handoff command{};
+  const auto &ground = command.ground;
+  const auto &next = command.timeline;
+  if (!user || !size || !pose_ipc::Read(request, command) || ground.reserved || ground.automatic > 1 ||
+      !std::isfinite(ground.partner_height_cm) || !std::isfinite(ground.trim_cm) ||
+      !command.poses[0].Valid() || !command.poses[1].Valid() ||
+      next.action != pose_ipc::TimelineAction::restart || next.repeats > 4 ||
+      !std::isfinite(next.speed) || next.speed < 0.5 || next.speed > 4 ||
+      !next.requests[0] || !next.requests[1] || next.requests[0] == next.requests[1])
+    return Status(ANOMALY_STATUS_V1_INVALID_ARGUMENT);
+  auto &c = *static_cast<Context *>(user);
+  if (!DuetTargetReady(c)) return Status(ANOMALY_STATUS_V1_UNAVAILABLE);
+  std::lock_guard lock(c.motion_mutex);
+  auto *other = DuetPartnerTrack(c, ground.requests);
+  if (!other || c.duet_clock.requests != ground.requests || !c.duet_clock.ended)
+    return Status(ANOMALY_STATUS_V1_NOT_FOUND);
+  std::array<Context::MotionTrack *,2> tracks{&c.motion, other};
+  if (tracks[0]->duet_request != ground.requests[0]) std::swap(tracks[0], tracks[1]);
+  auto &slots = c.prepared_clips;
+  for (size_t i = 0; i < slots.size(); ++i) {
+    const auto &slot = slots[i];
+    if (slot.source != ground.requests[i] || slot.receipt != next.requests[i] ||
+        tracks[i]->duet_skeleton != slot.skeleton || !tracks[i]->indices_ready)
+      return Status(ANOMALY_STATUS_V1_NOT_FOUND);
+    if (slot.busy.load(std::memory_order_acquire)) return Status(ANOMALY_STATUS_V1_CONFLICT);
+    if (!slot.track.indices_ready || slot.track.duet_request != slot.receipt)
+      return Status(ANOMALY_STATUS_V1_FAILED);
+  }
+  pose_ipc::HandoffResult result{};
+  result.ground = DuetLift(c, slots[0].track, slots[1].track, ground);
+  const double height = result.ground.lift_cm + ground.trim_cm;
+  result.timeline.duration = (std::max)(MotionDuration(slots[0].track), MotionDuration(slots[1].track));
+  if (!std::isfinite(height) || !(result.timeline.duration > 0)) return Status(ANOMALY_STATUS_V1_FAILED);
+  result.timeline.playing = 1;
+  const auto status = pose_ipc::Write(response, size, result);
+  if (status.code) return status;
+  // Commit both tracks and their calibration together without retargeting either mesh.
+  for (size_t i = 0; i < slots.size(); ++i) {
+    slots[i].track.duet_lift_cm = height;
+    slots[i].track.duet_tuning = command.poses[i];
+    slots[i].track.duet_bones_only = tracks[i]->duet_bones_only;
+    std::swap(*tracks[i], slots[i].track);
+    slots[i].receipt = 0;
+  }
+  c.duet_clock = {next.requests, static_cast<float>(next.speed), next.repeats};
+  c.motion_seek.store(0, std::memory_order_release);
+  SetMotionPlayback(c, true);
+  return anomaly::sdk::Ok();
+}
+
+void RegisterEndpoints(Context &c) noexcept {
+  static constexpr pose_ipc::Binding bindings[]{
+    {pose_ipc::kPrepareClip, DuetPrepare},
+    {pose_ipc::kHandoff, DuetHandoff},
+    {pose_ipc::kMotionStatus, DuetMotionStatus},
+    {pose_ipc::kMotionImport, DuetMotionImport},
+    {pose_ipc::kMotionPlayback, DuetMotionPlayback},
+    {pose_ipc::kSelect, DuetSelect},
+    {pose_ipc::kFaceStatus, DuetFaceStatus},
+    {pose_ipc::kFaceMode, DuetFaceMode},
+    {pose_ipc::kLegacyTuning, DuetLegacyTuning},
+    {pose_ipc::kTuning, DuetTuning},
+    {pose_ipc::kTimeline, DuetTimeline},
+    {pose_ipc::kGround, DuetGround},
+    {pose_ipc::kBoundImport, DuetBoundImport},
+  };
+  const auto* service = Query<AnomalyIpcServiceV1>(c.host, ANOMALY_IPC_SERVICE_V1_ID, ANOMALY_IPC_SERVICE_V1_VERSION);
+  c.endpoints.Start(service, &c, bindings);
+}
+
 AnomalyStatusV1 ANOMALY_CALL Start(void *plugin_context) {
   auto *context = static_cast<Context *>(plugin_context);
   if (context == nullptr)
@@ -24855,6 +26664,7 @@ AnomalyStatusV1 ANOMALY_CALL Start(void *plugin_context) {
   // Optional: without the AHUD the skeleton overlay is simply unavailable.
   if (!SubscribeSkeletonOverlay(*context) && context->ahud != nullptr)
     LogDiagnostic(*context, "betterpose skeleton overlay: AHUD subscription failed");
+  RegisterEndpoints(*context);
   return anomaly::sdk::Ok();
 }
 
@@ -24863,6 +26673,17 @@ AnomalyStatusV1 ANOMALY_CALL Stop(void *plugin_context, std::uint32_t) {
   if (context == nullptr)
     return Status(ANOMALY_STATUS_V1_INVALID_ARGUMENT);
   context->stopping.store(true, std::memory_order_release);
+  context->endpoints.Stop();
+  // Worker callbacks are drained before Stop. Finish any queued switch snapshots.
+  try {
+    if (!FlushPoseProfiles(*context)) PoseSaveFailed(*context);
+  } catch (...) {
+    PoseSaveFailed(*context);
+  }
+  if (context->pose_settings_dirty.exchange(false, std::memory_order_acq_rel) &&
+      !context->active_character_id.empty() &&
+      !context->t_pose_calibration_active.load(std::memory_order_acquire))
+    static_cast<void>(PersistPoseSettings(*context));
   if (!render_pose_bridge::Release(*context))
     return Status(ANOMALY_STATUS_V1_FAILED, "render observation callbacks did not drain");
   BlenderStopServer(*context);
@@ -26593,22 +28414,14 @@ void ANOMALY_CALL Draw(void *plugin_context, const AnomalyUiServiceV1 *ui) {
         motion_playing ? "Pause" : "Play");
     if (ui->button(ui->user, anomaly::sdk::StringView(motion_play_label), 60.0F,
                    0.0F) != 0) {
-      const bool next_playing = !motion_playing;
-      if (next_playing) {
-        context->keyframe_driving_released.store(false, std::memory_order_release);
-        context->camera_session_active.store(true, std::memory_order_release);
-      }
-      context->motion_playing.store(next_playing, std::memory_order_release);
+      SetMotionPlayback(*context, !motion_playing);
     }
     ui->same_line(ui->user, 0.0F, 6.0F);
     const std::string motion_stop_label =
         context->localizer.Text("motion.stop", "Stop");
     if (ui->button(ui->user, anomaly::sdk::StringView(motion_stop_label), 55.0F,
                    0.0F) != 0) {
-      context->camera_session_active.store(false, std::memory_order_release);
-      context->motion_playing.store(false, std::memory_order_release);
-      context->motion_seek.store(0.0, std::memory_order_release);
-      context->camera_anchored.store(false, std::memory_order_release);
+      StopMotionPlayback(*context);
     }
     ui->same_line(ui->user, 0.0F, 6.0F);
     const std::string motion_unload_label =
@@ -28629,29 +30442,28 @@ void ANOMALY_CALL Draw(void *plugin_context, const AnomalyUiServiceV1 *ui) {
 
     joint_cal::Settings joint_settings;
     {
-      std::lock_guard<std::mutex> lock(context->motion_joint_mutex);
-      joint_settings = context->motion_joint_calibration;
+      std::lock_guard lock(context->motion_joint_mutex);
+      if (snapshot.mesh && snapshot.mesh == context->motion_joint_mesh)
+        joint_settings = context->motion_joint_calibration;
     }
+    const auto joint_id = "##joint-" + Hex(snapshot.mesh);
+    bool joints_changed = false;
     int joint_enabled = joint_settings.enabled ? 1 : 0;
     const std::string joint_enabled_label =
-        context->localizer.Text("motion.joint.enabled", "Per-joint calibration");
+        context->localizer.Text("motion.joint.enabled", "Per-joint calibration for this model") + joint_id;
     if (ui->checkbox(ui->user,
                      anomaly::sdk::StringView(joint_enabled_label),
                      &joint_enabled) != 0) {
       joint_settings.enabled = joint_enabled != 0;
-      SetJointCalibrationEnabled(*context, joint_enabled != 0);
+      joints_changed = true;
     }
     if (joint_enabled != 0) {
       const std::string joint_reset_label = context->localizer.Label(
-          "motion.joint.reset", "Reset all", "motion-joint-reset");
+          "motion.joint.reset", "Reset model joints", "motion-joint-reset-" + Hex(snapshot.mesh));
       if (ui->button(ui->user, anomaly::sdk::StringView(joint_reset_label),
-                     90.0F, 0.0F) != 0) {
+                     0.0F, 0.0F) != 0) {
         joint_settings.joints.clear();
-        {
-          std::lock_guard<std::mutex> lock(context->motion_joint_mutex);
-          context->motion_joint_calibration = joint_settings;
-        }
-        context->pose_settings_dirty.store(true, std::memory_order_release);
+        joints_changed = true;
       }
       const std::uint32_t selected =
           context->requested_bone_index.load(std::memory_order_acquire);
@@ -28670,13 +30482,14 @@ void ANOMALY_CALL Draw(void *plugin_context, const AnomalyUiServiceV1 *ui) {
             context->localizer.Text("motion.joint.selected", "Selected joint");
         ui->text(ui->user,
                  anomaly::sdk::StringView(selected_label + ": " + selected_name));
+        const auto bone_id = joint_id + "-" + std::to_string(selected);
         const auto found = joint_settings.joints.find(selected_name);
         joint_cal::Joint joint =
             found == joint_settings.joints.end() ? joint_cal::Joint{} : found->second;
         bool changed = false;
         float ratio_percent = joint.ratio * 100.0F;
         const std::string ratio_label =
-            context->localizer.Text("motion.joint.ratio", "Joint amplitude (%)");
+            context->localizer.Text("motion.joint.ratio", "Joint amplitude (%)") + bone_id;
         if (ui->slider_float(ui->user, anomaly::sdk::StringView(ratio_label),
                              &ratio_percent, 0.0F, 200.0F) != 0) {
           joint.ratio = std::clamp(ratio_percent, 0.0F, 200.0F) / 100.0F;
@@ -28690,7 +30503,7 @@ void ANOMALY_CALL Draw(void *plugin_context, const AnomalyUiServiceV1 *ui) {
         for (std::size_t axis{}; axis != 3; ++axis) {
           float degrees = joint.offset_degrees[axis];
           const std::string label =
-              context->localizer.Text(axis_keys[axis], axis_defaults[axis]);
+              context->localizer.Text(axis_keys[axis], axis_defaults[axis]) + bone_id;
           if (ui->slider_float(ui->user, anomaly::sdk::StringView(label),
                                &degrees, -180.0F, 180.0F) != 0) {
             joint.offset_degrees[axis] =
@@ -28700,7 +30513,7 @@ void ANOMALY_CALL Draw(void *plugin_context, const AnomalyUiServiceV1 *ui) {
         }
         int linked = joint_settings.linked ? 1 : 0;
         const std::string linked_label =
-            context->localizer.Text("motion.joint.linked", "Link left and right");
+            context->localizer.Text("motion.joint.linked", "Link left and right") + joint_id;
         if (ui->checkbox(ui->user, anomaly::sdk::StringView(linked_label),
                          &linked) != 0) {
           joint_settings.linked = linked != 0;
@@ -28721,7 +30534,7 @@ void ANOMALY_CALL Draw(void *plugin_context, const AnomalyUiServiceV1 *ui) {
             const std::string label =
                 context->localizer.Label(keys[axis], defaults[axis],
                                          "motion-joint-mirror-" +
-                                             std::to_string(axis));
+                                             std::to_string(axis)) + bone_id;
             if (ui->checkbox(ui->user, anomaly::sdk::StringView(label),
                              &mirror) != 0) {
               joint.mirror_offset[axis] = mirror != 0;
@@ -28737,14 +30550,12 @@ void ANOMALY_CALL Draw(void *plugin_context, const AnomalyUiServiceV1 *ui) {
             joint_settings.joints[mirror_name] =
                 joint_cal::MirroredJoint(joint);
           }
-          {
-            std::lock_guard<std::mutex> lock(context->motion_joint_mutex);
-            context->motion_joint_calibration = joint_settings;
-          }
-          context->pose_settings_dirty.store(true, std::memory_order_release);
+          joints_changed = true;
         }
       }
     }
+    if (joints_changed)
+      CommitJointCalibration(*context, snapshot.mesh, std::move(joint_settings));
 
     limb_cal::AllSettings limb_settings;
     {
@@ -29984,15 +31795,36 @@ void ANOMALY_CALL Draw(void *plugin_context, const AnomalyUiServiceV1 *ui) {
             ui, offsetof(AnomalyUiServiceV1, filter_match)) &&
         ui->filter_match != nullptr;
 
-    // The file dialog is modal and pumps messages for as long as it is open,
-    // so it runs after the lock below is released: the game thread keeps
+    // The file dialog pumps messages while open. Release the lock first so the game thread keeps
     // writing the expression meanwhile.
     bool import_requested = false;
     bool folder_requested = false;
+    better_pose::morph::Catalog catalog;
+    better_pose::morph::Weights weights;
+    better_pose::morph::DuetFace controls;
+    std::array<char, 128> export_name{};
+    std::string file_status;
+    std::uint64_t revision{};
+    bool current_face{}, motion_enabled{};
     {
-    std::lock_guard<std::mutex> lock(context->morph_mutex);
-    auto &catalog = context->morph_catalog;
-    auto &weights = context->morph_weights;
+      std::lock_guard lock(context->morph_mutex);
+      const auto &editor = context->expression;
+      current_face = snapshot.mesh && snapshot.mesh == context->morph_mesh &&
+                     snapshot.character == editor.owner;
+      revision = context->morph_revision;
+      catalog = editor.catalog;
+      weights = editor.weights;
+      controls = editor.preset_controls;
+      motion_enabled = editor.motion_enabled;
+      export_name = context->morph_export_name;
+      file_status = context->morph_file_status;
+    }
+    // Apply individual edits to live weights so keyframes on other channels survive.
+    const auto edit_face = [&](auto edit) {
+      if (!current_face) return;
+      std::lock_guard lock(context->morph_mutex);
+      if (revision == context->morph_revision) edit(context->expression);
+    };
     const std::size_t driven = weights.DrivenCount();
     const std::string summary =
         context->localizer.Text("morph.count", "Morph targets") + ": " +
@@ -30001,14 +31833,16 @@ void ANOMALY_CALL Draw(void *plugin_context, const AnomalyUiServiceV1 *ui) {
     ui->text(ui->user, anomaly::sdk::StringView(summary));
     // The loaded MMD motion's facial keys: on by default, a hand-set morph
     // always wins over the motion.
-    int motion_expression =
-        context->motion_expression_enabled.load(std::memory_order_acquire) ? 1 : 0;
+    const auto face_id = Hex(snapshot.mesh) + "-";
+    int motion_expression = motion_enabled ? 1 : 0;
     const std::string motion_expression_label = context->localizer.Text(
         "morph.motion", "Play the MMD motion's expressions");
     if (ui->checkbox(ui->user, anomaly::sdk::StringView(motion_expression_label),
-                     &motion_expression) != 0)
-      context->motion_expression_enabled.store(motion_expression != 0,
-                                               std::memory_order_release);
+                     &motion_expression) != 0 && current_face)
+      edit_face([&](auto &editor) {
+        editor.motion_enabled = motion_expression != 0;
+        context->pose_settings_dirty.store(true, std::memory_order_release);
+      });
     const std::uint32_t mapped = context->motion_morph_mapped.load(std::memory_order_acquire);
     const std::uint32_t total = context->motion_morph_total.load(std::memory_order_acquire);
     if (context->motion_loaded.load(std::memory_order_acquire) && total != 0) {
@@ -30021,14 +31855,14 @@ void ANOMALY_CALL Draw(void *plugin_context, const AnomalyUiServiceV1 *ui) {
           std::span<const std::string_view>(counts.data(), counts.size()));
       ui->text(ui->user, anomaly::sdk::StringView(mapped_line));
     }
-    if (!context->morph_status.empty())
+    if (catalog.entries.empty())
       ui->text(ui->user, anomaly::sdk::StringView(context->localizer.Text(
                              "morph.none", "No morph targets on this character.")));
     const std::string release_label =
         context->localizer.Label("morph.release_all", "Give all back to the game",
                                  "morph-release-all");
-    if (ui->button(ui->user, anomaly::sdk::StringView(release_label), 0.0F, 0.0F) != 0)
-      context->morph_release_all.store(true, std::memory_order_release);
+    if (ui->button(ui->user, anomaly::sdk::StringView(release_label), 0.0F, 0.0F) != 0 && current_face)
+      edit_face([&](auto &editor) { editor.weights.Resize(catalog.entries.size()); });
     ui->same_line(ui->user, 0.0F, 6.0F);
     const std::string rescan_label =
         context->localizer.Label("morph.rescan", "Reload list", "morph-rescan");
@@ -30053,6 +31887,21 @@ void ANOMALY_CALL Draw(void *plugin_context, const AnomalyUiServiceV1 *ui) {
                  : ui->button(ui->user, anomaly::sdk::StringView(label), 84.0F, 0.0F) != 0 &&
                        enabled;
     };
+    const auto supported = controls.Supported();
+    if (current_face && supported) {
+      ui->text(ui->user, anomaly::sdk::StringView(context->localizer.Text("look.title", "Expression presets")));
+      const auto &presets = anomaly::plugins::face::presets;
+      for (size_t i = 0; i < presets.size(); ++i) {
+        if (i % 4) ui->same_line(ui->user, 0.0F, 6.0F);
+        const auto &preset = presets[i];
+        const auto values = preset.look.Resolve(supported);
+        const auto label = context->localizer.Label(preset.key, preset.label, face_id + preset.key);
+        if (morph_button(label, i == 0 || values != anomaly::plugins::face::Values{}))
+          edit_face([&](auto &editor) {
+            better_pose::morph::ApplyLook(controls, values, editor.weights);
+          });
+      }
+    }
     const std::string morph_undo_label = context->localizer.Text("pose.undo", "Undo") + " (" +
                                          std::to_string(morph_undo) + ")##morph-undo";
     const std::string morph_redo_label = context->localizer.Text("pose.redo", "Redo") + " (" +
@@ -30067,14 +31916,17 @@ void ANOMALY_CALL Draw(void *plugin_context, const AnomalyUiServiceV1 *ui) {
                            context->localizer.Text("pose.history.hint", "Ctrl+Z / Ctrl+Y")));
 
     // Expression file. The folder is the one chosen on the pose page.
-    if (context->morph_export_name[0] == '\0')
-      std::snprintf(context->morph_export_name.data(), context->morph_export_name.size(),
+    if (export_name[0] == '\0')
+      std::snprintf(export_name.data(), export_name.size(),
                     "expression.json");
     ui->text(ui->user,
              anomaly::sdk::StringView(context->localizer.Text("pose.file.name", "File name")));
     ui->same_line(ui->user, 0.0F, 6.0F);
-    ui->input_text(ui->user, anomaly::sdk::StringView("##morph-export-name"),
-                   context->morph_export_name.data(), context->morph_export_name.size(), 0);
+    if (ui->input_text(ui->user, anomaly::sdk::StringView("##morph-export-name"),
+                       export_name.data(), export_name.size(), 0)) {
+      std::lock_guard lock(context->morph_mutex);
+      context->morph_export_name = export_name;
+    }
     ui->same_line(ui->user, 0.0F, 6.0F);
     const std::string morph_folder_label =
         context->localizer.Label("pose.choose.folder", "Choose folder", "morph-choose-folder");
@@ -30083,19 +31935,22 @@ void ANOMALY_CALL Draw(void *plugin_context, const AnomalyUiServiceV1 *ui) {
     ui->same_line(ui->user, 0.0F, 6.0F);
     const std::string morph_export_label =
         context->localizer.Label("morph.export", "Export expression", "morph-export");
-    if (ui->button(ui->user, anomaly::sdk::StringView(morph_export_label), 0.0F, 0.0F) != 0)
-      context->morph_file_request.store(1, std::memory_order_release);
+    if (ui->button(ui->user, anomaly::sdk::StringView(morph_export_label), 0.0F, 0.0F) != 0 && current_face)
+      edit_face([&](auto &) {
+        context->morph_export_name = export_name;
+        context->morph_file_request.store(1, std::memory_order_release);
+      });
     const std::string morph_import_label =
         context->localizer.Label("morph.import", "Import expression", "morph-import");
-    if (ui->button(ui->user, anomaly::sdk::StringView(morph_import_label), 0.0F, 0.0F) != 0)
+    if (ui->button(ui->user, anomaly::sdk::StringView(morph_import_label), 0.0F, 0.0F) != 0 && current_face)
       import_requested = true;
-    if (!context->morph_file_status.empty()) {
+    if (!file_status.empty()) {
       ui->same_line(ui->user, 0.0F, 8.0F);
-      ui->text(ui->user, anomaly::sdk::StringView(context->morph_file_status));
+      ui->text(ui->user, anomaly::sdk::StringView(file_status));
     }
     ui->separator(ui->user);
 
-    if (can_list && !catalog.entries.empty()) {
+    if (can_list && current_face && !catalog.entries.empty()) {
       const std::string filter_label = context->localizer.Text("morph.filter", "Search");
       static_cast<void>(ui->input_text(ui->user, anomaly::sdk::StringView(filter_label),
                                        context->morph_filter.data(), context->morph_filter.size(),
@@ -30104,6 +31959,10 @@ void ANOMALY_CALL Draw(void *plugin_context, const AnomalyUiServiceV1 *ui) {
       // child is visible, or the host's child stack goes out of balance.
       const int morph_list_open = ui->begin_child(
           ui->user, anomaly::sdk::StringView("morph-list"), 0.0F, 420.0F, 0U);
+      struct ChildScope {
+        const AnomalyUiServiceV1 *ui;
+        ~ChildScope() { ui->end_child(ui->user); }
+      } child{ui};
       if (morph_list_open != 0) {
         const std::string_view filter(context->morph_filter.data());
         auto current = better_pose::morph::Group::Count;
@@ -30125,23 +31984,23 @@ void ANOMALY_CALL Draw(void *plugin_context, const AnomalyUiServiceV1 *ui) {
           }
           float value = weights.value[index];
           const bool is_driven = weights.driven[index] != 0;
-          const std::string label = (is_driven ? "* " : "  ") + entry.name + "###morph-" +
-                                    std::to_string(index);
+          const auto prefix = entry.bone_control == better_pose::morph::Native
+              ? std::string{} : context->localizer.Text("morph.bone", "[Bone] ");
+          const std::string label = (is_driven ? "* " : "  ") + prefix + entry.name + "###morph-" +
+                                    face_id + entry.name;
           if (ui->slider_float(ui->user, anomaly::sdk::StringView(label), &value, 0.0F, 1.0F) !=
               0)
-            weights.Set(index, value);
+            edit_face([&](auto &editor) { editor.weights.Set(index, value); });
           if (is_driven) {
             ui->same_line(ui->user, 0.0F, 4.0F);
             const std::string reset = context->localizer.Label(
-                "morph.reset", "Reset", "morph-reset-" + std::to_string(index));
+                "morph.reset", "Reset", "morph-reset-" + face_id + entry.name);
             if (ui->button(ui->user, anomaly::sdk::StringView(reset), 0.0F, 0.0F) != 0)
-              weights.Release(index);
+              edit_face([&](auto &editor) { editor.weights.Release(index); });
           }
         }
       }
-      ui->end_child(ui->user);
     }
-    }  // morph_mutex
     if (folder_requested) {
       const auto selected = ChooseFolder(context->pose_export_folder);
       if (selected) {
@@ -30153,11 +32012,10 @@ void ANOMALY_CALL Draw(void *plugin_context, const AnomalyUiServiceV1 *ui) {
     if (import_requested) {
       const auto selected = ChooseFile(context->pose_export_folder);
       if (selected) {
-        {
-          std::lock_guard<std::mutex> lock(context->morph_mutex);
+        edit_face([&](auto &) {
           context->morph_import_path = selected->native();
-        }
-        context->morph_file_request.store(2, std::memory_order_release);
+          context->morph_file_request.store(2, std::memory_order_release);
+        });
       }
     }
     if (use_tabs)

@@ -1,12 +1,21 @@
 #pragma once
 #include "catalog.hpp"
+#include "../common/character_studio_ipc.hpp"
 #include "follow.hpp"
 
 namespace character_studio {
+namespace parts_ipc = anomaly::plugins::character_ipc;
 inline constexpr double RefreshSeconds = 1.0;
 class ModelMoveRejected : public std::runtime_error {
 public:
     using std::runtime_error::runtime_error;
+};
+
+// A fashion swap can be requested by a plugin for a manually created model.
+// Its receipt belongs to the caller, while ownership stays with the user.
+struct SpawnOrigin {
+    std::uint64_t request{};
+    std::string caller;
 };
 
 struct Model {
@@ -19,6 +28,15 @@ struct Model {
     std::string appearance;
     bool can_follow{};
     std::string follow_error;
+    Name character{};
+    SpawnOrigin origin;
+    std::string owner_plugin; // Empty for models created in the Studio UI.
+    std::uint64_t body_asset{};
+    // Only authored fashion attachments. The value tracks our HiddenInGame flag.
+    std::map<std::uint64_t, bool> hidden_parts;
+    std::map<std::uint64_t, bool> manual_visibility;
+    std::string body_name;
+    std::map<std::uint64_t, std::string> part_names;
 };
 struct Clip {
     Address asset{}; // Appearance loading only; never kept across Game callbacks.
@@ -74,6 +92,7 @@ public:
         DestroyAll();
         world_ = current;
         characters_.clear();
+        outfit_visibility_.clear();
         models_.clear();
         playback_.clear();
         trail_.Clear();
@@ -161,7 +180,8 @@ public:
         characters_ = std::move(catalog);
     }
     std::uint64_t Spawn(Name character, Name fashion,
-                        Vector position, double yaw) {
+                        Vector position, double yaw, std::string owner_plugin, SpawnOrigin origin,
+                        const std::map<std::string, bool>* defaults = nullptr) {
         if (!position.finite() || !std::isfinite(yaw))
             throw std::runtime_error(localizer.Text("error.transform_not_finite",
                 "The position and angle must be finite numbers"));
@@ -187,6 +207,23 @@ public:
             models_.reserve(std::max(models_.size() + 1, models_.capacity() * 2));
         Model record{next_id_, {}, world_, chosen->display_name + " [" + chosen->code + "]",
                      position, yaw, {}, fashion.index ? ue_.Spelling(fashion) : std::string()};
+        record.character = character;
+        record.body_asset = AssetKey(appearance.parts.front().mesh);
+        record.body_name = ue_.ObjectName(appearance.parts.front().mesh);
+        for (std::size_t i = 1; i < appearance.parts.size(); ++i) {
+            const auto& part = appearance.parts[i];
+            if (part.leader) continue;
+            const auto key = AssetKey(part.mesh);
+            record.hidden_parts.emplace(key, false);
+            const auto name = ue_.ObjectName(part.mesh);
+            record.part_names.emplace(key, name);
+            if (defaults && owner_plugin.empty()) {
+                const auto saved = defaults->find(record.body_name + "/" + name);
+                if (saved != defaults->end()) record.manual_visibility[key] = saved->second;
+            }
+        }
+        record.origin = std::move(origin);
+        record.owner_plugin = std::move(owner_plugin);
         Transform transform = At(position, yaw);
         const auto begin = ue_.Call(
             "/Script/Engine.GameplayStatics.BeginDeferredActorSpawnFromClass", statics,
@@ -227,6 +264,7 @@ public:
                 "ObjectProperty", sizeof(Address));
             const auto body = ue_.Read<Address>(actor + body_field.offset);
             Configure(body, appearance.parts.front().mesh);
+            SyncOutfitFromPlayer(world, body, appearance.parts.front().mesh);
             Playback playback;
             playback.body_offset = body_field.offset;
             playback.idle.duration = appearance.duration;
@@ -262,6 +300,7 @@ public:
                     throw std::runtime_error(localizer.Text("error.attached_mesh_failed",
                         "Creating an attached model mesh failed"));
                 Configure(added, part.mesh);
+                SyncOutfitFromPlayer(world, added, part.mesh);
                 const auto attached = ue_.Call(
                     "/Script/Engine.SceneComponent.K2_AttachToComponent", added,
                     [&](Engine::Parameters& p) {
@@ -378,6 +417,15 @@ private:
         model.yaw = yaw;
     }
 public:
+    std::size_t DestroyOwned(std::string_view caller) {
+        std::vector<std::uint64_t> owned;
+        for (const auto& model : models_)
+            if (!model.owner_plugin.empty() && model.owner_plugin == caller) owned.push_back(model.id);
+        std::size_t removed{};
+        for (const auto id : owned)
+            if (Destroy(id)) ++removed;
+        return removed;
+    }
     std::size_t RefreshModels() {
         const auto previous_size = models_.size();
         std::erase_if(models_, [&](const Model& model) {
@@ -388,6 +436,78 @@ public:
             return removed;
         });
         return previous_size - models_.size();
+    }
+    std::string SyncOutfit(Address world) {
+        std::string report;
+        const auto pawn = ue_.Call("/Script/Engine.GameplayStatics.GetPlayerPawn",
+            ue_.Find("/Script/Engine.Default__GameplayStatics"), [&](Engine::Parameters& p) {
+                p.Put("WorldContextObject", world);
+                p.Put("PlayerIndex", std::int32_t{0});
+            }).Get<Address>("ReturnValue");
+        if (ue_.IsA(pawn, "Character")) {
+            const auto body = ue_.ObjectField(pawn, "Mesh");
+            if (ue_.IsA(body, "SkeletalMeshComponent") && Visible(body))
+                report = ObserveOutfit(body);
+        }
+        for (auto& model : models_) {
+            if (model.hidden_parts.empty()) continue;
+            const auto changed = ApplyOutfit(model, OutfitVisibility(model));
+            if (changed) report += " model=" + std::to_string(model.id) +
+                                   " updated=" + std::to_string(changed);
+        }
+        return report;
+    }
+    // Work from the live model so a queued UI edit cannot undo another editor's changes.
+    bool SetPart(std::uint64_t id, std::uint64_t asset, parts_ipc::PartMode mode) {
+        const auto found = std::find_if(models_.begin(), models_.end(),
+            [id](const Model& model) { return model.id == id; });
+        if (found == models_.end() || mode > parts_ipc::PartMode::hide) return false;
+        if (!found->hidden_parts.contains(asset) || !Same(found->world, world_) || !ue_.Resolve(found->actor))
+            return false;
+        auto manual = found->manual_visibility;
+        if (mode == parts_ipc::PartMode::automatic) manual.erase(asset);
+        else manual[asset] = mode == parts_ipc::PartMode::show;
+        return ApplyManualVisibility(*found, std::move(manual));
+    }
+    bool Parts(const parts_ipc::PartsRequest& request, parts_ipc::PartsPage& page) {
+        const auto found = std::find_if(models_.begin(), models_.end(),
+            [&](const Model& model) { return model.id == request.model.id; });
+        if (found == models_.end() || !Same(found->world, world_) || !ue_.Resolve(found->actor))
+            return false;
+        auto& model = *found;
+        if (request.offset > model.hidden_parts.size()) return false;
+        const auto count = std::min(page.parts.size(), model.hidden_parts.size() - request.offset);
+        if (request.count && request.count != count) return false;
+        auto copy_name = [&](std::uint64_t key, parts_ipc::FashionCode& out) {
+            const Name name{static_cast<std::uint32_t>(key), static_cast<std::uint32_t>(key >> 32)};
+            const auto text = ue_.Spelling(name);
+            if (text.empty() || text.size() >= out.size()) return false;
+            std::memcpy(out.data(), text.data(), text.size());
+            return true;
+        };
+        if (!copy_name(model.body_asset, page.body)) return false;
+        auto part = model.hidden_parts.begin();
+        std::advance(part, request.offset);
+        auto manual = model.manual_visibility;
+        for (std::size_t i = 0; i < count; ++i, ++part) {
+            const auto key = part->first;
+            auto& item = page.parts[i];
+            if (!copy_name(key, item.asset)) return false;
+            using Mode = parts_ipc::PartMode;
+            if (request.count) {
+                const auto mode = request.modes[i];
+                if (mode > Mode::keep) return false;
+                if (mode == Mode::automatic) manual.erase(key);
+                else if (mode != Mode::keep) manual[key] = mode == Mode::show;
+            }
+            const auto setting = manual.find(key);
+            if (setting != manual.end()) item.mode = setting->second ? Mode::show : Mode::hide;
+        }
+        if (request.count && !ApplyManualVisibility(model, std::move(manual))) return false;
+        page.count = static_cast<std::uint32_t>(count);
+        page.more = part != model.hidden_parts.end();
+        for (std::size_t i = count; i > 0; --i) page.parts[i-1].hidden = (--part)->second;
+        return true;
     }
     void RetryFollow() {
         for (auto& model : models_) if (!model.follow_error.empty()) {
@@ -559,8 +679,10 @@ private:
     void Preflight() {
         for (const auto& [path, unused] : ue_.contracts()) {
             static_cast<void>(unused);
-            // The new follow-only query must not gate the existing spawn path.
-            if (path == "/Script/Engine.SceneComponent.K2_GetComponentLocation" ||
+            // Follow and outfit sync bind their optional functions on demand.
+            if (path == "/Script/Engine.SceneComponent.IsVisible" ||
+                path == "/Script/Engine.SceneComponent.SetHiddenInGame" ||
+                path == "/Script/Engine.SceneComponent.K2_GetComponentLocation" ||
                 path == "/Script/Engine.ActorComponent.SetComponentTickEnabled") continue;
             ue_.Bind(path);
         }
@@ -740,6 +862,188 @@ private:
             throw std::runtime_error(localizer.Text("error.mesh_verify_failed",
                 "The mesh failed validation after construction"));
     }
+    bool HasMaterialOverride(Address component, std::int32_t index) {
+        try {
+            const auto& layout = ue_.data_layout();
+            const auto prop = ue_.Expect(ue_.Class(component), "OverrideMaterials", "ArrayProperty", layout.array_size);
+            const auto array = component + prop.offset;
+            const auto count = ue_.Read<std::int32_t>(array + layout.array_count);
+            const auto capacity = ue_.Read<std::int32_t>(array + layout.array_capacity);
+            const auto data = ue_.Read<Address>(array + layout.array_data);
+            if (count <= 0 || count > 512 || capacity < count || !data || index < 0 || index >= count) return false;
+            return ue_.Read<Address>(data + sizeof(Address) * static_cast<std::size_t>(index)) != 0;
+        } catch (...) {
+            return false;
+        }
+    }
+    Address StaticMaterial(Address mat) {
+        for (int depth = 0; mat && depth < 4 && ue_.IsA(mat, "MaterialInstanceDynamic"); ++depth) {
+            try {
+                const auto parent = ue_.ObjectField(mat, "Parent");
+                if (!parent || !ue_.IsA(parent, "MaterialInterface")) break;
+                mat = parent;
+            } catch (...) {
+                break;
+            }
+        }
+        return mat;
+    }
+    Address FindMatchingPlayerMesh(Address world, Address wanted_mesh) {
+        const auto pawn = ue_.Call("/Script/Engine.GameplayStatics.GetPlayerPawn",
+            ue_.Find("/Script/Engine.Default__GameplayStatics"), [&](Engine::Parameters& p) {
+                p.Put("WorldContextObject", world);
+                p.Put("PlayerIndex", std::int32_t{0});
+            }).Get<Address>("ReturnValue");
+        if (!ue_.IsA(pawn, "Character")) return 0;
+        const auto mesh_of = [&](Address comp) -> Address {
+            if (!comp || !ue_.IsA(comp, "SkeletalMeshComponent")) return 0;
+            return ue_.Call("/Script/Engine.SkeletalMeshComponent.GetSkeletalMeshAsset", comp)
+                .Get<Address>("ReturnValue");
+        };
+        const auto match_character = [&](Address body) -> Address {
+            if (!body) return 0;
+            if (mesh_of(body) == wanted_mesh) return body;
+            if (!ue_.IsA(body, "SceneComponent")) return 0;
+            try {
+                for (const auto child : AttachedChildren(body)) {
+                    if (mesh_of(child) == wanted_mesh) return child;
+                }
+            } catch (...) {
+            }
+            return 0;
+        };
+        const auto player_body = ue_.ObjectField(pawn, "Mesh");
+        if (const auto hit = match_character(player_body)) return hit;
+
+        // Tier 2: check background party / cached Character actors in the same PersistentLevel.
+        if (!player_body) return 0;
+        const auto persistent_level = ue_.Layout<Address>(pawn, "object.outer");
+        const auto mesh_name = ue_.Layout<Name>(player_body, "object.nameOffset");
+        if (!persistent_level || !mesh_name.index) return 0;
+        Address matched{};
+        ue_.ForEachNamedObject(mesh_name.index, [&](Address obj) {
+            if (obj == player_body) return true;
+            const auto outer = ue_.Layout<Address>(obj, "object.outer");
+            if (!outer || outer == pawn) return true;
+            if (ue_.Layout<Address>(outer, "object.outer") != persistent_level) return true;
+            if (!ue_.IsA(outer, "Character")) return true;
+            if (ue_.Call("/Script/Engine.Actor.IsActorBeingDestroyed", outer).Get<bool>("ReturnValue")) return true;
+            if (const auto hit = match_character(obj)) {
+                matched = hit;
+                return false;
+            }
+            return true;
+        });
+        return matched;
+    }
+    // Inherit live per-component material overrides, section visibility, and morph weights
+    // from the active player or background party character when spawning the same mesh asset.
+    void EnsureOutfitSyncBindings() {
+        ue_.BindReflected("/Script/Engine.PrimitiveComponent.GetNumMaterials", {{"ReturnValue", "IntProperty", 4}});
+        ue_.BindReflected("/Script/Engine.PrimitiveComponent.GetMaterial",
+            {{"ElementIndex", "IntProperty", 4}, {"ReturnValue", "ObjectProperty", sizeof(Address)}});
+        ue_.BindReflected("/Script/Engine.PrimitiveComponent.SetMaterial",
+            {{"ElementIndex", "IntProperty", 4}, {"Material", "ObjectProperty", sizeof(Address)}});
+        ue_.BindReflected("/Script/Engine.SkinnedMeshComponent.IsMaterialSectionShown",
+            {{"MaterialID", "IntProperty", 4}, {"LODIndex", "IntProperty", 4}, {"ReturnValue", "BoolProperty", 1}});
+        ue_.BindReflected("/Script/Engine.SkinnedMeshComponent.ShowMaterialSection",
+            {{"MaterialID", "IntProperty", 4}, {"SectionIndex", "IntProperty", 4},
+             {"bShow", "BoolProperty", 1}, {"LODIndex", "IntProperty", 4}});
+        ue_.BindReflected("/Script/Engine.SkeletalMeshComponent.GetMorphTarget",
+            {{"MorphTargetName", "NameProperty", sizeof(Name)}, {"ReturnValue", "FloatProperty", 4}});
+        ue_.BindReflected("/Script/Engine.SkeletalMeshComponent.SetMorphTarget",
+            {{"MorphTargetName", "NameProperty", sizeof(Name)}, {"Value", "FloatProperty", 4},
+             {"bRemoveZeroWeight", "BoolProperty", 1}});
+    }
+    void SyncOutfitFromPlayer(Address world, Address stage_comp, Address mesh) noexcept {
+        try {
+            const auto player_comp = FindMatchingPlayerMesh(world, mesh);
+            if (!player_comp) return;
+            EnsureOutfitSyncBindings();
+            const auto num_stage = ue_.Call("/Script/Engine.PrimitiveComponent.GetNumMaterials", stage_comp)
+                .Get<std::int32_t>("ReturnValue");
+            const auto num_player = ue_.Call("/Script/Engine.PrimitiveComponent.GetNumMaterials", player_comp)
+                .Get<std::int32_t>("ReturnValue");
+            const auto slots = std::clamp(std::min(num_stage, num_player), std::int32_t{0}, std::int32_t{256});
+            for (std::int32_t i = 0; i < slots; ++i) {
+                const bool player_has = HasMaterialOverride(player_comp, i);
+                const auto player_raw = player_has
+                    ? ue_.Call("/Script/Engine.PrimitiveComponent.GetMaterial", player_comp,
+                        [&](Engine::Parameters& p) { p.Put("ElementIndex", i); }).Get<Address>("ReturnValue")
+                    : Address{};
+                const auto player_mat = StaticMaterial(player_raw);
+                const auto stage_raw = ue_.Call("/Script/Engine.PrimitiveComponent.GetMaterial", stage_comp,
+                    [&](Engine::Parameters& p) { p.Put("ElementIndex", i); }).Get<Address>("ReturnValue");
+                const auto stage_mat = StaticMaterial(stage_raw);
+                if (player_has) {
+                    if (!player_mat || player_mat == stage_mat) continue;
+                    ue_.Call("/Script/Engine.PrimitiveComponent.SetMaterial", stage_comp, [&](Engine::Parameters& p) {
+                        p.Put("ElementIndex", i);
+                        p.Put("Material", player_mat);
+                    });
+                } else if (HasMaterialOverride(stage_comp, i)) {
+                    ue_.Call("/Script/Engine.PrimitiveComponent.SetMaterial", stage_comp, [&](Engine::Parameters& p) {
+                        p.Put("ElementIndex", i);
+                        p.Put("Material", Address{});
+                    });
+                }
+            }
+            for (std::int32_t lod = 0; lod < 4; ++lod) {
+                for (std::int32_t i = 0; i < slots; ++i) {
+                    const bool player_shown = ue_.Call("/Script/Engine.SkinnedMeshComponent.IsMaterialSectionShown",
+                        player_comp, [&](Engine::Parameters& p) {
+                            p.Put("MaterialID", i);
+                            p.Put("LODIndex", lod);
+                        }).Get<bool>("ReturnValue");
+                    const bool stage_shown = ue_.Call("/Script/Engine.SkinnedMeshComponent.IsMaterialSectionShown",
+                        stage_comp, [&](Engine::Parameters& p) {
+                            p.Put("MaterialID", i);
+                            p.Put("LODIndex", lod);
+                        }).Get<bool>("ReturnValue");
+                    if (player_shown == stage_shown) continue;
+                    ue_.Call("/Script/Engine.SkinnedMeshComponent.ShowMaterialSection", stage_comp,
+                        [&](Engine::Parameters& p) {
+                            p.Put("MaterialID", i);
+                            p.Put("SectionIndex", std::int32_t{0});
+                            p.Put("bShow", player_shown);
+                            p.Put("LODIndex", lod);
+                        });
+                }
+            }
+            const auto& layout = ue_.data_layout();
+            const auto morph_field = ue_.Expect(ue_.Class(mesh), "MorphTargets", "ArrayProperty", layout.array_size);
+            const auto array = mesh + morph_field.offset;
+            const auto count = ue_.Read<std::int32_t>(array + layout.array_count);
+            const auto capacity = ue_.Read<std::int32_t>(array + layout.array_capacity);
+            const auto data = ue_.Read<Address>(array + layout.array_data);
+            if (count > 0 && count <= 512 && capacity >= count && data) {
+                std::vector<Address> morphs(static_cast<std::size_t>(count));
+                ue_.Bytes(data, morphs.data(), morphs.size() * sizeof(Address));
+                for (const auto morph_obj : morphs) {
+                    if (!morph_obj) continue;
+                    const auto name = ue_.Layout<Name>(morph_obj, "object.nameOffset");
+                    if (!name.index) continue;
+                    const float player_val = ue_.Call("/Script/Engine.SkeletalMeshComponent.GetMorphTarget",
+                        player_comp, [&](Engine::Parameters& p) { p.Put("MorphTargetName", name); })
+                        .Get<float>("ReturnValue");
+                    if (!std::isfinite(player_val)) continue;
+                    const float stage_val = ue_.Call("/Script/Engine.SkeletalMeshComponent.GetMorphTarget",
+                        stage_comp, [&](Engine::Parameters& p) { p.Put("MorphTargetName", name); })
+                        .Get<float>("ReturnValue");
+                    if (std::abs(player_val - stage_val) <= 0.0001f) continue;
+                    const float clamped = std::clamp(player_val, -10.0f, 10.0f);
+                    const bool remove = std::abs(clamped) <= 0.0001f;
+                    ue_.Call("/Script/Engine.SkeletalMeshComponent.SetMorphTarget", stage_comp,
+                        [&](Engine::Parameters& p) {
+                            p.Put("MorphTargetName", name);
+                            p.Put("Value", remove ? 0.0f : clamped);
+                            p.Put("bRemoveZeroWeight", remove);
+                        });
+                }
+            }
+        } catch (...) {
+        }
+    }
     Address ClassDefault(Address type, std::string_view base) {
         if (!type || !ue_.Derived(type, base)) return 0;
         const auto object = ue_.Layout<Address>(type, "uclass.classDefaultObject");
@@ -820,7 +1124,119 @@ private:
         const auto asset = ue_.ExpectMember(data, "AnimToPlay", "ObjectProperty", sizeof(Address));
         return ue_.Read<Address>(component + data.offset + asset.offset);
     }
-    Address AnimationKeeper(Address body, Name name) {
+    using Visibility = std::map<std::uint64_t, bool>;
+    std::uint64_t AssetKey(Address asset) {
+        return asset ? Key(ue_.Layout<Name>(asset, "object.nameOffset")) : 0;
+    }
+    Address MeshAsset(Address component) {
+        if (ue_.IsA(component, "SkeletalMeshComponent"))
+            return ue_.Call("/Script/Engine.SkeletalMeshComponent.GetSkeletalMeshAsset",
+                            component).Get<Address>("ReturnValue");
+        if (ue_.IsA(component, "PoseableMeshComponent"))
+            return ue_.ObjectField(component, "SkinnedAsset");
+        return 0;
+    }
+    bool Visible(Address component) {
+        return ue_.Call("/Script/Engine.SceneComponent.IsVisible", component).Get<bool>("ReturnValue");
+    }
+    std::string ObserveOutfit(Address body) {
+        const auto body_asset = MeshAsset(body);
+        if (!body_asset) return {};
+        Visibility observed;
+        std::string detail;
+        for (const auto component : AttachedChildren(body)) {
+            const auto asset = MeshAsset(component);
+            if (!asset || asset == body_asset) continue;
+            // BetterPose hides the original while its poseable copy is visible.
+            const bool visible = Visible(component);
+            auto& showing = observed[AssetKey(asset)];
+            showing = showing || visible;
+        }
+        auto& known = outfit_visibility_[AssetKey(body_asset)];
+        for (const auto& [id, visible] : observed) {
+            const auto old = known.find(id);
+            if (old != known.end() && old->second == visible) continue;
+            known[id] = visible;
+            const Name name{static_cast<std::uint32_t>(id), static_cast<std::uint32_t>(id >> 32)};
+            detail += " " + ue_.Spelling(name) + (visible ? "=shown" : "=hidden");
+        }
+        return detail.empty() ? detail : ue_.ObjectName(body_asset) + detail;
+    }
+    bool ApplyManualVisibility(Model& model, Visibility manual) {
+        model.manual_visibility.swap(manual);
+        try {
+            const auto desired = OutfitVisibility(model);
+            ApplyOutfit(model, desired);
+            for (const auto& [key, hidden] : model.hidden_parts) {
+                if (hidden == desired.at(key)) {
+                    model.manual_visibility.swap(manual);
+                    return false;
+                }
+            }
+        } catch (...) {
+            model.manual_visibility.swap(manual);
+            throw;
+        }
+        return true;
+    }
+    Visibility OutfitVisibility(const Model& model) const {
+        auto result = model.manual_visibility;
+        const auto preset = outfit_visibility_.find(model.body_asset);
+        for (const auto& [asset, hidden] : model.hidden_parts) {
+            if (result.contains(asset)) continue;
+            bool visible = true;
+            if (preset != outfit_visibility_.end()) {
+                const auto setting = preset->second.find(asset);
+                if (setting != preset->second.end()) visible = setting->second;
+            }
+            result.emplace(asset, visible);
+        }
+        return result;
+    }
+    unsigned ApplyOutfit(Model& model, const Visibility& visible) {
+        Visibility updates;
+        for (const auto& [asset, hidden] : model.hidden_parts) {
+            const auto setting = visible.find(asset);
+            if (setting == visible.end()) continue;
+            const bool should_hide = !setting->second;
+            if (hidden != should_hide) updates.emplace(asset, should_hide);
+        }
+        if (updates.empty()) return 0;
+        const auto actor = ue_.Resolve(model.actor);
+        if (!actor) return 0;
+        const auto body = ue_.ObjectField(actor, "SkeletalMeshComponent");
+        if (!body || AssetKey(MeshAsset(body)) != model.body_asset) return 0;
+        std::multimap<std::uint64_t, Address> targets;
+        for (const auto component : AttachedChildren(body)) {
+            const auto key = AssetKey(MeshAsset(component));
+            if (updates.contains(key)) targets.emplace(key, component);
+        }
+        unsigned changed{};
+        for (const auto& [key, hidden] : updates) {
+            const auto [begin, end] = targets.equal_range(key);
+            if (begin == end) continue;
+            // Keep BetterPose's source visibility independent from the outfit flag.
+            // Mark the part complete only after both source and replacement succeeded.
+            const auto setHidden = [&](Address target, bool value) {
+                ue_.Call("/Script/Engine.SceneComponent.SetHiddenInGame", target,
+                    [&](Engine::Parameters& p) {
+                        p.Put("NewHidden", value);
+                        p.Put("bPropagateToChildren", false);
+                    });
+            };
+            auto it = begin;
+            try {
+                for (; it != end; ++it) setHidden(it->second, hidden);
+            } catch (...) {
+                while (it != begin) setHidden((--it)->second, !hidden);
+                throw;
+            }
+            model.hidden_parts.at(key) = hidden;
+            ++changed;
+        }
+        return changed;
+    }
+    std::vector<Address> AttachedChildren(Address body) {
         const auto& layout = ue_.data_layout();
         const auto components = ue_.Expect(ue_.Class(body), "AttachChildren", "ArrayProperty", layout.array_size);
         const auto inner = ue_.Layout<Address>(components.field, "farrayProperty.inner");
@@ -834,8 +1250,12 @@ private:
             count < 0 || count > 8192 || capacity < count || (count && !data))
             throw std::runtime_error(localizer.Text("error.follow_retention_failed",
                 "The model could not retain its follow animations"));
-        for (std::int32_t i = 0; i < count; ++i) {
-            const auto component = ue_.Read<Address>(data + std::size_t(i) * sizeof(Address));
+        std::vector<Address> children(count);
+        ue_.Bytes(data, children.data(), children.size() * sizeof(Address));
+        return children;
+    }
+    Address AnimationKeeper(Address body, Name name) {
+        for (const auto component : AttachedChildren(body)) {
             if (component && ue_.Layout<Name>(component, "object.nameOffset") == name &&
                 ue_.IsA(component, "SkeletalMeshComponent")) return component;
         }
@@ -950,6 +1370,7 @@ private:
     std::vector<Character> characters_;
     std::vector<Model> models_;
     std::map<std::uint64_t, Playback> playback_;
+    std::map<std::uint64_t, Visibility> outfit_visibility_;
     FollowTrail trail_;
     std::vector<Vector> formation_slots_;
     Formation formation_{};
