@@ -65,7 +65,7 @@ function(anomaly_add_plugin target)
         ARCHIVE_OUTPUT_DIRECTORY "$<1:${ANOMALY_OUTPUT_DIRECTORY}>"
         PDB_OUTPUT_DIRECTORY "$<1:${ANOMALY_OUTPUT_DIRECTORY}>")
     if(MSVC)
-        target_compile_options(${target} PRIVATE /W4 $<$<COMPILE_LANGUAGE:CXX>:/permissive->)
+        target_compile_options(${target} PRIVATE /W4 /bigobj $<$<COMPILE_LANGUAGE:CXX>:/permissive->)
         if(NOT ANOMALY_C_ONLY)
             target_compile_options(${target} PRIVATE /EHsc)
         endif()
