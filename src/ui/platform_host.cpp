@@ -1,5 +1,6 @@
 #include "anomaly/game_update_gate.hpp"
 #include "platform_host.hpp"
+#include "platform_ui_controls.hpp"
 
 #include "anomaly/host_ui_service.hpp"
 #include "anomaly/embedded_artwork.hpp"
@@ -3373,7 +3374,7 @@ private:
         ImGui::PushStyleColor(ImGuiCol_ButtonActive, ThemeColor(theme.accent_active));
         ImGui::PushStyleColor(ImGuiCol_Text, ThemeColor(theme.inverse_text));
         ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, CapsuleRounding(size));
-        const bool pressed = ImGui::Button(label, size);
+        const bool pressed = ui::CentredButton(label, size);
         ImGui::PopStyleVar();
         ImGui::PopStyleColor(4);
         return pressed;
@@ -3386,14 +3387,14 @@ private:
         ImGui::PushStyleColor(ImGuiCol_ButtonActive, ThemeColorWithAlpha(theme.danger, 0.70f));
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 1.0f, 1.0f, 1.0f));
         ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, CapsuleRounding(size));
-        const bool pressed = ImGui::Button(label, size);
+        const bool pressed = ui::CentredButton(label, size);
         ImGui::PopStyleVar();
         ImGui::PopStyleColor(4);
         return pressed;
     }
 
     [[nodiscard]] bool IconButton(const char* label, const char* tooltip) const {
-        const bool pressed = ImGui::Button(label, Scaled(30.0f, 30.0f));
+        const bool pressed = ui::CentredButton(label, Scaled(30.0f, 30.0f));
         DrawTooltip(tooltip);
         return pressed;
     }
@@ -3464,7 +3465,7 @@ private:
         const ImVec2 button_size = size.x > 0.0f ? size : ImVec2(0.0f, Scaled(30.0f));
         ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, CapsuleRounding(button_size));
         ImGui::BeginDisabled(!enabled);
-        const bool pressed = ImGui::Button(text.c_str(), button_size);
+        const bool pressed = ui::CentredButton(text.c_str(), button_size);
         ImGui::EndDisabled();
         ImGui::PopStyleVar();
         ImGui::PopStyleColor(4);
@@ -4020,7 +4021,7 @@ private:
         ImGui::PopTextWrapPos();
         const std::string open_diagnostics = StableLabel(
             anomaly::MessageId::PluginsOpenDiagnostics, "provider-open-diagnostics");
-        if (ImGui::Button(open_diagnostics.c_str())) {
+        if (ui::CentredButton(open_diagnostics.c_str())) {
             Navigate(Route::Diagnostics);
             model_.State().diagnostics_tab = DiagnosticTab::Overview;
         }
@@ -4111,15 +4112,10 @@ private:
             FieldGlyphPosition(),
             ImGui::GetColorU32(ThemeColor(anomaly::PlatformUiTheme().text_muted)),
             ShellGlyphText(ShellGlyph::Search));
-        {
-            const float field_height = ImGui::GetItemRectSize().y;
-            ImGui::SameLine(0.0f, Scaled(12.0f));
-            ImGui::SetCursorPosY(ImGui::GetCursorPosY() +
-                (field_height - ImGui::GetTextLineHeight()) * 0.5f);
-            const auto& repository = model_.Snapshot().repository;
-            ImGui::TextDisabled("%s", repository.BrowseAvailable()
-                ? DisplayRepositoryState(repository.state) : repository.reason.c_str());
-        }
+        const auto& repository = model_.Snapshot().repository;
+        ui::SameLineCentredText(repository.BrowseAvailable()
+                ? DisplayRepositoryState(repository.state) : repository.reason.c_str(),
+            ImGui::GetColorU32(ImGuiCol_TextDisabled), Scaled(12.0f));
         ImGui::Dummy(Scaled(0.0f, 4.0f));
 
         std::size_t visible{};
@@ -4654,7 +4650,7 @@ private:
                 ImGui::TextUnformatted(no_match.c_str());
                 const std::string clear_search = StableLabel(
                     anomaly::MessageId::PluginsClearSearch, "empty-clear-search");
-                if (ImGui::Button(clear_search.c_str())) {
+                if (ui::CentredButton(clear_search.c_str())) {
                     search_.fill('\0');
                     model_.State().search.clear();
                     focus_plugin_search_ = true;
@@ -4663,7 +4659,7 @@ private:
                 ImGui::TextDisabled("%s", Text(anomaly::MessageId::PluginsNoFilterMatch));
                 const std::string reset_filters = StableLabel(
                     anomaly::MessageId::PluginsResetFilters, "empty-reset-filters");
-                if (ImGui::Button(reset_filters.c_str())) {
+                if (ui::CentredButton(reset_filters.c_str())) {
                     model_.State().plugin_filter = Filter::All;
                     anomaly::ReconcileUiStateSelection(
                         model_.Snapshot(), model_.State(), developer_mode_);
@@ -6281,7 +6277,7 @@ private:
             ImGui::SameLine();
             const std::string view_details = StableLabel(
                 anomaly::MessageId::DiagnosticsViewDetails, "diagnostics-view-operation");
-            if (ImGui::Button(view_details.c_str())) RequestOperationDetailsPopup();
+            if (ui::CentredButton(view_details.c_str())) RequestOperationDetailsPopup();
         } else {
             ImGui::TextDisabled("%s", Text(anomaly::MessageId::DiagnosticsNoCurrentOperations));
         }
@@ -6815,7 +6811,7 @@ private:
         }
         const std::string copy_id = StableLabel(
             anomaly::MessageId::PluginsCopyId, "developer-copy-plugin-id");
-        if (ImGui::Button(copy_id.c_str())) {
+        if (ui::CentredButton(copy_id.c_str())) {
             ImGui::SetClipboardText(plugin.id.c_str());
             status_ = Text(anomaly::MessageId::PluginsIdCopied);
             status_failure_ = false;
@@ -6975,7 +6971,7 @@ private:
         ImGui::TextDisabled("%s", Text(anomaly::MessageId::DeveloperRawRecordsHint));
         const std::string open_logs = StableLabel(
             anomaly::MessageId::DeveloperOpenFullLogs, "developer-open-full-logs");
-        if (ImGui::Button(open_logs.c_str())) OpenPluginLogs(plugin.id);
+        if (ui::CentredButton(open_logs.c_str())) OpenPluginLogs(plugin.id);
     }
 
     void DrawDeveloperNteCompatibility() {
@@ -7394,7 +7390,7 @@ private:
         const std::string add_label = anomaly::StableDisplayLabel(
             "+  " + std::string(Text(anomaly::MessageId::SettingsRepositoriesAdd)),
             "repo-add-channel");
-        if (ImGui::Button(add_label.c_str())) {
+        if (ui::CentredButton(add_label.c_str())) {
             repo_editor_rows_.emplace_back();
         }
         ImGui::EndDisabled();
@@ -7403,14 +7399,14 @@ private:
         const bool dirty = RepositoryEditorDirty();
         ImGui::BeginDisabled(!dirty || repo_editor_save_pending_);
         if (PrimaryButton(StableLabel(anomaly::MessageId::SettingsRepositoriesApply,
-                "repo-apply").c_str(), ImVec2(0.0f, 32.0f))) {
+                "repo-apply").c_str(), Scaled(0.0f, 32.0f))) {
             ApplyRepositoryEditor();
         }
         ImGui::EndDisabled();
         ImGui::SameLine();
         ImGui::BeginDisabled(!dirty || repo_editor_save_pending_);
-        if (ImGui::Button(StableLabel(anomaly::MessageId::SettingsRepositoriesReset,
-                "repo-reset").c_str(), ImVec2(0.0f, 32.0f))) {
+        if (ui::CentredButton(StableLabel(anomaly::MessageId::SettingsRepositoriesReset,
+                "repo-reset").c_str(), Scaled(0.0f, 32.0f))) {
             LoadRepositoryEditor(repo_editor_baseline_);
             repo_editor_status_.clear();
         }
@@ -7576,7 +7572,7 @@ private:
                         dialog_pending = theme_picker_dialog_request_ != nullptr;
                     }
                     ImGui::BeginDisabled(dialog_pending);
-                    if (ImGui::Button(open.c_str())) {
+                    if (ui::CentredButton(open.c_str())) {
                         // Hand the dialog to the picker thread and return, so the
                         // frame finishes and the game keeps rendering.
                         std::scoped_lock lock(theme_layout_write_mutex_);
@@ -7710,7 +7706,7 @@ private:
                     const std::string label = settings_hotkey_capture_ && !settings_hotkey_hide_all_
                         ? Text(anomaly::MessageId::SettingsPressKey)
                         : VirtualKeyName(values.input_menu_toggle);
-                    if (ImGui::Button(label.c_str(), FillAvailableSize(0.0f))) {
+                    if (ui::CentredButton(label.c_str(), FillAvailableSize(0.0f))) {
                         BeginSettingsHotkeyCapture(false);
                     }
                 });
@@ -7720,7 +7716,7 @@ private:
                     const std::string label = settings_hotkey_capture_ && settings_hotkey_hide_all_
                         ? Text(anomaly::MessageId::SettingsPressKey)
                         : VirtualKeyName(values.input_hide_all_toggle);
-                    if (ImGui::Button(label.c_str(), FillAvailableSize(0.0f))) {
+                    if (ui::CentredButton(label.c_str(), FillAvailableSize(0.0f))) {
                         BeginSettingsHotkeyCapture(true);
                     }
                 });
@@ -7898,14 +7894,14 @@ private:
         ImGui::Spacing();
         const std::string keep_editing = StableLabel(
             anomaly::MessageId::CommonKeepEditing, "settings-keep-editing");
-        if (ImGui::Button(keep_editing.c_str())) {
+        if (ui::CentredButton(keep_editing.c_str())) {
             settings_pending_route_.reset();
             ImGui::CloseCurrentPopup();
         }
         ImGui::SameLine();
         const std::string discard = StableLabel(
             anomaly::MessageId::CommonDiscard, "settings-discard-leave");
-        if (ImGui::Button(discard.c_str())) {
+        if (ui::CentredButton(discard.c_str())) {
             const auto route = settings_pending_route_;
             settings_pending_route_.reset();
             DiscardSettingsDraft();
@@ -8158,31 +8154,9 @@ private:
             ImGui::PushStyleColor(ImGuiCol_Text, kClear);
             const bool pressed = ImGui::Button(label.c_str(), button_size);
             ImGui::PopStyleColor(4);
-            // Centre the visible glyphs rather than the font's ascent/descent box.
-            ImFont* const font = ImGui::GetFont();
-            const float font_size = ImGui::GetFontSize();
-            const float font_scale = font_size / font->FontSize;
-            const char* const text_end = ImGui::FindRenderedTextEnd(label.c_str());
-            ImVec2 ink_min(FLT_MAX, FLT_MAX), ink_max(-FLT_MAX, -FLT_MAX);
-            float advance = 0.0f;
-            for (const char* text = label.c_str(); text < text_end;) {
-                unsigned int codepoint{};
-                text += ImTextCharFromUtf8(&codepoint, text, text_end);
-                const ImFontGlyph* const glyph = font->FindGlyph(static_cast<ImWchar>(codepoint));
-                if (glyph->Visible) {
-                    ink_min.x = std::min(ink_min.x, advance + glyph->X0 * font_scale);
-                    ink_min.y = std::min(ink_min.y, glyph->Y0 * font_scale);
-                    ink_max.x = std::max(ink_max.x, advance + glyph->X1 * font_scale);
-                    ink_max.y = std::max(ink_max.y, glyph->Y1 * font_scale);
-                }
-                advance += glyph->AdvanceX * font_scale;
-            }
-            const ImVec2 min = ImGui::GetItemRectMin(), max = ImGui::GetItemRectMax();
-            ImGui::GetWindowDrawList()->AddText(font, font_size,
-                ImVec2((min.x + max.x - ink_min.x - ink_max.x) * 0.5f,
-                    (min.y + max.y - ink_min.y - ink_max.y) * 0.5f),
-                ImGui::GetColorU32(primary ? ThemeColor(theme.inverse_text) : kNoticeInk),
-                label.c_str(), text_end);
+            ui::DrawCentredText(label.c_str(), ImGui::GetItemRectMin(),
+                ImGui::GetItemRectMax(),
+                ImGui::GetColorU32(primary ? ThemeColor(theme.inverse_text) : kNoticeInk));
             return pressed;
         };
         if (notice_button(exit_label, false)) {
@@ -8225,7 +8199,7 @@ private:
             ImGui::PopTextWrapPos();
             const std::string open_diagnostics = StableLabel(
                 anomaly::MessageId::PluginsOpenDiagnostics, "settings-open-diagnostics");
-            if (ImGui::Button(open_diagnostics.c_str())) {
+            if (ui::CentredButton(open_diagnostics.c_str())) {
                 Navigate(Route::Diagnostics);
                 model_.State().diagnostics_tab = DiagnosticTab::Overview;
             }
@@ -8298,7 +8272,7 @@ private:
             ImGui::TextDisabled("%s", no_match.c_str());
             const std::string clear_search = StableLabel(
                 anomaly::MessageId::CommonClearSearch, "settings-clear-search");
-            if (ImGui::Button(clear_search.c_str())) settings_search_.fill('\0');
+            if (ui::CentredButton(clear_search.c_str())) settings_search_.fill('\0');
         }
         ImGui::Dummy(ImVec2(0.0f, FloatingBarClearance()));
         ImGui::PopStyleVar();
@@ -8382,7 +8356,7 @@ private:
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, InkColor(0.085f));
         ImGui::PushStyleColor(ImGuiCol_ButtonActive, InkColor(0.14f));
         const bool discard_pressed =
-            ImGui::Button(discard.c_str(), ImVec2(discard_width, button_height));
+            ui::CentredButton(discard.c_str(), ImVec2(discard_width, button_height));
         ImGui::PopStyleColor(3);
         ImGui::PopStyleVar();
         if (discard_pressed) DiscardSettingsDraft();
@@ -8531,7 +8505,7 @@ private:
         ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX(),
             ImGui::GetWindowContentRegionMax().x - close_size.x - ImGui::GetStyle().FramePadding.x * 2.0f));
         if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
-        if (ImGui::Button(close.c_str())) {
+        if (ui::CentredButton(close.c_str())) {
             operation_details_open_ = false;
             ImGui::CloseCurrentPopup();
         }
@@ -8623,7 +8597,7 @@ private:
         ImGui::SameLine();
         const std::string read = StableLabel(
             anomaly::MessageId::CommonRead, "memory-read");
-        if (ImGui::Button(read.c_str())) read_requested_ = true;
+        if (ui::CentredButton(read.c_str())) read_requested_ = true;
         ImGui::SameLine();
         ImGui::TextDisabled("%s", memory_status_.c_str());
         ImGui::BeginChild("MemoryHex", ImVec2(0, 220), ImGuiChildFlags_Borders);
@@ -8661,7 +8635,7 @@ private:
         ImGui::SameLine();
         const std::string apply = StableLabel(
             anomaly::MessageId::CommonApply, "memory-apply");
-        if (ImGui::Button(apply.c_str())) RequestMemoryWrite();
+        if (ui::CentredButton(apply.c_str())) RequestMemoryWrite();
     }
 
     void SetDeveloperMode(const bool enabled) noexcept {
@@ -8877,7 +8851,7 @@ private:
         ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX(),
             ImGui::GetWindowContentRegionMax().x - footer_width));
         if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
-        const bool cancel = ImGui::Button(cancel_label.c_str(), ImVec2(cancel_width, 0.0f));
+        const bool cancel = ui::CentredButton(cancel_label.c_str(), ImVec2(cancel_width, 0.0f));
         ImGui::SameLine();
         const bool confirm = PrimaryButton(
             action_button_label.c_str(), ImVec2(action_width, 0.0f));
@@ -8934,7 +8908,7 @@ private:
         const std::string uninstall = StableLabel(
             anomaly::MessageId::CommonUninstall, "repository-uninstall-confirm");
         if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
-        if (ImGui::Button(cancel.c_str())) {
+        if (ui::CentredButton(cancel.c_str())) {
             repository_uninstall_plugin_id_.clear();
             repository_uninstall_plugin_name_.clear();
             ImGui::CloseCurrentPopup();
@@ -8996,14 +8970,14 @@ private:
         ImGui::TextDisabled("%s", Text(anomaly::MessageId::DeveloperMemoryIrrecoverable));
         const std::string confirm_write = StableLabel(
             anomaly::MessageId::DeveloperMemoryConfirmWrite, "memory-confirm-write");
-        if (ImGui::Button(confirm_write.c_str())) {
+        if (ui::CentredButton(confirm_write.c_str())) {
             memory_write_requested_ = true;
             ImGui::CloseCurrentPopup();
         }
         ImGui::SameLine();
         const std::string cancel_write = StableLabel(
             anomaly::MessageId::DeveloperMemoryCancelWrite, "memory-cancel-write");
-        if (ImGui::Button(cancel_write.c_str())) {
+        if (ui::CentredButton(cancel_write.c_str())) {
             pending_memory_write_.reset();
             memory_status_ = Text(anomaly::MessageId::DeveloperMemoryWriteCancelled);
             ImGui::CloseCurrentPopup();
