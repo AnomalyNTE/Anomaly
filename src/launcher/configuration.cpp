@@ -1,6 +1,7 @@
 #include "anomaly/launcher/configuration.hpp"
 
 #include <nlohmann/json.hpp>
+#include <TlHelp32.h>
 
 #include <algorithm>
 #include <array>
@@ -8,6 +9,7 @@
 #include <cstdio>
 #include <cwctype>
 #include <fstream>
+#include <memory>
 #include <optional>
 #include <string_view>
 #include <system_error>
@@ -92,6 +94,13 @@ std::wstring Fold(std::wstring value) {
 
 bool NameEquals(const std::filesystem::path& path, const std::wstring_view expected) {
     return Fold(path.filename().wstring()) == Fold(std::wstring(expected));
+}
+
+bool MatchesLauncherName(const std::filesystem::path& path, const NteClient client) {
+    const auto name = Fold(path.filename().wstring());
+    const bool mainland = name == L"ntelauncher.exe";
+    return client == NteClient::MainlandChina ? mainland :
+        !mainland && name.starts_with(L"nte") && name.ends_with(L"launcher.exe");
 }
 
 bool IsRegularFile(const std::filesystem::path& path) noexcept {
@@ -201,30 +210,48 @@ std::filesystem::path ExecutableFromCommand(std::wstring value) {
 
 bool LooksLikeNte(const std::wstring_view value) {
     const std::wstring folded = Fold(std::wstring(value));
-    return folded.find(L"neverness") != std::wstring::npos ||
-        folded == L"\u7570\u74b0" || folded == L"\u5f02\u73af" ||
-        folded.find(L"ntegloballauncher") != std::wstring::npos ||
-        folded.find(L"nte global launcher") != std::wstring::npos ||
-        folded.find(L"ntelauncher") != std::wstring::npos ||
-        folded.find(L"nte launcher") != std::wstring::npos;
+    if (folded.find(L"neverness") != std::wstring::npos ||
+        folded == L"\u7570\u74b0" || folded == L"\u5f02\u73af") {
+        return true;
+    }
+    const auto ascii_alnum = [](const wchar_t c) noexcept {
+        return (c >= L'a' && c <= L'z') || (c >= L'0' && c <= L'9');
+    };
+    for (std::size_t pos = folded.find(L"nte"); pos != std::wstring::npos;
+         pos = folded.find(L"nte", pos + 3)) {
+        if (pos > 0 && ascii_alnum(folded[pos - 1])) continue;
+        if (folded.find(L"launcher", pos + 3) != std::wstring::npos) return true;
+    }
+    return false;
 }
 
 void CollectAppPath(
     SystemLocations& result, const HKEY hive, const REGSAM registry_view,
     const NteClient client) {
-    RegistryKey key;
-    const std::wstring subkey =
-        L"Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\" +
-        std::wstring(LauncherExecutableName(client));
+    RegistryKey paths;
     if (RegOpenKeyExW(
-            hive, subkey.c_str(), 0, KEY_READ | registry_view, key.Put()) != ERROR_SUCCESS) {
+            hive, L"Software\\Microsoft\\Windows\\CurrentVersion\\App Paths", 0,
+            KEY_READ | registry_view, paths.Put()) != ERROR_SUCCESS) {
         return;
     }
-    if (const auto executable = ReadRegistryString(key.Get(), nullptr)) {
-        result.launcher_executables.emplace_back(*executable);
-    }
-    if (const auto path = ReadRegistryString(key.Get(), L"Path")) {
-        result.roots.emplace_back(*path);
+    std::array<wchar_t, 512> name{};
+    for (DWORD index = 0;; ++index) {
+        DWORD length = static_cast<DWORD>(name.size());
+        const LSTATUS enumerated = RegEnumKeyExW(
+            paths.Get(), index, name.data(), &length, nullptr, nullptr, nullptr, nullptr);
+        if (enumerated == ERROR_NO_MORE_ITEMS) break;
+        if (enumerated != ERROR_SUCCESS) continue;
+        const std::wstring subkey(name.data(), length);
+        if (!MatchesLauncherName(subkey, client)) continue;
+        RegistryKey key;
+        if (RegOpenKeyExW(paths.Get(), subkey.c_str(), 0,
+                KEY_READ | registry_view, key.Put()) != ERROR_SUCCESS) continue;
+        if (const auto executable = ReadRegistryString(key.Get(), nullptr)) {
+            result.launcher_executables.emplace_back(*executable);
+        }
+        if (const auto path = ReadRegistryString(key.Get(), L"Path")) {
+            result.roots.emplace_back(*path);
+        }
     }
 }
 
@@ -258,9 +285,8 @@ void CollectUninstallLocations(
         }
         const bool steam_install = std::wstring_view(name.data(), length).starts_with(L"Steam App ");
         if (steam_install && client != NteClient::Global) continue;
-        if (display_icon && NameEquals(ExecutableFromCommand(*display_icon),
-                LauncherExecutableName(client == NteClient::Global
-                    ? NteClient::MainlandChina : NteClient::Global))) continue;
+        if (display_icon && MatchesLauncherName(ExecutableFromCommand(*display_icon),
+                client == NteClient::Global ? NteClient::MainlandChina : NteClient::Global)) continue;
         if (const auto location = ReadRegistryString(entry.Get(), L"InstallLocation")) {
             result.roots.emplace_back(*location);
             // Some Steam uninstall entries have a garbled installation basename.
@@ -272,7 +298,7 @@ void CollectUninstallLocations(
         }
         if (display_icon) {
             const auto executable = ExecutableFromCommand(*display_icon);
-            if (NameEquals(executable, LauncherExecutableName(client))) {
+            if (MatchesLauncherName(executable, client)) {
                 result.launcher_executables.push_back(executable);
             } else if (!executable.empty()) {
                 result.roots.push_back(executable.parent_path());
@@ -307,8 +333,28 @@ void AddNamedRoots(
     for (const auto name : names) roots.push_back(parent / name);
 }
 
+void CollectRunningLaunchers(SystemLocations& result, const NteClient client) {
+    const HANDLE raw_snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (raw_snapshot == INVALID_HANDLE_VALUE) return;
+    const std::unique_ptr<void, decltype(&CloseHandle)> snapshot(raw_snapshot, &CloseHandle);
+    PROCESSENTRY32W entry{.dwSize = sizeof(entry)};
+    if (!Process32FirstW(snapshot.get(), &entry)) return;
+    do {
+        if (!MatchesLauncherName(entry.szExeFile, client)) continue;
+        const std::unique_ptr<void, decltype(&CloseHandle)> process(
+            OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, entry.th32ProcessID), &CloseHandle);
+        if (!process) continue;
+        std::array<wchar_t, 32768> path{};
+        DWORD length = static_cast<DWORD>(path.size());
+        if (QueryFullProcessImageNameW(process.get(), 0, path.data(), &length)) {
+            result.launcher_executables.emplace_back(std::wstring(path.data(), length));
+        }
+    } while (Process32NextW(snapshot.get(), &entry));
+}
+
 SystemLocations CollectSystemLocations(const NteClient client) {
     SystemLocations result;
+    CollectRunningLaunchers(result, client);
     for (const HKEY hive : {HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE}) {
         CollectAppPath(result, hive, KEY_WOW64_64KEY, client);
         CollectAppPath(result, hive, KEY_WOW64_32KEY, client);
@@ -389,6 +435,19 @@ std::optional<std::filesystem::path> FindLauncherExecutable(
                 : root / parent / LauncherExecutableName(client);
             if (IsNteLauncherExecutable(executable, client)) {
                 return executable.lexically_normal();
+            }
+            const auto directory = executable.parent_path();
+            std::error_code error;
+            for (std::filesystem::directory_iterator entries(directory, error), end;
+                 !error && entries != end; entries.increment(error)) {
+                const auto& path = entries->path();
+                if (IsNteLauncherExecutable(path, client)) return path.lexically_normal();
+                // Regional bootstraps can also live in a same-named subdirectory.
+                const auto name = path.filename().wstring() + L".exe";
+                if (MatchesLauncherName(name, client)) {
+                    const auto nested = path / name;
+                    if (IsNteLauncherExecutable(nested, client)) return nested.lexically_normal();
+                }
             }
         }
     }
@@ -643,7 +702,7 @@ bool IsNteGameDirectory(const std::filesystem::path& directory) noexcept {
 bool IsNteLauncherExecutable(
     const std::filesystem::path& executable, const NteClient client) noexcept {
     try {
-        return NameEquals(executable, LauncherExecutableName(client)) &&
+        return MatchesLauncherName(executable, client) &&
             IsRegularFile(executable);
     } catch (...) {
         return false;
@@ -741,15 +800,13 @@ NteClientLaunchCommand ResolveClientLaunchCommand(
         return std::wstring(buffer.data(), length);
     };
 
-    // An install keeps a copy of the bootstrap at its root and the real one, with the update section
-    // that names the client, in the NTELauncher subdirectory. Discovery can land on either, and the
-    // root copy has no Config of its own, so the section is looked for in both places before the
-    // launch is refused. The client is then resolved against whichever directory owns that Config,
-    // because LaunchFilePath is relative to it.
-    const std::array<std::filesystem::path, 2> config_candidates{
-        launcher.parent_path() / kLauncherUpdateConfigFile,
-        launcher.parent_path() / L"NTELauncher" / kLauncherUpdateConfigFile,
-    };
+    // An install can keep a root bootstrap and another copy in a same-named subdirectory. Look for
+    // the update section in both locations and in the legacy NTELauncher subdirectory. Resolve the
+    // client against whichever directory owns that Config, because LaunchFilePath is relative to it.
+    std::vector<std::filesystem::path> config_candidates;
+    AddUnique(config_candidates, launcher.parent_path() / kLauncherUpdateConfigFile);
+    AddUnique(config_candidates, launcher.parent_path() / launcher.stem() / kLauncherUpdateConfigFile);
+    AddUnique(config_candidates, launcher.parent_path() / L"NTELauncher" / kLauncherUpdateConfigFile);
     for (const auto& config_ini : config_candidates) {
         const std::wstring name = read_value(config_ini, L"LaunchFilePath");
         if (name.empty()) continue;
@@ -765,13 +822,13 @@ NteClientLaunchCommand ResolveClientLaunchCommand(
     // window and asks for the game to start -- dies with it, leaving the client running unmanaged and
     // the failure silent. A launcher selected directly, which is how a custom install is pointed at,
     // is still returned as asked.
-    const auto requested = Fold(launcher.filename().wstring());
-    if (requested == Fold(std::wstring(kMainlandLauncherExecutableName)) ||
-        requested == Fold(std::wstring(kGlobalLauncherExecutableName))) {
+    if (MatchesLauncherName(launcher, NteClient::MainlandChina) ||
+        MatchesLauncherName(launcher, NteClient::Global)) {
         command.failure = "the launcher bootstrap at " + WideUtf8(launcher.wstring()) +
-            " names no client: [UPDATE_CONFIG] LaunchFilePath is empty in " +
-            WideUtf8(config_candidates[0].wstring()) + " and " +
-            WideUtf8(config_candidates[1].wstring());
+            " names no valid client in [UPDATE_CONFIG] LaunchFilePath; checked";
+        for (const auto& config_ini : config_candidates) {
+            command.failure += " " + WideUtf8(config_ini.wstring());
+        }
         return command;
     }
     command.executable = launcher;

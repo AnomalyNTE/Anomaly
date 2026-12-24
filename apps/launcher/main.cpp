@@ -1421,10 +1421,6 @@ private:
 
     void InitializePathsImpl() {
         const auto loaded = anomaly::launcher::LoadLauncherConfiguration(configuration_path_);
-        const auto mainland_launcher_processes =
-            anomaly::launcher::EnumerateAttachableProcesses(L"NTELauncher.exe");
-        const auto global_launcher_processes =
-            anomaly::launcher::EnumerateAttachableProcesses(L"NTEGlobalLauncher.exe");
         auto configuration = loaded.configuration;
         if (!configuration.mainland_china.game_directory.empty() &&
             PathsEqual(configuration.mainland_china.game_directory, configuration.global.game_directory)) {
@@ -1436,28 +1432,19 @@ private:
                     anomaly::launcher::NteClient::Global);
             (keep_mainland ? configuration.global : configuration.mainland_china).game_directory.clear();
         }
-        const auto discover = [this, &configuration](
-                                  const anomaly::launcher::NteClient client,
-                                  const auto& launcher_processes) {
+        const auto discover = [this, &configuration](const anomaly::launcher::NteClient client) {
             anomaly::launcher::LauncherDiscoveryOptions options;
             options.client = client;
             options.payload_root = payload_root_;
             options.other_game_directory = client == anomaly::launcher::NteClient::Global
                 ? configuration.mainland_china.game_directory : configuration.global.game_directory;
-            for (const auto& process : launcher_processes) {
-                if (!process.executable_path.empty()) {
-                    options.running_launcher_executables.push_back(process.executable_path);
-                }
-            }
             return anomaly::launcher::DiscoverLauncherConfiguration(
                 client == anomaly::launcher::NteClient::Global
                     ? configuration.global : configuration.mainland_china,
                 options);
         };
-        configuration.mainland_china = discover(
-            anomaly::launcher::NteClient::MainlandChina, mainland_launcher_processes);
-        configuration.global = discover(
-            anomaly::launcher::NteClient::Global, global_launcher_processes);
+        configuration.mainland_china = discover(anomaly::launcher::NteClient::MainlandChina);
+        configuration.global = discover(anomaly::launcher::NteClient::Global);
         // A launcher that stores no language yet follows the one its runtime ini already names,
         // which is what an installation upgraded from an older build has. From here on the
         // configuration owns the value and the ini is only the seed.
@@ -2535,11 +2522,10 @@ std::optional<std::filesystem::path> ChooseGameDirectory(
     return result;
 }
 
-// The file name the selected client's official launcher ships under. The two installs are separate programs
-// with separate launchers, so a label that names one of them has to name the one this client actually starts.
+// Regional launchers share the international client slot.
 const char* ClientLauncherFileName(const anomaly::launcher::NteClient client) noexcept {
     return client == anomaly::launcher::NteClient::Global
-        ? "NTEGlobalLauncher.exe" : "NTELauncher.exe";
+        ? "NTE*Launcher.exe" : "NTELauncher.exe";
 }
 
 
@@ -2607,7 +2593,7 @@ std::optional<std::filesystem::path> ChooseLauncherExecutable(
     const std::wstring executable_filter = Utf8Wide(
         translator.Text(anomaly::MessageId::LauncherDialogExecutableFilter));
     const wchar_t* launcher_name = client == anomaly::launcher::NteClient::Global
-        ? L"NTEGlobalLauncher.exe" : L"NTELauncher.exe";
+        ? L"NTE*Launcher.exe" : L"NTELauncher.exe";
     const wchar_t* launcher_label = client == anomaly::launcher::NteClient::Global
         ? L"NTE Global Launcher" : L"NTE Launcher";
     const COMDLG_FILTERSPEC filters[]{

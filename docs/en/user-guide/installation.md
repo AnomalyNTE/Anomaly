@@ -53,13 +53,13 @@ Inject mode leaves your game directory untouched. You don't need to copy `Anomal
 1. Close any older `AnomalyLauncher.exe` that is still running.
 2. Run the extracted `AnomalyLauncher.exe` (allow the UAC prompt if it appears).
 3. On the **Launch** page, check both paths (use the button on the right to reselect if auto-detection missed):
-   - **Launcher directory**: points to the official `NTELauncher.exe`.
+   - **Launcher directory**: select `NTELauncher.exe` for Mainland China, or an `NTE*Launcher.exe` regional launcher for Global, including Taiwan's `NTETWLauncher.exe`. Auto-detection checks saved paths, running launchers, the registry and common install locations, then looks nearby for a game directory containing `HTGame.exe`.
    - **Game directory**: points to the **folder that directly contains `HTGame.exe`**, not the top-level game install root. Typically:
      ```text
      Neverness To Everness\Client\WindowsNoEditor\HT\Binaries\Win64\
      ```
 4. Keep the default **Inject mode** selected and click the button that matches your game state:
-   - **Game is not running**: click **Launch and attach** — the launcher starts `NTELauncher.exe` and attaches to the newly launched `HTGame.exe`.
+   - **Game is not running**: click **Launch and attach** — Anomaly starts the selected official launcher and attaches to the newly launched `HTGame.exe`.
    - **Game is already running**: click **Inject into running process** — injects Core without restarting the game (if injection fails, the game keeps running untouched).
 5. Enter the game and press **`Insert`** to open the Anomaly menu.
 

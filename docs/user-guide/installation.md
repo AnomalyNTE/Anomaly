@@ -53,7 +53,7 @@ Anomaly\
 1. 如果旧版 `AnomalyLauncher.exe` 还在运行，先关闭它。
 2. 运行解压出来的 `AnomalyLauncher.exe`（弹出 UAC 提示时点允许）。
 3. 在顶部的 **启动** 页面检查两个路径（自动识别不对时，点右侧按钮重选）：
-   - **启动器目录**：指向官方 `NTELauncher.exe`。
+   - **启动器目录**：国服选择官方 `NTELauncher.exe`；国际服支持 `NTE*Launcher.exe`，包括台服 `NTETWLauncher.exe`。启动器会从已保存路径、运行中的启动器、注册表和常见安装位置发现启动器，再在附近查找实际包含 `HTGame.exe` 的游戏目录。
    - **游戏目录**：指向**直接包含 `HTGame.exe` 的文件夹**，不要选游戏安装根目录。常见路径如下：
      ```text
      Neverness To Everness\Client\WindowsNoEditor\HT\Binaries\Win64\
