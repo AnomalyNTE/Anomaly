@@ -11,7 +11,7 @@
 namespace character_flight {
 using namespace anomaly::sdk;
 constexpr auto Id="mou-mou-sama.nte-free-fly";
-constexpr auto Version="1.7.0";
+constexpr auto Version="1.7.1";
 bool Same(AnomalyGenerationHandleV1 a,AnomalyGenerationHandleV1 b) {return a.id && a.id==b.id && a.generation==b.generation;}
 bool Key(const AnomalyInputSnapshotV1& input,unsigned vk) {return (input.keys[vk/8]&(1u<<(vk%8)))!=0;}
 bool Focused() {DWORD pid{};GetWindowThreadProcessId(GetForegroundWindow(),&pid);return pid==GetCurrentProcessId();}
@@ -47,13 +47,25 @@ struct Context {
     std::mutex mutex;
     Display display;
     static void Toggle(void* raw) noexcept {static_cast<Context*>(raw)->request=2;}
-    void Publish(Vector position={}) {std::scoped_lock lock(mutex);display={status,position,flight.Active()};}
-    void End(Status why) {
+    void Publish(Vector position={}) {std::scoped_lock lock(mutex);display={status,position,flight.Enabled()};}
+    void End(Status why,bool keep_enabled=false) {
         const bool owned=flight.Owned();
-        status=flight.End() ? why : Status::Restoring;
+        const auto saved=owned ? std::optional<SavedState>(*flight.Saved()) : std::nullopt;
+        // A manual off request can arrive before Update notices the new pawn.
+        // Apply the same collision handover rule on every restoration path.
+        if (saved && !saved->inactive_capsule && player && player->get_object_handles) {
+            AnomalyGenerationHandleV1 pawn{},controller{};
+            if (Succeeded(player->get_object_handles(player->user,&pawn,&controller))) {
+                const auto current=access.engine.Resolve(pawn);
+                if (current && !(current==saved->pawn)) flight.RetirePawn();
+            }
+        }
+        action_input.Release();
+        status=(keep_enabled ? flight.Suspend() : flight.End()) ? why : Status::Restoring;
         motion.Reset();driving_check.Reset();
+        if (!keep_enabled) world={};
         if (!flight.Owned()) {
-            world={};flight_input={};anchored=false;action_input.Release();
+            flight_input={};anchored=false;
             if (owned && access.engine.core && access.engine.core->log) {
                 const auto counts=action_input.Counts();
                 const auto message="CharacterFlight: restored; suppressed input_jump="+std::to_string(counts[0])+" sprint="+
@@ -184,38 +196,57 @@ void ANOMALY_CALL Update(void* raw,double seconds) noexcept {
         FrameMeasurement measurement(ctx);
         ctx.store.Schedule();
         const int request=ctx.request.exchange(0);
-        bool begin=request==1 || (request==2 && !ctx.flight.Owned());
-        if (request==-1 || (request==2 && ctx.flight.Owned())) {ctx.End(Status::Off);begin=false;}
-        if (ctx.flight.Owned() && !ctx.flight.Active()) {ctx.End(Status::Off);ctx.Publish();return;}
-        if (!begin && !ctx.flight.Active()) {ctx.Publish();return;}
+        if (request==-1 || (request==2 && ctx.flight.Enabled())) {ctx.End(Status::Off);ctx.Publish();return;}
+        if (request==1 || request==2) ctx.flight.Enable();
+        if (ctx.flight.Owned() && !ctx.flight.Active()) {
+            ctx.End(ctx.flight.Enabled() ? Status::ChangingCharacter : Status::Off,ctx.flight.Enabled());
+            ctx.Publish();return;
+        }
+        if (!ctx.flight.Enabled()) {ctx.Publish();return;}
         AnomalyNteSessionSnapshotV1 session{sizeof(session)};
         AnomalyGenerationHandleV1 pawn_handle{},controller_handle{};
-        if (!Succeeded(ctx.session->snapshot(ctx.session->user,&session)) || session.state!=ANOMALY_NTE_SESSION_V1_WORLD_READY ||
-            !Succeeded(ctx.player->get_object_handles(ctx.player->user,&pawn_handle,&controller_handle))) {ctx.End(Status::NoPlayer);ctx.Publish();return;}
-        auto& access=ctx.access;const auto pawn=access.engine.Resolve(pawn_handle),controller=access.engine.Resolve(controller_handle);
-        if (ctx.flight.Active() && (!Same(ctx.world,session.world) || !(ctx.flight.Saved()->pawn==pawn) || !(ctx.flight.Saved()->controller==controller))) {
-            ctx.End(Status::SceneChanged);ctx.Publish();return;
+        if (!Succeeded(ctx.session->snapshot(ctx.session->user,&session)) || session.state!=ANOMALY_NTE_SESSION_V1_WORLD_READY) {ctx.End(Status::NoPlayer);ctx.Publish();return;}
+        if (ctx.world.id && !Same(ctx.world,session.world)) {ctx.End(Status::SceneChanged);ctx.Publish();return;}
+        ctx.world=session.world;
+        if (!Succeeded(ctx.player->get_object_handles(ctx.player->user,&pawn_handle,&controller_handle))) {
+            ctx.status=Status::ChangingCharacter;ctx.motion.Reset();ctx.Publish();return;
         }
+        auto& access=ctx.access;const auto pawn=access.engine.Resolve(pawn_handle),controller=access.engine.Resolve(controller_handle);
+        if (!pawn || !controller) {ctx.status=Status::ChangingCharacter;ctx.motion.Reset();ctx.Publish();return;}
+        const auto player_input=access.PlayerInput(controller);
+        const auto movement=access.Movement(pawn);
+        if (ctx.flight.Active() && (!(ctx.flight.Saved()->pawn==pawn) || !(ctx.flight.Saved()->controller==controller) ||
+            !(ctx.flight.Saved()->movement==movement) || !(player_input==ctx.flight_input))) {
+            if (!(ctx.flight.Saved()->pawn==pawn)) ctx.flight.RetirePawn();
+            // Restore the old snapshot before Capture can replace its field layout.
+            ctx.End(Status::ChangingCharacter,true);
+            ctx.Publish();return;
+        }
+        if (!player_input || !movement || !access.Capsule(pawn)) {ctx.End(Status::ChangingCharacter,true);ctx.Publish();return;}
+        const bool begin=!ctx.flight.Active();
         if (!access.Bind()) {ctx.End(Status::Incompatible);ctx.Publish();return;}
-        if (!pawn || !controller) {ctx.End(Status::NoPlayer);ctx.Publish();return;}
+        // Let native switching finish releasing the new character's input lock.
+        // Capturing that temporary lock would restore it again on flight exit.
+        if (begin && ctx.flight.HandoverPending() && !access.CanResume(pawn)) {
+            ctx.status=Status::ChangingCharacter;ctx.Publish();return;
+        }
         if (begin && (!access.engine.IsA(pawn,"HTPlayerCharacter") || !access.engine.IsA(controller,"HTPlayerController"))) {ctx.End(Status::Incompatible);ctx.Publish();return;}
         const bool check_driving=ctx.driving_check.Due(begin ? 0 : seconds);
         if ((begin || check_driving) && access.Driving(controller)) {ctx.End(Status::Driving);ctx.Publish();return;}
         if (begin) {
             ctx.status=Status::Starting;
             if (!access.Position(pawn,ctx.anchor)) {ctx.End(Status::Failed);ctx.Publish();return;}
-            const auto player_input=access.PlayerInput(controller);
             if (!ctx.action_input.MatchesPlayerInput(access.engine,player_input) ||
                 !ctx.action_input.Hold(pawn,controller,player_input)) {ctx.End(Status::Incompatible);ctx.Publish();return;}
             ctx.flight_input=player_input;
             if (!ctx.flight.Begin(pawn,controller,ctx.noclip)) {ctx.End(Status::Failed);ctx.Publish();return;}
             ctx.motion.Reset();
             ctx.moving_timing={};ctx.hover_timing={};
-            ctx.world=session.world;ctx.anchored=true;
+            // Native enter/mode setters can adjust the actor's position.
+            ctx.world=session.world;ctx.anchored=false;
         }
         if (!ctx.flight.Tick(ctx.noclip)) {ctx.End(Status::Failed);ctx.Publish();return;}
-        const auto player_input=access.PlayerInput(controller);
-        if (!(player_input==ctx.flight_input)) {ctx.End(Status::Incompatible);ctx.Publish();return;}
+        if (!(access.PlayerInput(controller)==ctx.flight_input)) {ctx.End(Status::ChangingCharacter,true);ctx.Publish();return;}
         AnomalyInputSnapshotV1 input{sizeof(input)};unsigned keys{};
         const bool focused=Focused();const auto input_result=ctx.input->snapshot(ctx.input->user,&input);
         if (focused && Succeeded(input_result) &&
@@ -236,7 +267,7 @@ void ANOMALY_CALL Update(void* raw,double seconds) noexcept {
         if (!ctx.anchored) {ctx.anchor=position;ctx.anchored=true;}
         const double drift=Length(Vector{position[0]-ctx.anchor[0],position[1]-ctx.anchor[1],position[2]-ctx.anchor[2]});
         if (Length(delta)>0 || drift>0.01) {
-            Vector target=ctx.anchor;for (size_t i=0;i<3;++i) target[i]+=delta[i];
+            const auto target=FlightTarget(position,ctx.anchor,delta);
             Vector actual{};
             if (!access.Move(pawn,target,ctx.noclip,actual)) {ctx.End(Status::Failed);ctx.Publish();return;}
             if (Length(Vector{actual[0]-target[0],actual[1]-target[1],actual[2]-target[2]})>1) {ctx.status=Status::Blocked;ctx.motion.Reset();}
@@ -269,6 +300,7 @@ void ANOMALY_CALL Draw(void* raw,const AnomalyUiServiceV1* ui) noexcept try {
             case Status::Starting:key="status.starting";fallback="Preparing character state";break;
             case Status::Flying:key="status.flying";fallback="Flying";break;
             case Status::Restoring:key="status.restoring";fallback="Restoring character state";break;
+            case Status::ChangingCharacter:key="status.changing_character";fallback="Changing character; flight will resume when ready";break;
             case Status::NoPlayer:key="status.no_player";fallback="Enter the game world first";break;
             case Status::Driving:key="status.driving";fallback="Leave the vehicle before starting flight";break;
             case Status::SceneChanged:key="status.scene_changed";fallback="Player or scene changed; flight stopped";break;

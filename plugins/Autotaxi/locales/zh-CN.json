@@ -50,19 +50,19 @@
     "encounter.unsupported": "当前游戏接口暂不支持角色预选；出租车自动完成功能仍可使用",
     "encounter.too_late": "请先完成当前订单，在下一次乘客生成前预选角色",
     "encounter.ineligible": "该角色已不符合偶遇条件，请刷新名单",
-    "encounter.armed": "已预选下一次乘客：{0}请在游戏内开始接单",
+    "encounter.armed": "已预选下一次乘客：{0}，请在游戏内开始接单",
     "encounter.unavailable_now": "所选角色已不可遇，或已有其他预选设置；请刷新后重试",
     "encounter.generated": "游戏已选择乘客：{0}请确认实际人物，并在游戏内完成偶遇",
     "encounter.not_selected": "游戏未选择所预选的角色，尚未确认偶遇完成",
     "encounter.cancelled": "已取消乘客角色预选",
     "encounter.queue_cleared": "已取消乘客角色预选，自动队列已清空",
     "encounter.scope_changed": "玩家、场景或出租车已变化，预选已取消，请刷新名单",
-    "encounter.queued": "{0} 已加入自动队列（剩余 {1}）开始接单后按顺序逐个使用",
+    "encounter.queued": "{0} 已加入自动队列（剩余 {1}），开始接单后按顺序逐个使用",
     "encounter.queue_removed": "{0} 已从自动队列移除",
-    "encounter.auto_armed": "自动预选队列中的角色：{0}（队列剩余 {1}）开始接单即可使用",
-    "encounter.armed_tag": "（已武装）",
+    "encounter.auto_armed": "自动预选队列中的角色：{0}（队列剩余 {1}），开始接单即可使用",
+    "encounter.armed_tag": "（已预选）",
     "encounter.queue": "自动队列：{0}",
     "encounter.queue_none": "空",
-    "encounter.queue_ineligible_today": "队列中的角色今天都不可遇队列已保留，明天再试或重新勾选"
+    "encounter.queue_ineligible_today": "队列中的角色今天都不可遇，队列已保留，明天再试或重新勾选"
   }
 }

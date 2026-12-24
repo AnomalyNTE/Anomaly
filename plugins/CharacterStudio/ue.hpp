@@ -438,6 +438,79 @@ public:
         if (target) *target = function;
         return functions_.insert_or_assign(path, std::move(result)).first->second;
     }
+    struct ReflectedParam {
+        const char* name;
+        const char* type;
+        std::size_t size;
+    };
+    Function& BindReflected(const std::string& path, std::initializer_list<ReflectedParam> specs) {
+        if (auto found = functions_.find(path); found != functions_.end()) {
+            if (Resolve(found->second.handle)) return found->second;
+        }
+        const auto function = Find(path);
+        if (!IsA(function, "Function"))
+            throw std::runtime_error(
+                localizer.Text("error.not_ufunction", "The target is not a UFunction"));
+        Function result;
+        result.handle = Pin(function);
+        result.path = path;
+        const auto count = Layout<std::uint8_t>(function, "ufunction.numParms");
+        const auto size = Layout<std::uint16_t>(function, "ufunction.parmsSize");
+        const auto ret = Layout<std::uint16_t>(function, "ufunction.returnValueOffset");
+        const auto flags = Layout<std::uint32_t>(function, "ufunction.flags");
+        if (!result.handle.id || size > 1024 || count != specs.size() ||
+            !(flags & Offset("ufunction.nativeFlag")) || (flags & 0x40u))
+            throw std::runtime_error(
+                localizer.Text("error.not_ufunction", "The target is not a UFunction"));
+        std::size_t end{};
+        std::uint16_t expected_return = 0xffff;
+        for (const auto& param : specs) {
+            auto field = Expect(function, param.name, param.type, param.size);
+            if (field.offset < 0 || static_cast<std::size_t>(field.offset) > size ||
+                static_cast<std::size_t>(field.size) > size - static_cast<std::size_t>(field.offset))
+                throw std::runtime_error(
+                    localizer.Text("error.not_ufunction", "The target is not a UFunction"));
+            for (const auto& [unused, previous] : result.fields) {
+                static_cast<void>(unused);
+                if (field.offset < previous.offset + previous.size && previous.offset < field.offset + field.size)
+                    throw std::runtime_error(
+                        localizer.Text("error.not_ufunction", "The target is not a UFunction"));
+            }
+            if (std::string_view(param.name) == "ReturnValue")
+                expected_return = static_cast<std::uint16_t>(field.offset);
+            end = std::max(end, static_cast<std::size_t>(field.offset) + static_cast<std::size_t>(field.size));
+            result.fields.emplace(param.name, std::move(field));
+        }
+        if (end != size || ret != expected_return)
+            throw std::runtime_error(
+                localizer.Text("error.not_ufunction", "The target is not a UFunction"));
+        result.size = size;
+        return functions_.insert_or_assign(path, std::move(result)).first->second;
+    }
+    template<class Visitor> void ForEachNamedObject(std::uint32_t nameIndex, Visitor&& visit) {
+        if (!nameIndex) return;
+        const auto header = ReadObjectHeader();
+        if (header.count <= 0 || header.chunk_count <= 0 || !header.chunks) return;
+        const auto& o = objects_;
+        const auto nameOff = Offset("object.nameOffset");
+        const std::uint32_t total = static_cast<std::uint32_t>(std::min<std::int32_t>(header.count, 2000000));
+        std::vector<std::uint8_t> chunkBuf(o.chunk_size * o.item_stride);
+        for (std::uint32_t c = 0; c < static_cast<std::uint32_t>(header.chunk_count); ++c) {
+            const std::uint32_t start = c * static_cast<std::uint32_t>(o.chunk_size);
+            if (start >= total) break;
+            const std::uint32_t n = std::min<std::uint32_t>(static_cast<std::uint32_t>(o.chunk_size), total - start);
+            const auto chunkAddr = Read<Address>(header.chunks + c * sizeof(Address));
+            if (!chunkAddr) continue;
+            if (!process_.Read(chunkAddr, chunkBuf.data(), n * o.item_stride)) continue;
+            for (std::uint32_t i = 0; i < n; ++i) {
+                const auto obj = Buffered<Address>(chunkBuf.data(), i * o.item_stride + o.object);
+                if (!obj) continue;
+                std::uint32_t idx{};
+                if (!process_.Read(obj + nameOff, &idx, sizeof(idx)) || idx != nameIndex) continue;
+                if (!visit(obj)) return;
+            }
+        }
+    }
     class Parameters {
     public:
         Parameters(Function& function, const anomaly::sdk::Localizer& l10n)

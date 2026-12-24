@@ -19,6 +19,7 @@
     "status.starting": "正在备份人物状态",
     "status.flying": "飞行中",
     "status.restoring": "正在还原人物状态",
+    "status.changing_character": "正在切换人物，就绪后自动继续飞行",
     "status.no_player": "请先进入游戏世界",
     "status.driving": "请先离开载具",
     "status.scene_changed": "人物或场景发生变化，飞行已停止",
