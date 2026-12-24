@@ -1,0 +1,47 @@
+{
+  "schemaVersion": 1,
+  "game": "nte",
+  "module": "HTGame.exe",
+  "section": ".text",
+  "contract": "custom-phone-native-v1",
+  "layout": {
+    "RegistryItems": 16,
+    "RegistryCount": 36,
+    "ChunkSize": 65536,
+    "ItemStride": 24,
+    "ItemObject": 0,
+    "ItemSerial": 16,
+    "ObjectFlags": 8,
+    "ObjectIndex": 12,
+    "ObjectClass": 16,
+    "ObjectName": 24,
+    "ObjectOuter": 32,
+    "ClassDefaultObject": 272,
+    "StructSuper": 64,
+    "StructProperties": 112,
+    "PropertyName": 32,
+    "PropertySize": 52,
+    "PropertyOffset": 68,
+    "PropertyNext": 72,
+    "PropertyInner": 120,
+    "BoolByteOffset": 113,
+    "BoolFieldMask": 115,
+    "FunctionFlags": 176,
+    "FunctionSize": 182,
+    "RegistryRipOffset": 3,
+    "RegistryInstructionSize": 7,
+    "RegistrySubtract": 16
+  },
+  "symbols": [
+    {
+      "name": "Objects",
+      "candidates": [
+        {
+          "pattern": "48 8B 05 ?? ?? ?? ?? 48 8B 0C C8 48 8B 04 D1 C3 33 C0 48 8B 00 C3",
+          "entry": "48 8B 05",
+          "values": {}
+        }
+      ]
+    }
+  ]
+}
