@@ -12,5 +12,5 @@ inline bool Valid(const Settings& value) {
     return value.speed>=MinSpeed && value.speed<=MaxSpeed && (!value.toggle.key || Bindable(value.toggle.key)) &&
         !(value.toggle.modifiers&~Modifiers);
 }
-enum class Status {Off,Starting,Flying,Restoring,NoPlayer,Driving,SceneChanged,CameraMissing,Incompatible,Failed,Blocked,NotFocused,InputCaptured,InputUnavailable};
+enum class Status {Off,Starting,Flying,Restoring,ChangingCharacter,NoPlayer,Driving,SceneChanged,CameraMissing,Incompatible,Failed,Blocked,NotFocused,InputCaptured,InputUnavailable};
 } // namespace character_flight
