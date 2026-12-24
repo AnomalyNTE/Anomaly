@@ -32,13 +32,19 @@ struct Row {
     std::string skins;                // the variants inside those categories, shown on the mod's row
     bool enabled{}, disabled{}, complete{};
     std::uint64_t revision{};
+    std::uint32_t hot_state{};
     bool operator==(const Row&) const = default;
 };
 struct RowCollection { std::vector<Row> values; bool failed{}; };
 struct AssetCollection { std::set<std::string> values; bool failed{}; };
 enum class Kind { Toggle, ReloadWorld };
 struct Action { Kind kind; std::vector<std::string> keys; bool enabled{}; };
-struct Prepared { bool reload_world{}; std::vector<std::string> packages; AnomalyGenerationHandleV1 transaction{}; };
+struct Prepared {
+    bool reload_world{};
+    std::vector<std::string> packages;
+    AnomalyGenerationHandleV1 transaction{};
+    bool keep_mount_error{};
+};
 
 struct Context {
     Localizer localizer;
@@ -52,7 +58,7 @@ struct Context {
     bool stopping{true}, busy{}, compatibility{}, profile_valid{}, services_ready{}, visual_ready{}, catalog_seen{};
     bool settings_ready{}, group_by_folder{}, saved_group_by_folder{}, settings_save_failed{};
     const AnomalyNteSessionServiceV1* session{};
-    std::set<std::string> pending_visual;
+    std::map<std::string, std::set<std::string>> pending_visual;
     std::map<std::string, std::set<std::string>> visual_index;
     std::vector<Row> rows;
     std::optional<Action> action;
@@ -184,7 +190,9 @@ int ANOMALY_CALL Collect(void* user, const AnomalyModEntryV1* entry) noexcept {
             classification.first, classification.second,
             entry->enabled != 0, entry->disabled_files != 0, entry->index_complete != 0,
             entry->struct_size >= offsetof(AnomalyModEntryV1, catalog_revision) + sizeof(entry->catalog_revision)
-                ? entry->catalog_revision : 0});
+                ? entry->catalog_revision : 0,
+            entry->struct_size >= offsetof(AnomalyModEntryV1, hot_state) + sizeof(entry->hot_state)
+                ? entry->hot_state : 0});
         return 1;
     } catch (...) { result.failed = true; return 0; }
 }
@@ -277,7 +285,8 @@ void ANOMALY_CALL Worker(void*, AnomalyGenerationHandleV1) noexcept {
             }
         }
 
-        bool ok = true, synchronized = false;
+        bool ok = true;
+        std::optional<AnomalyStatusV1> synchronized;
         if (action && action->kind == Kind::Toggle) {
             ok = false;
             std::string save_error;
@@ -297,9 +306,8 @@ void ANOMALY_CALL Worker(void*, AnomalyGenerationHandleV1) noexcept {
                 g.status.clear();
             }
             if (ok) {
-                const auto mounted = g.mods->synchronize(g.mods->user);
-                synchronized = mounted.code == 0; ok = synchronized;
-                if (!ok) ReportMountFailure(mounted);
+                synchronized = g.mods->synchronize(g.mods->user);
+                if (synchronized->code) ReportMountFailure(*synchronized);
                 else if (all_saved) LocalizedStatus("status.saved", "Applied");
             }
         }
@@ -318,41 +326,49 @@ void ANOMALY_CALL Worker(void*, AnomalyGenerationHandleV1) noexcept {
 
         if (listed && !compatibility) {
             const bool replaced = !previous.empty() && !rows.empty() && previous.front().revision != rows.front().revision;
-            std::unordered_map<std::string_view, bool> previous_enabled;
-            previous_enabled.reserve(previous.size());
-            for (const auto& old : previous) previous_enabled.emplace(old.key, old.enabled);
+            std::unordered_map<std::string_view, const Row*> previous_rows;
+            previous_rows.reserve(previous.size());
+            for (const auto& old : previous) previous_rows.emplace(old.key, &old);
             std::unordered_set<std::string_view> current_keys;
             current_keys.reserve(rows.size());
             bool index_failed{};
             for (const auto& row : rows) {
                 current_keys.insert(row.key);
-                const auto old = previous_enabled.find(row.key);
+                const auto old = previous_rows.find(row.key);
                 // First discovery establishes the selection/index baseline. Startup-enabled mods
                 // are already handled by mounting; only subsequent changes need a live refresh.
-                const bool changed = g.catalog_seen &&
-                    (old == previous_enabled.end() ? row.enabled : old->second != row.enabled);
+                const auto* prior = old == previous_rows.end() ? nullptr : old->second;
+                // A Launcher edit invalidates the previous result before synchronize.
+                // Include previously blocked dependents in the refresh candidates;
+                // the post-sync result below decides whether they actually recovered.
+                const bool retry = prior && row.enabled &&
+                    (prior->hot_state == ANOMALY_MOD_HOT_V1_FAILED ||
+                     prior->hot_state == ANOMALY_MOD_HOT_V1_RELOAD_REQUIRED) &&
+                    (row.hot_state == ANOMALY_MOD_HOT_V1_APPLIED ||
+                     (!busy && row.hot_state == ANOMALY_MOD_HOT_V1_UNKNOWN));
+                const bool changed = g.catalog_seen && (prior ? prior->enabled != row.enabled || retry : row.enabled);
                 const bool refresh = changed || (replaced && row.enabled);
                 if (!replaced && !changed && g.visual_index.contains(row.key)) continue;
                 if (refresh) if (const auto cached = g.visual_index.find(row.key); cached != g.visual_index.end())
-                    g.pending_visual.insert(cached->second.begin(), cached->second.end());
+                    g.pending_visual[row.key].insert(cached->second.begin(), cached->second.end());
                 AssetCollection assets;
                 if (!row.complete || g.mods->assets(g.mods->user, StringView(row.key), CollectAsset, &assets).code || assets.failed) {
                     g.visual_index.erase(row.key);
-                    if (refresh) index_failed = true;
+                    if (refresh) { g.pending_visual.erase(row.key); index_failed = true; }
                     continue;
                 }
-                if (refresh) g.pending_visual.insert(assets.values.begin(), assets.values.end());
+                if (refresh && !assets.values.empty())
+                    g.pending_visual[row.key].insert(assets.values.begin(), assets.values.end());
                 g.visual_index[row.key] = std::move(assets.values);
             }
             if (g.catalog_seen) for (const auto& old : previous)
                 if (!current_keys.contains(old.key)) {
                     if (old.enabled) if (const auto cached = g.visual_index.find(old.key); cached != g.visual_index.end())
-                        g.pending_visual.insert(cached->second.begin(), cached->second.end());
+                        g.pending_visual[old.key].insert(cached->second.begin(), cached->second.end());
                     g.visual_index.erase(old.key);
                 }
             g.catalog_seen = true;
-            if (index_failed) {
-                g.pending_visual.clear();
+            if (index_failed && (!synchronized || !synchronized->code)) {
                 LocalizedStatus("status.visual_unavailable", "Local refresh unavailable; reload world");
             }
         }
@@ -381,13 +397,40 @@ void ANOMALY_CALL Worker(void*, AnomalyGenerationHandleV1) noexcept {
             if (g.busy) auto_visual = false; else g.busy = true;
         }
         if (auto_visual) {
-            const auto mounted = synchronized ? Ok() : g.mods->synchronize(g.mods->user);
-            if (!mounted.code && visual_ready) {
-                Prepared value;
-                value.packages.assign(g.pending_visual.begin(), g.pending_visual.end());
-                prepared = std::move(value);
-            } else if (mounted.code) ReportMountFailure(mounted);
-            else LocalizedStatus("status.visual_unavailable", "Local refresh unavailable; reload world");
+            const auto mounted = synchronized ? *synchronized : g.mods->synchronize(g.mods->user);
+            if (mounted.code) {
+                if (!synchronized) {
+                    ReportMountFailure(mounted);
+                    // Launcher edits are first observed before synchronize. Read the
+                    // results of this pass before deciding which assets can refresh.
+                    RowCollection current;
+                    if (g.mods->enumerate(g.mods->user, Collect, &current).code || current.failed)
+                        g.pending_visual.clear();
+                    else {
+                        std::unordered_map<std::string_view, const Row*> by_key;
+                        for (const auto& row : current.values) by_key.emplace(row.key, &row);
+                        for (auto& row : rows) {
+                            const auto it = by_key.find(row.key);
+                            row.hot_state = it != by_key.end() && it->second->revision == row.revision &&
+                                it->second->enabled == row.enabled ? it->second->hot_state : 0;
+                        }
+                    }
+                }
+                // Old hosts have no per-mod result: keep the original fail-closed behavior.
+                std::erase_if(g.pending_visual, [&](const auto& item) {
+                    return std::none_of(rows.begin(), rows.end(), [&](const auto& row) {
+                        return row.key == item.first && row.hot_state == ANOMALY_MOD_HOT_V1_APPLIED;
+                    });
+                });
+            }
+            if (!g.pending_visual.empty()) {
+                if (visual_ready) {
+                    std::set<std::string> packages;
+                    for (auto& [key, assets] : g.pending_visual) packages.merge(assets);
+                    if (!packages.empty()) prepared = Prepared{false, {packages.begin(), packages.end()}, {},
+                        mounted.code != 0 && mounted.code != ANOMALY_STATUS_V1_CONFLICT};
+                } else LocalizedStatus("status.visual_unavailable", "Local refresh unavailable; reload world");
+            }
             g.pending_visual.clear();
         }
         {
@@ -464,9 +507,13 @@ void ANOMALY_CALL Update(void*, double) noexcept {
         if (prepared && !prepared->reload_world) {
             const auto result = g.visual.Run(prepared->packages);
             switch (result) {
-            case Visual::Result::Updated: LocalizedStatus("status.visual_updated", "Resources refreshed"); break;
+            case Visual::Result::Updated:
+                if (!prepared->keep_mount_error) LocalizedStatus("status.visual_updated", "Resources refreshed");
+                break;
             case Visual::Result::Partial: LocalizedStatus("status.visual_partial", "Resources refreshed; world reload needed for: {0}", g.visual.Detail()); break;
-            case Visual::Result::NotResident: LocalizedStatus("status.saved", "Applied"); break;
+            case Visual::Result::NotResident:
+                if (!prepared->keep_mount_error) LocalizedStatus("status.saved", "Applied");
+                break;
             case Visual::Result::HudBusy: LocalizedStatus("status.hud_busy", "HUD unchanged; finish the camera transition and toggle the mod again"); break;
             case Visual::Result::Unsupported: LocalizedStatus("status.visual_unsupported", "Use world reload for: {0}", g.visual.Detail()); break;
             case Visual::Result::Unavailable: LocalizedStatus("status.visual_unavailable", "Local refresh unavailable; reload world"); break;
@@ -719,6 +766,10 @@ void ANOMALY_CALL Draw(void*, const AnomalyUiServiceV1* ui) noexcept {
                 if (!row.skins.empty()) { ui->same_line(ui->user, 0, -1); ui->text(ui->user, StringView(row.skins)); }
                 if (!row.complete) TextLocalized("row.incomplete", "Index unavailable.");
                 if (row.disabled) TextLocalized("row.disabled_files", "Files disabled; restore in Launcher.");
+                if (row.hot_state == ANOMALY_MOD_HOT_V1_RELOAD_REQUIRED)
+                    TextLocalized("row.reload_needed", "Reload the world to apply this change");
+                if (row.hot_state == ANOMALY_MOD_HOT_V1_FAILED)
+                    TextLocalized("row.failed", "Could not apply this mod");
             }
             if (rows.empty() && has_rows) TextLocalized("search.empty", "No matching mods.");
         }

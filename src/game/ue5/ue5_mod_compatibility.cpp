@@ -759,7 +759,16 @@ Ue5ModInspection Ue5ModCompatibility::Impl::Run(const std::filesystem::path& can
             if (!before.Definitions(scripts).empty()) classes.emplace(id, std::make_unique<Package>(mod, id, codecs, true));
         }
     }
-    if (classes.empty()) return {};
+    Ue5ModInspection plan;
+    if (policy == Ue5ModCompatibilityPolicy::Hot) {
+        plan.packages.reserve(mod.packages.size());
+        for (const auto& [id, index] : mod.packages) {
+            plan.packages.push_back(id);
+            const auto& imports = mod.store.at(id).imports;
+            plan.imports.insert(plan.imports.end(), imports.begin(), imports.end());
+        }
+    }
+    if (classes.empty()) return plan;
 
     std::map<std::uint64_t, std::unique_ptr<Package>> mod_type_packages;
     std::map<std::uint64_t, std::unique_ptr<Package>> base_type_packages;
@@ -773,21 +782,49 @@ Ue5ModInspection Ue5ModCompatibility::Impl::Run(const std::filesystem::path& can
     const auto base_package = [&](const std::uint64_t id) -> Package& {
         auto [found, inserted] = base_type_packages.try_emplace(id);
         static_cast<void>(inserted);
-        if (!found->second) {
-            if (!base.contains(id)) {
-                for (const auto& container : baseline_containers) if (container->packages.contains(id)) {
-                    base.emplace(id, container); break;
-                }
-            }
-            if (!base.contains(id)) throw Invalid("game dependency package unavailable: " + std::to_string(id));
-            found->second = std::make_unique<Package>(*base.at(id), id, codecs, true);
-        }
+        if (!found->second) found->second = std::make_unique<Package>(*base.at(id), id, codecs, true);
         return *found->second;
     };
 
-    // The startup window closes as soon as Game can serve reflection requests.
-    // Container parsing above still runs for the previously validated generation.
-    if (policy == Ue5ModCompatibilityPolicy::ValidatedStartup) return {};
+    // A framework mod may supply new parent classes that do not exist in the
+    // game. Only use peers to walk that ancestry, never as the game baseline.
+    std::map<std::filesystem::path, std::optional<Container>> peer_containers;
+    std::map<std::uint64_t, std::unique_ptr<Package>> peer_type_packages;
+    const auto parent_package = [&](const std::uint64_t id) -> Package& {
+        if (mod.packages.contains(id)) return mod_package(id);
+        if (!base.contains(id)) {
+            for (const auto& container : baseline_containers) if (container->packages.contains(id)) {
+                base.emplace(id, container); break;
+            }
+        }
+        if (base.contains(id)) return base_package(id);
+        if (const auto found = peer_type_packages.find(id); found != peer_type_packages.end()) return *found->second;
+        std::unique_ptr<Package> parent;
+        std::filesystem::path provider;
+        for (const auto& peer : peers) {
+            if (peer == candidate || peer == provider) continue;
+            auto [it, first] = peer_containers.try_emplace(peer);
+            auto& source = it->second;
+            if (first) {
+                auto path = peer;
+                path.replace_extension(L".utoc");
+                try {
+                    if (FindMemoryFile(path) || std::filesystem::is_regular_file(path)) source.emplace(path, codecs);
+                } catch (const std::runtime_error&) {
+                    // Unreadable peers fail their own preflight and cannot supply a parent.
+                    continue;
+                }
+            }
+            if (!source || !source->packages.contains(id)) continue;
+            if (parent) throw Invalid("ambiguous mod parent package: " + std::to_string(id));
+            parent = std::make_unique<Package>(*source, id, codecs, true);
+            provider = peer;
+        }
+        if (!parent) throw Invalid("missing Blueprint parent package: " + std::to_string(id));
+        if (std::find(plan.parent_sources.begin(), plan.parent_sources.end(), provider) == plan.parent_sources.end())
+            plan.parent_sources.push_back(std::move(provider));
+        return *peer_type_packages.emplace(id, std::move(parent)).first->second;
+    };
 
     std::set<std::string> checked_defaults;
     if (codecs.native_schemas) for (const auto& [id, package] : classes) {
@@ -808,11 +845,13 @@ Ue5ModInspection Ue5ModCompatibility::Impl::Run(const std::filesystem::path& can
                         native_path = ScriptName(base_type, scripts);
                         break;
                     }
-                    owner = mod.packages.contains(base_type.package_id) ? &mod_package(base_type.package_id) : &base_package(base_type.package_id);
+                    owner = &parent_package(base_type.package_id);
                     const auto parent = owner->FindExport(base_type);
                     if (!parent) throw Invalid("cooked class parent unavailable");
                     declaration = *parent;
                 }
+                // Startup still needs the provider order, but cannot call Game for reflection.
+                if (policy == Ue5ModCompatibilityPolicy::ValidatedStartup) continue;
                 const auto schemas = codecs.native_schemas(native_path);
                 if (!schemas) continue;
                 const auto root = schemas->find(native_path.substr(native_path.rfind('/') + 1));
@@ -846,7 +885,7 @@ Ue5ModInspection Ue5ModCompatibility::Impl::Run(const std::filesystem::path& can
             }
         }
     }
-    if (policy == Ue5ModCompatibilityPolicy::WorldReload) return {};
+    if (policy != Ue5ModCompatibilityPolicy::Hot) return plan;
 
     std::set<std::string> active_schemas;
     std::set<std::string> unstable_baselines;
@@ -856,7 +895,6 @@ Ue5ModInspection Ue5ModCompatibility::Impl::Run(const std::filesystem::path& can
     std::function<bool(const Package::TypeReference&, const Package::TypeReference&, DefinitionKind, bool)> definition_compatible;
     std::function<bool(const Field&, const Field&)> field_compatible;
 
-    Ue5ModInspection plan;
     const auto leaf_class_extension = [&](const Package& before, std::size_t before_index,
                                          const Package& after, std::size_t after_index) {
         // The class's own package supplies newly cooked defaults for its appended
@@ -1063,9 +1101,8 @@ Ue5ModInspection Ue5ModCompatibility::Inspect(const std::filesystem::path& candi
     std::vector<Impl::FileState> before;
     for (const auto& path : inputs) before.push_back(Impl::State(path));
     auto plan = impl_->Run(candidate, official_containers, codecs, policy, peers);
-    // Only leaf decisions depend on the changing set of enabled siblings.
-    // Other plans stay reusable even in a large library.
-    if (plan.checked_peers) return plan;
+    // Leaf decisions and external ancestors depend on the enabled sibling set.
+    if (plan.checked_peers || !plan.parent_sources.empty()) return plan;
     if (!std::all_of(before.begin(), before.end(), [](const auto& file) { return Impl::State(file.path) == file; })) return plan;
     Impl::Prepared value{official_containers, std::move(before), bool(codecs.native_schemas), policy, plan};
     impl_->prepared.insert_or_assign(candidate, std::move(value));

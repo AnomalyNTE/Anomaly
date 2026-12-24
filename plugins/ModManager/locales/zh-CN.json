@@ -16,6 +16,8 @@
     "search.empty": "没有匹配的 Mod",
     "row.incomplete": "索引不可用",
     "row.disabled_files": "文件已禁用，请在 Launcher 恢复",
+    "row.reload_needed": "重新加载世界后应用此项更改",
+    "row.failed": "此 Mod 未能应用",
     "action.reload_world": "重新加载世界",
     "action.select_all": "全选",
     "action.deselect_all": "取消全选",

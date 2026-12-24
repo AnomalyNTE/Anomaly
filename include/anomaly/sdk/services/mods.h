@@ -5,6 +5,12 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+typedef enum AnomalyModHotStateV1 {
+    ANOMALY_MOD_HOT_V1_UNKNOWN = 0,
+    ANOMALY_MOD_HOT_V1_APPLIED = 1,
+    ANOMALY_MOD_HOT_V1_RELOAD_REQUIRED = 2,
+    ANOMALY_MOD_HOT_V1_FAILED = 3
+} AnomalyModHotStateV1;
 typedef struct AnomalyModEntryV1 {
     uint32_t struct_size;
     uint32_t enabled;
@@ -24,6 +30,9 @@ typedef struct AnomalyModEntryV1 {
     // Optional tail. Changes when the source directory or container set changes.
     // Compare only within this service lifetime. Zero means unavailable.
     uint64_t catalog_revision;
+    // Optional tail: AnomalyModHotStateV1 for this selection after a hot pass.
+    // APPLIED includes successful disables. It does not imply resident objects were refreshed.
+    uint32_t hot_state;
 } AnomalyModEntryV1;
 typedef int (ANOMALY_CALL *AnomalyModVisitorV1)(void* user, const AnomalyModEntryV1* entry);
 typedef int (ANOMALY_CALL *AnomalyModAssetVisitorV1)(void* user, AnomalyStringViewV1 package_path);

@@ -125,6 +125,9 @@ Open **Mods → Manage** to organize your library (no running game required):
 
 Open the in-game **Mod Manager** plugin window to toggle mods without leaving the game. Changes stay synced with the Launcher, and the search box matches mod names, category IDs, localized names, and skins.
 
+In ordinary Hot mode, independent mods continue loading if another mod fails or needs a world reload. Check the message next to each mod to see which changes are pending.
+If a character mod needs a separate Blueprint framework, extract the framework and each character mod into separate folders so files with identical names don't overwrite each other. Enable them together. The loader mounts the framework first. Disable its dependents before or together with the framework.
+
 ### Automatic appearance refresh
 
 In Hot mode, toggling a mod automatically refreshes supported assets that are already loaded:
@@ -185,7 +188,7 @@ You can manage everything from the UI, but here are the files behind the scenes 
 | --- | --- |
 | `<game>\...\Binaries\Win64\Anomaly\config\pak-mods.json` | Master toggle (`enabled`), mode (`hot` / `compatibility`), custom folder (`modsDirectory`), per-folder selections (`modStates` / `modStatesByDirectory`), conflict override (`forceLoad`) |
 | `Anomaly\config\mod-groups.json` | Custom category/skin display name overrides |
-| `Anomaly\state\pak-mods.json` | Live mount status, active conflicts, and last error |
+| `Anomaly\state\pak-mods.json` | Live mount status, active conflicts and `lastError`. When ordinary hot loading stages changes, `worldReloadMods` lists the container IDs awaiting a world reload |
 | `<launcher>\AnomalyLauncher.json` | Launcher UI preferences (theme, language, grid/list, pagination, group by folder, download sort, NSFW filter) |
 | `Anomaly\logs\launcher-update.log` | Network and extraction log for GameBanana browsing/installs |
 

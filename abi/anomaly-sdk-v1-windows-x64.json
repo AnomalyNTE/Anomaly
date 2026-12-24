@@ -159,6 +159,16 @@
         "ANOMALY_STATUS_V1_CANCELLED": 9
       }
     },
+    "AnomalyModHotStateV1": {
+      "size": 4,
+      "alignment": 4,
+      "values": {
+        "ANOMALY_MOD_HOT_V1_UNKNOWN": 0,
+        "ANOMALY_MOD_HOT_V1_APPLIED": 1,
+        "ANOMALY_MOD_HOT_V1_RELOAD_REQUIRED": 2,
+        "ANOMALY_MOD_HOT_V1_FAILED": 3
+      }
+    },
     "AnomalyFeatureStateV1": {
       "size": 4,
       "alignment": 4,
@@ -1487,7 +1497,7 @@
       }
     },
     "AnomalyModEntryV1": {
-      "size": 120,
+      "size": 128,
       "alignment": 8,
       "offsets": {
         "struct_size": 0,
@@ -1500,7 +1510,8 @@
         "analysis_error": 64,
         "resource_groups": 80,
         "parent_folder": 96,
-        "catalog_revision": 112
+        "catalog_revision": 112,
+        "hot_state": 120
       }
     },
     "AnomalyModsServiceV1": {

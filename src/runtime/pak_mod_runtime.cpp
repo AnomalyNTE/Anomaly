@@ -50,6 +50,7 @@ struct DesiredPak {
     bool pak_only{};
     std::uint32_t mount_order{};
     bool checked_peers{};
+    std::vector<std::filesystem::path> parent_sources;
 };
 
 std::string Narrow(const std::filesystem::path& path) {
@@ -212,6 +213,10 @@ struct PakModRuntime::Impl final {
     bool shutdown_complete{};
     std::vector<PakModEntrySnapshot> entries;
     PakModCatalogCache catalog_cache;
+    using CatalogSnapshot = std::shared_ptr<const std::vector<PakModCatalogEntry>>;
+    using HotStates = std::map<std::string, std::uint32_t>;
+    CatalogSnapshot hot_catalog;
+    HotStates hot_states;
     DirectoryChangeMonitor mod_changes, settings_changes, fallback_settings_changes;
     std::map<std::filesystem::path, std::unique_ptr<DirectoryChangeMonitor>> external_changes;
     bool reconcile_pending{true};
@@ -247,6 +252,7 @@ struct PakModRuntime::Impl final {
     std::uint64_t mounts{};
     std::uint64_t unmounts{};
     std::string last_error;
+    std::set<std::string> staged_mods;
     std::set<std::string> conflicting_mods;
     // Conflicts the player chose to load anyway, reported for diagnostics and never frozen.
     std::set<std::string> forced_conflicts;
@@ -323,19 +329,21 @@ struct PakModRuntime::Impl final {
     }
     static AnomalyStatusV1 Error(std::uint32_t code) { return {code, 0, {}}; }
     static std::uint32_t ANOMALY_CALL Mode(void* user) noexcept { return static_cast<Impl*>(user)->options.compatibility_mode ? 1u : 0u; }
-    std::shared_ptr<const std::vector<PakModCatalogEntry>> Catalog(std::uint64_t* revision = nullptr) {
+    CatalogSnapshot Catalog(std::uint64_t* revision = nullptr, HotStates* states = nullptr) {
         std::scoped_lock lock(operation_mutex);
         if (stopped) throw std::runtime_error("mod service stopped");
         const auto settings = ReadSettings();
         auto catalog = catalog_cache.Read(ResolvePakModDirectory(settings, default_mod_directory), settings);
         if (revision) *revision = catalog_cache.Revision();
+        if (states && !world_reload && catalog == hot_catalog) *states = hot_states;
         return catalog;
     }
     static AnomalyStatusV1 ANOMALY_CALL Enumerate(void* user, AnomalyModVisitorV1 visitor, void* visitor_user) noexcept {
         if (!visitor) return Error(ANOMALY_STATUS_V1_INVALID_ARGUMENT);
         try {
             std::uint64_t revision{};
-            const auto catalog = static_cast<Impl*>(user)->Catalog(&revision);
+            HotStates states;
+            const auto catalog = static_cast<Impl*>(user)->Catalog(&revision, &states);
             for (const auto& row : *catalog) {
                 if (row.restricted) continue;
                 std::string vehicles, groups;
@@ -344,7 +352,7 @@ struct PakModRuntime::Impl final {
                 const auto view = [](const std::string& s) { return AnomalyStringViewV1{s.data(), s.size()}; };
                 const AnomalyModEntryV1 entry{sizeof(entry), row.enabled, row.disabled_files, row.index_complete,
                     view(row.key), view(row.name), view(vehicles), view(row.analysis_error), view(groups),
-                    view(row.parent_folder), revision};
+                    view(row.parent_folder), revision, states[row.key]};
                 if (!visitor(visitor_user, &entry)) break;
             }
             return Error(0);
@@ -427,6 +435,7 @@ struct PakModRuntime::Impl final {
                     } else self.PrepareContainer(want);
                     sources.insert(want.mount_file);
                 }
+                const std::vector<std::filesystem::path> selected(sources.begin(), sources.end());
                 for (const auto& entry : mounted) sources.insert(self.MountedSource(entry));
                 if (self.options.mounted_files) {
                     const auto native = self.options.mounted_files(self.platform_file);
@@ -466,8 +475,9 @@ struct PakModRuntime::Impl final {
                 };
                 for (const auto& source : sources) pin(source);
                 const std::vector<std::filesystem::path> source_files(sources.begin(), sources.end());
-                for (const auto& want : plan.desired)
-                    self.InspectMod(want.mount_file, source_files, Ue5ModCompatibilityPolicy::WorldReload);
+                for (auto& want : plan.desired)
+                    want.parent_sources = self.InspectMod(want.mount_file, selected,
+                        Ue5ModCompatibilityPolicy::WorldReload, mounted).parent_sources;
                 try {
                     if (self.incomplete_history)
                         throw std::runtime_error("old mod package identities unavailable; restart required");
@@ -518,14 +528,15 @@ struct PakModRuntime::Impl final {
             self.check_startup_selection = self.startup_pending = false;
             // A partial native failure must never resume ordinary hot reconciliation.
             self.full_fidelity = true;
+            self.hot_catalog.reset();
+            { std::scoped_lock lock(self.mutex); self.staged_mods.clear(); }
             self.world_reload_pending = true;
             self.world_reload_failed = true;
             self.status_dirty = true;
-            bool released = true;
-            for (const auto& entry : self.Mounted()) if (!self.ReleaseEntry(entry)) released = false;
-            if (!released) return SyncError("could not release old containers for world reload", ANOMALY_STATUS_V1_FAILED);
+            if (!self.ReleaseBatch(self.Mounted()).empty())
+                return SyncError("could not release old containers for world reload", ANOMALY_STATUS_V1_FAILED);
             self.ReleaseUnownedMounts(self.world_reload->desired);
-            for (const auto& want : self.world_reload->desired) self.MountEntry(want);
+            self.MountPrepared(self.world_reload->desired, false);
             self.PruneRemoved(self.world_reload->desired);
             const auto mounted = self.Mounted();
             if (mounted.size() != self.world_reload->desired.size() ||
@@ -840,7 +851,7 @@ struct PakModRuntime::Impl final {
         return true;
     }
 
-    [[nodiscard]] std::vector<DesiredPak> Desired() {
+    [[nodiscard]] std::vector<DesiredPak> Desired(CatalogSnapshot* selection = nullptr) {
         const auto settings = ReadSettings();
         if (PakModCompatibilityMode(settings) != options.compatibility_mode)
             throw std::runtime_error("pak loading mode changed; restart the game to apply it");
@@ -895,6 +906,7 @@ struct PakModRuntime::Impl final {
         std::set<std::string> conflicts;
         if (!desired.empty()) {
             const auto catalog = catalog_cache.Read(options.mod_directory, settings);
+            if (selection) *selection = catalog;
             std::erase_if(desired, [&](const auto& pak) {
                 return PakModNameRestricted(pak.id) || Restricted(pak.file, *catalog);
             });
@@ -1162,9 +1174,10 @@ struct PakModRuntime::Impl final {
     }
 
     Ue5ModInspection InspectMod(const std::filesystem::path& file,
-        const std::vector<std::filesystem::path>& sources, Ue5ModCompatibilityPolicy policy) {
+        const std::vector<std::filesystem::path>& sources, Ue5ModCompatibilityPolicy policy,
+        std::span<const PakModEntrySnapshot> outgoing = {}) {
         if (!options.inspect_mod) return {};
-        return options.inspect_mod(file, sources, options.mod_directory, policy);
+        return options.inspect_mod(file, sources, {options.mod_directory, outgoing}, policy);
     }
 
     // A new mod can turn a running leaf Blueprint into a parent.
@@ -1183,6 +1196,51 @@ struct PakModRuntime::Impl final {
         return true;
     }
 
+    // A folder is one mod even when it ships several paks. An external manifest
+    // entry has no catalog key and must not group every other external file with it.
+    std::string SelectionKey(const std::filesystem::path& file) const {
+        auto key = ModKey(file);
+        return key.empty() ? NarrowText(EnginePathKey(file)) : key;
+    }
+
+    // Propagate a deferred provider to its consumers, including indirect imports.
+    // Merely importing the same game asset does not couple two otherwise independent mods.
+    void HoldDependencies(const std::vector<DesiredPak>& candidates,
+        const std::vector<Ue5ModInspection>& inspections, HotStates& held) const {
+        if (held.empty()) return;
+        std::map<std::uint64_t, std::vector<std::size_t>> providers;
+        std::map<std::filesystem::path, std::size_t> sources;
+        std::vector<std::string> keys;
+        for (std::size_t i{}; i < candidates.size(); ++i) {
+            keys.push_back(SelectionKey(candidates[i].file));
+            sources.emplace(candidates[i].mount_file, i);
+            for (const auto id : inspections[i].packages) providers[id].push_back(i);
+        }
+        std::map<std::string, std::set<std::string>> consumers;
+        for (std::size_t i{}; i < candidates.size(); ++i) {
+            const auto link = [&](std::uint64_t id) {
+                if (const auto found = providers.find(id); found != providers.end())
+                    for (auto index : found->second)
+                        if (keys[index] != keys[i]) consumers[keys[index]].insert(keys[i]);
+            };
+            for (auto id : inspections[i].packages) link(id); // overlapping replacements, even with forceLoad
+            for (auto id : inspections[i].imports) link(id);
+            // A rejected replacement may still have an older version mounted
+            // at the same path, but no inspection result of its own.
+            for (const auto& parent : candidates[i].parent_sources)
+                if (const auto found = sources.find(parent); found != sources.end())
+                    consumers[keys[found->second]].insert(keys[i]);
+        }
+        std::vector<std::string> pending;
+        for (const auto& [key, state] : held) pending.push_back(key);
+        while (!pending.empty()) {
+            auto key = std::move(pending.back());
+            pending.pop_back();
+            for (const auto& consumer : consumers[key])
+                if (held.try_emplace(consumer, held.at(key)).second) pending.push_back(consumer);
+        }
+    }
+
     std::vector<DesiredPak> ApplyLocked(bool force) {
         if (stopped) return {};
         if (world_reload) {
@@ -1199,6 +1257,8 @@ struct PakModRuntime::Impl final {
         for (auto& [directory, monitor] : external_changes)
             changed = monitor->Changed(directory) || changed;
         if (!force && !changed && !reconcile_pending) return {};
+        hot_catalog.reset();
+        hot_states.clear();
         reconcile_pending = true;
         ++reconcile_passes;
         if (full_fidelity) {
@@ -1234,10 +1294,11 @@ struct PakModRuntime::Impl final {
         // Before the first mount of the session, exactly like the signature requirement: the detour has
         // to be in place before the engine can schedule a verification for a container we mounted.
         std::vector<DesiredPak> desired;
+        CatalogSnapshot selection;
         const auto previous_directory = options.mod_directory;
         const auto previous_layout = layout_.load();
         try {
-            desired = Desired();
+            desired = Desired(&selection);
             if (check_startup_selection) {
                 std::map<std::string, const nlohmann::json*> saved;
                 for (const auto& row : startup_selection.at("mods"))
@@ -1278,11 +1339,9 @@ struct PakModRuntime::Impl final {
             if (switching_directory) {
                 // Validate the new selection first, then drain every old mount before its directory
                 // can become the baseline for compatibility checks or share ids with the new set.
-                bool released = true;
-                for (const auto& entry : Mounted())
-                    if (!ReleaseEntry(entry)) released = false;
+                const auto failure = ReleaseBatch(Mounted());
                 PruneRemoved({});
-                if (!released) throw std::runtime_error("cannot switch mod directory: engine refused to unmount an old container");
+                if (!failure.empty()) throw std::runtime_error("cannot switch mod directory: " + failure);
                 std::scoped_lock lock(mutex);
                 announced_mounts.clear();
             }
@@ -1349,11 +1408,12 @@ struct PakModRuntime::Impl final {
             }
         }
         std::vector<std::filesystem::path> sources;
-        std::set<std::string> refused;
+        HotStates held;
         std::set<std::wstring> preserved;
+        bool refused{};
         const auto refuse = [&](const DesiredPak& candidate, const std::exception& error) {
-            refused.insert(candidate.id);
-            preserved.insert(EnginePathKey(candidate.file));
+            refused = true;
+            held[SelectionKey(candidate.file)] = ANOMALY_MOD_HOT_V1_FAILED;
             RecordMountResult(candidate, {}, "compatibility preflight failed: " + std::string(error.what()),
                 "pak_mods.compatibility_refused");
         };
@@ -1362,21 +1422,30 @@ struct PakModRuntime::Impl final {
             try {
                 PrepareContainer(candidate);
                 sources.push_back(candidate.mount_file);
-            } catch (const std::exception& error) { refuse(candidate, error); }
+            } catch (const std::exception& error) {
+                candidate.mount_file.clear();
+                refuse(candidate, error);
+            }
         }
         const auto mounted_before = Mounted();
-        for (const auto& entry : mounted_before) sources.push_back(MountedSource(entry));
-        bool requires_reload{};
-        for (auto& candidate : to_mount) {
-            if (refused.contains(candidate.id)) continue;
+        for (const auto& entry : mounted_before)
+            if (std::none_of(releases.begin(), releases.end(), [&](const auto& old) { return old.id == entry.id; }))
+                sources.push_back(MountedSource(entry));
+        std::vector<Ue5ModInspection> inspections(to_mount.size());
+        for (std::size_t i{}; i < to_mount.size(); ++i) {
+            auto& candidate = to_mount[i];
+            if (candidate.mount_file.empty()) continue;
             try {
-                const auto inspection = InspectMod(candidate.mount_file, sources,
-                    startup ? Ue5ModCompatibilityPolicy::ValidatedStartup : Ue5ModCompatibilityPolicy::Hot);
+                auto& inspection = inspections[i];
+                inspection = InspectMod(candidate.mount_file, sources,
+                    startup ? Ue5ModCompatibilityPolicy::ValidatedStartup : Ue5ModCompatibilityPolicy::Hot, releases);
                 candidate.checked_peers = inspection.checked_peers;
-                requires_reload |= inspection.requires_world_reload;
+                candidate.parent_sources = std::move(inspection.parent_sources);
+                if (inspection.requires_world_reload)
+                    held.try_emplace(SelectionKey(candidate.file), ANOMALY_MOD_HOT_V1_RELOAD_REQUIRED);
             } catch (const std::exception& error) { refuse(candidate, error); }
         }
-        if (startup && (!refused.empty() || !StartupOpen())) {
+        if (startup && (refused || !StartupOpen())) {
             // Never commit a partial preflight. Retry the selection through normal hot loading.
             restart_prepared = false;
             reconcile_pending = true;
@@ -1384,20 +1453,75 @@ struct PakModRuntime::Impl final {
             return desired;
         }
         if (!startup && !to_mount.empty()) {
+            HoldDependencies(to_mount, inspections, held);
+            sources.clear();
+            for (const auto& entry : mounted_before) sources.push_back(MountedSource(entry));
+            const auto mounted_count = sources.size();
+            for (const auto& candidate : to_mount)
+                if (!held.contains(SelectionKey(candidate.file))) sources.push_back(candidate.mount_file);
+            bool isolate{};
             try {
-                // Keep the current selection intact until teardown. Never pair a
-                // new asset with a substituted definition from another container.
-                if (requires_reload || !ExistingLeavesSafe(mounted_before, sources, &desired)) {
-                    world_reload_pending = true;
-                    reconcile_pending = false;
-                    PublishStatus();
-                    return desired;
-                }
-            } catch (const std::exception& error) {
-                { std::scoped_lock lock(mutex); last_error = error.what(); }
-                PublishStatus();
-                return desired;
+                isolate = sources.size() > mounted_count && !ExistingLeavesSafe(mounted_before, sources, &desired);
+            } catch (const std::exception&) {
+                // A malformed reference can fail only when checked against a resident class.
+                isolate = true;
             }
+            if (isolate) {
+                // Keep each accepted addition in the next check so even a combination
+                // that changes a running leaf into a parent cannot slip through.
+                sources.resize(mounted_count);
+                for (const auto& candidate : to_mount) {
+                    const auto key = SelectionKey(candidate.file);
+                    if (held.contains(key)) continue;
+                    sources.push_back(candidate.mount_file);
+                    try {
+                        if (ExistingLeavesSafe(mounted_before, sources, &desired)) continue;
+                        held.emplace(key, ANOMALY_MOD_HOT_V1_RELOAD_REQUIRED);
+                    } catch (const std::exception& error) { refuse(candidate, error); }
+                    sources.pop_back();
+                }
+                HoldDependencies(to_mount, inspections, held);
+            }
+        }
+        if (selection && !held.empty()) {
+            // Enabling a variant may have switched off its predecessor. Keep that
+            // mount until the replacement is safe, even if the ids differ.
+            for (const auto& row : *selection) {
+                const auto blocked = held.find(row.key);
+                if (blocked == held.end() || !row.enabled) continue;
+                for (const auto& old : *selection)
+                    if (!old.enabled && PakModsConflict(row, old)) {
+                        held.try_emplace(old.key, blocked->second);
+                        for (const auto& file : old.containers) preserved.insert(EnginePathKey(file));
+                    }
+            }
+        }
+        // A retained parent can itself depend on a mount visited earlier.
+        bool retained_parent{};
+        do {
+            retained_parent = false;
+            for (const auto& entry : mounted_before) {
+                if (entry.parent_sources.empty()) continue;
+                if (!held.contains(SelectionKey(entry.file)) && std::any_of(releases.begin(), releases.end(),
+                        [&](const auto& old) { return old.id == entry.id; })) continue;
+                for (const auto& old : releases) {
+                    if (!UsesParent(entry, MountedSource(old))) continue;
+                    if (!held.try_emplace(SelectionKey(old.file), ANOMALY_MOD_HOT_V1_FAILED).second) continue;
+                    retained_parent = true;
+                    std::scoped_lock lock(mutex);
+                    if (last_error.empty()) last_error = old.id + " is required by " + entry.id;
+                }
+            }
+            if (retained_parent) HoldDependencies(to_mount, inspections, held);
+        } while (retained_parent);
+        std::set<std::string> staged;
+        std::set<std::string> held_ids;
+        for (const auto& candidate : to_mount) {
+            const auto blocked = held.find(SelectionKey(candidate.file));
+            if (blocked == held.end()) continue;
+            held_ids.insert(candidate.id);
+            preserved.insert(EnginePathKey(candidate.file));
+            if (blocked->second == ANOMALY_MOD_HOT_V1_RELOAD_REQUIRED) staged.insert(candidate.id);
         }
         try {
             ReleaseUnownedMounts(desired, preserved);
@@ -1406,37 +1530,47 @@ struct PakModRuntime::Impl final {
             Log(LogLevel::Warning, "pak_mods.startup_release_failed reason=" + std::string(error.what()));
             PublishStatus(); return desired;
         }
-        bool release_failed{};
-        for (const auto& entry : releases) {
-            if (refused.contains(entry.id)) continue;
-            if (!ReleaseEntry(entry)) {
-                release_failed = true;
-                std::scoped_lock lock(mutex);
-                if (last_error.empty()) last_error = entry.id + " [" + Narrow(entry.file.filename()) +
-                    "]: engine refused to unmount the container";
-            }
-        }
-        for (const auto& candidate : to_mount) {
-            // A selection may replace A with B even when their ids and filenames differ. If A
-            // cannot be removed, mounting B would leave both conflicting variants active.
-            if (!release_failed && !refused.contains(candidate.id)) {
-                if (startup && !StartupOpen()) break;
-                if (startup) full_fidelity = true;
-                MountEntry(candidate);
-            }
+        std::erase_if(releases, [&](const auto& entry) {
+            return held_ids.contains(entry.id) || held.contains(SelectionKey(entry.file));
+        });
+        const auto release_error = ReleaseBatch(std::move(releases));
+        // A failed release could leave a conflicting variant active under another id.
+        if (release_error.empty()) {
+            std::erase_if(to_mount, [&](const auto& candidate) { return held_ids.contains(candidate.id); });
+            MountPrepared(to_mount, startup);
+        } else {
+            std::scoped_lock lock(mutex);
+            if (last_error.empty()) last_error = release_error;
         }
         // Admission can also close between preflight and the first mount.
         const bool retry_hot = startup && !full_fidelity;
         if (retry_hot) restart_prepared = false;
         PruneRemoved(desired);
         // Ordinary failures retry; native faults require a changed file or an explicit operation.
-        reconcile_pending = retry_hot || release_failed || !refused.empty();
+        reconcile_pending = retry_hot || !release_error.empty() || refused;
+        if (!startup && release_error.empty() && selection) {
+            hot_states = std::move(held);
+            for (const auto& row : *selection)
+                if (!row.enabled) hot_states.try_emplace(row.key, ANOMALY_MOD_HOT_V1_APPLIED);
+            for (const auto& want : desired) {
+                const auto key = SelectionKey(want.file);
+                if (held_ids.contains(want.id) || conflicting_mods.contains(key)) continue;
+                if (!containers.contains(want.id)) hot_states[key] = ANOMALY_MOD_HOT_V1_FAILED;
+                else hot_states.try_emplace(key, ANOMALY_MOD_HOT_V1_APPLIED);
+            }
+            hot_catalog = std::move(selection);
+        }
         {
             std::scoped_lock lock(mutex);
             reconcile_pending = reconcile_pending || std::any_of(entries.begin(), entries.end(),
                 [](const auto& entry) { return entry.state == PakModState::Failed && !entry.native_fault; });
         }
-        world_reload_pending = startup && full_fidelity && (staged_extras || Mounted().size() != desired.size());
+        const bool startup_incomplete = startup && full_fidelity && (staged_extras || Mounted().size() != desired.size());
+        {
+            std::scoped_lock lock(mutex);
+            world_reload_pending = startup_incomplete || !staged.empty();
+            staged_mods = std::move(staged);
+        }
         PublishStatus();
         return desired;
     }
@@ -1449,6 +1583,33 @@ struct PakModRuntime::Impl final {
             entry.message = std::move(message);
             return;
         }
+    }
+
+    static bool UsesParent(const PakModEntrySnapshot& entry, const std::filesystem::path& source) {
+        return std::find(entry.parent_sources.begin(), entry.parent_sources.end(), source) != entry.parent_sources.end();
+    }
+
+    // Release children first, including after a retry changed the order of the
+    // entries. An unsuccessful unmount leaves its ancestors in use.
+    std::string ReleaseBatch(std::vector<PakModEntrySnapshot> pending) {
+        std::string error;
+        while (!pending.empty()) {
+            const auto before = pending.size();
+            std::string blocked;
+            std::erase_if(pending, [&](const auto& entry) {
+                const auto source = MountedSource(entry);
+                for (const auto& child : entries) {
+                    if (child.state != PakModState::Mounted || !UsesParent(child, source)) continue;
+                    blocked = entry.id + " is required by " + child.id;
+                    return false;
+                }
+                if (!ReleaseEntry(entry) && error.empty())
+                    error = entry.id + " [" + Narrow(entry.file.filename()) + "]: engine refused to unmount the container";
+                return true;
+            });
+            if (pending.size() == before) return error.empty() ? blocked : error;
+        }
+        return error;
     }
 
     bool ReleaseEntry(const PakModEntrySnapshot& entry) {
@@ -1482,8 +1643,36 @@ struct PakModRuntime::Impl final {
         return unmounted;
     }
 
-    void MountEntry(const DesiredPak& desired) {
-        auto outcome = Mount(desired);
+    // Frameworks need not sort before their consumers on disk. A successful
+    // engine mount, not a successful inspection, makes the parent available.
+    void MountPrepared(const std::vector<DesiredPak>& batch, bool startup) {
+        std::set<std::filesystem::path> ready;
+        for (const auto& entry : Mounted()) ready.insert(MountedSource(entry));
+        std::vector<const DesiredPak*> pending;
+        for (const auto& entry : batch) pending.push_back(&entry);
+        while (!pending.empty()) {
+            const auto before = pending.size();
+            for (auto& entry : pending) {
+                if (!std::all_of(entry->parent_sources.begin(), entry->parent_sources.end(),
+                        [&](const auto& source) { return ready.contains(source); })) continue;
+                if (startup && !StartupOpen()) return;
+                if (startup) full_fidelity = true;
+                if (MountEntry(*entry)) ready.insert(entry->mount_file);
+                entry = nullptr;
+            }
+            std::erase(pending, nullptr);
+            if (pending.size() == before) {
+                for (const auto* entry : pending)
+                    RecordMountResult(*entry, {}, "required Blueprint parent is not mounted", "pak_mods.parent_unavailable");
+                break;
+            }
+        }
+    }
+
+    bool MountEntry(const DesiredPak& desired) {
+        PakModMountOutcome outcome;
+        try { outcome = Mount(desired); }
+        catch (const std::exception& error) { outcome.detail = error.what(); }
         // Capture while the inspected generation (including a memory-backed .anomod)
         // is still accessible. A later OFF, deletion or replacement cannot erase it.
         if (outcome.mounted && !full_fidelity) RememberPackages(desired.mount_file);
@@ -1492,6 +1681,7 @@ struct PakModRuntime::Impl final {
         else if (outcome.native_fault) RetainMemoryFiles(desired.memory_files);
         if (!outcome.mounted && outcome.detail.empty()) outcome.detail = "engine rejected the container";
         RecordMountResult(desired, outcome, outcome.detail, "pak_mods.mount_failed");
+        return outcome.mounted;
     }
 
     void RecordMountResult(const DesiredPak& desired, const PakModMountOutcome& outcome,
@@ -1517,6 +1707,7 @@ struct PakModRuntime::Impl final {
                 existing->order = desired.order;
                 existing->mount_order = desired.mount_order;
                 existing->checked_peers = desired.checked_peers;
+                existing->parent_sources = desired.parent_sources;
                 existing->bytes = desired.bytes;
                 existing->stamp = desired.stamp;
                 existing->fingerprint = desired.fingerprint;
@@ -1571,6 +1762,7 @@ struct PakModRuntime::Impl final {
         result["restartPrepared"] = restart_prepared.load();
         result["worldReloadActive"] = world_reload_active.load();
         result["worldReloadPending"] = world_reload_pending.load();
+        if (!staged_mods.empty()) result["worldReloadMods"] = staged_mods;
         result["worldReloadFailed"] = world_reload_failed.load();
         result["enabled"] = enabled;
         result["available"] = platform_file != 0;
@@ -1653,9 +1845,9 @@ struct PakModRuntime::Impl final {
             }
         }
         if (!target) return Failure("no mounted container with that id").dump();
-        if (!ReleaseEntry(*target)) {
+        if (const auto failure = ReleaseBatch({*target}); !failure.empty()) {
             PublishStatus();
-            return Failure("engine refused to unmount the container").dump();
+            return Failure(failure).dump();
         }
         PublishStatus();
         return SnapshotJson().dump();
@@ -1701,12 +1893,11 @@ struct PakModRuntime::Impl final {
         ReleaseUnownedMounts({desired});
         // Replacing a mounted container needs the release first; the engine would otherwise hold
         // two containers under one path.
-        for (const auto& entry : Mounted()) {
-            if ((entry.id == desired.id || entry.file == desired.file) && !ReleaseEntry(entry)) {
-                return Failure("engine refused to unmount the previous container").dump();
-            }
-        }
+        for (const auto& entry : mounted)
+            if (entry.id == desired.id || entry.file == desired.file)
+                if (const auto failure = ReleaseBatch({entry}); !failure.empty()) return Failure(failure).dump();
         desired.checked_peers = inspection.checked_peers;
+        desired.parent_sources = inspection.parent_sources;
         MountEntry(desired);
         PublishStatus();
         return SnapshotJson().dump();
@@ -1772,9 +1963,7 @@ struct PakModRuntime::Impl final {
     }
 
     void UnmountAll() {
-        for (const auto& entry : Mounted()) {
-            static_cast<void>(ReleaseEntry(entry));
-        }
+        static_cast<void>(ReleaseBatch(Mounted()));
         PublishStatus();
     }
 };
@@ -1884,7 +2073,10 @@ std::string PakModRuntime::Execute(std::string_view arguments) noexcept {
             return Impl::Failure("use world reload to change the full-fidelity mod selection").dump();
         // Explicit diagnostic mutations are reconciled on the next watcher pass as before.
         if (command == "unmountall" || command == "unload" || command == "release" ||
-            command == "unmount" || command == "mount") impl_->reconcile_pending = true;
+            command == "unmount" || command == "mount") {
+            impl_->reconcile_pending = true;
+            impl_->hot_catalog.reset();
+        }
         if (command == "unmountall" || command == "unload") {
             impl_->UnmountAll();
             return impl_->SnapshotJson().dump();

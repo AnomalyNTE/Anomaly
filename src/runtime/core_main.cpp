@@ -934,7 +934,7 @@ DWORD PreparePakMods(
         const auto compatibility_base = options.engine_base_directory;
         const auto reload_baseline = [bind, memory_services, native_mod_root,
             compatibility_base, path_key](const std::vector<std::filesystem::path>& candidates,
-                const std::filesystem::path& mod_directory) {
+                const anomaly::PakModInspectionContext& inspection) {
             anomaly::Ue5PakBinding binding{};
             if (!bind(binding)) throw std::runtime_error("pak compatibility binding unavailable");
             const anomaly::LiveSymbolMemory memory(memory_services);
@@ -943,7 +943,8 @@ DWORD PreparePakMods(
             if (!mounted) throw std::runtime_error("mounted game package baseline unavailable");
             std::set<std::wstring> candidate_keys;
             for (const auto& candidate : candidates) candidate_keys.insert(path_key(candidate));
-            auto compatibility_mod_root = path_key(mod_directory);
+            for (const auto& entry : inspection.outgoing) candidate_keys.insert(path_key(entry.file));
+            auto compatibility_mod_root = path_key(inspection.mod_directory);
             if (!compatibility_mod_root.ends_with(L'/')) compatibility_mod_root += L'/';
             std::vector<std::filesystem::path> official;
             for (const auto& item : *mounted) {
@@ -964,8 +965,8 @@ DWORD PreparePakMods(
         };
         options.inspect_mod = [compatibility, reload_baseline, native_schemas](
             const std::filesystem::path& candidate, const std::vector<std::filesystem::path>& sources,
-            const std::filesystem::path& mod_directory, anomaly::Ue5ModCompatibilityPolicy policy) {
-            const auto [binding, official] = reload_baseline(sources, mod_directory);
+            const anomaly::PakModInspectionContext& inspection, anomaly::Ue5ModCompatibilityPolicy policy) {
+            const auto [binding, official] = reload_baseline(sources, inspection);
             auto codecs = anomaly::Ue5PakContainerCodecs(binding);
             codecs.native_schemas = native_schemas;
             return compatibility->Inspect(candidate, official, codecs, policy, sources);
@@ -979,7 +980,7 @@ DWORD PreparePakMods(
         };
         options.prepare_world_reload = [compatibility, reload_baseline](
             const std::vector<std::filesystem::path>& candidates, const std::filesystem::path& mod_directory) {
-            const auto [binding, official] = reload_baseline(candidates, mod_directory);
+            const auto [binding, official] = reload_baseline(candidates, {mod_directory, {}});
             auto codecs = anomaly::Ue5PakContainerCodecs(binding);
             codecs.legacy_packages = anomaly::ReadModContainerPackages;
             return compatibility->PackagesForWorldReload(candidates, official, codecs);

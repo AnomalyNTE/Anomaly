@@ -415,6 +415,11 @@ std::string BuildSnapshot() {
          {"ANOMALY_STATUS_V1_CONFLICT", ANOMALY_STATUS_V1_CONFLICT},
          {"ANOMALY_STATUS_V1_CANCELLED", ANOMALY_STATUS_V1_CANCELLED}},
         false);
+    AppendEnum(output, "AnomalyModHotStateV1", sizeof(AnomalyModHotStateV1), alignof(AnomalyModHotStateV1),
+        {{"ANOMALY_MOD_HOT_V1_UNKNOWN", ANOMALY_MOD_HOT_V1_UNKNOWN},
+         {"ANOMALY_MOD_HOT_V1_APPLIED", ANOMALY_MOD_HOT_V1_APPLIED},
+         {"ANOMALY_MOD_HOT_V1_RELOAD_REQUIRED", ANOMALY_MOD_HOT_V1_RELOAD_REQUIRED},
+         {"ANOMALY_MOD_HOT_V1_FAILED", ANOMALY_MOD_HOT_V1_FAILED}}, false);
     AppendEnum(
         output,
         "AnomalyFeatureStateV1",
@@ -1772,7 +1777,8 @@ std::string BuildSnapshot() {
          {"analysis_error", offsetof(AnomalyModEntryV1, analysis_error)},
          {"resource_groups", offsetof(AnomalyModEntryV1, resource_groups)},
          {"parent_folder", offsetof(AnomalyModEntryV1, parent_folder)},
-         {"catalog_revision", offsetof(AnomalyModEntryV1, catalog_revision)}}, false);
+         {"catalog_revision", offsetof(AnomalyModEntryV1, catalog_revision)},
+         {"hot_state", offsetof(AnomalyModEntryV1, hot_state)}}, false);
     AppendStruct(output, "AnomalyModsServiceV1", sizeof(AnomalyModsServiceV1), alignof(AnomalyModsServiceV1),
         {{"struct_size", offsetof(AnomalyModsServiceV1, struct_size)},
          {"service_version", offsetof(AnomalyModsServiceV1, service_version)},

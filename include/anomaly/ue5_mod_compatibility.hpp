@@ -33,6 +33,11 @@ struct Ue5ContainerCodecs {
 struct Ue5ModInspection {
     bool requires_world_reload{};
     bool checked_peers{};
+    // Hot selection only: package-store edges keep consumers with a staged provider.
+    std::vector<std::uint64_t> packages;
+    std::vector<std::uint64_t> imports;
+    // Other selected containers supplying non-game Blueprint ancestors.
+    std::vector<std::filesystem::path> parent_sources;
 };
 
 class Ue5ModCompatibility final {

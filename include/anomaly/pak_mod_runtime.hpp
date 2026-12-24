@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -43,6 +44,14 @@ struct PakModEntrySnapshot {
     bool native_fault{};
     std::uint32_t mount_order{};
     bool checked_peers{};
+    std::vector<std::filesystem::path> parent_sources;
+};
+
+struct PakModInspectionContext {
+    const std::filesystem::path& mod_directory;
+    // Outgoing mods are not eligible parents, but must still be excluded from
+    // the game baseline, including external files from a manual manifest.
+    std::span<const PakModEntrySnapshot> outgoing;
 };
 
 // The engine's mount verdict and transferred strong reference.
@@ -86,7 +95,7 @@ struct PakModRuntimeOptions {
     std::function<PakModMountOutcome(std::uintptr_t, const Ue5PakMountRequest&)> mount_pak;
     // Worker only. Inspect the original container before any mount can expose it.
     std::function<Ue5ModInspection(const std::filesystem::path&,
-        const std::vector<std::filesystem::path>& sources, const std::filesystem::path& mod_directory,
+        const std::vector<std::filesystem::path>& sources, const PakModInspectionContext& context,
         Ue5ModCompatibilityPolicy)> inspect_mod;
     // Worker only. Preserve names and ids before releasing the last view of an old mod.
     std::function<void(const std::filesystem::path&)> remember_world_packages;
