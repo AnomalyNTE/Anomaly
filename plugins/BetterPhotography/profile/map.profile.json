@@ -1,0 +1,135 @@
+{
+  "schemaVersion": 1,
+  "game": "nte",
+  "module": "HTGame.exe",
+  "section": ".text",
+  "contract": "nte-world-map-v1",
+  "layout": {
+    "ObjectIndex": 12,
+    "ObjectClass": 16,
+    "ObjectName": 24,
+    "Super": 64,
+    "PropertyLink": 112,
+    "FieldClass": 8,
+    "FieldClassName": 0,
+    "FieldName": 32,
+    "PropertySize": 52,
+    "PropertyOffset": 68,
+    "PropertyNext": 72,
+    "FunctionFlags": 176,
+    "FunctionCount": 180,
+    "FunctionSize": 182,
+    "RegistryCount": 36,
+    "RegistryItems": 16,
+    "ItemStride": 24,
+    "Serial": 16,
+    "ChunkSize": 65536,
+    "RegistryLoad": 0,
+    "RegistrySubtract": 16,
+    "ClickMapLevel": 4488,
+    "ClickMapContext": 4504,
+    "ClickMapFloorArea": 4520,
+    "ClickMapFloor": 4528,
+    "ClickMapBounds": 80
+  },
+  "symbols": [
+    {
+      "name": "Objects",
+      "candidates": [
+        {
+          "pattern": "48 8B 05 ?? ?? ?? ?? 48 8B 0C C8 48 8B 04 D1 C3 33 C0 48 8B 00 C3",
+          "entry": "48 8B 05",
+          "values": {}
+        }
+      ]
+    },
+    {
+      "name": "FreeString",
+      "candidates": [
+        {
+          "pattern": "48 85 C9 74 2E 53 48 83 EC 20 48 8B D9 48 8B 0D ?? ?? ?? ?? 48 85 C9 75 0C E8 ?? ?? ?? ?? 48 8B 0D ?? ?? ?? ?? 48 8B 01 48 8B D3 FF 50 48 48 83 C4 20 5B C3",
+          "entry": "48 85 C9 74 2E 53 48 83 EC 20 48 8B D9 48 8B 0D",
+          "values": {}
+        }
+      ]
+    },
+    {
+      "name": "MapClickToWorld",
+      "candidates": [
+        {
+          "pattern": "4C 8B C0 48 8D 4D 90 48 89 4C 24 30 48 8D 4D 10 48 89 4C 24 28 48 8B 4D 88 89 7C 24 20 E8 ?? ?? ?? ?? 0F B6 05 ?? ?? ?? ?? 84 C0",
+          "callOffset": 29,
+          "entry": "40 53 48 83 EC 60 48 8B DA 4D 85 C0 0F 84",
+          "values": {}
+        }
+      ]
+    },
+    {
+      "name": "BigMapLayout",
+      "candidates": [
+        {
+          "pattern": "8B 81 B0 11 00 00 C3 CC CC CC CC CC CC CC CC CC 48 8D 81 A8 11 00 00 C3 CC CC CC CC CC CC CC CC 48 8D 81 A0 11 00 00 C3 CC CC CC CC CC CC CC CC 48 8B 81 98 11 00 00 C3 CC CC CC CC CC CC CC CC 48 8D 81 88 11 00 00 C3",
+          "entry": "8B 81 B0 11 00 00 C3",
+          "values": {}
+        }
+      ]
+    },
+    {
+      "name": "BigMapData",
+      "candidates": [
+        {
+          "pattern": "48 89 5C 24 08 57 48 83 EC 20 48 8B 81 C8 11 00 00 48 8B D9 48 85 C0 74 09 80 B9 D0 11 00 00 00 74 41",
+          "entry": "48 89 5C 24 08 57 48 83 EC 20 48 8B 81 C8 11 00 00",
+          "values": {},
+          "comment": "1.5"
+        },
+        {
+          "pattern": "48 89 5C 24 08 57 48 83 EC 20 48 8B 81 C0 11 00 00 48 8B D9 48 85 C0 74 ?? 80 B9 C8 11 00 00 00 74 ?? E8 ?? ?? ?? ?? 48 85 C0 75 ?? 48 8B 5C 24 30 48 83 C4 20 5F C3 44 0F B6 83 A0 10 00 00 48 8B C8 44 8B 8B 10 12 00 00",
+          "entry": "48 89 5C 24 08 57 48 83 EC 20 48 8B 81 C0 11 00 00 48 8B D9 48 85 C0 74",
+          "values": {},
+          "comment": "1.6"
+        }
+      ]
+    },
+    {
+      "name": "BigMapExtent",
+      "candidates": [
+        {
+          "pattern": "40 53 48 83 EC 20 48 8B 01 48 8B DA FF 90 F8 08 00 00 48 8B C3 48 83 C4 20 5B C3",
+          "entry": "40 53 48 83 EC 20 48 8B 01 48 8B DA FF 90 F8 08 00 00",
+          "values": {
+            "ClickMapDataSlot": 2280,
+            "ClickMapExtentSlot": 2160,
+            "ClickMapCenterSlot": 2120
+          }
+        },
+        {
+          "pattern": "40 53 48 83 EC 20 48 8B 01 48 8B DA FF 90 00 09 00 00 48 8B C3 48 83 C4 20 5B C3",
+          "entry": "40 53 48 83 EC 20 48 8B 01 48 8B DA FF 90 00 09 00 00",
+          "values": {
+            "ClickMapDataSlot": 2288,
+            "ClickMapExtentSlot": 2168,
+            "ClickMapCenterSlot": 2128
+          }
+        }
+      ]
+    },
+    {
+      "name": "BigMapCenter",
+      "candidates": [
+        {
+          "pattern": "0F 10 81 D8 11 00 00 48 8B C2 F2 0F 10 89 E8 11 00 00 0F 11 02 F2 0F 11 4A 10 C3",
+          "entry": "0F 10 81 D8 11 00 00 48 8B C2",
+          "values": {},
+          "comment": "1.5"
+        },
+        {
+          "pattern": "0F 10 81 D0 11 00 00 48 8B C2 F2 0F 10 89 E0 11 00 00 0F 11 02 F2 0F 11 4A 10 C3",
+          "entry": "0F 10 81 D0 11 00 00 48 8B C2 F2 0F 10 89 E0 11 00 00 0F 11 02 F2 0F 11 4A 10 C3",
+          "values": {},
+          "comment": "1.6"
+        }
+      ]
+    }
+  ]
+}
