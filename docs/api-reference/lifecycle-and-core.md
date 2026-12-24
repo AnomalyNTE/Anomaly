@@ -67,7 +67,7 @@ typedef struct AnomalyHostApiV1 {
 } AnomalyHostApiV1;
 ```
 
-`query_service` 是获取一切服务表的唯一入口。用 C++ wrapper `anomaly::sdk::Host(host).Query<T>(id, version)` 更安全。
+`query_service` 是获取服务表的唯一入口。C++ 封装 `anomaly::sdk::Host(host).Query<T>(id, version)` 校验宿主、服务版本和表头。需要完整服务表时用 `QuerySized<T>(id)`，失败返回 `nullptr`。仅依赖部分字段时可用 `QuerySized<T>(id, minimum, version)`，其中 `minimum` 是最后一个必需字段末尾的字节偏移，版本默认为 1。可选函数指针仍需单独检查。
 
 ---
 
@@ -221,6 +221,12 @@ C++ 侧直接用 SDK 的 `anomaly::sdk::Localizer`（`include/anomaly/sdk/locali
 读取前检查 `struct_size >= offsetof(AnomalyModEntryV1, catalog_revision) + sizeof(entry.catalog_revision)`。
 零表示不可用，数值仅在当前服务生命周期内可比较。
 
+`synchronize` 返回整批结果。普通热加载时，个别 Mod 失败或等待世界重载（`CONFLICT`）不妨碍独立项生效。
+同步后可重新 `enumerate`，按相同选择 key、开关和目录版本读取可选尾字段 `hot_state`（`AnomalyModHotStateV1`）。
+先检查 `struct_size >= offsetof(AnomalyModEntryV1, hot_state) + sizeof(entry.hot_state)`；旧宿主缺少此字段时按 `UNKNOWN` 处理。
+`APPLIED` 表示该项已挂载或已按要求关闭，不代表驻留对象已刷新；`RELOAD_REQUIRED` 表示暂存；`FAILED` 表示未能应用。
+`UNKNOWN` 表示当前选择没有可用的热加载结果。整批同步未成功时，只对已确认 `APPLIED` 的项执行局部刷新。
+
 尾字段 `parent_folder` 是模组所在文件夹相对 `~mods` 的路径，使用 `/` 分隔并保留目录名大小写。根目录项返回空字符串。
 读取前检查 `struct_size >= offsetof(AnomalyModEntryV1, parent_folder) + sizeof(entry.parent_folder)`。
 旧宿主可从选择 key 取父路径，路径大小写以 key 为准。
@@ -243,6 +249,10 @@ C++ 侧直接用 SDK 的 `anomaly::sdk::Localizer`（`include/anomaly/sdk/locali
 ## `anomaly.camera-control`
 
 `AnomalyCameraControlServiceV1`（版本 1，需 `game-events`）协调多个插件对玩家视角的独占控制。每个插件 generation 只有一个请求，必须从该代插件自己的 Game 回调中调用，否则返回 `ANOMALY_STATUS_V1_UNAVAILABLE`。
+
+C++ 插件可包含 `<anomaly/sdk/camera_control.hpp>`，在加载时调用 `anomaly::sdk::CameraControl` 的 `Initialize(host)`。在 Game 回调中用 `Request(priority)` 申请控制权，仅返回 `true` 时可以控制镜头。优先级由插件指定。用 `Release()` 撤销请求，包括仍在等待的请求。
+
+需要离屏采集的 C++ 插件可以链接 SDK 的 `Anomaly::camera_capture` 静态库，包含 `<anomaly/plugin_camera_capture.hpp>`，并提供各自的兼容 Profile。各插件独立持有采集状态，使用 `<anomaly/plugin_capture_clock.hpp>` 中的 `camera_capture::ClockLease` 协调世界时间。采集库不会自动申请玩家镜头控制权。
 
 需要控制相机时，每次 Game 更新都调用 `request(user, priority)`，传入正的 `uint32_t` 优先级。数值越大越优先，同级按首次请求顺序处理。只有正优先级请求返回 `ANOMALY_STATUS_V1_OK` 时，插件才能接管视角、旋转、FOV 和相机跟随的场景加载。
 

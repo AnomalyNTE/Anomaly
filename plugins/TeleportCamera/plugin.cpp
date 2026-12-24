@@ -1,16 +1,12 @@
 #include <anomaly/sdk/localization.hpp>
 #include "capture.hpp"
 #include "clouds.hpp"
-#include "../common/camera_control.hpp"
+#include <anomaly/sdk/camera_control.hpp>
 
 namespace teleport_camera {
 using namespace anomaly::sdk;
 
-template<class T> const T* Service(const Host& host, const char* id, size_t required = sizeof(T)) {
-    const auto* value = host.Query<T>(id).get();
-    return value && value->struct_size >= required ? value : nullptr;
-}
-
+constexpr std::uint32_t kCameraPriority = 3;
 struct HiddenWidget { SavedObject object; float opacity; };
 struct WidgetList {
     std::vector<Ref> widgets;
@@ -41,7 +37,7 @@ struct Context {
     explicit Context(const AnomalyHostApiV1* api) : host(api), localizer(api) {}
     Host host;
     Localizer localizer;
-    anomaly::plugins::CameraControl camera_control;
+    anomaly::sdk::CameraControl camera_control;
     const AnomalyGameLifecycleServiceV1* lifecycle{};
     const AnomalyNtePlayerServiceV1* player{};
     const AnomalyUe5WorldServiceV1* worlds{};
@@ -62,12 +58,12 @@ struct Context {
     }
 
     bool BindServices() {
-        game.names = Service<AnomalyUe5NamesServiceV1>(host, ANOMALY_UE5_NAMES_SERVICE_V1_ID,
+        game.names = host.QuerySized<AnomalyUe5NamesServiceV1>(ANOMALY_UE5_NAMES_SERVICE_V1_ID,
             offsetof(AnomalyUe5NamesServiceV1, resolve_utf8) + sizeof(AnomalyUe5NamesServiceV1::resolve_utf8));
-        game.objects = Service<AnomalyUe5ObjectsServiceV1>(host, ANOMALY_UE5_OBJECTS_SERVICE_V1_ID);
-        game.events = Service<AnomalyUe5ProcessEventServiceV1>(host, ANOMALY_UE5_PROCESS_EVENT_SERVICE_V1_ID);
-        player = Service<AnomalyNtePlayerServiceV1>(host, ANOMALY_NTE_PLAYER_SERVICE_V1_ID);
-        worlds = Service<AnomalyUe5WorldServiceV1>(host, ANOMALY_UE5_WORLD_SERVICE_V1_ID);
+        game.objects = host.QuerySized<AnomalyUe5ObjectsServiceV1>(ANOMALY_UE5_OBJECTS_SERVICE_V1_ID);
+        game.events = host.QuerySized<AnomalyUe5ProcessEventServiceV1>(ANOMALY_UE5_PROCESS_EVENT_SERVICE_V1_ID);
+        player = host.QuerySized<AnomalyNtePlayerServiceV1>(ANOMALY_NTE_PLAYER_SERVICE_V1_ID);
+        worlds = host.QuerySized<AnomalyUe5WorldServiceV1>(ANOMALY_UE5_WORLD_SERVICE_V1_ID);
         if (!game.names || !game.names->resolve_utf8 || !game.objects || !game.objects->generation ||
             !game.objects->snapshot_at || !game.objects->snapshot_by_handle || !game.objects->find_exact ||
             !game.events || !game.events->invoke) return false;
@@ -81,7 +77,7 @@ struct Context {
 
     void SubscribeHud() {
         if (draw_subscription.id) return;
-        ahud = Service<AnomalyUe5AhudServiceV1>(host, ANOMALY_UE5_AHUD_SERVICE_V1_ID);
+        ahud = host.QuerySized<AnomalyUe5AhudServiceV1>(ANOMALY_UE5_AHUD_SERVICE_V1_ID);
         Handle handle{};
         if (ahud && ahud->subscribe && ahud->unsubscribe &&
             Succeeded(ahud->subscribe(ahud->user, DrawHud, this, &handle)))
@@ -351,7 +347,7 @@ struct Context {
         std::optional<bool> visible;
         if (!pc || !WidgetsOfClass(pc, game.transfer_class, false, visible) || visible != true) return true;
         requesting = true;
-        if (!camera_control.Request(anomaly::plugins::CameraPriority::Teleport)) return true;
+        if (!camera_control.Request(kCameraPriority)) return true;
         const auto departure = detector.Departure();
         detector.Reset();
         return StartFlight(pc, departure, view.pawn);
@@ -476,7 +472,7 @@ struct Context {
             if (!requesting) camera_control.Release();
             return ok;
         }
-        if (!camera_control.Request(anomaly::plugins::CameraPriority::Teleport)) return Restore();
+        if (!camera_control.Request(kCameraPriority)) return Restore();
         Handle world{};
         const auto pc = game.Resolve(f.controller.handle);
         if (!pc || !Succeeded(worlds->current(worlds->user, &world)) || world.generation != f.world)
@@ -534,8 +530,8 @@ AnomalyStatusV1 ANOMALY_CALL Load(const AnomalyHostApiV1* api, void** output) no
     *output = nullptr;
     try {
         auto c = std::make_unique<Context>(api);
-        c->game.core = Service<AnomalyCoreServiceV1>(c->host, ANOMALY_CORE_SERVICE_V1_ID);
-        c->lifecycle = Service<AnomalyGameLifecycleServiceV1>(c->host, ANOMALY_GAME_LIFECYCLE_SERVICE_V1_ID);
+        c->game.core = c->host.QuerySized<AnomalyCoreServiceV1>(ANOMALY_CORE_SERVICE_V1_ID);
+        c->lifecycle = c->host.QuerySized<AnomalyGameLifecycleServiceV1>(ANOMALY_GAME_LIFECYCLE_SERVICE_V1_ID);
         if (!c->camera_control.Initialize(api) || !c->game.core || !c->lifecycle || !c->lifecycle->register_stop_cleanup ||
             !c->lifecycle->unregister_stop_cleanup) return {ANOMALY_STATUS_V1_UNAVAILABLE};
         const auto profile = LoadProfile(c->host, "compatibility.profile.json",

@@ -2,6 +2,7 @@
   "schemaVersion": 1,
   "locale": "zh-CN",
   "messages": {
+    "camera.clock_busy": "其他拍摄任务正在控制游戏时间",
     "file.busy": "路线文件操作仍在进行",
     "file.worker": "路线文件后台任务不可用",
     "file.invalid_path": "请选择本地 .json 路线文件，不支持网络、设备或备用数据流路径",

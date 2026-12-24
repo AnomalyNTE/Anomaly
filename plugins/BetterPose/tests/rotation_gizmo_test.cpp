@@ -1,11 +1,11 @@
-#include "../rotation_gizmo.hpp"
+#include <anomaly/sdk/rotation_gizmo.hpp>
 
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
 
 namespace {
-namespace gz = better_pose::gizmo;
+namespace gz = anomaly::sdk::gizmo;
 
 void Check(const bool value, const char *message) {
   if (!value) {

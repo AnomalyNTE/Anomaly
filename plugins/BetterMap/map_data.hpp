@@ -1,10 +1,14 @@
 #pragma once
-#include "engine.hpp"
+#include <anomaly/plugin_ue5_reflection.hpp>
 #include <cmath>
 #include <span>
 #include <vector>
 
 namespace collectible_map {
+using anomaly::plugins::ue5::Bound;
+using anomaly::plugins::ue5::Engine;
+using anomaly::plugins::ue5::Param;
+using anomaly::plugins::ue5::Ref;
 struct NameId {
     uint32_t index{}, number{};
     bool operator==(const NameId&) const = default;

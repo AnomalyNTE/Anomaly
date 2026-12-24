@@ -1,6 +1,6 @@
 #pragma once
 #include "engine.hpp"
-#include "plugins/common/creative_selection.hpp"
+#include <anomaly/creative_mode_ipc.hpp>
 #include <nlohmann/json.hpp>
 #include <algorithm>
 #include <array>

@@ -1,5 +1,6 @@
 #pragma once
 #include "engine.hpp"
+#include <anomaly/plugin_capture_clock.hpp>
 #include <exception>
 
 namespace camera_director {
@@ -28,6 +29,7 @@ public:
         if(!events_ || !events_->subscribe || !events_->unsubscribe) throw std::runtime_error(localizer.Text("camera.time_unavailable","This world does not support synchronized video export"));
         engine_=&engine;pending_error_.clear();
         step_=1.0/static_cast<double>(fps);frame_=0;seconds_=0;stepping_=false;
+        if(!lease_.Acquire()) throw std::runtime_error(localizer.Text("camera.clock_busy","Another capture is controlling game time"));
         active_=true;restored_=false;
         try {
             const auto delta=static_cast<float>(step_);
@@ -52,7 +54,7 @@ public:
         if(!active_ && !subscription_.id) return;
         struct Reset {
             WorldFrameClock& clock;
-            ~Reset() {clock.active_=false;clock.stepping_=false;clock.settings_={};clock.engine_=nullptr;clock.subscription_={};clock.pending_error_.clear();}
+            ~Reset() {clock.lease_.Release();clock.active_=false;clock.stepping_=false;clock.settings_={};clock.engine_=nullptr;clock.subscription_={};clock.pending_error_.clear();}
         } reset{*this};
         active_=false;stepping_=false;
         if(subscription_.id) {const auto subscription=subscription_;subscription_={};events_->unsubscribe(events_->user,subscription);}
@@ -99,6 +101,7 @@ private:
             throw std::runtime_error(localizer_->Format("camera.time_step_mismatch","Game time {0} s does not match output time {1} s",args));
         }
     }
+    camera_capture::ClockLease lease_;
     Engine* engine_{};
     const AnomalyUe5ProcessEventServiceV1* events_{};
     Handle subscription_{};

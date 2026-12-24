@@ -2,7 +2,7 @@
 #include <Windows.h>
 #endif
 #include "backend.hpp"
-#include "plugins/common/creative_selection.hpp"
+#include <anomaly/creative_mode_ipc.hpp>
 #include <anomaly/sdk/config_save_queue.hpp>
 #include <anomaly/sdk/localization.hpp>
 #include <anomaly/sdk/services/mcp.h>

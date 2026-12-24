@@ -1,7 +1,7 @@
 #include <Windows.h>
 #include <d3d12.h>
-#include "engine.hpp"
-namespace camera_director {
+#include <anomaly/plugin_camera_capture.hpp>
+namespace camera_capture {
 bool InvokeNative(Address entry, Address receiver, Address function, void* parameters,std::uint32_t* fault_code) noexcept {
     __try {
         reinterpret_cast<void(__fastcall*)(void*, void*, void*)>(entry)(

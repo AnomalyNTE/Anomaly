@@ -1,30 +1,18 @@
 #pragma once
 #include "map_api.hpp"
+#include <anomaly/plugin_world_map.hpp>
 #include <atomic>
 #include <chrono>
-#include <limits>
-#include <memory>
 #include <optional>
 #include <utility>
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <Windows.h>
 
 namespace collectible_map {
 enum class TeleportStatus { Waiting, Ready, Unavailable, OutOfScene, InvalidPoint, Loading, NoGround, Rejected, Submitted };
 
 class MapTeleport {
+    using MapProjection = anomaly::plugins::nte::MapProjection;
     using Clock = std::chrono::steady_clock;
-    using Point = std::array<double, 2>;
-    using ReadMapData = uintptr_t(ANOMALY_CALL*)(uintptr_t);
-    using ReadVector = Position*(ANOMALY_CALL*)(uintptr_t, Position*);
-    using MapToWorld = Position*(ANOMALY_CALL*)(uintptr_t, Position*, uintptr_t, const NameId*,
-                                              int32_t, const Point*, const Point*, const Position*,
-                                              const Position*, const Position*);
+    using Point = MapProjection::Point;
     struct Click {
         uintptr_t container, widget;
         Point screen;
@@ -48,28 +36,7 @@ public:
     }
 
     void Resolve(const anomaly::sdk::Host& host, Engine& engine, const anomaly::sdk::Profile& profile) {
-        const auto signatures = host.Query<AnomalySignatureServiceV1>(ANOMALY_SIGNATURE_SERVICE_V1_ID);
-        const auto symbol = [&](const char* name) {
-            return anomaly::sdk::ResolveProfileSymbol(signatures.get(), engine.core, profile, name).address;
-        };
-        convert_ = reinterpret_cast<MapToWorld>(symbol("MapClickToWorld"));
-        map_data_ = reinterpret_cast<ReadMapData>(symbol("BigMapData"));
-        const auto extent = anomaly::sdk::ResolveProfileSymbol(signatures.get(), engine.core, profile, "BigMapExtent");
-        map_extent_ = reinterpret_cast<ReadVector>(extent.address);
-        map_center_ = reinterpret_cast<ReadVector>(symbol("BigMapCenter"));
-        layout_valid_ = symbol("BigMapLayout") != 0;
-        level_offset_ = profile.Value("ClickMapLevel", 0x2000);
-        context_offset_ = profile.Value("ClickMapContext", 0x2000);
-        floor_area_offset_ = profile.Value("ClickMapFloorArea", 0x2000);
-        floor_offset_ = profile.Value("ClickMapFloor", 0x2000);
-        bounds_offset_ = profile.Value("ClickMapBounds", 0x100);
-        if (extent.candidate) {
-            anomaly::sdk::Profile layout;
-            layout.layout = extent.candidate->values;
-            data_slot_ = layout.Value("ClickMapDataSlot", 0x1000, sizeof(uintptr_t));
-            extent_slot_ = layout.Value("ClickMapExtentSlot", 0x1000, sizeof(uintptr_t));
-            center_slot_ = layout.Value("ClickMapCenterSlot", 0x1000, sizeof(uintptr_t));
-        }
+        projection_.Resolve(host, engine, profile);
     }
 
     AnomalyStatusV1 Detach() noexcept {
@@ -114,7 +81,7 @@ private:
                 const auto message = binding_ready_ ? "Collectible Map: click teleport interfaces validated"
                                                     : "Collectible Map: click teleport interfaces unavailable";
                 engine.core->log(engine.core->user, ANOMALY_CORE_LOG_LEVEL_V1_INFO, anomaly::sdk::StringView(message));
-                if (binding_ready_ && FindMapAvailable())
+                if (binding_ready_ && projection_.FindMapAvailable())
                     engine.core->log(engine.core->user, ANOMALY_CORE_LOG_LEVEL_V1_INFO,
                                      anomaly::sdk::StringView("Collectible Map: direct map input interfaces validated"));
                 if (binding_ready_ && hold_api_.engage && hold_api_.release && hold_api_.snapshot &&
@@ -135,7 +102,7 @@ private:
             events_ = engine.events;
             const bool observing = binding_ready_ &&
                 anomaly::sdk::Succeeded(events_->subscribe(events_->user, Observe, this, &subscription_));
-            input_ready_ = binding_ready_ && FindMapAvailable();
+            input_ready_ = binding_ready_ && projection_.FindMapAvailable();
             status = observing || input_ready_ ? TeleportStatus::Ready : TeleportStatus::Unavailable;
             if (input_ready_ && engine.core && engine.core->log)
                 engine.core->log(engine.core->user, ANOMALY_CORE_LOG_LEVEL_V1_INFO,
@@ -222,46 +189,17 @@ private:
         return click;
     }
 
-    bool FindMapAvailable() const {
-        return find_map_.function && mouse_position_.function && visible_.function && hovered_.function &&
-               widget_library_ && layout_library_ && container_class_;
-    }
-
     std::optional<Click> ReadHoveredMap(Engine& engine, const AnomalyNtePlayerServiceV1* players,
                                         Clock::time_point now) const {
-        if (!engine.free_memory) return {};
         AnomalyGenerationHandleV1 controller_handle{};
         if (!anomaly::sdk::Succeeded(players->get_object_handles(players->user, nullptr, &controller_handle)))
             return {};
         const auto controller = engine.Resolve(controller_handle);
-        if (!controller) return {};
-
-        alignas(8) std::array<uint8_t, 40> params{};
-        Write(params, 0, controller.address);
-        Write(params, 24, container_class_.address);
-        if (!engine.Call(widget_library_, find_map_, params.data(), find_map_.size)) return {};
-        const auto found = Read<Array>(params, 8);
-        if (!found.data) return {};
-        const auto release = [&](void* data) { engine.free_memory(data); };
-        const std::unique_ptr<void, decltype(release)> owned(reinterpret_cast<void*>(found.data), release);
-        if (found.count <= 0 || found.count > 64 || found.capacity < found.count) return {};
-
         Point screen{};
-        if (!engine.Call(layout_library_, mouse_position_, &screen, sizeof(screen)) || !Finite(screen)) return {};
-        for (int32_t index = 0; index < found.count; ++index) {
-            uintptr_t address{}, widget_address{};
-            uint8_t visible{}, hovered{};
-            if (!engine.Read(found.data + index * sizeof(address), address)) break;
-            const auto container = engine.Reference(address);
-            if (!engine.IsA(container, "HTUI_BigMapContainer") ||
-                !engine.Call(container, visible_, &visible, sizeof(visible)) || !visible ||
-                !engine.Member(container, "BigMapWidget", "ObjectProperty", widget_address)) continue;
-            const auto widget = engine.Reference(widget_address);
-            if (engine.IsA(widget, "HTUI_BigMap") &&
-                engine.Call(widget, hovered_, &hovered, sizeof(hovered)) && hovered)
-                return Click{container.address, widget.address, screen, now};
-        }
-        return {};
+        if (!controller || !projection_.MousePosition(engine, screen)) return {};
+        const auto map = projection_.FindMap(engine, controller, true);
+        if (!map.widget) return {};
+        return Click{map.container.address, map.widget.address, screen, now};
     }
 
     static void ANOMALY_CALL Observe(void* user, uintptr_t object, uintptr_t function, void* parameters) noexcept {
@@ -273,12 +211,8 @@ private:
 
         struct ClickParams { uintptr_t widget; Point screen; } input{};
         std::memcpy(&input, parameters, sizeof(input));
-        if (!input.widget || !Finite(input.screen)) return;
+        if (!input.widget || !MapProjection::Finite(input.screen)) return;
         self.pending_ = Click{object, input.widget, input.screen, Clock::now()};
-    }
-
-    static bool Finite(const auto& vector) {
-        return std::ranges::all_of(vector, [](double value) { return std::isfinite(value); });
     }
 
     static bool SameHandle(AnomalyGenerationHandleV1 a, AnomalyGenerationHandleV1 b) {
@@ -286,9 +220,7 @@ private:
     }
 
     bool Bind(const anomaly::sdk::Host& host, Engine& engine, const AnomalyNtePlayerServiceV1* players) {
-        if (!convert_ || !map_data_ || !map_extent_ || !map_center_ || !layout_valid_ ||
-            !level_offset_ || !context_offset_ || !floor_area_offset_ || !floor_offset_ ||
-            !bounds_offset_ || !data_slot_ || !extent_slot_ || !center_slot_ ||
+        if (!projection_.Available() ||
             !engine.events || !engine.events->subscribe || !engine.events->unsubscribe) return false;
         session_ = host.Query<AnomalyNteSessionServiceV1>(ANOMALY_NTE_SESSION_SERVICE_V1_ID).get();
         teleport_ = host.Query<AnomalyNtePlayerTeleportServiceV1>(ANOMALY_NTE_PLAYER_TELEPORT_SERVICE_V1_ID).get();
@@ -308,26 +240,7 @@ private:
         };
         click_ = map_click("OnClickBigMap");
         icon_click_ = map_click("OnClickBigMapObject");
-        find_map_ = engine.Bind("UMG", "WidgetBlueprintLibrary", "GetAllWidgetsOfClass", 4, 33,
-            {{"WorldContextObject", 0, 8, "ObjectProperty"}, {"FoundWidgets", 8, 16, "ArrayProperty"},
-             {"WidgetClass", 24, 8, "ClassProperty"}, {"TopLevelOnly", 32, 1, "BoolProperty"}});
-        mouse_position_ = engine.Bind("UMG", "WidgetLayoutLibrary", "GetMousePositionOnPlatform", 1, 16,
-            {{"ReturnValue", 0, 16, "StructProperty"}});
-        visible_ = engine.Bind("UMG", "Widget", "IsVisible", 1, 1, {{"ReturnValue", 0, 1, "BoolProperty"}});
-        hovered_ = engine.Bind("UMG", "Widget", "IsHovered", 1, 1, {{"ReturnValue", 0, 1, "BoolProperty"}});
-        widget_library_ = engine.Find("/Script/UMG.Default__WidgetBlueprintLibrary");
-        layout_library_ = engine.Find("/Script/UMG.Default__WidgetLayoutLibrary");
-        container_class_ = engine.Find("/Script/HTGame.HTUI_BigMapContainer");
-        geometry_ = engine.Bind("UMG", "Widget", "GetCachedGeometry", 1, 56,
-            {{"ReturnValue", 0, 56, "StructProperty"}});
-        to_local_ = engine.Bind("UMG", "SlateBlueprintLibrary", "AbsoluteToLocal", 3, 88,
-            {{"Geometry", 0, 56, "StructProperty"}, {"AbsoluteCoordinate", 56, 16, "StructProperty"},
-             {"ReturnValue", 72, 16, "StructProperty"}});
-        local_size_ = engine.Bind("UMG", "SlateBlueprintLibrary", "GetLocalSize", 2, 72,
-            {{"Geometry", 0, 56, "StructProperty"}, {"ReturnValue", 56, 16, "StructProperty"}});
-        get_subsystem_ = engine.Bind("Engine", "SubsystemBlueprintLibrary", "GetWorldSubsystem", 3, 24,
-            {{"ContextObject", 0, 8, "ObjectProperty"}, {"Class", 8, 8, "ClassProperty"},
-             {"ReturnValue", 16, 8, "ObjectProperty"}});
+        if (!projection_.Bind(engine)) return false;
         ground_trace_ = engine.Bind("Engine", "KismetSystemLibrary", "LineTraceSingleForObjects", 13, 409,
             {{"WorldContextObject", 0, 8, "ObjectProperty"}, {"Start", 8, 24, "StructProperty"},
              {"End", 32, 24, "StructProperty"}, {"ObjectTypes", 56, 16, "ArrayProperty"},
@@ -335,73 +248,16 @@ private:
              {"bIgnoreSelf", 368, 1, "BoolProperty"}, {"ReturnValue", 408, 1, "BoolProperty"}});
         capsule_height_ = engine.Bind("Engine", "CapsuleComponent", "GetScaledCapsuleHalfHeight", 1, 4,
             {{"ReturnValue", 0, 4, "FloatProperty"}});
-        slate_ = engine.Find("/Script/UMG.Default__SlateBlueprintLibrary");
-        subsystem_library_ = engine.Find("/Script/Engine.Default__SubsystemBlueprintLibrary");
-        subsystem_type_ = engine.Find("/Script/HTGame.HTMiniMapSubsystem");
         system_library_ = engine.Find("/Script/Engine.Default__KismetSystemLibrary");
         const auto hit = engine.Find("/Script/Engine.HitResult");
-        if ((!click_.function && !icon_click_.function && !FindMapAvailable()) ||
-            !geometry_.function || !to_local_.function || !local_size_.function ||
-            !get_subsystem_.function || !ground_trace_.function || !capsule_height_.function || !slate_ || !subsystem_library_ ||
-            !subsystem_type_ || !system_library_ || !hit ||
+        if ((!click_.function && !icon_click_.function && !projection_.FindMapAvailable()) ||
+            !ground_trace_.function || !capsule_height_.function || !system_library_ || !hit ||
             engine.Field(hit.address, "ImpactPoint", 24, "StructProperty") != 40 ||
             engine.Field(hit.address, "ImpactNormal", 24, "StructProperty") != 88 ||
             engine.Field(hit.address, "bStartPenetrating", 1, "BoolProperty") != 173 ||
             engine.Field(hit.address, "bBlockingHit", 1, "BoolProperty") != 173) return false;
 
         return true;
-    }
-
-    bool MapCoordinates(Engine& engine, Ref container, Ref widget, Ref subsystem,
-                        const Point& screen, Position& position) const {
-        alignas(16) std::array<uint8_t, 88> local{};
-        alignas(16) std::array<uint8_t, 72> size{};
-        if (!engine.Call(widget, geometry_, local.data(), geometry_.size)) return false;
-        std::memcpy(size.data(), local.data(), geometry_.size);
-        if (!engine.Call(slate_, local_size_, size.data(), size.size())) return false;
-        const auto widget_size = Read<Point>(size, 56);
-        Write(local, 56, screen);
-        if (!engine.Call(slate_, to_local_, local.data(), local.size()) ||
-            !engine.Call(container, geometry_, size.data(), geometry_.size) ||
-            !engine.Call(slate_, local_size_, size.data(), size.size())) return false;
-        const auto point = Read<Point>(local, 72);
-        const auto viewport = Read<Point>(size, 56);
-        if (!Finite(point) || !Finite(widget_size) || !Finite(viewport) || viewport[0] < 1 || viewport[1] < 1 ||
-            point[0] < 0 || point[1] < 0 || point[0] >= widget_size[0] || point[1] >= widget_size[1]) return false;
-
-        uintptr_t context{}, vtable{}, data_getter{}, extent_getter{}, center_getter{};
-        NameId floor_area{};
-        int32_t floor{};
-        if (!engine.Read(widget.address + context_offset_, context) || !context ||
-            !engine.Read(widget.address + floor_area_offset_, floor_area) ||
-            !engine.Read(widget.address + floor_offset_, floor) ||
-            !engine.Read(widget.address, vtable) ||
-            !engine.Read(vtable + data_slot_, data_getter) || data_getter != reinterpret_cast<uintptr_t>(map_data_) ||
-            !engine.Read(vtable + extent_slot_, extent_getter) || extent_getter != reinterpret_cast<uintptr_t>(map_extent_) ||
-            !engine.Read(vtable + center_slot_, center_getter) || center_getter != reinterpret_cast<uintptr_t>(map_center_))
-            return false;
-
-        position.fill(std::numeric_limits<double>::quiet_NaN());
-        return Convert(engine, widget.address, subsystem.address, context, floor_area, floor, point, viewport, position) &&
-               Finite(position) && position != Position{} &&
-               std::ranges::all_of(position, [](double value) { return std::abs(value) < 10'000'000.; });
-    }
-
-    bool Convert(Engine& engine, uintptr_t widget, uintptr_t subsystem, uintptr_t context, const NameId& floor_area,
-                 int32_t floor, const Point& point, const Point& viewport, Position& position) const noexcept {
-        __try {
-            Position bounds{}, center{}, extent{};
-            const auto data = map_data_(widget);
-            // These inputs follow the game's map click handler, including its tile center and zoom extent.
-            if (!data || !engine.Read(data + bounds_offset_, bounds) || !Finite(bounds) ||
-                map_center_(widget, &center) != &center || !Finite(center) ||
-                map_extent_(widget, &extent) != &extent || !Finite(extent) || extent[0] <= 0 || extent[1] <= 0)
-                return false;
-            return convert_(subsystem, &position, context, &floor_area, floor, &point, &viewport,
-                            &bounds, &center, &extent) == &position;
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
-            return false;
-        }
     }
 
     bool Ground(Engine& engine, Ref pawn, Position& position) const {
@@ -418,7 +274,7 @@ private:
             !params[408] || (params[hit_offset + 173] & 3) != 1) return false;
         const auto impact = Read<Position>(params, hit_offset + 40);
         const auto normal = Read<Position>(params, hit_offset + 88);
-        if (!Finite(impact) || !Finite(normal) || normal[2] < .7 ||
+        if (!MapProjection::Finite(impact) || !MapProjection::Finite(normal) || normal[2] < .7 ||
             std::abs(impact[0] - position[0]) > 1 || std::abs(impact[1] - position[1]) > 1 ||
             std::abs(impact[2] - position[2]) > trace_height) return false;
         uintptr_t capsule_address{};
@@ -453,20 +309,15 @@ private:
         const auto container = engine.Reference(click.container);
         const auto widget = engine.Reference(click.widget);
         uintptr_t current_widget{};
-        Array level_text{};
-        std::wstring level;
         if (!pawn || !engine.IsA(container, "HTUI_BigMapContainer") || !engine.IsA(widget, "HTUI_BigMap") ||
             !engine.Member(container, "BigMapWidget", "ObjectProperty", current_widget) || current_widget != widget.address ||
-            !engine.Read(widget.address + level_offset_, level_text) || !ReadString(engine, level_text, level) ||
-            _wcsicmp(level.c_str(), L"XL_map_bigworld_test") != 0) return TeleportStatus::OutOfScene;
+            !projection_.MainMap(engine, widget)) return TeleportStatus::OutOfScene;
 
-        std::array<uintptr_t, 3> subsystem_params{pawn.address, subsystem_type_.address, 0};
-        if (!engine.Call(subsystem_library_, get_subsystem_, subsystem_params.data(), sizeof(subsystem_params)))
-            return TeleportStatus::Unavailable;
-        const auto subsystem = engine.Reference(subsystem_params[2]);
+        Ref subsystem;
+        if (!projection_.GetSubsystem(engine, pawn, subsystem)) return TeleportStatus::Unavailable;
         Position position{};
         if (!engine.IsA(subsystem, "HTMiniMapSubsystem") ||
-            !MapCoordinates(engine, container, widget, subsystem, click.screen, position)) return TeleportStatus::InvalidPoint;
+            !projection_.MapCoordinates(engine, container, widget, subsystem, click.screen, position)) return TeleportStatus::InvalidPoint;
         if (Ground(engine, pawn, position)) return Submit(session.world, player.handle, position);
         return Preload(session.world, player, pawn_handle, position, now);
     }
@@ -567,17 +418,11 @@ private:
     const AnomalyNtePlayerTeleportServiceV1* teleport_{};
     AnomalyNtePlayerHoldServiceV1 hold_api_{};
     AnomalyGenerationHandleV1 subscription_{};
-    Bound click_, icon_click_, geometry_, to_local_, local_size_, get_subsystem_, ground_trace_, capsule_height_;
-    Bound find_map_, mouse_position_, visible_, hovered_;
-    Ref slate_, subsystem_library_, subsystem_type_, system_library_;
-    Ref widget_library_, layout_library_, container_class_;
-    MapToWorld convert_{};
-    ReadMapData map_data_{};
-    ReadVector map_extent_{}, map_center_{};
-    bool layout_valid_{}, checked_{}, binding_ready_{};
+    MapProjection projection_;
+    Bound click_, icon_click_, ground_trace_, capsule_height_;
+    Ref system_library_;
+    bool checked_{}, binding_ready_{};
     bool input_ready_{}, left_down_{};
-    uint32_t level_offset_{}, context_offset_{}, floor_area_offset_{}, floor_offset_{}, bounds_offset_{};
-    uint32_t data_slot_{}, extent_slot_{}, center_slot_{};
     std::optional<Click> pending_;
     std::atomic<uint64_t> hotkey_time_{};
     std::optional<MousePress> mouse_press_;

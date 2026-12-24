@@ -77,12 +77,6 @@ bool HasField(const Struct *value, const std::size_t offset) noexcept {
   return value != nullptr && value->struct_size >= offset + sizeof(Field);
 }
 
-template <typename Service>
-const Service *Query(const AnomalyHostApiV1 *host, const char *id,
-                     const std::uint32_t version) noexcept {
-  return anomaly::sdk::Host(host).Query<Service>(id, version).get();
-}
-
 bool CoreReady(const AnomalyCoreServiceV1 *service) noexcept {
   return HasField<AnomalyCoreServiceV1,
                   decltype(AnomalyCoreServiceV1::write_memory)>(
@@ -613,18 +607,17 @@ AnomalyStatusV1 Load(const AnomalyHostApiV1 *host, void **plugin_context) {
   if (!LoadCompatibility(host)) return Status(ANOMALY_STATUS_V1_UNAVAILABLE);
   auto *context = new (std::nothrow) Context();
   if (context == nullptr) return Status(ANOMALY_STATUS_V1_FAILED);
-  context->core = Query<AnomalyCoreServiceV1>(
-      host, ANOMALY_CORE_SERVICE_V1_ID, ANOMALY_CORE_SERVICE_V1_VERSION);
-  context->signature = Query<AnomalySignatureServiceV1>(
-      host, ANOMALY_SIGNATURE_SERVICE_V1_ID,
-      ANOMALY_SIGNATURE_SERVICE_V1_VERSION);
-  context->objects = Query<AnomalyUe5ObjectsServiceV1>(
-      host, ANOMALY_UE5_OBJECTS_SERVICE_V1_ID,
-      ANOMALY_UE5_OBJECTS_SERVICE_V1_VERSION);
-  context->hook = Query<AnomalyHookServiceV1>(
-      host, ANOMALY_HOOK_SERVICE_V1_ID, ANOMALY_HOOK_SERVICE_V1_VERSION);
-  context->names = Query<AnomalyUe5NamesServiceV1>(
-      host, ANOMALY_UE5_NAMES_SERVICE_V1_ID, 1);
+  const anomaly::sdk::Host services(host);
+  context->core = services.Query<AnomalyCoreServiceV1>(
+      ANOMALY_CORE_SERVICE_V1_ID, ANOMALY_CORE_SERVICE_V1_VERSION).get();
+  context->signature = services.Query<AnomalySignatureServiceV1>(
+      ANOMALY_SIGNATURE_SERVICE_V1_ID, ANOMALY_SIGNATURE_SERVICE_V1_VERSION).get();
+  context->objects = services.Query<AnomalyUe5ObjectsServiceV1>(
+      ANOMALY_UE5_OBJECTS_SERVICE_V1_ID, ANOMALY_UE5_OBJECTS_SERVICE_V1_VERSION).get();
+  context->hook = services.Query<AnomalyHookServiceV1>(
+      ANOMALY_HOOK_SERVICE_V1_ID, ANOMALY_HOOK_SERVICE_V1_VERSION).get();
+  context->names = services.Query<AnomalyUe5NamesServiceV1>(
+      ANOMALY_UE5_NAMES_SERVICE_V1_ID, 1).get();
   if (!CoreReady(context->core) || !SignatureReady(context->signature) ||
       !ObjectsReady(context->objects) || !HookReady(context->hook) ||
       !CameraServicesReady(*context)) {

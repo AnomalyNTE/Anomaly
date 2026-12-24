@@ -1,7 +1,9 @@
 #pragma once
-#include "camera_path.hpp"
+#include <algorithm>
+#include <array>
+#include <cmath>
 #include <numbers>
-namespace camera_director {
+namespace camera_capture {
 using Vector=std::array<double,3>;
 inline bool Finite(const Vector& v) { return std::all_of(v.begin(),v.end(),[](double n){return std::isfinite(n);}); }
 struct Pose {

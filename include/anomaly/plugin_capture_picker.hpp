@@ -1,9 +1,16 @@
 #pragma once
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
 #include <Windows.h>
 #include <shobjidl.h>
 #include <wrl/client.h>
 #include <atomic>
 #include <algorithm>
+#include <condition_variable>
 #include <cstdint>
 #include <filesystem>
 #include <mutex>
@@ -13,31 +20,25 @@
 #include <string_view>
 #include <thread>
 
-namespace camera_director {
+namespace camera_capture {
 // The native dialog has its own STA and message loop. It never blocks Game,
 // Render or the host Worker, and Stop closes and joins it before DLL unload.
 class FilePicker {
 public:
-    enum class Kind { import_route,export_route,video };
+    enum class Kind { import_route,export_route,video,photo };
     struct Result { Kind kind; std::string path; bool failed{}; };
     ~FilePicker() { Stop(); }
     bool Busy() const { return busy_.load(); }
     void Open(Kind kind,std::string current,std::string title,std::string file_type) {
-        if (Busy()) return;
-        if (thread_.joinable()) thread_.join();
-        { std::scoped_lock lock(mutex_); result_.reset(); }
-        busy_ = true;
-        try {
-            thread_ = std::jthread([this,kind,current=std::move(current),title=std::move(title),file_type=std::move(file_type)](std::stop_token stop) {
-                thread_id_=GetCurrentThreadId();
-                Result result{kind};
-                try { result.path = Choose(kind,current,title,file_type,stop); }
-                catch (...) { result.failed = true; }
-                { std::scoped_lock lock(mutex_); result_ = std::move(result); }
-                busy_ = false;
-                thread_id_=0;
-            });
-        } catch (...) { busy_ = false; throw; }
+        {
+            std::scoped_lock lock(mutex_);
+            if (Busy()) return;
+            if (!thread_.joinable()) thread_ = std::jthread([this](std::stop_token stop) { Run(stop); });
+            result_.reset();
+            request_ = Request{kind,std::move(current),std::move(title),std::move(file_type)};
+            busy_ = true;
+        }
+        ready_.notify_one();
     }
     std::optional<Result> Take() { std::scoped_lock lock(mutex_); auto result = std::move(result_); result_.reset(); return result; }
     bool Stop(std::uint32_t timeout_ms=1000) noexcept {
@@ -53,12 +54,31 @@ public:
                 return TRUE;
             },0);
             const auto now=GetTickCount64();if(now>=deadline) return false;
-            if(WaitForSingleObject(thread_.native_handle(),static_cast<DWORD>(std::min<ULONGLONG>(20,deadline-now)))==WAIT_OBJECT_0) break;
+            if(WaitForSingleObject(thread_.native_handle(),static_cast<DWORD>((std::min)(20ULL,deadline-now)))==WAIT_OBJECT_0) break;
         }
         thread_.join();
+        request_.reset();
+        busy_=false;
         return true;
     }
 private:
+    struct Request { Kind kind; std::string current,title,file_type; };
+    void Run(std::stop_token stop) {
+        thread_id_=GetCurrentThreadId();
+        std::unique_lock lock(mutex_);
+        while (ready_.wait(lock,stop,[this] { return request_.has_value(); })) {
+            auto request=std::move(*request_);
+            request_.reset();
+            lock.unlock();
+            Result result{request.kind};
+            try { result.path=Choose(request.kind,request.current,request.title,request.file_type,stop); }
+            catch (...) { result.failed=true; }
+            lock.lock();
+            result_=std::move(result);
+            busy_=false;
+        }
+        thread_id_=0;
+    }
     static std::wstring Wide(std::string_view value) {
         const auto count = MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,value.data(),static_cast<int>(value.size()),nullptr,0);
         std::wstring result(count,L'\0'); if (count) MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,value.data(),static_cast<int>(value.size()),result.data(),count); return result;
@@ -78,8 +98,9 @@ private:
         const auto caption = Wide(title),type = Wide(file_type);
         dialog->SetTitle(caption.c_str());
         {
-            const COMDLG_FILTERSPEC filters[]{{type.c_str(),kind==Kind::video?L"*.mp4":L"*.json"}};
-            dialog->SetFileTypes(1,filters); dialog->SetDefaultExtension(kind==Kind::video?L"mp4":L"json");
+            const auto pattern=kind==Kind::video?L"*.mp4":kind==Kind::photo?L"*.png":L"*.json";
+            const COMDLG_FILTERSPEC filters[]{{type.c_str(),pattern}};
+            dialog->SetFileTypes(1,filters); dialog->SetDefaultExtension(pattern+2);
         }
         const std::filesystem::path path(Wide(current));
         if (path.has_parent_path()) {
@@ -99,6 +120,8 @@ private:
         const auto utf8 = chosen.u8string(); return {reinterpret_cast<const char*>(utf8.data()),utf8.size()};
     }
     std::mutex mutex_;
+    std::condition_variable_any ready_;
+    std::optional<Request> request_;
     std::optional<Result> result_;
     std::atomic<bool> busy_{};
     std::atomic<DWORD> thread_id_{};

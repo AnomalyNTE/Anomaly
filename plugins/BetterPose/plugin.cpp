@@ -20,7 +20,7 @@ using Microsoft::WRL::ComPtr;
 #include "anomaly/sdk/services/ui.h"
 #include "anomaly/sdk/services/ui_resources.h"
 #include <nlohmann/json.hpp>
-#include "../common/camera_control.hpp"
+#include <anomaly/sdk/camera_control.hpp>
 #include "better_pose_profile.hpp"
 #include "accessory_dynamics.hpp"
 #include "accessory_storage.hpp"
@@ -30,7 +30,7 @@ using Microsoft::WRL::ComPtr;
 #include "orbit_camera.hpp"
 #include "keyframe_track.hpp"
 #include "keyframe_document.hpp"
-#include "rotation_gizmo.hpp"
+#include <anomaly/sdk/rotation_gizmo.hpp>
 #include "timeline_overlay.hpp"
 #include "library.hpp"
 #include "pose_mirror.hpp"
@@ -76,6 +76,7 @@ using Microsoft::WRL::ComPtr;
 namespace {
 
 using namespace better_pose_profile;
+namespace gz = anomaly::sdk::gizmo;
 namespace amp = better_pose::motion_amplitude;
 namespace travel = better_pose::motion_travel;
 namespace joint_cal = better_pose::motion_joint;
@@ -84,6 +85,7 @@ namespace blender_motion = better_pose::blender_motion;
 std::wstring Utf8ToWide(std::string_view value);
 namespace limb_cal = better_pose::limb_calibration;
 
+constexpr std::uint32_t kCameraPriority = 2;
 constexpr std::string_view kPoseSettingsSchemaId =
     "anomaly.better-pose.settings";
 constexpr std::uint32_t kPoseSettingsSchemaVersion = 1;
@@ -881,7 +883,7 @@ struct Context final {
   // their screen polylines (overlay_mutex); Draw picks a ring on a left press
   // and publishes the cursor; the AHUD callback turns it into the rotation.
   std::atomic_bool overlay_gizmo_enabled{true};
-  std::array<better_pose::gizmo::ScreenRing, 3> overlay_gizmo_rings;  // overlay_mutex
+  std::array<gz::ScreenRing, 3> overlay_gizmo_rings;  // overlay_mutex
   std::uint32_t overlay_gizmo_bone{(std::numeric_limits<std::uint32_t>::max)()};  // overlay_mutex
   std::array<std::array<double, 3>, 3> overlay_gizmo_axes{};   // overlay_mutex, world
   std::array<double, 3> overlay_gizmo_toward{};                 // overlay_mutex
@@ -891,7 +893,7 @@ struct Context final {
   // Move arrows, shown with the rings when the selected bone is the skeleton's
   // root: they drag the body offset (requested_root_offset), the same value
   // as the joint page's body X/Y/Z sliders. overlay_mutex, like the rings.
-  std::array<better_pose::gizmo::ScreenArrow, 3> overlay_gizmo_arrows{};
+  std::array<gz::ScreenArrow, 3> overlay_gizmo_arrows{};
   double overlay_gizmo_arrow_cm{};
   std::atomic<int> overlay_gizmo_arrow{-1};        // held arrow, -1 none
   std::atomic<int> overlay_gizmo_arrow_hover{-1};
@@ -901,15 +903,15 @@ struct Context final {
     bool valid{};
     std::uint32_t generation{};
     int axis{};
-    better_pose::gizmo::Vec2 base{};
-    better_pose::gizmo::Vec2 tip{};
-    better_pose::gizmo::Vec2 start_cursor{};
+    gz::Vec2 base{};
+    gz::Vec2 tip{};
+    gz::Vec2 start_cursor{};
     double arrow_cm{};
     std::array<double, 3> start_offset{};
   } overlay_arrow_drag;
   // Independent world-space mover for the fixed VMD camera origin. It stays
   // available while an MMD motion is loaded, unlike the body-root edit arrows.
-  std::array<better_pose::gizmo::ScreenArrow, 3> overlay_camera_arrows{};
+  std::array<gz::ScreenArrow, 3> overlay_camera_arrows{};
   double overlay_camera_arrow_cm{};
   std::atomic<int> overlay_camera_arrow{-1};
   std::atomic<int> overlay_camera_arrow_hover{-1};
@@ -919,9 +921,9 @@ struct Context final {
     bool valid{};
     std::uint32_t generation{};
     int axis{};
-    better_pose::gizmo::Vec2 base{};
-    better_pose::gizmo::Vec2 tip{};
-    better_pose::gizmo::Vec2 start_cursor{};
+    gz::Vec2 base{};
+    gz::Vec2 tip{};
+    gz::Vec2 start_cursor{};
     double arrow_cm{};
     std::array<double, 3> start_offset{};
   } overlay_camera_arrow_drag;
@@ -941,7 +943,7 @@ struct Context final {
     bool valid{};
     std::uint32_t generation{};
     std::uint32_t bone{};
-    better_pose::gizmo::Drag geometry;
+    gz::Drag geometry;
     std::array<double, 4> parent_world{};
     std::array<double, 4> start_offset{};
     std::array<double, 3> start_angles{};
@@ -1641,7 +1643,7 @@ struct Context final {
   // Camera hook and character anchor. The hook rewrites the POV at view-build time (see
   // CameraPovDetour); the manager is cached to notice a camera swap, and the shot's angle
   // relative to the character is captured on the first driven frame.
-  anomaly::plugins::CameraControl camera_control;
+  anomaly::sdk::CameraControl camera_control;
   AnomalyGenerationHandleV1 camera_pov_hook{};
   std::uintptr_t camera_pov_original{};
   // The accessor's own struct (manager + its `lea` displacement). Only the lens is written there
@@ -3299,12 +3301,6 @@ AnomalyStatusV1 Status(const std::uint32_t code,
 template <typename Struct, typename Field>
 bool HasField(const Struct *value, const std::size_t offset) noexcept {
   return value != nullptr && value->struct_size >= offset + sizeof(Field);
-}
-
-template <typename Service>
-const Service *Query(const AnomalyHostApiV1 *host, const char *id,
-                     const std::uint32_t version) noexcept {
-  return anomaly::sdk::Host(host).Query<Service>(id, version).get();
 }
 
 bool CoreReady(const AnomalyCoreServiceV1 *service) noexcept {
@@ -6768,7 +6764,7 @@ void SyncCameraControl(Context &context, bool requested) noexcept {
     ReleaseCameraControl(context);
     return;
   }
-  if (!context.camera_control.Request(anomaly::plugins::CameraPriority::Pose)) {
+  if (!context.camera_control.Request(kCameraPriority)) {
     // Stay in the queue while the other camera owns the view.
     static_cast<void>(ReleaseCameraPovHook(context));
     return;
@@ -22394,7 +22390,7 @@ bool StepArrowDrag(Context &context) noexcept {
   const bool owner_alive =
       GetTickCount64() - context.overlay_hover_tick.load(std::memory_order_acquire) < 250U;
   const int axis = owner_alive ? context.overlay_gizmo_arrow.load(std::memory_order_acquire)
-                               : better_pose::gizmo::kNoRing;
+                               : gz::kNoRing;
   if (axis < 0 || axis > 2 || context.motion_loaded.load(std::memory_order_acquire)) {
     if (drag.valid) {
       drag.valid = false;
@@ -22404,7 +22400,7 @@ bool StepArrowDrag(Context &context) noexcept {
   }
   const std::uint32_t generation =
       context.overlay_gizmo_arrow_generation.load(std::memory_order_acquire);
-  const better_pose::gizmo::Vec2 cursor{
+  const gz::Vec2 cursor{
       context.overlay_gizmo_cursor_x.load(std::memory_order_acquire),
       context.overlay_gizmo_cursor_y.load(std::memory_order_acquire)};
   if (!drag.valid || drag.generation != generation) {
@@ -22428,7 +22424,7 @@ bool StepArrowDrag(Context &context) noexcept {
     return true;
   }
   const double travel =
-      better_pose::gizmo::ArrowTravel(drag.base, drag.tip, drag.arrow_cm, drag.start_cursor, cursor);
+      gz::ArrowTravel(drag.base, drag.tip, drag.arrow_cm, drag.start_cursor, cursor);
   // The slider range, so a wild drag cannot throw the body out of reach.
   const double value =
       std::clamp(drag.start_offset[static_cast<std::size_t>(drag.axis)] + travel, -1000.0, 1000.0);
@@ -22454,14 +22450,14 @@ bool StepCameraArrowDrag(Context &context) noexcept {
       250U;
   const int axis =
       owner_alive ? context.overlay_camera_arrow.load(std::memory_order_acquire)
-                  : better_pose::gizmo::kNoRing;
+                  : gz::kNoRing;
   if (axis < 0 || axis > 2 || !visible) {
     drag.valid = false;
     return false;
   }
   const std::uint32_t generation =
       context.overlay_camera_arrow_generation.load(std::memory_order_acquire);
-  const better_pose::gizmo::Vec2 cursor{
+  const gz::Vec2 cursor{
       context.overlay_gizmo_cursor_x.load(std::memory_order_acquire),
       context.overlay_gizmo_cursor_y.load(std::memory_order_acquire)};
   if (!drag.valid || drag.generation != generation) {
@@ -22486,7 +22482,7 @@ bool StepCameraArrowDrag(Context &context) noexcept {
     drag.valid = true;
     return true;
   }
-  const double travel = better_pose::gizmo::ArrowTravel(
+  const double travel = gz::ArrowTravel(
       drag.base, drag.tip, drag.arrow_cm, drag.start_cursor, cursor);
   const double value = std::clamp(
       drag.start_offset[static_cast<std::size_t>(drag.axis)] + travel,
@@ -22510,8 +22506,8 @@ bool StepGizmoDrag(Context &context, const AnomalyUe5AhudFrameV1 *frame) noexcep
   const bool owner_alive =
       GetTickCount64() - context.overlay_hover_tick.load(std::memory_order_acquire) < 250U;
   const int ring = owner_alive ? context.overlay_gizmo_ring.load(std::memory_order_acquire)
-                               : better_pose::gizmo::kNoRing;
-  if (ring == better_pose::gizmo::kNoRing ||
+                               : gz::kNoRing;
+  if (ring == gz::kNoRing ||
       context.motion_loaded.load(std::memory_order_acquire)) {
     if (drag.valid) {
       drag.valid = false;
@@ -22521,7 +22517,7 @@ bool StepGizmoDrag(Context &context, const AnomalyUe5AhudFrameV1 *frame) noexcep
   }
   const std::uint32_t generation =
       context.overlay_gizmo_generation.load(std::memory_order_acquire);
-  const better_pose::gizmo::Vec2 cursor{
+  const gz::Vec2 cursor{
       context.overlay_gizmo_cursor_x.load(std::memory_order_acquire),
       context.overlay_gizmo_cursor_y.load(std::memory_order_acquire)};
   if (!drag.valid || drag.generation != generation) {
@@ -22541,7 +22537,7 @@ bool StepGizmoDrag(Context &context, const AnomalyUe5AhudFrameV1 *frame) noexcep
     geometry.axis = axis;
     geometry.centre_screen = context.overlay_gizmo_centre;
     geometry.radius_pixels = context.overlay_gizmo_radius_pixels;
-    geometry.openness = better_pose::gizmo::Openness(axis, toward);
+    geometry.openness = gz::Openness(axis, toward);
     // The grabbed point: the ring's near-side point nearest the cursor -- the
     // one the picker hit. Its motion for a small +angle is *measured* with the
     // real projection (turn the world point, project it again), so the drag
@@ -22581,7 +22577,7 @@ bool StepGizmoDrag(Context &context, const AnomalyUe5AhudFrameV1 *frame) noexcep
         !(turned_depth > 0.0) || !std::isfinite(turned_screen[0]) ||
         !std::isfinite(turned_screen[1]))
       return true;
-    better_pose::gizmo::BeginDrag(geometry, cursor, screen_ring.points[nearest],
+    gz::BeginDrag(geometry, cursor, screen_ring.points[nearest],
                                   {turned_screen[0], turned_screen[1]});
     // The bone's parent's world rotation, for turning a world rotation into
     // the bone's slider offset (ApplyWorldRotationToOffset).
@@ -22613,7 +22609,7 @@ bool StepGizmoDrag(Context &context, const AnomalyUe5AhudFrameV1 *frame) noexcep
     context.pose_override_enabled.store(true, std::memory_order_release);
     return true;
   }
-  const double angle = better_pose::gizmo::DragAngle(drag.geometry, cursor);
+  const double angle = gz::DragAngle(drag.geometry, cursor);
   const auto &axis = drag.geometry.axis;
   const Quatd turn = QuatFromRotationVector({axis[0] * angle, axis[1] * angle, axis[2] * angle});
   const Quatd parent_world{drag.parent_world[0], drag.parent_world[1], drag.parent_world[2],
@@ -22633,7 +22629,6 @@ void DrawGizmo(Context &context, const AnomalyUe5AhudFrameV1 *frame,
                const Transformd &component_world, const std::uint32_t count,
                const std::vector<std::array<float, 2>> &screen,
                const std::vector<std::uint8_t> &valid) noexcept {
-  namespace gz = better_pose::gizmo;
   const auto clear = [&] {
     std::lock_guard<std::mutex> lock(context.overlay_mutex);
     context.overlay_gizmo_bone = kOverlayNoBone;
@@ -22818,7 +22813,6 @@ void DrawGizmo(Context &context, const AnomalyUe5AhudFrameV1 *frame,
 
 void DrawCameraOriginGizmo(Context &context,
                            const AnomalyUe5AhudFrameV1 *frame) noexcept {
-  namespace gz = better_pose::gizmo;
   const auto clear = [&] {
     std::lock_guard<std::mutex> lock(context.overlay_mutex);
     context.overlay_camera_arrows = {};
@@ -24100,9 +24094,9 @@ bool UpdateCameraOriginPicking(Context &context,
     context.camera_arrow_mouse_was_down = false;
     context.camera_arrow_right_was_down = false;
     context.overlay_camera_arrow_pressed = false;
-    context.overlay_camera_arrow.store(better_pose::gizmo::kNoRing,
+    context.overlay_camera_arrow.store(gz::kNoRing,
                                       std::memory_order_release);
-    context.overlay_camera_arrow_hover.store(better_pose::gizmo::kNoRing,
+    context.overlay_camera_arrow_hover.store(gz::kNoRing,
                                             std::memory_order_release);
     return false;
   }
@@ -24113,9 +24107,9 @@ bool UpdateCameraOriginPicking(Context &context,
     context.camera_arrow_mouse_was_down = false;
     context.camera_arrow_right_was_down = false;
     context.overlay_camera_arrow_pressed = false;
-    context.overlay_camera_arrow.store(better_pose::gizmo::kNoRing,
+    context.overlay_camera_arrow.store(gz::kNoRing,
                                       std::memory_order_release);
-    context.overlay_camera_arrow_hover.store(better_pose::gizmo::kNoRing,
+    context.overlay_camera_arrow_hover.store(gz::kNoRing,
                                             std::memory_order_release);
     return false;
   }
@@ -24154,10 +24148,10 @@ bool UpdateCameraOriginPicking(Context &context,
       if (right_pressed)
         context.overlay_gizmo_cancel.store(true, std::memory_order_release);
       context.overlay_camera_arrow_pressed = false;
-      context.overlay_camera_arrow.store(better_pose::gizmo::kNoRing,
+      context.overlay_camera_arrow.store(gz::kNoRing,
                                         std::memory_order_release);
       context.overlay_camera_arrow_hover.store(
-          better_pose::gizmo::kNoRing, std::memory_order_release);
+          gz::kNoRing, std::memory_order_release);
       return right_pressed;
     }
     context.overlay_gizmo_cursor_x.store(mouse_x, std::memory_order_release);
@@ -24168,7 +24162,7 @@ bool UpdateCameraOriginPicking(Context &context,
   }
   if (!menu_owns_mouse) {
     context.overlay_camera_arrow_hover.store(
-        better_pose::gizmo::kNoRing, std::memory_order_release);
+        gz::kNoRing, std::memory_order_release);
     return false;
   }
   const bool can_frame_state =
@@ -24180,17 +24174,17 @@ bool UpdateCameraOriginPicking(Context &context,
       (ui->frame_state(ui->user) & ANOMALY_UI_FRAME_V1_WANT_CAPTURE_MOUSE) != 0;
   if (over_ui) {
     context.overlay_camera_arrow_hover.store(
-        better_pose::gizmo::kNoRing, std::memory_order_release);
+        gz::kNoRing, std::memory_order_release);
     return false;
   }
-  int arrow = better_pose::gizmo::kNoRing;
+  int arrow = gz::kNoRing;
   {
     std::lock_guard<std::mutex> lock(context.overlay_mutex);
-    arrow = better_pose::gizmo::PickArrow(
+    arrow = gz::PickArrow(
         context.overlay_camera_arrows, {mouse_x, mouse_y}, 7.0F);
   }
   context.overlay_camera_arrow_hover.store(arrow, std::memory_order_release);
-  if (arrow == better_pose::gizmo::kNoRing)
+  if (arrow == gz::kNoRing)
     return false;
   context.overlay_hover_tick.store(GetTickCount64(),
                                    std::memory_order_release);
@@ -24218,16 +24212,16 @@ void UpdateSkeletonOverlayPicking(Context &context,
     context.overlay_dragging = false;
     context.overlay_press_joint = kOverlayNoBone;
     context.overlay_gizmo_pressed = false;
-    context.overlay_gizmo_ring.store(better_pose::gizmo::kNoRing, std::memory_order_release);
-    context.overlay_gizmo_hover.store(better_pose::gizmo::kNoRing, std::memory_order_release);
+    context.overlay_gizmo_ring.store(gz::kNoRing, std::memory_order_release);
+    context.overlay_gizmo_hover.store(gz::kNoRing, std::memory_order_release);
     context.overlay_gizmo_arrow_pressed = false;
-    context.overlay_gizmo_arrow.store(better_pose::gizmo::kNoRing, std::memory_order_release);
-    context.overlay_gizmo_arrow_hover.store(better_pose::gizmo::kNoRing,
+    context.overlay_gizmo_arrow.store(gz::kNoRing, std::memory_order_release);
+    context.overlay_gizmo_arrow_hover.store(gz::kNoRing,
                                             std::memory_order_release);
     context.overlay_camera_arrow_pressed = false;
-    context.overlay_camera_arrow.store(better_pose::gizmo::kNoRing,
+    context.overlay_camera_arrow.store(gz::kNoRing,
                                       std::memory_order_release);
-    context.overlay_camera_arrow_hover.store(better_pose::gizmo::kNoRing,
+    context.overlay_camera_arrow_hover.store(gz::kNoRing,
                                             std::memory_order_release);
   };
   const bool camera_overlay_active = CameraOriginGizmoVisible(context);
@@ -24293,17 +24287,17 @@ void UpdateSkeletonOverlayPicking(Context &context,
        !context.overlay_camera_arrow_pressed)) {
     if (!menu_owns_mouse) {
       context.overlay_gizmo_pressed = false;
-      context.overlay_gizmo_ring.store(better_pose::gizmo::kNoRing, std::memory_order_release);
+      context.overlay_gizmo_ring.store(gz::kNoRing, std::memory_order_release);
       context.overlay_gizmo_arrow_pressed = false;
-      context.overlay_gizmo_arrow.store(better_pose::gizmo::kNoRing, std::memory_order_release);
+      context.overlay_gizmo_arrow.store(gz::kNoRing, std::memory_order_release);
       context.overlay_camera_arrow_pressed = false;
-      context.overlay_camera_arrow.store(better_pose::gizmo::kNoRing,
+      context.overlay_camera_arrow.store(gz::kNoRing,
                                         std::memory_order_release);
     }
-    context.overlay_gizmo_hover.store(better_pose::gizmo::kNoRing, std::memory_order_release);
-    context.overlay_gizmo_arrow_hover.store(better_pose::gizmo::kNoRing,
+    context.overlay_gizmo_hover.store(gz::kNoRing, std::memory_order_release);
+    context.overlay_gizmo_arrow_hover.store(gz::kNoRing,
                                             std::memory_order_release);
-    context.overlay_camera_arrow_hover.store(better_pose::gizmo::kNoRing,
+    context.overlay_camera_arrow_hover.store(gz::kNoRing,
                                             std::memory_order_release);
     clear_hover();
     return;
@@ -24345,9 +24339,9 @@ void UpdateSkeletonOverlayPicking(Context &context,
       context.overlay_gizmo_pressed = false;
       context.overlay_gizmo_arrow_pressed = false;
       context.overlay_camera_arrow_pressed = false;
-      context.overlay_gizmo_ring.store(better_pose::gizmo::kNoRing, std::memory_order_release);
-      context.overlay_gizmo_arrow.store(better_pose::gizmo::kNoRing, std::memory_order_release);
-      context.overlay_camera_arrow.store(better_pose::gizmo::kNoRing,
+      context.overlay_gizmo_ring.store(gz::kNoRing, std::memory_order_release);
+      context.overlay_gizmo_arrow.store(gz::kNoRing, std::memory_order_release);
+      context.overlay_camera_arrow.store(gz::kNoRing,
                                         std::memory_order_release);
       if (right_pressed) {
         clear_hover();
@@ -24364,14 +24358,14 @@ void UpdateSkeletonOverlayPicking(Context &context,
       context.overlay_press_joint == kOverlayNoBone &&
       CameraOriginGizmoVisible(context);
   if (camera_origin_gizmo_visible) {
-    const int arrow = better_pose::gizmo::PickArrow(
+    const int arrow = gz::PickArrow(
         context.overlay_camera_arrows, {mouse_x, mouse_y}, 7.0F);
     context.overlay_camera_arrow_hover.store(arrow, std::memory_order_release);
-    if (arrow != better_pose::gizmo::kNoRing) {
+    if (arrow != gz::kNoRing) {
       context.overlay_gizmo_hover.store(
-          better_pose::gizmo::kNoRing, std::memory_order_release);
+          gz::kNoRing, std::memory_order_release);
       context.overlay_gizmo_arrow_hover.store(
-          better_pose::gizmo::kNoRing, std::memory_order_release);
+          gz::kNoRing, std::memory_order_release);
       clear_hover();
       context.overlay_hover_tick.store(GetTickCount64(),
                                        std::memory_order_release);
@@ -24389,7 +24383,7 @@ void UpdateSkeletonOverlayPicking(Context &context,
     }
   } else {
     context.overlay_camera_arrow_hover.store(
-        better_pose::gizmo::kNoRing, std::memory_order_release);
+        gz::kNoRing, std::memory_order_release);
   }
   if (context.overlay_screen_joints.empty()) {
     clear_hover();
@@ -24402,11 +24396,11 @@ void UpdateSkeletonOverlayPicking(Context &context,
       !context.motion_loaded.load(std::memory_order_acquire)) {
     // Arrows first: their tips stick out past the rings, and where an arrow
     // crosses a ring the straight line is the easier one to aim for.
-    const int arrow = better_pose::gizmo::PickArrow(context.overlay_gizmo_arrows,
+    const int arrow = gz::PickArrow(context.overlay_gizmo_arrows,
                                                     {mouse_x, mouse_y}, 7.0F);
     context.overlay_gizmo_arrow_hover.store(arrow, std::memory_order_release);
-    if (arrow != better_pose::gizmo::kNoRing) {
-      context.overlay_gizmo_hover.store(better_pose::gizmo::kNoRing, std::memory_order_release);
+    if (arrow != gz::kNoRing) {
+      context.overlay_gizmo_hover.store(gz::kNoRing, std::memory_order_release);
       clear_hover();
       context.overlay_hover_tick.store(GetTickCount64(), std::memory_order_release);
       if (left_pressed && !over_ui) {
@@ -24418,10 +24412,10 @@ void UpdateSkeletonOverlayPicking(Context &context,
       }
       return;
     }
-    const int ring = better_pose::gizmo::PickRing(context.overlay_gizmo_rings,
+    const int ring = gz::PickRing(context.overlay_gizmo_rings,
                                                   {mouse_x, mouse_y}, 7.0F);
     context.overlay_gizmo_hover.store(ring, std::memory_order_release);
-    if (ring != better_pose::gizmo::kNoRing) {
+    if (ring != gz::kNoRing) {
       clear_hover();
       context.overlay_hover_tick.store(GetTickCount64(), std::memory_order_release);
       if (left_pressed && !over_ui) {
@@ -24434,8 +24428,8 @@ void UpdateSkeletonOverlayPicking(Context &context,
       return;
     }
   } else {
-    context.overlay_gizmo_hover.store(better_pose::gizmo::kNoRing, std::memory_order_release);
-    context.overlay_gizmo_arrow_hover.store(better_pose::gizmo::kNoRing,
+    context.overlay_gizmo_hover.store(gz::kNoRing, std::memory_order_release);
+    context.overlay_gizmo_arrow_hover.store(gz::kNoRing,
                                             std::memory_order_release);
   }
   if (context.overlay_press_joint != kOverlayNoBone) {
@@ -24546,7 +24540,7 @@ void UpdateOrbitCameraInput(Context &context, const AnomalyUiServiceV1 *ui,
       context.overlay_press_joint != kOverlayNoBone ||
       context.overlay_camera_arrow_pressed ||
       context.overlay_camera_arrow_hover.load(std::memory_order_acquire) !=
-          better_pose::gizmo::kNoRing ||
+          gz::kNoRing ||
       (context.skeleton_overlay_enabled.load(std::memory_order_acquire) &&
        context.overlay_hover_index.load(std::memory_order_acquire) != kOverlayNoBone);
   // The on-screen timeline's wheel (zoom) and middle drag (pan) are its own.
@@ -24772,38 +24766,33 @@ AnomalyStatusV1 ANOMALY_CALL Load(const AnomalyHostApiV1 *host,
     return Status(ANOMALY_STATUS_V1_FAILED);
   context->host = host;
   context->localizer = anomaly::sdk::Localizer(host);
-  context->core = Query<AnomalyCoreServiceV1>(host, ANOMALY_CORE_SERVICE_V1_ID,
-                                              ANOMALY_CORE_SERVICE_V1_VERSION);
-  context->signature =
-      Query<AnomalySignatureServiceV1>(host, ANOMALY_SIGNATURE_SERVICE_V1_ID,
-                                       ANOMALY_SIGNATURE_SERVICE_V1_VERSION);
-  context->names =
-      Query<AnomalyUe5NamesServiceV1>(host, ANOMALY_UE5_NAMES_SERVICE_V1_ID,
-                                      ANOMALY_UE5_NAMES_SERVICE_V1_VERSION);
-  context->objects =
-      Query<AnomalyUe5ObjectsServiceV1>(host, ANOMALY_UE5_OBJECTS_SERVICE_V1_ID,
-                                        ANOMALY_UE5_OBJECTS_SERVICE_V1_VERSION);
-  context->ui = Query<AnomalyUiServiceV1>(host, ANOMALY_UI_SERVICE_V1_ID,
-                                          ANOMALY_UI_SERVICE_V1_VERSION);
-  context->hook = Query<AnomalyHookServiceV1>(host, ANOMALY_HOOK_SERVICE_V1_ID,
-                                              ANOMALY_HOOK_SERVICE_V1_VERSION);
-  context->config = Query<AnomalyConfigServiceV1>(host,
-                                                  ANOMALY_CONFIG_SERVICE_V1_ID,
-                                                  ANOMALY_CONFIG_SERVICE_V1_VERSION);
-  context->storage =
-      Query<AnomalyStorageServiceV1>(host, ANOMALY_STORAGE_SERVICE_V1_ID,
-                                     ANOMALY_STORAGE_SERVICE_V1_VERSION);
-  context->scheduler =
-      Query<AnomalySchedulerServiceV1>(host, ANOMALY_SCHEDULER_SERVICE_V1_ID,
-                                       ANOMALY_SCHEDULER_SERVICE_V1_VERSION);
+  const anomaly::sdk::Host services(host);
+  context->core = services.Query<AnomalyCoreServiceV1>(
+      ANOMALY_CORE_SERVICE_V1_ID, ANOMALY_CORE_SERVICE_V1_VERSION).get();
+  context->signature = services.Query<AnomalySignatureServiceV1>(
+      ANOMALY_SIGNATURE_SERVICE_V1_ID, ANOMALY_SIGNATURE_SERVICE_V1_VERSION).get();
+  context->names = services.Query<AnomalyUe5NamesServiceV1>(
+      ANOMALY_UE5_NAMES_SERVICE_V1_ID, ANOMALY_UE5_NAMES_SERVICE_V1_VERSION).get();
+  context->objects = services.Query<AnomalyUe5ObjectsServiceV1>(
+      ANOMALY_UE5_OBJECTS_SERVICE_V1_ID, ANOMALY_UE5_OBJECTS_SERVICE_V1_VERSION).get();
+  context->ui = services.Query<AnomalyUiServiceV1>(
+      ANOMALY_UI_SERVICE_V1_ID, ANOMALY_UI_SERVICE_V1_VERSION).get();
+  context->hook = services.Query<AnomalyHookServiceV1>(
+      ANOMALY_HOOK_SERVICE_V1_ID, ANOMALY_HOOK_SERVICE_V1_VERSION).get();
+  context->config = services.Query<AnomalyConfigServiceV1>(
+      ANOMALY_CONFIG_SERVICE_V1_ID, ANOMALY_CONFIG_SERVICE_V1_VERSION).get();
+  context->storage = services.Query<AnomalyStorageServiceV1>(
+      ANOMALY_STORAGE_SERVICE_V1_ID, ANOMALY_STORAGE_SERVICE_V1_VERSION).get();
+  context->scheduler = services.Query<AnomalySchedulerServiceV1>(
+      ANOMALY_SCHEDULER_SERVICE_V1_ID, ANOMALY_SCHEDULER_SERVICE_V1_VERSION).get();
   if (!SchedulerReady(context->scheduler))
     context->scheduler = nullptr;
-  context->ahud = Query<AnomalyUe5AhudServiceV1>(
-      host, ANOMALY_UE5_AHUD_SERVICE_V1_ID, ANOMALY_UE5_AHUD_SERVICE_V1_VERSION);
+  context->ahud = services.Query<AnomalyUe5AhudServiceV1>(
+      ANOMALY_UE5_AHUD_SERVICE_V1_ID, ANOMALY_UE5_AHUD_SERVICE_V1_VERSION).get();
   if (!AhudReady(context->ahud))
     context->ahud = nullptr;
-  context->input = Query<AnomalyInputServiceV1>(
-      host, ANOMALY_INPUT_SERVICE_V1_ID, ANOMALY_INPUT_SERVICE_V1_VERSION);
+  context->input = services.Query<AnomalyInputServiceV1>(
+      ANOMALY_INPUT_SERVICE_V1_ID, ANOMALY_INPUT_SERVICE_V1_VERSION).get();
   if (!InputReady(context->input))
     context->input = nullptr;
   if (!CoreReady(context->core) || !SignatureReady(context->signature) ||

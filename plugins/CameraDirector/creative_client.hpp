@@ -1,6 +1,6 @@
 #pragma once
-#include "services.hpp"
-#include "plugins/common/camera_creative_ipc.hpp"
+#include <anomaly/sdk/cpp.hpp>
+#include <anomaly/creative_mode_ipc.hpp>
 #include <mutex>
 #include <optional>
 #include <nlohmann/json.hpp>
@@ -9,7 +9,7 @@ namespace camera_director {
 class CreativeClient {
 public:
     struct Reply { std::string action; bool available{}; nlohmann::json data; };
-    void Initialize(const AnomalyHostApiV1* host) { service_=Query<AnomalyIpcServiceV1>(host,ANOMALY_IPC_SERVICE_V1_ID); }
+    void Initialize(const AnomalyHostApiV1* host) { service_=anomaly::sdk::Host(host).QuerySized<AnomalyIpcServiceV1>(ANOMALY_IPC_SERVICE_V1_ID); }
     bool Busy() const { std::scoped_lock lock(mutex_); return pending_; }
     void Send(nlohmann::json request) {
         const auto bytes=request.dump(); const auto selector=anomaly::plugins::camera_creative::Selector();
@@ -18,7 +18,7 @@ public:
             if(stopped_ || pending_) throw std::runtime_error("CreativeMode IPC is stopped or a request is still pending");
             action_=request.at("action").get<std::string>();pending_=true;call_={};
         }
-        Handle call{};
+        AnomalyGenerationHandleV1 call{};
         const auto status=service_ && service_->invoke_async ? service_->invoke_async(service_->user,&selector,
             {reinterpret_cast<const std::uint8_t*>(bytes.data()),bytes.size()},Complete,this,&call) : AnomalyStatusV1{ANOMALY_STATUS_V1_UNAVAILABLE};
         bool cancel{};
@@ -34,7 +34,7 @@ public:
         std::scoped_lock lock(mutex_); auto result=std::move(reply_); reply_.reset(); return result;
     }
     void Stop() {
-        Handle call{};
+        AnomalyGenerationHandleV1 call{};
         {std::scoped_lock lock(mutex_);stopped_=true;pending_=false;call=call_;call_={};}
         if(service_ && call.id && service_->cancel) service_->cancel(service_->user,call);
     }

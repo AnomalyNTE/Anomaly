@@ -1,7 +1,7 @@
 #include "anomaly/sdk/localization.hpp"
 #include "anomaly/sdk/cpp.hpp"
 #include "camera_tools_profile.hpp"
-#include "../common/camera_control.hpp"
+#include <anomaly/sdk/camera_control.hpp>
 
 #include <Windows.h>
 #include <nlohmann/json.hpp>
@@ -23,6 +23,7 @@ namespace {
 
 using namespace camera_tools_profile;
 
+constexpr std::uint32_t kCameraPriority = 1;
 constexpr std::string_view kSettingsSchemaId = "camera-tools-settings-v1";
 constexpr std::uint32_t kSettingsSchemaVersion = 1;
 constexpr std::size_t kMaximumSettingsBytes = 2048;
@@ -84,7 +85,7 @@ struct Context final {
   AnomalyGenerationHandleV1 toggle_hotkey{};
   AnomalyGenerationHandleV1 teleport_hotkey{};
   AnomalyGenerationHandleV1 view_point_hook{};
-  anomaly::plugins::CameraControl camera_control;
+  anomaly::sdk::CameraControl camera_control;
   std::atomic_bool controls_view{};
   AnomalyGenerationHandleV1 input_key_hook{};
   AnomalyGenerationHandleV1 process_rotation_hook{};
@@ -156,28 +157,6 @@ AnomalyStatusV1 Status(const std::uint32_t code,
 
 AnomalyByteSpanV1 Bytes(const std::string_view value) noexcept {
   return {reinterpret_cast<const std::uint8_t *>(value.data()), value.size()};
-}
-
-template <typename Service>
-const Service *Query(const AnomalyHostApiV1 *host, const char *id,
-                     const std::uint32_t version) noexcept {
-  if (!HasField<AnomalyHostApiV1, decltype(AnomalyHostApiV1::query_service)>(
-          host, offsetof(AnomalyHostApiV1, query_service)) ||
-      host->query_service == nullptr) {
-    return nullptr;
-  }
-  const void *table{};
-  if (host->query_service(host->host_context, anomaly::sdk::StringView(id),
-                          version, &table)
-              .code != ANOMALY_STATUS_V1_OK ||
-      table == nullptr) {
-    return nullptr;
-  }
-  const auto *service = static_cast<const Service *>(table);
-  constexpr std::size_t prefix = offsetof(Service, user) + sizeof(void *);
-  return service->struct_size >= prefix && service->service_version >= version
-             ? service
-             : nullptr;
 }
 
 bool CoreReady(const AnomalyCoreServiceV1 *service) noexcept {
@@ -467,9 +446,7 @@ void SyncStreamingSourceOverride(Context &context) noexcept {
       context.streaming_source_follows_camera.load(std::memory_order_acquire);
   // The optional service can be published after this plugin's Load callback.
   if (follows && !StreamingSourceMethodsAvailable(context.streaming_source)) {
-    context.streaming_source = Query<AnomalyUe5StreamingSourceServiceV1>(
-        context.host, ANOMALY_UE5_STREAMING_SOURCE_SERVICE_V1_ID,
-        ANOMALY_UE5_STREAMING_SOURCE_SERVICE_V1_VERSION);
+    context.streaming_source = anomaly::sdk::Host(context.host).Query<AnomalyUe5StreamingSourceServiceV1>(ANOMALY_UE5_STREAMING_SOURCE_SERVICE_V1_ID, ANOMALY_UE5_STREAMING_SOURCE_SERVICE_V1_VERSION).get();
   }
   if (!StreamingSourceMethodsAvailable(context.streaming_source)) {
     if ((context.streaming_source_armed || follows) &&
@@ -1363,9 +1340,7 @@ void ProcessTeleport(Context &context) noexcept {
                                   std::memory_order_release);
     return;
   }
-  const auto session = Query<AnomalyNteSessionServiceV1>(
-      context.host, ANOMALY_NTE_SESSION_SERVICE_V1_ID,
-      ANOMALY_NTE_SESSION_SERVICE_V1_VERSION);
+  const auto session = anomaly::sdk::Host(context.host).Query<AnomalyNteSessionServiceV1>(ANOMALY_NTE_SESSION_SERVICE_V1_ID, ANOMALY_NTE_SESSION_SERVICE_V1_VERSION).get();
   if (session == nullptr ||
       !HasField<AnomalyNteSessionServiceV1,
                 decltype(AnomalyNteSessionServiceV1::snapshot)>(
@@ -1383,9 +1358,7 @@ void ProcessTeleport(Context &context) noexcept {
                                   std::memory_order_release);
     return;
   }
-  const auto player = Query<AnomalyNtePlayerServiceV1>(
-      context.host, ANOMALY_NTE_PLAYER_SERVICE_V1_ID,
-      ANOMALY_NTE_PLAYER_SERVICE_V1_VERSION);
+  const auto player = anomaly::sdk::Host(context.host).Query<AnomalyNtePlayerServiceV1>(ANOMALY_NTE_PLAYER_SERVICE_V1_ID, ANOMALY_NTE_PLAYER_SERVICE_V1_VERSION).get();
   if (player == nullptr ||
       !HasField<AnomalyNtePlayerServiceV1,
                 decltype(AnomalyNtePlayerServiceV1::snapshot)>(
@@ -1403,9 +1376,7 @@ void ProcessTeleport(Context &context) noexcept {
                                   std::memory_order_release);
     return;
   }
-  const auto teleport = Query<AnomalyNtePlayerTeleportServiceV1>(
-      context.host, ANOMALY_NTE_PLAYER_TELEPORT_SERVICE_V1_ID,
-      ANOMALY_NTE_PLAYER_TELEPORT_SERVICE_V1_VERSION);
+  const auto teleport = anomaly::sdk::Host(context.host).Query<AnomalyNtePlayerTeleportServiceV1>(ANOMALY_NTE_PLAYER_TELEPORT_SERVICE_V1_ID, ANOMALY_NTE_PLAYER_TELEPORT_SERVICE_V1_VERSION).get();
   if (teleport == nullptr ||
       !HasField<AnomalyNtePlayerTeleportServiceV1,
                 decltype(AnomalyNtePlayerTeleportServiceV1::teleport)>(
@@ -1514,24 +1485,23 @@ AnomalyStatusV1 ANOMALY_CALL Load(const AnomalyHostApiV1 *host,
     return Status(ANOMALY_STATUS_V1_FAILED);
   context->localizer = anomaly::sdk::Localizer(host);
   context->host = host;
-  context->core = Query<AnomalyCoreServiceV1>(host, ANOMALY_CORE_SERVICE_V1_ID,
-                                              ANOMALY_CORE_SERVICE_V1_VERSION);
-  context->config = Query<AnomalyConfigServiceV1>(
-      host, ANOMALY_CONFIG_SERVICE_V1_ID, ANOMALY_CONFIG_SERVICE_V1_VERSION);
-  context->input = Query<AnomalyInputServiceV1>(
-      host, ANOMALY_INPUT_SERVICE_V1_ID, ANOMALY_INPUT_SERVICE_V1_VERSION);
-  context->ui = Query<AnomalyUiServiceV1>(host, ANOMALY_UI_SERVICE_V1_ID,
-                                          ANOMALY_UI_SERVICE_V1_VERSION);
-  context->signature =
-      Query<AnomalySignatureServiceV1>(host, ANOMALY_SIGNATURE_SERVICE_V1_ID,
-                                       ANOMALY_SIGNATURE_SERVICE_V1_VERSION);
-  context->hook = Query<AnomalyHookServiceV1>(host, ANOMALY_HOOK_SERVICE_V1_ID,
-                                              ANOMALY_HOOK_SERVICE_V1_VERSION);
-  context->scheduler = Query<AnomalySchedulerServiceV1>(
-      host, ANOMALY_SCHEDULER_SERVICE_V1_ID, ANOMALY_SCHEDULER_SERVICE_V1_VERSION);
-  context->streaming_source = Query<AnomalyUe5StreamingSourceServiceV1>(
-      host, ANOMALY_UE5_STREAMING_SOURCE_SERVICE_V1_ID,
-      ANOMALY_UE5_STREAMING_SOURCE_SERVICE_V1_VERSION);
+  const anomaly::sdk::Host services(host);
+  context->core = services.Query<AnomalyCoreServiceV1>(
+      ANOMALY_CORE_SERVICE_V1_ID, ANOMALY_CORE_SERVICE_V1_VERSION).get();
+  context->config = services.Query<AnomalyConfigServiceV1>(
+      ANOMALY_CONFIG_SERVICE_V1_ID, ANOMALY_CONFIG_SERVICE_V1_VERSION).get();
+  context->input = services.Query<AnomalyInputServiceV1>(
+      ANOMALY_INPUT_SERVICE_V1_ID, ANOMALY_INPUT_SERVICE_V1_VERSION).get();
+  context->ui = services.Query<AnomalyUiServiceV1>(
+      ANOMALY_UI_SERVICE_V1_ID, ANOMALY_UI_SERVICE_V1_VERSION).get();
+  context->signature = services.Query<AnomalySignatureServiceV1>(
+      ANOMALY_SIGNATURE_SERVICE_V1_ID, ANOMALY_SIGNATURE_SERVICE_V1_VERSION).get();
+  context->hook = services.Query<AnomalyHookServiceV1>(
+      ANOMALY_HOOK_SERVICE_V1_ID, ANOMALY_HOOK_SERVICE_V1_VERSION).get();
+  context->scheduler = services.Query<AnomalySchedulerServiceV1>(
+      ANOMALY_SCHEDULER_SERVICE_V1_ID, ANOMALY_SCHEDULER_SERVICE_V1_VERSION).get();
+  context->streaming_source = services.Query<AnomalyUe5StreamingSourceServiceV1>(
+      ANOMALY_UE5_STREAMING_SOURCE_SERVICE_V1_ID, ANOMALY_UE5_STREAMING_SOURCE_SERVICE_V1_VERSION).get();
   if (!CoreReady(context->core) || !ConfigReady(context->config) ||
       !InputReady(context->input) ||
       !UiReady(context->ui) || !SignatureReady(context->signature) ||
@@ -1662,7 +1632,7 @@ void SyncCameraControl(Context &context) noexcept {
   // Keep the user's free-camera pose while another plugin owns the view.
   // The shared getter itself must be unhooked so BetterPose can validate it.
   const bool available = context.camera_manager.load(std::memory_order_acquire) != 0;
-  if (!available || !context.camera_control.Request(anomaly::plugins::CameraPriority::Tools)) {
+  if (!available || !context.camera_control.Request(kCameraPriority)) {
     static_cast<void>(ReleaseViewPoint(context));
     if (!available) context.camera_control.Release();
     return;

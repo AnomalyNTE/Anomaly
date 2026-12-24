@@ -1511,6 +1511,14 @@ if(ANOMALY_BUILD_SDK_EXAMPLES)
     endforeach()
 endif()
 
+# Client-side capture code is linked into each consumer. No host or plugin DLL dependency.
+add_library(anomaly_camera_capture STATIC plugins/camera_capture.cpp)
+add_library(Anomaly::camera_capture ALIAS anomaly_camera_capture)
+set_target_properties(anomaly_camera_capture PROPERTIES EXPORT_NAME camera_capture)
+target_link_libraries(anomaly_camera_capture PUBLIC Anomaly::sdk ole32)
+target_compile_definitions(anomaly_camera_capture PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(anomaly_camera_capture PRIVATE /utf-8)
+
 if(ANOMALY_BUILD_BUILTIN_PLUGINS)
     anomaly_add_plugin(anomaly_builtin_nte_position
         SOURCES plugins/NtePosition/plugin.cpp
@@ -1608,11 +1616,11 @@ if(ANOMALY_BUILD_BUILTIN_PLUGINS)
     target_compile_options(anomaly_builtin_creative_mode PRIVATE /utf-8)
 
     anomaly_add_plugin(anomaly_builtin_camera_director
-        SOURCES plugins/CameraDirector/plugin.cpp plugins/CameraDirector/native.cpp
+        SOURCES plugins/CameraDirector/plugin.cpp
         MANIFEST plugins/CameraDirector/manifest.json
         PACKAGE_NAME CameraDirector
         OUTPUT_DIRECTORY "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/builtin-plugins/CameraDirector")
-    target_link_libraries(anomaly_builtin_camera_director PRIVATE nlohmann_json::nlohmann_json ole32 mfplat mfreadwrite mfuuid)
+    target_link_libraries(anomaly_builtin_camera_director PRIVATE Anomaly::camera_capture nlohmann_json::nlohmann_json mfplat mfreadwrite mfuuid)
     target_compile_options(anomaly_builtin_camera_director PRIVATE /utf-8)
     anomaly_add_plugin(anomaly_builtin_auto_drive
         SOURCES plugins/AutoDrive/plugin.cpp
@@ -1755,6 +1763,7 @@ if(ANOMALY_BUILD_BUILTIN_PLUGINS)
         target_compile_options(anomaly_better_pose_keyframe_fixture PRIVATE /W4 /permissive- /EHsc /utf-8)
         add_executable(anomaly_better_pose_gizmo_fixture
             plugins/BetterPose/tests/rotation_gizmo_test.cpp)
+        target_link_libraries(anomaly_better_pose_gizmo_fixture PRIVATE Anomaly::sdk)
         target_compile_options(anomaly_better_pose_gizmo_fixture PRIVATE /W4 /permissive- /EHsc /utf-8)
         add_executable(anomaly_better_pose_timeline_fixture
             plugins/BetterPose/tests/timeline_overlay_test.cpp)
@@ -2597,6 +2606,17 @@ install(FILES tools/anomaly_mcp/server.py tools/anomaly_mcp/pyproject.toml
     tools/anomaly_mcp/README.md
     DESTINATION anomaly-mcp COMPONENT Tools)
 install(TARGETS anomaly_sdk EXPORT AnomalySDKTargets COMPONENT SDK)
+install(TARGETS anomaly_camera_capture EXPORT AnomalySDKTargets
+    ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR} COMPONENT SDK)
+install(FILES
+    include/anomaly/creative_mode_ipc.hpp
+    include/anomaly/plugin_camera_capture.hpp
+    include/anomaly/plugin_camera_model.hpp
+    include/anomaly/plugin_capture_clock.hpp
+    include/anomaly/plugin_capture_picker.hpp
+    include/anomaly/plugin_ue5_reflection.hpp
+    include/anomaly/plugin_world_map.hpp
+    DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/anomaly COMPONENT SDK)
 install(EXPORT AnomalySDKTargets
     FILE AnomalySDKTargets.cmake
     NAMESPACE Anomaly::

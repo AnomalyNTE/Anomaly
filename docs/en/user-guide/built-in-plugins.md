@@ -133,7 +133,7 @@ When several plugins request the camera, priority runs from **Camera Director �
 
 `anomaly.camera-director`
 
-Builds and previews keyframe camera routes and exports clean H.264 MP4 videos without game HUD or editor overlays. Organized into **Keyframes**, **Coordinates & Time**, and **Video Export** tabs.
+Use **Route** and **Coordinates & timing** to build and preview camera routes. **MP4 export** saves H.264 video without the game HUD or editor overlays.
 
 Leave the free camera on while framing a shot. Adding or replacing a keyframe records the current position, rotation and FOV. Camera Director keeps the view while paused, after a seek and at the final frame. Choose **Stop** to return control. If an older route saved the player view in place of a shot, reframe and replace that keyframe.
 
@@ -142,6 +142,19 @@ Leave the free camera on while framing a shot. Adding or replacing a keyframe re
 - **Game time sync**: on by default so characters, vehicles, and animations still move at normal speed during slow capture; turn it off for real-time time-lapse shots.
 - **Progressive construction**: when **CreativeMode** is also enabled, reveal placed objects by height or group order to record build time-lapses; original visibility is restored automatically afterward.
 - **AI / MCP control**: supports automation via `anomaly.camera-director.*` tools — see the [MCP and route format guide](../../../plugins/CameraDirector/assets/mcp-guide.md).
+
+### Better Photography
+
+`anomaly.better-photography`
+
+Choose a new filename and select **Capture PNG** to save a lossless image up to 65,536 pixels per side. The window shows tile progress and lets you **Cancel capture**.
+
+- In **Perspective**, choose **Current view 2×**, **3×** or **4×**. The camera stays in place and takes detailed close-ups across the frame. At 3× a 1920 × 1080 view becomes a 5760 × 3240 image with at least nine exposures. Choose **Custom** to enter dimensions and a camera position manually.
+- For **Orthographic overhead**, first open the main world map and zoom to the area you want. Click **Select on world map** in the plugin, then drag with the left mouse button. Release to apply or right-click to cancel. The plugin sets the centre and coverage, keeps the long edge in pixels and adjusts the short edge to match the rectangle. Close the map and check that camera Z is above the terrain. Only loaded scenery is visible. This works independently of Better Map. You can also set the centre and coverage width manually.
+
+**Freeze game time** is on by default. The original clock settings return on completion or cancellation. Wait for synchronized video exports to finish before freezing time. Large images require free disk space and a viewer that can read the image in sections.
+
+For MCP automation, see the [Better Photography guide](../../../plugins/BetterPhotography/assets/mcp-guide.md).
 
 ### Teleport Camera
 

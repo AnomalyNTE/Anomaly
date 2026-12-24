@@ -3,9 +3,9 @@
 #include "route_settings.hpp"
 #include "camera_video.hpp"
 #include "route_files.hpp"
-#include "file_picker.hpp"
+#include <anomaly/plugin_capture_picker.hpp>
 #include "creative_client.hpp"
-#include "../common/camera_control.hpp"
+#include <anomaly/sdk/camera_control.hpp>
 #include <anomaly/sdk/config_save_queue.hpp>
 #include <atomic>
 #include <deque>
@@ -16,7 +16,9 @@
 namespace {
 using namespace camera_director;
 using namespace anomaly::sdk;
+using camera_capture::FilePicker;
 using Json=nlohmann::json;
+constexpr std::uint32_t kCameraPriority = 5;
 constexpr std::string_view ConfigId="camera-director";
 struct View {
     std::uint32_t maximum_render_width{2048},maximum_render_height{2048};
@@ -64,7 +66,7 @@ struct Context {
     RouteFiles files;
     FilePicker picker;
     CreativeClient creative;
-    anomaly::plugins::CameraControl camera_control;
+    anomaly::sdk::CameraControl camera_control;
     Json creative_status;
     Settings settings;
     std::uint64_t revision{},file_id{},build_total{},build_visible{},next_ipc{},stream_at{};
@@ -169,7 +171,7 @@ void ANOMALY_CALL RenderComplete(void* raw,Handle,AnomalyStatusV1 status,Anomaly
     c.render_pending=false;
 }
 void RegisterRender(Context& c) {
-    c.render_ipc=Query<AnomalyIpcServiceV1>(c.host,ANOMALY_IPC_SERVICE_V1_ID);
+    c.render_ipc=anomaly::sdk::Host(c.host).QuerySized<AnomalyIpcServiceV1>(ANOMALY_IPC_SERVICE_V1_ID);
     Require(c.render_ipc && c.render_ipc->register_endpoint && c.render_ipc->invoke_async && c.render_ipc->cancel && c.render_ipc->unregister_endpoint,
         c,"error.services","Required camera services are unavailable");
     AnomalyIpcEndpointDescriptorV1 endpoint{sizeof(endpoint)};
@@ -431,18 +433,19 @@ AnomalyStatusV1 ANOMALY_CALL Load(const AnomalyHostApiV1* host,void** output) no
     const AnomalyCoreServiceV1* core{};
     try {
         auto c=std::make_unique<Context>(); c->host=host; c->localizer=Localizer(host);
-        core=Query<AnomalyCoreServiceV1>(host,ANOMALY_CORE_SERVICE_V1_ID);
+        const anomaly::sdk::Host services(host);
+        core=services.QuerySized<AnomalyCoreServiceV1>(ANOMALY_CORE_SERVICE_V1_ID);
         c->core=core;
-        const auto objects=Query<AnomalyUe5ObjectsServiceV1>(host,ANOMALY_UE5_OBJECTS_SERVICE_V1_ID);
-        const auto names=Query<AnomalyUe5NamesServiceV1>(host,ANOMALY_UE5_NAMES_SERVICE_V1_ID);
-        c->framework=Query<AnomalyUe5FrameworkServiceV1>(host,ANOMALY_UE5_FRAMEWORK_SERVICE_V1_ID);
-        c->session=Query<AnomalyNteSessionServiceV1>(host,ANOMALY_NTE_SESSION_SERVICE_V1_ID);
-        c->player=Query<AnomalyNtePlayerServiceV1>(host,ANOMALY_NTE_PLAYER_SERVICE_V1_ID);
-        c->streaming=Query<AnomalyUe5StreamingSourceServiceV1>(host,ANOMALY_UE5_STREAMING_SOURCE_SERVICE_V1_ID);
-        c->lifecycle=Query<AnomalyGameLifecycleServiceV1>(host,ANOMALY_GAME_LIFECYCLE_SERVICE_V1_ID);
-        c->windows=Query<AnomalyWindowServiceV1>(host,ANOMALY_WINDOW_SERVICE_V1_ID);
-        c->mcp=Query<AnomalyMcpServiceV1>(host,ANOMALY_MCP_SERVICE_V1_ID);
-        c->config=Query<AnomalyConfigServiceV1>(host,ANOMALY_CONFIG_SERVICE_V1_ID);
+        const auto objects=services.QuerySized<AnomalyUe5ObjectsServiceV1>(ANOMALY_UE5_OBJECTS_SERVICE_V1_ID);
+        const auto names=services.QuerySized<AnomalyUe5NamesServiceV1>(ANOMALY_UE5_NAMES_SERVICE_V1_ID);
+        c->framework=services.QuerySized<AnomalyUe5FrameworkServiceV1>(ANOMALY_UE5_FRAMEWORK_SERVICE_V1_ID);
+        c->session=services.QuerySized<AnomalyNteSessionServiceV1>(ANOMALY_NTE_SESSION_SERVICE_V1_ID);
+        c->player=services.QuerySized<AnomalyNtePlayerServiceV1>(ANOMALY_NTE_PLAYER_SERVICE_V1_ID);
+        c->streaming=services.QuerySized<AnomalyUe5StreamingSourceServiceV1>(ANOMALY_UE5_STREAMING_SOURCE_SERVICE_V1_ID);
+        c->lifecycle=services.QuerySized<AnomalyGameLifecycleServiceV1>(ANOMALY_GAME_LIFECYCLE_SERVICE_V1_ID);
+        c->windows=services.QuerySized<AnomalyWindowServiceV1>(ANOMALY_WINDOW_SERVICE_V1_ID);
+        c->mcp=services.QuerySized<AnomalyMcpServiceV1>(ANOMALY_MCP_SERVICE_V1_ID);
+        c->config=services.QuerySized<AnomalyConfigServiceV1>(ANOMALY_CONFIG_SERVICE_V1_ID);
         // NTE snapshot services can be published after plugin discovery at boot.
         // Let the host retry service admission instead of rejecting the package.
         if(!core || !core->read_memory || !core->write_memory || !objects || !names || !c->framework || !c->player || !c->session || !c->lifecycle || !c->mcp || !c->windows || !c->config || !c->camera_control.Initialize(host))
@@ -576,7 +579,7 @@ void ANOMALY_CALL Update(void* raw,double) noexcept {
         std::optional<Json> command;
         { std::scoped_lock lock(c.commands_mutex); if(!c.commands.empty()) { command=std::move(c.commands.front()); c.commands.pop_front(); } }
         if(command) Dispatch(c,command->at("command").get<std::string>(),command->at("args"));
-        if(NeedsCameraControl(c) && !c.camera_control.Request(anomaly::plugins::CameraPriority::Director)) {
+        if(NeedsCameraControl(c) && !c.camera_control.Request(kCameraPriority)) {
             Require(!c.active && !c.video.Busy(),c,"error.preview","The camera view target is unavailable");
             Publish(c);
             return;

@@ -1,7 +1,7 @@
 #pragma once
 #include "camera_video_timing.hpp"
 #include "engine.hpp"
-#include "services.hpp"
+#include <anomaly/sdk/cpp.hpp>
 #include "video_encoder.hpp"
 #include "video_downsample.hpp"
 #include "world_frame_clock.hpp"
@@ -68,14 +68,15 @@ public:
     void Initialize(const AnomalyHostApiV1* host,const anomaly::sdk::Localizer& localizer) {
         localizer_=&localizer;
         game_clock_.Initialize(host);
-        scheduler_ = Query<AnomalySchedulerServiceV1>(host,ANOMALY_SCHEDULER_SERVICE_V1_ID);
-        gpu_ = Query<AnomalyGpuTextureServiceV1>(host,ANOMALY_GPU_TEXTURE_SERVICE_V1_ID,
+        const anomaly::sdk::Host services(host);
+        scheduler_ = services.QuerySized<AnomalySchedulerServiceV1>(ANOMALY_SCHEDULER_SERVICE_V1_ID);
+        gpu_ = services.QuerySized<AnomalyGpuTextureServiceV1>(ANOMALY_GPU_TEXTURE_SERVICE_V1_ID,
             offsetof(AnomalyGpuTextureServiceV1,read_rgba8)+sizeof(AnomalyGpuTextureServiceV1::read_rgba8));
         if(gpu_ && gpu_->struct_size>=offsetof(AnomalyGpuTextureServiceV1,maximum_readback_height)+sizeof(gpu_->maximum_readback_height)) {
             maximum_width_=gpu_->maximum_readback_width;maximum_height_=gpu_->maximum_readback_height;
         }
         resolution_error_=localizer.Text("camera.video_resolution_limit","This render size exceeds the running host limit; restart with the updated core for 4K supersampling");
-        textures_ = Query<AnomalyTextureServiceV1>(host,ANOMALY_TEXTURE_SERVICE_V1_ID);
+        textures_ = services.QuerySized<AnomalyTextureServiceV1>(ANOMALY_TEXTURE_SERVICE_V1_ID);
         unavailable_ = localizer.Text("camera.video_unavailable","Video capture services are unavailable; restart with the updated D3D12 host");
         busy_error_ = localizer.Text("camera.video_busy","A video export is already running");
         arguments_error_ = localizer.Text("camera.video_arguments","A valid camera route and video settings are required");
@@ -255,7 +256,7 @@ public:
                 if (!shared) { frame->phase.store(pending); return; }
                 const auto result = gpu_->request_shared_d3d12(gpu_->user,shared,CameraVideoRenderWidth(frame->job->video),CameraVideoRenderHeight(frame->job->video),
                     ANOMALY_GPU_TEXTURE_V1_FORCE_OPAQUE|ANOMALY_GPU_TEXTURE_V1_ALL_SHADER_STAGES,&next->texture);
-                CloseSharedNative(shared);
+                camera_capture::CloseSharedNative(shared);
                 if (result.code != 0) throw std::runtime_error(capture_error_);
                 imported_.store(next); imported = std::move(next);
             }

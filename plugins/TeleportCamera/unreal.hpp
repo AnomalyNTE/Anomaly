@@ -1,14 +1,12 @@
 #pragma once
 
-// Reuse the built-in map plugin's checked UObject handles, reflection and
-// GetAllWidgetsOfClass allocator contract. No DLL dependency on Better Map.
-#include "plugins/BetterMap/engine.hpp"
+#include <anomaly/plugin_ue5_reflection.hpp>
 #include "flight.hpp"
 
 namespace teleport_camera {
-using collectible_map::Ref;
-struct Bound : collectible_map::Bound { const char* name{}; };
-using collectible_map::Param;
+using anomaly::plugins::ue5::Ref;
+struct Bound : anomaly::plugins::ue5::Bound { const char* name{}; };
+using anomaly::plugins::ue5::Param;
 using Handle = AnomalyGenerationHandleV1;
 using Object = std::uintptr_t;
 
@@ -83,7 +81,7 @@ struct DrawTexture {
 struct Rect { Color RectColor; float ScreenX{}, ScreenY{}, ScreenW{}, ScreenH{}; };
 struct HiddenInGame { bool NewHidden{}, bPropagateToChildren{}; };
 
-struct Game : collectible_map::Engine {
+struct Game : anomaly::plugins::ue5::Engine {
     Ref gameplay, math, widget_lib, camera_class, source_class, transfer_class, fade_class;
     Ref render_lib, system, strings, capture_class, billboard_class;
     Bound make_transform, begin_spawn, finish_spawn, add_component, destroy, lifespan, fov;

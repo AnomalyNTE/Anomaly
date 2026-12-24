@@ -14,7 +14,7 @@
 // Pure geometry: the plugin projects the ring's world points with the AHUD
 // projection and hands the screen polyline back here for picking and for
 // turning cursor motion into an angle.
-namespace better_pose::gizmo {
+namespace anomaly::sdk::gizmo {
 
 inline constexpr double kPi = 3.14159265358979323846;
 inline constexpr int kSegments = 48;
@@ -254,4 +254,4 @@ inline double DragAngle(Drag &drag, const Vec2 &cursor) {
   return around * w + along * (1.0 - w);
 }
 
-}  // namespace better_pose::gizmo
+}  // namespace anomaly::sdk::gizmo

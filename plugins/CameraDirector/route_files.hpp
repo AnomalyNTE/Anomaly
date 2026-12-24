@@ -1,6 +1,6 @@
 #pragma once
 #include "route_document.hpp"
-#include "services.hpp"
+#include <anomaly/sdk/cpp.hpp>
 #include <anomaly/sdk/localization.hpp>
 #include <Windows.h>
 #include <objbase.h>
@@ -19,7 +19,7 @@ public:
         std::optional<RouteDocument> route;
     };
     void Initialize(const AnomalyHostApiV1* host,const anomaly::sdk::Localizer& localizer) {
-        scheduler_=Query<AnomalySchedulerServiceV1>(host,ANOMALY_SCHEDULER_SERVICE_V1_ID);localizer_=&localizer;
+        scheduler_=anomaly::sdk::Host(host).QuerySized<AnomalySchedulerServiceV1>(ANOMALY_SCHEDULER_SERVICE_V1_ID);localizer_=&localizer;
     }
     bool Busy() const { std::scoped_lock lock(mutex_); return busy_ || result_.has_value(); }
     void Begin(std::uint64_t id,bool importing,std::string path,RouteDocument document,bool overwrite=false) {

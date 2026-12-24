@@ -1,13 +1,14 @@
 #pragma once
 #include <anomaly/sdk/cpp.hpp>
 #include <anomaly/sdk/profile.hpp>
+#include <algorithm>
 #include <array>
 #include <cstring>
 #include <map>
 #include <string>
 #include <tuple>
 
-namespace collectible_map {
+namespace anomaly::plugins::ue5 {
 struct Ref {
     uintptr_t address{};
     AnomalyGenerationHandleV1 handle{};
