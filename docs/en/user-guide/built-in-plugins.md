@@ -333,6 +333,7 @@ In a local solo world, sit in the driver's seat, face along the route and turn o
 Place furniture, roads, geometric shapes, lights, and parked display vehicles across the world using an offscreen GPU-rendered **Asset browser** (catalog cached in `asset-catalog-v1-*.json`).
 
 - **Place & edit**: drag asset cards straight out of the window onto any world surface, or use **Place** for a camera-following preview. Click placed objects to manipulate translate/rotate/scale gizmos (`W` / `E` / `R` toggle each handle set, `Shift` for fine control, `Ctrl` to snap, right-click or `Esc` to cancel); default limit is 100,000 objects.
+- Choose **Terrain brush** in **Controls**, set the radius and strength, and drag with the left mouse button over a [heightfield tile](../../../plugins/CreativeMode/assets/mcp-guide.md#heightfield-terrain). Raise, lower, smooth, or flatten to the starting height. A cyan ring shows the footprint. A red point means no editable tile was hit. Use `Ctrl+Z` to undo a stroke, `Ctrl+Y` to redo, and `Esc` to exit.
 - **Interactive furniture & lights**: recognized furniture automatically binds native interactions (seating, piano, etc.), and objects with built-in lighting can be toggled in the panel. **Never scale interactive furniture or groups containing it**, or animations and interaction points will misalign.
 - **Layouts & blueprints**: save your layout before disabling or reloading, or export selections/full builds as shareable `.anobp` blueprints (import back to original world coordinates or right in front of you).
 

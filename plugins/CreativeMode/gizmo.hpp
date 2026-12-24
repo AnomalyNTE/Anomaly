@@ -2,15 +2,15 @@
 #include "model.hpp"
 #include <anomaly/sdk/services/ue5.h>
 #include <anomaly/sdk/services/ui_resources.h>
-#include "plugins/BetterPose/rotation_gizmo.hpp"
+#include <anomaly/sdk/rotation_gizmo.hpp>
 #include <memory>
 #include <optional>
 #include <span>
 
 namespace creative_mode::editor {
-// Reuse BetterPose's projection-independent ring/arrow picking and drag math.
+// Projection-independent ring/arrow picking and drag math.
 // UE projection, resource ownership and transform intents belong to this plugin.
-namespace geometry = better_pose::gizmo;
+namespace geometry = anomaly::sdk::gizmo;
 using Point = geometry::Vec2;
 using Quaternion = std::array<double, 4>;
 enum class Mode : std::uint32_t { Move, Rotate, Scale };
@@ -411,6 +411,8 @@ struct Frame {
     Box selected_box, preview_box;
     std::array<Gizmo,3> gizmos;
     std::vector<std::pair<Point,Point>> snap_grid;
+    std::vector<std::pair<Point,Point>> terrain_ring;
+    float terrain_spacing{};
     std::array<bool,3> handle_visibility{};
     bool snap_guides{}, snap_enabled{};
     double grid_step{};

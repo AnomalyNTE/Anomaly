@@ -1,24 +1,59 @@
 #pragma once
-void UpdateSceneRows(Context& c,const View& view,const AnomalyUiServiceV1& ui) {
+inline bool FastFilterMatch(std::string_view lower_needle, std::string_view haystack) noexcept {
+    if (lower_needle.empty()) return true;
+    if (lower_needle.size() > haystack.size()) return false;
+    const std::size_t limit = haystack.size() - lower_needle.size();
+    const char first = lower_needle[0];
+    for (std::size_t i = 0; i <= limit; ++i) {
+        char c = haystack[i];
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + ('a' - 'A'));
+        if (c != first) continue;
+        std::size_t j = 1;
+        for (; j < lower_needle.size(); ++j) {
+            char h = haystack[i + j];
+            if (h >= 'A' && h <= 'Z') h = static_cast<char>(h + ('a' - 'A'));
+            if (h != lower_needle[j]) break;
+        }
+        if (j == lower_needle.size()) return true;
+    }
+    return false;
+}
+inline std::string FoldLowerAscii(std::string_view text) {
+    std::string out(text);
+    for (auto& ch : out) {
+        if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch + ('a' - 'A'));
+    }
+    return out;
+}
+inline std::string FormatSceneRowLabel(Context& c, const View& view, const SceneRow& row,
+                                       const std::string& lock_tag, const std::string& hide_tag) {
+    std::string prefix;
+    if (row.hidden) { prefix += hide_tag; prefix.push_back(' '); }
+    if (row.locked) { prefix += lock_tag; prefix.push_back(' '); }
+    if (row.group && !row.member) {
+        return prefix + GroupLabel(c.localizer, row.group, row.count, *view.group_names);
+    }
+    const auto& item = view.items[row.index];
+    const auto id = std::to_string(item.id);
+    const auto label = c.names->Name(item.item.asset).label;
+    const std::array args{std::string_view(id), std::string_view(label)};
+    return prefix + c.localizer.Format("text.item", "#{0} {1}", args);
+}
+void UpdateSceneRows(Context& c,const View& view,const AnomalyUiServiceV1&) {
     auto& r = c.render;
     if (r.scene_snapshot == view.scene && r.scene_locked_snapshot == view.locked_ids &&
-        r.scene_hidden_snapshot == view.hidden_ids &&
+        r.scene_hidden_snapshot == view.hidden_ids && r.scene_names_snapshot == view.group_names &&
         r.scene_query == r.settings.scene_filter && r.scene_built_expanded_revision == r.scene_expanded_revision &&
         r.scene_built_status_filter == r.scene_status_filter) return;
     r.scene_snapshot = view.scene; r.scene_locked_snapshot = view.locked_ids; r.scene_hidden_snapshot = view.hidden_ids;
+    r.scene_names_snapshot = view.group_names;
     r.scene_query = r.settings.scene_filter; r.scene_built_expanded_revision = r.scene_expanded_revision;
     r.scene_built_status_filter = r.scene_status_filter;
     r.scene_rows.clear(); r.scene_matches.clear();
-    struct ModelName { std::string label; bool matches{}; };
-    std::unordered_map<std::string,ModelName> models;
-    struct GroupBucket { std::size_t first_index{}; std::vector<std::size_t> members; bool member_matches{}, any_locked{}, any_hidden{}, status_matches{}; };
-    std::unordered_map<std::uint32_t,std::size_t> group_pos;
-    std::vector<std::pair<std::uint32_t,GroupBucket>> ordered_entries; // group==0 => standalone at first_index
-    const auto matches = [&](const std::string& text) {
-        return ui.filter_match(ui.user,StringView(r.scene_query),StringView(text)) != 0;
-    };
-    const auto is_locked = [&](std::uint64_t id) { return view.locked_ids && view.locked_ids->contains(id); };
-    const auto is_hidden = [&](std::uint64_t id) { return view.hidden_ids && view.hidden_ids->contains(id); };
+
+    const bool has_query = !r.scene_query.empty();
+    const bool has_status = r.scene_status_filter != RenderState::SceneFilter::all;
+    const auto lower_query = has_query ? FoldLowerAscii(r.scene_query) : std::string{};
     const auto matches_status = [&](const LiveItem& item, bool locked, bool hidden) {
         switch (r.scene_status_filter) {
         case RenderState::SceneFilter::hidden: return hidden;
@@ -27,74 +62,185 @@ void UpdateSceneRows(Context& c,const View& view,const AnomalyUiServiceV1& ui) {
         default: return true;
         }
     };
+
+    // Ultra-fast single-pass path when no text filter, no status filter, and no expanded groups:
+    // Zero intermediate vectors, zero hash lookups for locked/hidden, writes SceneRow directly.
+    if (!has_query && !has_status && r.expanded_groups.empty()) {
+        std::unordered_map<std::uint32_t, std::size_t> group_row;
+        r.scene_rows.reserve(view.items.size());
+        view.scene->ForEach([&](std::size_t i, const LiveItem& item) {
+            const bool item_locked = item.item.locked;
+            const bool item_hidden = item.item.hidden;
+            if (item.item.group) {
+                auto [found, first] = group_row.try_emplace(item.item.group, r.scene_rows.size());
+                if (first) {
+                    r.scene_rows.push_back({i, 1, item.item.group, false, item_locked, item_hidden});
+                } else {
+                    auto& hdr = r.scene_rows[found->second];
+                    ++hdr.count;
+                    hdr.locked |= item_locked;
+                    hdr.hidden |= item_hidden;
+                }
+            } else {
+                r.scene_rows.push_back({i, 1, 0, false, item_locked, item_hidden});
+            }
+        });
+        const auto n_rows = r.scene_rows.size();
+        r.scene_matches.resize(n_rows);
+        for (std::size_t k = 0; k < n_rows; ++k) r.scene_matches[k] = k;
+        return;
+    }
+
+    // Fast path when no text filter is active (with status filter or expanded groups).
+    if (!has_query) {
+        struct EntryRef { std::uint32_t group{}; std::uint32_t ref{}; bool locked{}, hidden{}; };
+        struct GroupBucket { std::size_t first_index{}; std::vector<std::size_t> members; bool any_locked{}, any_hidden{}, status_matches{}; };
+        std::unordered_map<std::uint32_t, std::uint32_t> group_pos;
+        std::vector<GroupBucket> buckets;
+        std::vector<EntryRef> ordered_entries;
+        ordered_entries.reserve(view.items.size());
+        view.scene->ForEach([&](std::size_t i, const LiveItem& item) {
+            const bool item_locked = item.item.locked;
+            const bool item_hidden = item.item.hidden;
+            const bool item_status = !has_status || matches_status(item, item_locked, item_hidden);
+            if (item.item.group) {
+                auto [found, first] = group_pos.try_emplace(item.item.group, static_cast<std::uint32_t>(buckets.size()));
+                if (first) {
+                    ordered_entries.push_back({item.item.group, found->second, false, false});
+                    buckets.push_back({i, {}, false, false, false});
+                }
+                auto& bucket = buckets[found->second];
+                bucket.members.push_back(i);
+                bucket.status_matches |= item_status;
+                bucket.any_locked |= item_locked;
+                bucket.any_hidden |= item_hidden;
+            } else if (item_status) {
+                ordered_entries.push_back({0u, static_cast<std::uint32_t>(i), item_locked, item_hidden});
+            }
+        });
+        r.scene_rows.reserve(ordered_entries.size());
+        r.scene_matches.reserve(ordered_entries.size());
+        for (const auto& entry : ordered_entries) {
+            if (!entry.group) {
+                const auto row_idx = r.scene_rows.size();
+                r.scene_rows.push_back({entry.ref, 1, 0, false, entry.locked, entry.hidden});
+                r.scene_matches.push_back(row_idx);
+            } else {
+                const auto& bucket = buckets[entry.ref];
+                if (!bucket.status_matches) continue;
+                const auto header_idx = r.scene_rows.size();
+                r.scene_rows.push_back({bucket.first_index, bucket.members.size(), entry.group, false, bucket.any_locked, bucket.any_hidden});
+                r.scene_matches.push_back(header_idx);
+                if (r.expanded_groups.contains(entry.group) || has_status) {
+                    for (const auto mem_idx : bucket.members) {
+                        const auto& mem = view.items[mem_idx];
+                        const bool mem_locked = mem.item.locked;
+                        const bool mem_hidden = mem.item.hidden;
+                        if (has_status && !matches_status(mem, mem_locked, mem_hidden)) continue;
+                        const auto row_idx = r.scene_rows.size();
+                        r.scene_rows.push_back({mem_idx, 1, entry.group, true, mem_locked, mem_hidden});
+                        r.scene_matches.push_back(row_idx);
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    // O(1) flat array cache indexed by interned asset_id (zero string hashing across 180k items!).
+    std::vector<std::int8_t> asset_matched(static_cast<std::size_t>(view.scene->MaxAssetId()) + 1, -1);
+    std::unordered_map<std::string_view, bool> asset_matched_fallback;
+    const auto check_asset = [&](const LiveItem& item) -> bool {
+        if (item.asset_id && item.asset_id < asset_matched.size()) {
+            auto& slot = asset_matched[item.asset_id];
+            if (slot < 0) {
+                const auto label = c.names->Name(item.item.asset).label;
+                slot = (FastFilterMatch(lower_query, label) || FastFilterMatch(lower_query, item.item.asset)) ? 1 : 0;
+            }
+            return slot != 0;
+        }
+        auto [it, ins] = asset_matched_fallback.try_emplace(item.item.asset, false);
+        if (ins) {
+            const auto label = c.names->Name(item.item.asset).label;
+            it->second = FastFilterMatch(lower_query, label) || FastFilterMatch(lower_query, item.item.asset);
+        }
+        return it->second;
+    };
+
+    struct EntryRef { std::uint32_t group{}; std::uint32_t ref{}; bool locked{}, hidden{}; };
+    struct GroupBucket { std::size_t first_index{}; std::vector<std::size_t> members; bool member_matches{}, any_locked{}, any_hidden{}, status_matches{}; };
+    std::unordered_map<std::uint32_t, std::uint32_t> group_pos;
+    std::vector<GroupBucket> buckets;
+    std::vector<EntryRef> ordered_entries;
     const auto lock_tag = c.localizer.Text("scene.locked_tag","[Locked]");
     const auto hide_tag = c.localizer.Text("scene.hidden_tag","[Hidden]");
-    const auto decorate = [&](std::string label, bool locked, bool hidden) {
-        std::string prefix;
-        if (hidden) prefix += hide_tag + " ";
-        if (locked) prefix += lock_tag + " ";
-        return prefix + label;
+    const bool lock_tag_matches = FastFilterMatch(lower_query, lock_tag);
+    const bool hide_tag_matches = FastFilterMatch(lower_query, hide_tag);
+    const bool query_can_match_id = std::all_of(lower_query.begin(), lower_query.end(), [](char ch) {
+        return ch == '#' || (ch >= '0' && ch <= '9');
+    });
+    const auto item_id_matches = [&](std::uint64_t id) {
+        if (!query_can_match_id) return false;
+        char buf[32];
+        char* end = buf + sizeof(buf);
+        char* p = end;
+        std::uint64_t v = id;
+        do { *--p = static_cast<char>('0' + (v % 10)); v /= 10; } while (v != 0);
+        *--p = '#';
+        return FastFilterMatch(lower_query, std::string_view(p, static_cast<std::size_t>(end - p)));
     };
-    for (std::size_t i = 0; i < view.items.size(); ++i) {
-        const auto& item = view.items[i];
-        auto [model,inserted] = models.try_emplace(item.item.asset);
-        if (inserted) {
-            model->second.label = c.names->Name(item.item.asset).label;
-            model->second.matches = matches(model->second.label+" "+item.item.asset);
-        }
-        const auto id = std::to_string(item.id);
-        const bool item_locked = is_locked(item.id);
-        const bool item_hidden = is_hidden(item.id);
-        const bool item_status = matches_status(item, item_locked, item_hidden);
-        const bool item_match = item_status && (model->second.matches || matches("#"+id));
+    const auto item_matches_query = [&](const LiveItem& item, bool locked, bool hidden) {
+        if (check_asset(item)) return true;
+        if (locked && lock_tag_matches) return true;
+        if (hidden && hide_tag_matches) return true;
+        return item_id_matches(item.id);
+    };
+    view.scene->ForEach([&](std::size_t i, const LiveItem& item) {
+        const bool item_locked = item.item.locked;
+        const bool item_hidden = item.item.hidden;
+        const bool item_status = !has_status || matches_status(item, item_locked, item_hidden);
+        const bool item_match = item_status && item_matches_query(item, item_locked, item_hidden);
         if (item.item.group) {
-            auto [found,first] = group_pos.try_emplace(item.item.group, ordered_entries.size());
-            if (first) ordered_entries.push_back({item.item.group, GroupBucket{i,{},false,false,false,false}});
-            auto& bucket = ordered_entries[found->second].second;
+            auto [found, first] = group_pos.try_emplace(item.item.group, static_cast<std::uint32_t>(buckets.size()));
+            if (first) {
+                ordered_entries.push_back({item.item.group, found->second, false, false});
+                buckets.push_back({i, {}, false, false, false, false});
+            }
+            auto& bucket = buckets[found->second];
             bucket.members.push_back(i);
             bucket.member_matches |= item_match;
             bucket.status_matches |= item_status;
             bucket.any_locked |= item_locked;
             bucket.any_hidden |= item_hidden;
-        } else {
-            ordered_entries.push_back({0u, GroupBucket{i,{i},item_match,item_locked,item_hidden,item_status}});
+        } else if (item_match) {
+            ordered_entries.push_back({0u, static_cast<std::uint32_t>(i), item_locked, item_hidden});
         }
-    }
-    const bool has_query = !r.scene_query.empty();
-    const bool has_status = r.scene_status_filter != RenderState::SceneFilter::all;
-    for (const auto& [gid, bucket] : ordered_entries) {
-        if (!gid) {
-            const auto& item = view.items[bucket.first_index];
-            const auto id = std::to_string(item.id);
-            const auto& m = models[item.item.asset];
-            const std::array args{std::string_view(id),std::string_view(m.label)};
-            auto label = decorate(c.localizer.Format("text.item","#{0} {1}",args), bucket.any_locked, bucket.any_hidden);
-            const bool matched = bucket.status_matches && (bucket.member_matches || matches(label));
+    });
+    r.scene_rows.reserve(ordered_entries.size());
+    r.scene_matches.reserve(ordered_entries.size());
+    for (const auto& entry : ordered_entries) {
+        if (!entry.group) {
             const auto row_idx = r.scene_rows.size();
-            r.scene_rows.push_back({bucket.first_index, 1, 0, false, bucket.any_locked, bucket.any_hidden, std::move(label), matched});
-            if (matched) r.scene_matches.push_back(row_idx);
+            r.scene_rows.push_back({entry.ref, 1, 0, false, entry.locked, entry.hidden});
+            r.scene_matches.push_back(row_idx);
         } else {
-            auto label = decorate(GroupLabel(c.localizer, gid, bucket.members.size(), *view.group_names), bucket.any_locked, bucket.any_hidden);
-            const bool header_matched = bucket.status_matches && (bucket.member_matches || matches(label));
+            const auto& bucket = buckets[entry.ref];
+            const bool header_matched = bucket.status_matches && (bucket.member_matches ||
+                (bucket.any_locked && lock_tag_matches) || (bucket.any_hidden && hide_tag_matches) ||
+                FastFilterMatch(lower_query, GroupLabel(c.localizer, entry.group, bucket.members.size(), *view.group_names)));
+            if (!header_matched) continue;
             const auto header_idx = r.scene_rows.size();
-            r.scene_rows.push_back({bucket.first_index, bucket.members.size(), gid, false, bucket.any_locked, bucket.any_hidden, std::move(label), header_matched});
-            if (header_matched) r.scene_matches.push_back(header_idx);
-            const bool show_members = r.expanded_groups.contains(gid) || ((has_query || has_status) && header_matched);
-            if (show_members) {
-                for (const auto mem_idx : bucket.members) {
-                    const auto& mem = view.items[mem_idx];
-                    const auto id = std::to_string(mem.id);
-                    const auto& m = models[mem.item.asset];
-                    const bool mem_locked = is_locked(mem.id);
-                    const bool mem_hidden = is_hidden(mem.id);
-                    const bool mem_status = matches_status(mem, mem_locked, mem_hidden);
-                    const std::array args{std::string_view(id),std::string_view(m.label)};
-                    auto mem_label = decorate(c.localizer.Format("text.item","#{0} {1}",args), mem_locked, mem_hidden);
-                    const bool mem_matched = mem_status && (!has_query || m.matches || matches("#"+id) || matches(mem_label));
-                    const auto row_idx = r.scene_rows.size();
-                    r.scene_rows.push_back({mem_idx, 1, gid, true, mem_locked, mem_hidden, std::move(mem_label), mem_matched});
-                    if (mem_matched) r.scene_matches.push_back(row_idx);
-                }
+            r.scene_rows.push_back({bucket.first_index, bucket.members.size(), entry.group, false, bucket.any_locked, bucket.any_hidden});
+            r.scene_matches.push_back(header_idx);
+            for (const auto mem_idx : bucket.members) {
+                const auto& mem = view.items[mem_idx];
+                const bool mem_locked = mem.item.locked;
+                const bool mem_hidden = mem.item.hidden;
+                if (has_status && !matches_status(mem, mem_locked, mem_hidden)) continue;
+                if (!item_matches_query(mem, mem_locked, mem_hidden)) continue;
+                const auto row_idx = r.scene_rows.size();
+                r.scene_rows.push_back({mem_idx, 1, entry.group, true, mem_locked, mem_hidden});
+                r.scene_matches.push_back(row_idx);
             }
         }
     }
@@ -267,7 +413,8 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
         cmd.custom_data_value = value;
         cmd.reset_color_slot = reset;
         cmd.color_gesture = gesture;
-        cmd.color_targets = action == Action::set_native_custom_data ? view->selected_native_ids : view->selected_ids;
+        if (action == Action::set_native_custom_data) cmd.color_targets = view->selected_native_ids;
+        else cmd.color_targets.assign(view->selected_ids.begin(), view->selected_ids.end());
         Request(c,std::move(cmd));
     };
     const auto choose = [&](const Asset& asset) {
@@ -281,7 +428,10 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
     if (view->focus != r.last_focus || (!r.drag.Active() && view->edit_revision != r.last_edit_revision)) {
         r.selected = view->focus;
         r.last_focus = view->focus; r.last_edit_revision = view->edit_revision;
-        for (const auto& item : view->items) if (item.id == r.selected) select_item(item);
+        if (view->focused_item && view->focused_item->id == r.selected) select_item(*view->focused_item);
+        else if (r.selected) {
+            for (const auto& item : view->items) if (item.id == r.selected) { select_item(item); break; }
+        }
         if (view->selected_ids.size() > 1) r.pose = view->selection_pose;
     }
     Tabs tabs{&ui,ui.begin_tab_bar(ui.user,StringView("creative-mode-tabs"),0) != 0};
@@ -320,14 +470,14 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                 r.folder_tree_search = s.filter;
                 r.folder_tree_sort_by_count = s.folder_sort_by_count;
                 const AssetFilter tree_filter(s.filter);
-                std::vector<std::string_view> matching_paths;
-                matching_paths.reserve(view->catalog->size());
-                for (const auto& asset : *view->catalog) {
-                    if (tree_category && static_cast<std::uint32_t>(asset.name.category) != tree_category) continue;
-                    if (!tree_filter.Match(asset)) continue;
-                    matching_paths.push_back(asset.path);
-                }
-                r.folder_tree.Build(matching_paths.begin(), matching_paths.end(), [](std::string_view p) { return p; }, s.folder_sort_by_count);
+                r.folder_tree.BuildFiltered(
+                    view->catalog->begin(), view->catalog->end(),
+                    [](const Asset& a) -> std::string_view { return a.path; },
+                    [&](const Asset& asset) {
+                        if (tree_category && static_cast<std::uint32_t>(asset.name.category) != tree_category) return false;
+                        return tree_filter.Match(asset);
+                    },
+                    s.folder_sort_by_count);
                 ++r.folder_tree_revision;
             }
             const std::string_view folder_query_view(r.folder_filter);
@@ -475,21 +625,30 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                         r.filtered_catalog = view->catalog; r.filtered_text = s.filter; r.filtered_folder = s.folder;
                         r.filtered_category = s.category; r.filtered_built_revision = r.filtered_revision; r.filtered.clear();
                         const AssetFilter filter(s.filter);
+                        const auto& catalog = *view->catalog;
                         if (s.category == 8 || s.category == 9) {
-                            std::unordered_map<std::string_view, std::size_t> by_path;
-                            by_path.reserve(view->catalog->size());
-                            for (std::size_t i = 0; i < view->catalog->size(); ++i) by_path.emplace((*view->catalog)[i].path, i);
+                            // Catalog is sorted by path; binary search each favorite/recent path directly.
                             const auto& source = s.category == 8 ? s.favorites : s.recent_assets;
+                            r.filtered.reserve(source.size());
                             for (const auto& path : source) {
-                                const auto found = by_path.find(path);
-                                if (found == by_path.end()) continue;
-                                const auto& asset = (*view->catalog)[found->second];
-                                if (filter.Match(asset)) r.filtered.push_back(found->second);
+                                const auto it = std::lower_bound(catalog.begin(), catalog.end(), path,
+                                    [](const Asset& a, const std::string& p) { return a.path < p; });
+                                if (it == catalog.end() || it->path != path) continue;
+                                if (filter.Match(*it)) r.filtered.push_back(static_cast<std::size_t>(it - catalog.begin()));
+                            }
+                        } else if (!s.folder.empty()) {
+                            // Catalog is sorted by path; assets with prefix s.folder form one contiguous range.
+                            const auto begin_it = std::lower_bound(catalog.begin(), catalog.end(), s.folder,
+                                [](const Asset& a, const std::string& prefix) { return a.path < prefix; });
+                            for (auto it = begin_it; it != catalog.end(); ++it) {
+                                if (!it->path.starts_with(s.folder)) break;
+                                if (s.category && static_cast<std::uint32_t>(it->name.category) != s.category) continue;
+                                if (filter.Match(*it)) r.filtered.push_back(static_cast<std::size_t>(it - catalog.begin()));
                             }
                         } else {
-                            for (std::size_t i = 0; i < view->catalog->size(); ++i) {
-                                const auto& asset = (*view->catalog)[i];
-                                if ((!s.folder.empty() && !asset.path.starts_with(s.folder)) || (s.category && static_cast<std::uint32_t>(asset.name.category) != s.category)) continue;
+                            for (std::size_t i = 0; i < catalog.size(); ++i) {
+                                const auto& asset = catalog[i];
+                                if (s.category && static_cast<std::uint32_t>(asset.name.category) != s.category) continue;
                                 if (filter.Match(asset)) r.filtered.push_back(i);
                             }
                         }
@@ -556,10 +715,18 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                         r.catalog_page_size = page_size;
                     }
                     if (!r.pending_locate_asset.empty()) {
-                        for (std::size_t idx = 0; idx < r.filtered.size(); ++idx) {
-                            if ((*view->catalog)[r.filtered[idx]].path == r.pending_locate_asset) {
-                                r.catalog_page = idx / page_size;
-                                break;
+                        if (s.category < 8) {
+                            const auto it = std::lower_bound(r.filtered.begin(), r.filtered.end(), r.pending_locate_asset,
+                                [&](std::size_t idx, const std::string& path) { return (*view->catalog)[idx].path < path; });
+                            if (it != r.filtered.end() && (*view->catalog)[*it].path == r.pending_locate_asset) {
+                                r.catalog_page = static_cast<std::size_t>(it - r.filtered.begin()) / page_size;
+                            }
+                        } else {
+                            for (std::size_t idx = 0; idx < r.filtered.size(); ++idx) {
+                                if ((*view->catalog)[r.filtered[idx]].path == r.pending_locate_asset) {
+                                    r.catalog_page = idx / page_size;
+                                    break;
+                                }
                             }
                         }
                         r.pending_locate_asset.clear();
@@ -673,6 +840,9 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                         }
                         changed |= check(TextLocalized("browser.brush_random_yaw","Random yaw"), s.brush_random_yaw);
                         changed |= check(TextLocalized("browser.brush_random_scale","Random scale"), s.brush_random_scale);
+                        if (selected_button(TextLocalized("terrain.mode","Terrain brush"),r.terrain_mode,control_width,
+                            r.terrain_mode || (view->ready && !view->restoring && !view->has_preview && !r.drag.Active())))
+                            changed |= ToggleTerrainMode(c);
                         const bool favorited = std::find(s.favorites.begin(), s.favorites.end(), s.asset) != s.favorites.end();
                         if (selected_button(favorited ? TextLocalized("browser.favorited","Favorited") : TextLocalized("browser.favorite","Add to favorites"), favorited, control_width, AssetPath(s.asset))) {
                             if (ToggleFavoriteAsset(s, s.asset)) { ++r.filtered_revision; changed = true; }
@@ -770,8 +940,10 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                 line(); if (selected_button(TextLocalized("scene.properties","Properties"),r.scene_properties,0)) r.scene_properties = true;
             }
             const float feedback_reserve = area.frame_height + area.item_spacing_y * 2.0f;
-            const LiveItem* selected{};
-            for (const auto& item : view->items) if (item.id == r.selected) { selected = &item; break; }
+            const LiveItem* selected = (view->focused_item && view->focused_item->id == r.selected) ? &*view->focused_item : nullptr;
+            if (!selected && r.selected) {
+                for (const auto& item : view->items) if (item.id == r.selected) { selected = &item; break; }
+            }
             std::vector<const NativeEdit*> selected_natives;
             std::size_t native_modified_count{};
             if (view->native_edits) {
@@ -943,11 +1115,8 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                         s.scene_filter = r.scene_filter; r.item_page = 0; changed = true;
                     }
                     {
-                        std::size_t n_hidden{}, n_locked{};
-                        for (const auto& item : view->items) {
-                            if (view->hidden_ids && view->hidden_ids->contains(item.id)) ++n_hidden;
-                            if (view->locked_ids && view->locked_ids->contains(item.id)) ++n_locked;
-                        }
+                        const std::size_t n_hidden = view->hidden_ids ? view->hidden_ids->size() : 0;
+                        const std::size_t n_locked = view->locked_ids ? view->locked_ids->size() : 0;
                         if (TablePanel status_filters{ui,"scene-status-filters",4}; status_filters.visible) {
                             const auto filter_chip = [&](RenderState::SceneFilter kind, std::string label) {
                                 if (selected_button(label + "###scene-flt-" + std::to_string(static_cast<int>(kind)), r.scene_status_filter == kind, -1)) {
@@ -990,6 +1159,8 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                     ChildPanel rows{ui,"scene-page-rows",0,-space.item_spacing_y};
                     if (rows.visible) {
                         if (r.scene_matches.empty()) text(TextLocalized("scene.empty","No matching objects"));
+                        const auto page_lock_tag = c.localizer.Text("scene.locked_tag","[Locked]");
+                        const auto page_hide_tag = c.localizer.Text("scene.hidden_tag","[Hidden]");
                         for (std::size_t i = r.item_page*page_size; i < std::min(r.scene_matches.size(),(r.item_page+1)*page_size); ++i) {
                             const auto& row = r.scene_rows[r.scene_matches[i]]; const auto& item = view->items[row.index];
                             const auto row_space = Layout(ui);
@@ -1010,18 +1181,16 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                                 button_width = std::max(24.0f, row_space.available_width - indent);
                             }
                             const auto suffix = row.member ? ("###scene-member-" + std::to_string(item.id)) : ("###scene-object-" + std::to_string(item.id));
-                            const auto row_label = FitLabel(ui,row.label,button_width-2*row_space.frame_padding_x)+suffix;
+                            const auto row_text = FormatSceneRowLabel(c, *view, row, page_lock_tag, page_hide_tag);
+                            const auto row_label = FitLabel(ui, row_text, button_width-2*row_space.frame_padding_x)+suffix;
                             bool row_selected{};
                             if (row.group && !row.member) {
-                                bool any_member{}, all_members_selected = true;
-                                for (const auto& candidate : view->items) {
-                                    if (candidate.item.group != row.group) continue;
-                                    any_member = true;
-                                    if (!Contains(view->selected_ids, candidate.id)) { all_members_selected = false; break; }
+                                if (view->selection_summary) {
+                                    const auto it = view->selection_summary->group_counts.find(row.group);
+                                    row_selected = it != view->selection_summary->group_counts.end() && it->second == row.count;
                                 }
-                                row_selected = any_member && all_members_selected;
                             } else {
-                                row_selected = Contains(view->selected_ids, item.id);
+                                row_selected = view->selected_set && view->selected_set->contains(item.id);
                             }
                             if (selected_button(row_label,row_selected,button_width,!view->history_busy,row_space.frame_height)) {
                                 select_item(item);
@@ -1068,13 +1237,12 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                         static_cast<void>(r.textures.Draw(thumb, thumb_size, c.localizer));
                     }
                     if (!view->selection_ready) text(TextLocalized("selection.preparing","Preparing selection"));
-                    const bool any_locked = view->locked_ids && std::any_of(view->selected_ids.begin(), view->selected_ids.end(), [&](std::uint64_t id) { return view->locked_ids->contains(id); });
-                    const bool any_hidden = view->hidden_ids && std::any_of(view->selected_ids.begin(), view->selected_ids.end(), [&](std::uint64_t id) { return view->hidden_ids->contains(id); });
+                    const auto& sel_sum = *view->selection_summary;
+                    const bool any_locked = sel_sum.any_locked;
+                    const bool any_hidden = sel_sum.any_hidden;
                     const bool editable = view->ready && !view->has_preview && !view->restoring;
                     const bool can_replace = editable && !any_locked && !view->selected_ids.empty() && AssetPath(s.asset) &&
-                        std::any_of(view->items.begin(), view->items.end(), [&](const LiveItem& item) {
-                            return Contains(view->selected_ids, item.id) && item.item.asset != s.asset;
-                        });
+                        (sel_sum.multiple_assets || (!sel_sum.uniform_asset.empty() && sel_sum.uniform_asset != s.asset));
                     if (TablePanel table{ui,"selection-actions",2}; table.visible) {
                         ui.table_next_row(ui.user); ui.table_next_column(ui.user);
                         if (button(TextLocalized("selection.copy","Copy"),editable,-1)) send(Action::copy);
@@ -1105,8 +1273,7 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                         if (selected_button(any_hidden ? TextLocalized("selection.unhide","Show") : TextLocalized("selection.hide","Hide"), any_hidden, -1, editable && !view->selected_ids.empty())) send(Action::toggle_hide);
                     }
                     if (count == 1) {
-                        std::size_t same_count{};
-                        for (const auto& item : view->items) if (item.item.asset == selected->item.asset) ++same_count;
+                        const std::size_t same_count = sel_sum.focused_same_asset_count;
                         const auto same_str = std::to_string(same_count);
                         const std::array same_args{std::string_view(same_str)};
                         if (button(c.localizer.Format("selection.select_same_asset","Select all same mesh ({0})",same_args), editable && same_count > 1, -1)) {
@@ -1126,12 +1293,7 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                         }
                     }
                     {
-                        std::size_t col_on{}, col_off{};
-                        for (const auto& item : view->items) {
-                            if (!Contains(view->selected_ids, item.id)) continue;
-                            if (item.item.collision) ++col_on;
-                            else ++col_off;
-                        }
+                        const std::size_t col_on = sel_sum.collision_on, col_off = sel_sum.collision_off;
                         const auto on_str = std::to_string(col_on), total_str = std::to_string(col_on + col_off);
                         const std::array col_args{std::string_view(on_str), std::string_view(total_str)};
                         text(c.localizer.Format("selection.collision_summary","Collision: {0} / {1} enabled",col_args));
@@ -1158,12 +1320,7 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                     }
                     ui.separator(ui.user);
                     {
-                        bool any_sel_var{};
-                        if (count > 1) {
-                            for (const auto& item : view->items) {
-                                if (Contains(view->selected_ids, item.id) && !item.item.custom_data.empty()) { any_sel_var = true; break; }
-                            }
-                        }
+                        const bool any_sel_var = sel_sum.any_custom_data;
                         draw_colors("placed-"+std::to_string(r.selected),r.scene_variant_picker_open,r.placed_slot_page,
                             selected->item.custom_data,nullptr,MaxCustomDataFloats,count > 1,
                             editable && !any_locked && !view->selected_ids.empty(),any_sel_var || !selected->item.custom_data.empty(),
@@ -1623,7 +1780,7 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                     ui.table_next_column(ui.user);
                     if (selected_button(TextLocalized("blueprint.export","Export placed objects"),false,-1,!file->busy && !picking && !s.blueprint_file.empty() && !view->items.empty() && !view->restoring && !view->blueprint_placing)) {
                         r.ui_blueprint_pending = true;
-                        c.blueprint_files.Export(s.blueprint_file,std::vector<LiveItem>(view->items.begin(),view->items.end()),view->world_path,*view->group_names);
+                        c.blueprint_files.Export(s.blueprint_file,view->scene->Materialize(),view->world_path,*view->group_names);
                     }
                     ui.table_next_row(ui.user); ui.table_next_column(ui.user);
                     const auto sel_count = std::to_string(view->selected_ids.size());
@@ -1634,7 +1791,11 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                     if (selected_button(export_selected_label,false,-1,!file->busy && !picking && !s.blueprint_file.empty() && !view->selected_ids.empty() && !view->restoring && !view->blueprint_placing)) {
                         std::vector<LiveItem> chosen;
                         chosen.reserve(view->selected_ids.size());
-                        for (const auto& item : view->items) if (Contains(view->selected_ids, item.id)) chosen.push_back(item);
+                        if (view->selected_set) {
+                            view->scene->ForEach([&](std::size_t, const LiveItem& item) {
+                                if (view->selected_set->contains(item.id)) chosen.push_back(item);
+                            });
+                        }
                         if (!chosen.empty()) { r.ui_blueprint_pending = true; c.blueprint_files.Export(s.blueprint_file,std::move(chosen),view->world_path,*view->group_names); }
                     }
                     ui.table_next_column(ui.user);
@@ -1735,7 +1896,7 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                     }
                 }
                 ui.separator(ui.user);
-                text(TextLocalized("blueprint.library","Blueprint library"));
+                text(TextLocalized("blueprint.library","Blueprint library (recent files and current folder)"));
                 const auto lib = c.blueprint_files.Library();
                 {
                     const auto lib_space = Layout(ui);
@@ -1747,39 +1908,36 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                         c.blueprint_files.ScanDirectory(s.blueprint_file, s.recent_blueprints);
                     }
                 }
-                struct LibRow { BlueprintFiles::LibraryEntry meta; bool recent{}; };
-                std::vector<LibRow> lib_rows;
+                std::vector<BlueprintFiles::LibraryEntry> lib_rows;
                 std::unordered_set<std::string> seen_paths;
+                const auto selected_key = BlueprintLibraryKey(s.blueprint_file);
+                std::string selected_path;
+                const auto include_path = [&](std::string_view path) {
+                    auto key = BlueprintLibraryKey(path);
+                    if (s.hidden_blueprints.contains(key)) return false;
+                    const auto [it,inserted] = seen_paths.insert(std::move(key));
+                    if (inserted && *it == selected_key) selected_path = path;
+                    return inserted;
+                };
                 const auto short_bp_name = [](std::string_view p) {
                     const auto slash = p.find_last_of("/\\");
                     return std::string(slash == std::string_view::npos ? p : p.substr(slash + 1));
                 };
                 for (const auto& entry : lib->entries) {
-                    if (seen_paths.insert(entry.path).second) {
-                        lib_rows.push_back({entry, false});
-                    }
+                    if (include_path(entry.path)) lib_rows.push_back(entry);
                 }
                 for (const auto& path : s.recent_blueprints) {
-                    if (seen_paths.insert(path).second) {
-                        BlueprintFiles::LibraryEntry meta;
-                        if (const auto it = lib->extra_summaries.find(path); it != lib->extra_summaries.end()) {
-                            meta = it->second;
-                        } else {
-                            meta.name = short_bp_name(path);
-                            meta.path = path;
-                        }
-                        lib_rows.push_back({std::move(meta), true});
+                    if (!include_path(path)) continue;
+                    if (const auto it = lib->extra_summaries.find(path); it != lib->extra_summaries.end()) {
+                        lib_rows.push_back(it->second);
                     } else {
-                        for (auto& existing : lib_rows) if (existing.meta.path == path) { existing.recent = true; break; }
+                        lib_rows.push_back({short_bp_name(path),path});
                     }
                 }
-                std::sort(lib_rows.begin(),lib_rows.end(),[](const LibRow& a,const LibRow& b) {
-                    return BlueprintFiles::LibraryEntryLess(a.meta,b.meta);
-                });
-                std::string remove_recent_bp;
+                std::sort(lib_rows.begin(),lib_rows.end(),BlueprintFiles::LibraryEntryLess);
+                const auto remove_label = TextLocalized("blueprint.library_remove","x");
                 std::size_t shown_bp{};
-                for (const auto& row : lib_rows) {
-                    const auto& entry = row.meta;
+                for (const auto& entry : lib_rows) {
                     const auto world_short = std::string(BlueprintFiles::WorldShortName(entry.world));
                     if (r.blueprint_filter[0] != '\0' && ui.filter_match &&
                         !ui.filter_match(ui.user, StringView(r.blueprint_filter), StringView(entry.name + " " + entry.path + " " + world_short))) {
@@ -1787,8 +1945,8 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                     }
                     ++shown_bp;
                     const auto row_space = Layout(ui);
-                    const float rm_w = row.recent ? row_space.frame_height : 0.0f;
-                    const float btn_w = std::max(60.0f, row_space.available_width - (row.recent ? (rm_w + row_space.item_spacing_x) : 0.0f));
+                    const float rm_w = row_space.frame_height;
+                    const float btn_w = std::max(60.0f, row_space.available_width - rm_w - row_space.item_spacing_x);
                     std::string label_text = entry.name;
                     if (entry.summary_valid) {
                         const auto ic = std::to_string(entry.item_count), gc = std::to_string(entry.group_count);
@@ -1808,7 +1966,7 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                         label_text += sz;
                     }
                     const std::string row_btn = FitLabel(ui, label_text, btn_w - 2.0f * row_space.frame_padding_x) + "###bp-lib-" + entry.path;
-                    if (selected_button(row_btn, s.blueprint_file == entry.path, btn_w, !file->busy && !picking, row_space.frame_height)) {
+                    if (selected_button(row_btn, selected_path == entry.path, btn_w, !file->busy && !picking, row_space.frame_height)) {
                         s.blueprint_file = entry.path;
                         std::fill(std::begin(r.blueprint_file), std::end(r.blueprint_file), '\0');
                         std::copy_n(s.blueprint_file.begin(), std::min(s.blueprint_file.size(), sizeof(r.blueprint_file) - 1), r.blueprint_file);
@@ -1829,13 +1987,15 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
                             hovered_tooltip = entry.path;
                         }
                     }
-                    if (row.recent) {
-                        line();
-                        if (selected_button("x###bp-lib-rm-"+entry.path, false, rm_w, true, row_space.frame_height)) remove_recent_bp = entry.path;
+                    line();
+                    if (selected_button(remove_label+"###bp-lib-rm-"+entry.path, false, rm_w, !file->busy, row_space.frame_height)) {
+                        RemoveBlueprintFromLibrary(s,entry.path);
+                        changed = true;
                     }
+                    if (ui.frame_state && (ui.frame_state(ui.user)&ANOMALY_UI_FRAME_V1_ITEM_HOVERED))
+                        hovered_tooltip = TextLocalized("blueprint.library_remove_hint","Remove from the list and keep the file. Import it again to restore it.");
                 }
-                if (!remove_recent_bp.empty() && RemoveRecentBlueprint(s, remove_recent_bp)) changed = true;
-                if (shown_bp == 0) wrapped(TextLocalized("blueprint.library_empty","No recent or folder .anobp blueprints yet"));
+                if (shown_bp == 0) wrapped(TextLocalized("blueprint.library_empty","No blueprints to show"));
             }
         }
     }
@@ -1848,6 +2008,7 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui) {
             if (c.persistence.Failed()) wrapped(TextLocalized("error.config","Settings or layout could not be saved; existing saved data is preserved"));
             changed |= check(TextLocalized("editor.enabled","Show world editor handles"),s.editor_enabled);
             changed |= check(TextLocalized("label.snap","Ctrl snap"),s.snap);
+            changed |= check(TextLocalized("label.disable_puddles","Disable puddles worldwide"),s.disable_puddles);
             wrapped(TextLocalized("label.object_limit","Scene object limit"));
             if (set_width) set_width(ui.user,-1);
             if (ui.input_uint32(ui.user,StringView("##scene-object-limit"),&s.object_limit,0,0)) {

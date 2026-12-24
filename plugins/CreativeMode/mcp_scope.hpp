@@ -1,5 +1,7 @@
 #pragma once
 #include "blueprint.hpp"
+#include <Windows.h>
+#include <compressapi.h>
 #include <atomic>
 #include <mutex>
 
@@ -90,7 +92,11 @@ inline std::string ScopedMcpGuide(std::string_view guide) {
         0x72,0xf0,0x01,0x7d,0x3b,0xff,0xa4,0x58,0x40,0x70,0x13,0xac,0x72,0x37,0x01,0x94,0x13,0xa4,0xd0,0x20,
         0x41,0x25,0x93,0xab,0xe6,0xe8,0xfb,0xe6,0x00,0x00,0x00,0x00,
     };
-    blueprint_file::Decompressor decoder;
+    struct GuideDecompressor {
+        DECOMPRESSOR_HANDLE handle{};
+        GuideDecompressor() { if (!CreateDecompressor(COMPRESS_ALGORITHM_XPRESS_HUFF,nullptr,&handle)) throw blueprint_file::Error{blueprint_file::Failure::compression}; }
+        ~GuideDecompressor() { CloseDecompressor(handle); }
+    } decoder;
     std::string result(1668,'\0'); SIZE_T actual{};
     if (!Decompress(decoder.handle,compressed,sizeof(compressed),result.data(),result.size(),&actual) || actual != result.size())
         throw blueprint_file::Error{blueprint_file::Failure::compression};

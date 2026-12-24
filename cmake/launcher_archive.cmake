@@ -36,6 +36,8 @@ function(anomaly_add_launcher_archive)
         set(${option} OFF)
     endforeach()
     add_subdirectory("${anomaly_lzma_SOURCE_DIR}" "${anomaly_lzma_BINARY_DIR}" EXCLUDE_FROM_ALL)
+    target_include_directories(liblzma INTERFACE "$<BUILD_INTERFACE:${anomaly_lzma_SOURCE_DIR}/src/liblzma/api>")
+    target_compile_definitions(liblzma INTERFACE LZMA_API_STATIC)
 
     # These dependencies are source targets, not installed libraries that find_package can open.
     # Their static C ABI is fixed by the options above; don't link-probe an unbuilt target.

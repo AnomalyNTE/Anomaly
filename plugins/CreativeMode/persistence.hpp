@@ -167,6 +167,13 @@ class Persistence {
         "maxLength": 4096
       }
     },
+    "hiddenBlueprints": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "maxLength": 4096
+      }
+    },
     "folderSortByCount": {
       "type": "boolean"
     },
@@ -175,6 +182,21 @@ class Persistence {
     },
     "brushRandomScale": {
       "type": "boolean"
+    },
+    "terrainOp": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 3
+    },
+    "terrainRadius": {
+      "type": "number",
+      "minimum": 1,
+      "maximum": 200
+    },
+    "terrainStrength": {
+      "type": "number",
+      "minimum": 1,
+      "maximum": 100
     },
     "freeCamSpeed": {
       "type": "number",
@@ -216,6 +238,7 @@ class Persistence {
   }
 })");
         settings["properties"]["objectLimit"] = {{"type","integer"},{"minimum",1},{"maximum",Limits::MaximumSceneItems},{"default",Limits::DefaultSceneItems}};
+        settings["properties"]["disablePuddles"] = {{"type","boolean"},{"default",false}};
         // Accept settings saved before CameraDirector was split out. The camera
         // document is transferred separately; the next editor save removes it.
         settings["properties"]["cameraPath"] = {{"type","object"}};

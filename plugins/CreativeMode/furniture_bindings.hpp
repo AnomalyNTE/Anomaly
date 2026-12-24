@@ -51,6 +51,7 @@ inline std::string DefaultFurnitureClass(std::string_view mesh) {
 // request may replace a saved class or clear it with an empty string.
 inline std::optional<Item> FurnitureReplacement(const Item& current, const std::optional<std::string>& requested,
                                                 const std::string& asset, std::optional<bool> collision) {
+    if (current.terrain) return {};
     if (!requested && !current.furniture_class.empty()) return {};
     const auto binding = requested ? *requested : DefaultFurnitureClass(current.asset);
     if (!requested && binding.empty()) return {};

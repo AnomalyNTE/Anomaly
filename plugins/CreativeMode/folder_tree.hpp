@@ -61,7 +61,9 @@ class FolderTree {
 public:
     struct Node {
         std::string path;
+        std::string lower_path;
         std::string name;
+        std::size_t parent{};
         std::size_t count{};
         std::vector<std::size_t> children;
     };
@@ -74,38 +76,72 @@ public:
 
     template<class Iter, class GetPath>
     void Build(Iter begin, Iter end, GetPath get_path, bool sort_by_count) {
+        BuildFiltered(begin, end, get_path, [](const auto&) { return true; }, sort_by_count);
+    }
+
+    template<class Iter, class GetPath, class Pred>
+    void BuildFiltered(Iter begin, Iter end, GetPath get_path, Pred&& pred, bool sort_by_count) {
         Clear();
-        nodes_.push_back(Node{{}, {}, 0, {}});
+        nodes_.push_back(Node{{}, {}, {}, 0, 0, {}});
         by_path_.emplace(std::string{}, std::size_t{0});
+        std::string_view last_folder;
+        std::size_t last_leaf = 0;
+        std::size_t run_count = 0;
+        const auto flush_run = [&] {
+            if (!run_count) return;
+            total_ += run_count;
+            std::size_t cur = last_leaf;
+            while (true) {
+                nodes_[cur].count += run_count;
+                if (cur == 0) break;
+                cur = nodes_[cur].parent;
+            }
+            run_count = 0;
+        };
         for (auto it = begin; it != end; ++it) {
+            if (!pred(*it)) continue;
             const std::string_view asset_path = get_path(*it);
             const auto slash = asset_path.rfind('/');
             if (slash == std::string_view::npos || slash == 0) continue;
             const std::string_view folder = asset_path.substr(0, slash + 1);
-            if (!FolderPath(folder)) continue;
-            ++total_;
-            ++nodes_[0].count;
-            std::size_t parent = 0;
-            std::size_t pos = 1;
-            while (pos < folder.size()) {
-                const auto next = folder.find('/', pos);
-                if (next == std::string_view::npos) break;
-                const std::string_view seg_path = folder.substr(0, next + 1);
-                const std::string_view seg_name = folder.substr(pos, next - pos);
-                std::size_t idx{};
-                if (const auto found = by_path_.find(seg_path); found != by_path_.end()) {
-                    idx = found->second;
-                } else {
-                    idx = nodes_.size();
-                    nodes_.push_back(Node{std::string(seg_path), std::string(seg_name), 0, {}});
-                    by_path_.emplace(nodes_[idx].path, idx);
-                    nodes_[parent].children.push_back(idx);
-                }
-                ++nodes_[idx].count;
-                parent = idx;
-                pos = next + 1;
+            // Sorted catalogs place consecutive assets in the same folder;
+            // coalesce them into one ancestor count increment.
+            if (folder == last_folder && last_leaf != 0) {
+                ++run_count;
+                continue;
             }
+            if (!FolderPath(folder)) continue;
+            flush_run();
+            std::size_t leaf{};
+            if (const auto cached = by_path_.find(folder); cached != by_path_.end()) {
+                leaf = cached->second;
+            } else {
+                std::size_t parent = 0;
+                std::size_t pos = 1;
+                while (pos < folder.size()) {
+                    const auto next = folder.find('/', pos);
+                    if (next == std::string_view::npos) break;
+                    const std::string_view seg_path = folder.substr(0, next + 1);
+                    const std::string_view seg_name = folder.substr(pos, next - pos);
+                    std::size_t idx{};
+                    if (const auto found = by_path_.find(seg_path); found != by_path_.end()) {
+                        idx = found->second;
+                    } else {
+                        idx = nodes_.size();
+                        nodes_.push_back(Node{std::string(seg_path), LowerAscii(seg_path), std::string(seg_name), parent, 0, {}});
+                        by_path_.emplace(nodes_[idx].path, idx);
+                        nodes_[parent].children.push_back(idx);
+                    }
+                    parent = idx;
+                    pos = next + 1;
+                }
+                leaf = parent;
+            }
+            last_folder = nodes_[leaf].path;
+            last_leaf = leaf;
+            run_count = 1;
         }
+        flush_run();
         SortAll(sort_by_count);
     }
 
@@ -124,7 +160,7 @@ public:
             const auto needle = LowerAscii(query);
             std::vector<std::size_t> matched;
             for (std::size_t i = 1; i < nodes_.size(); ++i) {
-                if (LowerAscii(nodes_[i].path).find(needle) != std::string::npos) matched.push_back(i);
+                if (nodes_[i].lower_path.find(needle) != std::string::npos) matched.push_back(i);
             }
             // Prefer deeper/more specific matches sorted by count desc then path.
             std::sort(matched.begin(), matched.end(), [&](std::size_t a, std::size_t b) {

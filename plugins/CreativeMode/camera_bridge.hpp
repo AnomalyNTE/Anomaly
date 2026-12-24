@@ -16,16 +16,20 @@ bool Restore(Context& c,std::size_t maximum=128) {
     auto& build=c.camera_build;
     build.restoring=true;
     std::size_t examined{};
+    bool hidden_changed{};
     while(build.restore_cursor<build.original.size() && examined++<maximum) {
         const auto [id,hidden]=build.original[build.restore_cursor++];
-        const auto item=std::find_if(c.items.begin(),c.items.end(),[&](const auto& v){return v.id==id;});
+        const auto idx = c.items.FindIndex(id);
         try {
-            if(item!=c.items.end() && c.engine->Alive(*item) && item->item.hidden!=hidden) {
-                c.engine->SetHidden(*item,hidden); item->item.hidden=hidden;
-                if(hidden) c.hidden_ids.insert(id); else c.hidden_ids.erase(id);
+            if(idx && c.engine->Alive(c.items[*idx]) && c.items[*idx].item.hidden!=hidden) {
+                auto& item = c.items.MutableAt(*idx);
+                c.engine->SetHidden(item,hidden); item.item.hidden=hidden;
+                if(hidden) hidden_changed |= c.hidden_ids.insert(id).second;
+                else hidden_changed |= (c.hidden_ids.erase(id) != 0);
             }
         } catch(...) {++build.restore_failures;}
     }
+    if (hidden_changed) { ++c.hidden_revision; ++c.scene_revision; }
     if(build.restore_cursor!=build.original.size()) return false;
     WarnRestore(c,build.restore_failures);c.camera_build={}; return true;
 }
@@ -54,10 +58,9 @@ Json Dispatch(Context& c,const Json& query) {
         if(!c.selected_ids.empty()) {
             Vector minimum{1e300,1e300,1e300},maximum{-1e300,-1e300,-1e300};
             bool any{};
-            const std::unordered_set<std::uint64_t> selected(c.selected_ids.begin(),c.selected_ids.end());
-            for(const auto& item:c.items) if(selected.contains(item.id)) {
+            for(const auto id:c.selected_ids) if(const auto* item=c.items.Find(id)) {
                 any=true;
-                for(std::size_t a=0;a<3;++a) { minimum[a]=std::min(minimum[a],item.center[a]-item.extent[a]); maximum[a]=std::max(maximum[a],item.center[a]+item.extent[a]); }
+                for(std::size_t a=0;a<3;++a) { minimum[a]=std::min(minimum[a],item->center[a]-item->extent[a]); maximum[a]=std::max(maximum[a],item->center[a]+item->extent[a]); }
             }
             if(any) {
                 Vector center{}; for(std::size_t a=0;a<3;++a) center[a]=(minimum[a]+maximum[a])/2;
@@ -82,7 +85,13 @@ Json Dispatch(Context& c,const Json& query) {
         const auto order=query.value("order",std::string("height"));
         if(order!="height" && order!="groups") throw std::runtime_error("Invalid build order");
         std::vector<const LiveItem*> items;
-        for(const auto& item:c.items) if(!item.item.hidden && (!selection || Contains(c.selected_ids,item.id))) items.push_back(&item);
+        if (selection) {
+            items.reserve(c.selected_ids.size());
+            for (const auto id : c.selected_ids) if (const auto* item = c.items.Find(id); item && !item->item.hidden) items.push_back(item);
+        } else {
+            items.reserve(c.items.size());
+            c.items.ForEach([&](std::size_t, const LiveItem& item) { if (!item.item.hidden) items.push_back(&item); });
+        }
         if(items.empty()) throw std::runtime_error(c.localizer.Text("camera.no_objects","No visible CreativeMode objects to record"));
         std::stable_sort(items.begin(),items.end(),[&](const auto* a,const auto* b){
             if(order=="groups" && a->item.group!=b->item.group) return a->item.group<b->item.group;
@@ -100,17 +109,20 @@ Json Dispatch(Context& c,const Json& query) {
         const auto total=c.camera_build.original.size();
         if(visible>total) throw std::runtime_error("Invalid visible object count");
         std::size_t changes{};
+        bool hidden_changed{};
         while(c.camera_build.visible!=visible && changes++<128) {
             const bool reveal=c.camera_build.visible<visible;
             const auto index=reveal?c.camera_build.visible: c.camera_build.visible-1;
             const auto id=c.camera_build.original[index].first;
-            auto item=std::find_if(c.items.begin(),c.items.end(),[&](const auto& v){return v.id==id;});
-            if(item!=c.items.end() && c.engine->Alive(*item)) {
-                c.engine->SetHidden(*item,!reveal); item->item.hidden=!reveal;
-                if(reveal) c.hidden_ids.erase(id); else c.hidden_ids.insert(id);
+            if (const auto idx = c.items.FindIndex(id); idx && c.engine->Alive(c.items[*idx])) {
+                auto& item = c.items.MutableAt(*idx);
+                c.engine->SetHidden(item,!reveal); item.item.hidden=!reveal;
+                if(reveal) hidden_changed |= (c.hidden_ids.erase(id) != 0);
+                else hidden_changed |= c.hidden_ids.insert(id).second;
             }
             if(reveal) ++c.camera_build.visible; else --c.camera_build.visible;
         }
+        if (hidden_changed) { ++c.hidden_revision; ++c.scene_revision; }
         return {{"visible",c.camera_build.visible},{"total",total},{"settled",c.camera_build.visible==visible}};
     }
     throw std::runtime_error("Unknown camera IPC operation");

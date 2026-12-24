@@ -19,6 +19,63 @@ that prefix for readability. A generic call has this form:
 Use discovered schemas. Scene tools edit CreativeMode-owned objects; `native.*`
 tools edit world static meshes, ISM foliage and FastGeo props without destroying actors.
 
+## Heightfield terrain
+
+Use `objects.spawn` with a static mesh as the material source. One item creates
+one procedural mesh tile with a stable ID. For example, a 20 m square with its
+centre raised 1 m can be placed with these arguments.
+
+```json
+{"items":[{"asset":"/Game/Environment/Building/Road/Lane/Component/SM_Grass4m_01.SM_Grass4m_01","placement":"raw","pose":{"position":[1000,2000,3000]},"collision":true,"terrain":{"columns":3,"rows":3,"spacing":1000,"heights":[0,0,0,0,100,0,0,0,0]}}]}
+```
+
+- Use 2–129 vertices per side. Heights are local Z in centimetres from the
+  raw pose, listed along +X then +Y. The first vertex is at local XY (0,0).
+  Optional `material_slot` defaults to 0 and `uv_scale` to 400 cm per repeat.
+- Adjacent tiles share an edge. Offset the next origin by (columns − 1) ×
+  spacing on X or (rows − 1) × spacing on Y. Use `border:1` to supply a ring
+  of neighbouring heights for smooth normals. Supply (columns + 2) × (rows + 2)
+  samples, starting one step before the origin on both axes. The extra ring
+  does not create triangles. Keep requests below 1 MiB.
+- Poll the spawn job. Read `scene.list` with `limit:1` for full heights, or
+  larger pages for metadata. Check actual geometry and collision with
+  `scene.capture` and downward `scene.trace` using `ignore_placed:false`.
+- Apply `terrain.brush` with e.g. `{"ids":[42],"center":[2000,3000],"radius":1200,"delta":-25}`
+  to lower the centre by 25 cm with a smooth falloff. Supply all affected tile
+  IDs including their border samples, up to 16 per call. Use unrotated tiles
+  at unit scale. Retry the same call when `loading:true`. A stroke is one undo step.
+- To sculpt by hand, choose **Terrain brush** in CreativeMode's object controls.
+  Set the radius in metres and strength in percent. Point at a visible, unlocked,
+  collision-enabled tile and drag the left mouse button. The cyan ring marks the
+  brush footprint and turns yellow while painting. A red point indicates no
+  eligible hit. Raise and Lower move the ground, Smooth blends neighbouring
+  heights, and Flatten uses the height at the start of the stroke. Connected
+  grids with the same spacing update together. Ctrl+Z undoes a stroke, Ctrl+Y
+  redoes it and Esc exits. Save the layout to retain edits across reloads.
+- Terrain is stored in layouts and v5 blueprints. Files without terrain use
+  v4 as before. Prior versions of CreativeMode cannot import v5 terrain.
+
+## Continuous surfaces
+
+Use `terrain.fit` to replace existing panels in place. Each of up to 16
+items supplies `ids` (1–256 unique, unlocked, visible members of the same
+group with matching collision), a new `pose`, `terrain`, and optionally a
+material source `asset`. The first ID survives and the others are merged.
+Retry when `loading` is true. The replacement is undoable. Example:
+
+```json
+{"items":[{"ids":[42,43],"pose":{"position":[0,0,0]},"terrain":{"columns":5,"strip":[[0,-200,0,0,200,0],[400,-200,0,400,200,10],[820,-180,5,780,220,15]]}}]}
+```
+
+`objects.spawn` also accepts this terrain shape. Each strip row is a left
+and right XYZ pair in local cm, ordered along the surface. The two rails
+must form upward-facing, convex cells. `columns` specifies samples across
+the width. Repeat a boundary row on adjacent meshes; `border:1` adds one
+extra row at each end for smooth normals (2–129 visible rows). UVs use the
+same XY projection as terrain unless `strip_uv` supplies [U start, V start,
+U across, V per cm]. Use `terrain.fit` to reshape strips; the height brush
+only edits grids. Layouts and blueprints containing strips require v6.
+
 ## Coordinates, identity and assets
 
 - Positions and distances are world centimeters
@@ -263,6 +320,9 @@ world widgets excluded; it does not reposition the player's camera.
 
 Specify world-space `position` and `look_at`, plus optional `fov`, `width` and
 `height`. Default output is 960 by 540; larger views are bounded by the schema.
+The photo camera overrides vignette intensity to zero so adjacent frames do
+not repeat a dark border. Scene lighting and exposure remain active. Pass
+`inherit_vignette: true` to retain the world's vignette for an individual shot.
 The result includes inline PNG content and camera metadata. Inspect the returned
 image itself, not only its success flag or metadata.
 
@@ -297,15 +357,18 @@ not call a scene accepted while the latest images still show a known defect.
 | Tool | Purpose and main arguments |
 | --- | --- |
 | `guide` | This general workflow and the actual tool contracts |
-| `status` | World readiness, camera, count, `locked_count`, `hidden_count`, `native_edit_count`, limit, current job, selection (`selected_ids`, `selected_native_ids`) and history |
+| `status` | World readiness, camera, count, `locked_count`, `hidden_count`, `native_edit_count`, `puddles_disabled`, limit, current job, selection (`selected_ids`, `selected_native_ids`) and history |
+| `scene.set_puddles` | `disabled:true` suppresses puddle coverage worldwide, including native surfaces. This persists in CreativeMode settings, independently of blueprints. It does not change rainfall, wetness or material assets. Poll `status.puddles_disabled` after acceptance. Set `disabled:false` to return control to the weather system. |
 | `catalog.search` | Search by `query`, optional `category`, `offset` and `limit` |
-| `assets.inspect` | Load top-level `asset` without placing it, then inspect up to eight exact `objects` from its package using runtime reflection; repeat while `loading: true` |
+| `assets.inspect` | Load top-level `asset` without placing it, then inspect up to eight exact `objects` from its package using runtime reflection. Repeat while `loading: true`. Static meshes report `StaticMaterials` with slot material paths and scalar overrides from the instance chain. |
 | `scene.list` | Page owned objects and groups with `offset` and `limit` (includes `anchor`, `locked`, `hidden`, `customData`) |
 | `scene.capture` | Inline PNG from independent `position` and `look_at`; optional `fov`, `width`, `height` |
-| `scene.trace` | One collision ray from `start` to `end`; `ignore_placed` defaults to true |
+| `scene.trace` | Trace from `start` to `end` in cm. Set `ignore_placed:false` for editor objects. Rays default to `trace_complex:true`. With `pawn_capsule:{"radius":34,"half_height":88}` the endpoints describe the capsule center and the Pawn profile defaults to simple collision. Half height includes the hemispheres and must be at least the radius. Check `initial_overlap` before interpreting the contact `position`, final `center` or travel `distance`. |
+| `scene.trace` (character floor) | Use `character_floor:true, ignore_placed:false` without `pawn_capsule` or `trace_complex`. Start above the surface at a hypothetical capsule center and end vertically below it (maximum distance 100,000 cm). The current character's movement component reports `hit`, `walkable`, `initial_overlap` and capsule dimensions without moving the player. Check the impact `position` and `component` against the intended surface. |
 | `scene.check_collision` | Native intersection report for planned `boxes` or owned `ids`; omitted arguments check all owned objects |
 | `selection.set` | Set `ids`; `mode` is `replace`, `add` or `toggle`; `expand_group: false` selects individual members inside groups; an empty list clears selection |
-| `objects.spawn` | Place `items` containing `asset`, world `pose`, optional `furniture_class`, `collision`, `hidden`, `variant` (`0`-`32`), `custom_data`, `placement` (`raw`/`anchor`/`surface`), `align_surface` and `ignore_placed` |
+| `objects.spawn` | Place `items` containing `asset`, world `pose`, optional `furniture_class`, `collision`, `hidden`, `variant` (`0`-`32`), `custom_data`, `placement` (`raw`/`anchor`/`surface`), `align_surface` and `ignore_placed`. On meshes and terrain, `dry_surface:true` sets the material's `PuddleAmount` to zero where supported. It persists as `drySurface` on scene items and as optional blueprint section 14. It does not change weather or source assets. |
+| `terrain.brush` | Sculpt terrain grid items using `ids`, XY `center`, `radius` and signed vertical `delta` in centimetres |
 | `objects.set_variant` | Set `variant` (`0`-`32`) or `custom_data` on `ids` (or current selection); `0` or `[]` resets default; optional `expand_group` |
 | `objects.set_light` | Set a complete `light` record or `null` on `ids` (or current selection); optional `expand_group` |
 | `objects.set_source_lights` | Set `source_lights` with asset/object/local pose/enabled; optional `mesh_source` restores mesh lighting flags from asset/object, `null` clears; poll `loading` |

@@ -11,6 +11,7 @@ class CreativeMcp {
         Vector look_at{};
         std::uint32_t width{960},height{540};
         float fov{70};
+        bool inherit_vignette{};
         std::uint64_t ready_frame{},deadline{};
         std::atomic_bool queued{},done{},finished{};
     };
@@ -18,7 +19,7 @@ class CreativeMcp {
         Handle request{},world{};
         std::uint64_t revision{};
         std::vector<LiveItem> items;
-        std::vector<Address> ignored;
+        Handle pawn_actor{};
         std::size_t checked{};
         Json overlaps = Json::array();
     };
@@ -30,22 +31,25 @@ class CreativeMcp {
         std::uint64_t id{}; std::string operation,state{"idle"},error,path;
         Handle world; Phase phase{Phase::idle}; std::size_t initial{},total{};
         std::vector<std::uint64_t> ids;
-        std::vector<std::uint64_t> original_ids,created_ids;
+        std::uint64_t first_new_id{};
+        std::vector<std::uint64_t> created_ids;
         std::size_t completed{};
         Json pose;
-        bool relative{},anchor{};
+        bool relative{},anchor{},dry_surfaces{};
         Settings settings;
         std::shared_ptr<const Blueprint> blueprint;
     } job_;
 public:
     explicit CreativeMcp(Context& context) : c_(context) {}
+    bool EditingScene() const { return job_.phase != Phase::idle || collision_report_ != nullptr; }
     ~CreativeMcp() { Stop(); }
     bool Start(const AnomalyHostApiV1* host) {
-        service_ = Query<AnomalyMcpServiceV1>(host,ANOMALY_MCP_SERVICE_V1_ID);
-        scheduler_ = Query<AnomalySchedulerServiceV1>(host,ANOMALY_SCHEDULER_SERVICE_V1_ID);
-        gpu_ = Query<AnomalyGpuTextureServiceV1>(host,ANOMALY_GPU_TEXTURE_SERVICE_V1_ID,
+        const anomaly::sdk::Host services(host);
+        service_ = services.QuerySized<AnomalyMcpServiceV1>(ANOMALY_MCP_SERVICE_V1_ID);
+        scheduler_ = services.QuerySized<AnomalySchedulerServiceV1>(ANOMALY_SCHEDULER_SERVICE_V1_ID);
+        gpu_ = services.QuerySized<AnomalyGpuTextureServiceV1>(ANOMALY_GPU_TEXTURE_SERVICE_V1_ID,
             offsetof(AnomalyGpuTextureServiceV1,read_rgba8)+sizeof(AnomalyGpuTextureServiceV1::read_rgba8));
-        texture_ = Query<AnomalyTextureServiceV1>(host,ANOMALY_TEXTURE_SERVICE_V1_ID);
+        texture_ = services.QuerySized<AnomalyTextureServiceV1>(ANOMALY_TEXTURE_SERVICE_V1_ID);
         if (!service_ || !service_->register_tool || !service_->release_tool || !service_->complete || !service_->request_active || !scheduler_ || !scheduler_->schedule) return false;
         using F = AnomalyMcpToolFlagsV1;
         constexpr auto read = ANOMALY_MCP_TOOL_V1_READ_ONLY,write = ANOMALY_MCP_TOOL_V1_NONE,remove = ANOMALY_MCP_TOOL_V1_DESTRUCTIVE;
@@ -70,10 +74,31 @@ public:
         const auto mesh_source_settings = Json{{"type","object"},{"additionalProperties",false},{"required",Json::array({"asset","object"})},
             {"properties",{{"asset",{{"type","string"},{"maxLength",512}}},{"object",{{"type","string"},{"maxLength",1024}}}}}};
         const auto mesh_source_schema = Json{{"anyOf",Json::array({mesh_source_settings,Json{{"type","null"}}})}};
+        const auto grid_side = Json{{"type","integer"},{"minimum",2},{"maximum",Terrain::MaxSide}};
+        const auto distance_cm = Json{{"type","number"},{"minimum",1},{"maximum",100000}};
+        const auto grid = Json{{"type","object"},{"additionalProperties",false},
+            {"required",Json::array({"columns","rows","spacing","heights"})},{"properties",{
+                {"columns",grid_side},{"rows",grid_side},{"spacing",distance_cm},{"uv_scale",distance_cm},
+                {"border",{{"type","integer"},{"minimum",0},{"maximum",1}}},
+                {"material_slot",{{"type","integer"},{"minimum",0},{"maximum",255}}},
+                {"heights",{{"type","array"},{"minItems",4},{"maxItems",Terrain::MaxSamples},
+                    {"items",{{"type","number"},{"minimum",-10000000},{"maximum",10000000}}}}}
+            }}};
+        const auto numbers = [](int length) {
+            return Json{{"type","array"},{"minItems",length},{"maxItems",length},{"items",{{"type","number"}}}};
+        };
+        const auto strip = Json{{"type","object"},{"additionalProperties",false},{"required",Json::array({"columns","strip"})},
+            {"properties",{{"columns",grid_side},{"border",{{"type","integer"},{"minimum",0},{"maximum",1}}},
+                {"material_slot",{{"type","integer"},{"minimum",0},{"maximum",255}}},{"uv_scale",distance_cm},
+                {"strip_uv",numbers(4)},{"strip",{{"type","array"},{"minItems",2},{"maxItems",Terrain::MaxSide+2},{"items",numbers(6)}}}}}};
+        const auto terrain = Json{{"anyOf",Json::array({grid,strip})}};
+        const auto fit = Json{{"type","object"},{"additionalProperties",false},{"required",Json::array({"ids","pose","terrain"})},
+            {"properties",{{"ids",ids},{"pose",pose},{"terrain",terrain},{"asset",{{"type","string"},{"maxLength",512}}}}}};
         const auto object = Json{{"type","object"},{"additionalProperties",false},{"required",Json::array({"asset"})},{"properties",{
             {"asset",{{"type","string"},{"maxLength",512}}},{"pose",pose},{"collision",{{"type","boolean"}}},{"hidden",{{"type","boolean"}}},
+            {"dry_surface",{{"type","boolean"}}},
             {"variant",variant_schema},{"custom_data",custom_data_schema},{"light",light_schema},{"source_lights",source_lights_schema},{"mesh_source",mesh_source_schema},
-            {"furniture_class",{{"type","string"},{"maxLength",512}}},
+            {"furniture_class",{{"type","string"},{"maxLength",512}}},{"terrain",terrain},
             {"placement",{{"type","string"},{"enum",Json::array({"raw","anchor","surface"})}}},
             {"align_surface",{{"type","boolean"}}},{"ignore_placed",{{"type","boolean"}}}}}};
         const auto add = [&](const char* name,const char* key,const char* title,const char* description,Json properties,Json required,F flags = ANOMALY_MCP_TOOL_V1_NONE) {
@@ -90,22 +115,38 @@ public:
         };
         try {
             add("status","mcp.status","Scene status","Read world readiness, job progress, selection, camera and undo/redo availability",Json::object(),Json::array(),read);
+            add("scene.set_puddles","mcp.puddles","Global puddles","Persist whether to disable puddles worldwide without changing rainfall or weather",{
+                {"disabled",{{"type","boolean"}}}},Json::array({"disabled"}),write);
             add("assets.inspect","mcp.asset_inspect","Inspect source asset","Load an asset without placing it and inspect named source objects through validated runtime reflection; poll while loading",{
                 {"asset",{{"type","string"},{"maxLength",512}}},
                 {"objects",{{"type","array"},{"minItems",1},{"maxItems",8},{"items",{{"type","string"},{"maxLength",1024}}}}}},Json::array({"asset"}),read);
             add("guide","mcp.guide","Scene editing guide","Read once per world session: scope, workflow, tool contracts and acceptance rules",Json::object(),Json::array(),read);
             add("scene.list","mcp.scene","List scene objects","List only CreativeMode-owned objects with stable IDs, exact world poses in centimeters and group hierarchy",page,Json::array(),read);
-            add("scene.trace","mcp.trace","Trace world surface","Trace one collision ray in world centimeters and return surface position and normal; placed editor objects are ignored by default",{{"start",array},{"end",array},{"ignore_placed",{{"type","boolean"}}}},Json::array({"start","end"}),read);
+            add("scene.trace","mcp.trace","Trace world surface","Trace a ray, sweep a Pawn capsule or check a character floor vertically downward in cm. For character_floor set ignore_placed to false. Placed objects are ignored by default",{
+                {"start",array},{"end",array},{"ignore_placed",{{"type","boolean"}}},{"trace_complex",{{"type","boolean"}}},
+                {"character_floor",{{"type","boolean"}}},
+                {"pawn_capsule",{{"type","object"},{"additionalProperties",false},{"required",Json::array({"radius","half_height"})},
+                    {"properties",{{"radius",{{"type","number"},{"exclusiveMinimum",0}}},{"half_height",{{"type","number"},{"exclusiveMinimum",0}}}}}}}
+            },Json::array({"start","end"}),read);
             add("scene.check_collision","mcp.collision","Report scene intersections","Report native world box sweeps for planned boxes, supplied object IDs or all placed objects, processed incrementally; intentional intersections may be valid and no object is modified",{
                 {"ids",ids},{"boxes",{{"type","array"},{"minItems",1},{"maxItems",128},{"items",{{"type","object"},{"additionalProperties",false},{"required",Json::array({"center","extent"})},{"properties",{{"center",array},{"extent",array}}}}}}}},Json::array(),read);
-            add("scene.capture","mcp.capture","Capture scene","Render the current streamed world from an independent camera and return inline PNG; all screen UI, editor overlays and world widgets are excluded; player camera is unchanged",{
+            add("scene.capture","mcp.capture","Capture scene","Render a PNG from an independent camera without UI, widgets or lens vignette. Set inherit_vignette to keep the scene vignette. The player camera is unchanged.",{
                 {"position",array},{"look_at",array},{"fov",{{"type","number"},{"minimum",15},{"maximum",120}}},
+                {"inherit_vignette",{{"type","boolean"}}},
                 {"width",{{"type","integer"},{"minimum",64},{"maximum",1920}}},
                 {"height",{{"type","integer"},{"minimum",64},{"maximum",1080}}}},Json::array({"position","look_at"}),read);
             auto search = page; search["query"] = {{"type","string"},{"maxLength",256}}; search["category"] = {{"type","integer"},{"minimum",0},{"maximum",7}};
             add("catalog.search","mcp.catalog","Find model assets","Search the immutable version-cached model catalog; no live process or package scan",search,Json::array(),read);
             add("selection.set","mcp.select","Select objects","Select stable object IDs; complete outer groups are selected together unless expand_group is false",{{"ids",ids},{"mode",{{"type","string"},{"enum",Json::array({"replace","add","toggle"})}}},{"expand_group",{{"type","boolean"}}}},Json::array({"ids"}),write);
-            add("objects.spawn","mcp.spawn","Place objects","Place objects in bounded batches asynchronously in one undo step; placement supports raw (default), anchor (compensated visual/surface pivot) or surface (raycast flush on surface with optional align_surface and ignore_placed); optional variant or custom_data sets style variant; poll status until the job completes",{{"items",{{"type","array"},{"minItems",1},{"maxItems",Limits::SpawnBatch},{"items",object}}}},Json::array({"items"}),write);
+            add("objects.spawn","mcp.spawn","Place objects","Place objects in bounded batches asynchronously in one undo step; placement supports raw (default), anchor (compensated visual/surface pivot) or surface (raycast flush on surface with optional align_surface and ignore_placed); optional variant or custom_data sets style variant; poll status until the job completes. For a terrain grid, use raw placement, a static mesh material source and row-major heights in centimetres.",{{"items",{{"type","array"},{"minItems",1},{"maxItems",Limits::SpawnBatch},{"items",object}}}},Json::array({"items"}),write);
+            add("terrain.fit","mcp.terrain_fit","Fit a continuous surface","Replace each list of placed IDs with one terrain grid or strip, retaining the first ID, group and collision setting. Strip rows hold left and right XYZ in local centimetres. Poll loading.",{
+                {"items",{{"type","array"},{"minItems",1},{"maxItems",16},{"items",fit}}}
+            },Json::array({"items"}),remove);
+            add("terrain.brush","mcp.terrain_brush","Sculpt terrain","Raise or lower neighbouring axis-aligned terrain tiles with a smooth falloff. Supply all affected tile IDs, an XY centre, radius and signed height change in world centimetres.",{
+                {"ids",{{"type","array"},{"minItems",1},{"maxItems",16},{"items",{{"type","integer"},{"minimum",1}}}}},
+                {"center",{{"type","array"},{"minItems",2},{"maxItems",2},{"items",{{"type","number"}}}}},
+                {"radius",distance_cm},{"delta",{{"type","number"},{"minimum",-100000},{"maximum",100000}}}
+            },Json::array({"ids","center","radius","delta"}),write);
             add("objects.set_variant","mcp.variant","Set style variant","Set CustomPrimitiveData style variant (variant integer 0-32 or custom_data float array; 0 or empty resets default) on selected objects or supplied IDs; persists in layouts and blueprints and supports undo",{{"ids",ids},{"variant",variant_schema},{"custom_data",custom_data_schema},{"expand_group",{{"type","boolean"}}}},Json::array(),write);
             add("objects.set_light","mcp.light","Set lighting","Set or remove a real point light on placed objects; persists in layouts and blueprints and supports undo",{{"ids",ids},{"light",light_schema},{"expand_group",{{"type","boolean"}}}},Json::array({"light"}),write);
             add("objects.set_source_lights","mcp.source_lights","Restore original lighting","Recreate original light components from source assets on placed objects, preserving their lighting properties; poll while loading",{
@@ -141,7 +182,7 @@ public:
             add("history.redo","mcp.redo","Redo","Redo a previously undone edit; poll status for large jobs",Json::object(),Json::array(),remove);
             add("layout.save","mcp.save","Save layout","Save the current world layout with exact poses, group hierarchy and names",Json::object(),Json::array(),write);
             add("layout.restore","mcp.restore","Restore layout","Restore the saved layout into the same world when the placement list is empty",Json::object(),Json::array(),write);
-            add("blueprint.import","mcp.import","Import blueprint","Load and place an .anobp file asynchronously, using original world positions or in front of the player; an optional pose sets its root before visible objects are placed",{{"path",{{"type","string"},{"maxLength",4096}}},{"placement",{{"type","string"},{"enum",Json::array({"original","front"})}}},{"pose",pose}},Json::array({"path"}),write);
+            add("blueprint.import","mcp.import","Import blueprint","Load and place an .anobp file asynchronously, using original world positions or in front of the player; an optional pose sets its root before visible objects are placed",{{"path",{{"type","string"},{"maxLength",4096}}},{"placement",{{"type","string"},{"enum",Json::array({"original","front"})}}},{"pose",pose},{"dry_surfaces",{{"type","boolean"}}}},Json::array({"path"}),write);
             add("blueprint.export","mcp.export","Export blueprint","Export all objects or supplied object IDs to an .anobp file asynchronously",{{"path",{{"type","string"},{"maxLength",4096}}},{"ids",ids}},Json::array({"path"}),write);
             add("native.list","mcp.native_list","List native world edits","List tracked native world objects (StaticMesh, ISM foliage and FastGeo) with IDs, poses, groups, hidden state and CustomPrimitiveData variants",page,Json::array(),read);
             add("native.pick_ray","mcp.native_pick","Pick native world object","Pick editable native world props, foliage instances or FastGeo geometry along a world ray (start to end in centimeters), track the chosen candidate and return its ID and candidate list",{{"start",array},{"end",array},{"select",{{"type","boolean"}}},{"candidate_index",{{"type","integer"},{"minimum",0},{"maximum",7}}}},Json::array({"start","end"}),write);
@@ -217,7 +258,14 @@ public:
             case Phase::file_import: {
                 const auto file = c_.blueprint_files.State(); if (file->busy) break;
                 Check(file->blueprint && file->path == job_.path && file->blueprint != job_.blueprint,"mcp.error_file","The blueprint file operation failed");
-                job_.blueprint = file->blueprint; job_.total = file->blueprint->items.size(); Command command{Action::preview_blueprint,c_.world,job_.settings}; command.blueprint = file->blueprint;
+                job_.blueprint = file->blueprint;
+                if (job_.dry_surfaces) {
+                    auto copy = std::make_shared<Blueprint>(*file->blueprint);
+                    for (auto& item : copy->items)
+                        if (Engine::RoadSurface(item.asset)) item.dry_surface = true;
+                    job_.blueprint = std::move(copy);
+                }
+                job_.total = job_.blueprint->items.size(); Command command{Action::preview_blueprint,c_.world,job_.settings}; command.blueprint = job_.blueprint;
                 Execute(c_,command); Check(c_.blueprint_preview.has_value(),"mcp.error_preview","The blueprint preview could not be started"); job_.phase = Phase::preview;
                 if (!job_.pose.empty()) MovePreview(c_,Patch(c_.blueprint_preview->root.item.pose,job_.pose,false));
                 break;
@@ -245,7 +293,7 @@ public:
     }
 private:
     void StartCaptureDispatch(const AnomalyHostApiV1* host) {
-        render_ipc_ = Query<AnomalyIpcServiceV1>(host,ANOMALY_IPC_SERVICE_V1_ID);
+        render_ipc_ = anomaly::sdk::Host(host).QuerySized<AnomalyIpcServiceV1>(ANOMALY_IPC_SERVICE_V1_ID);
         if (!render_ipc_ || !render_ipc_->register_endpoint || !render_ipc_->unregister_endpoint ||
             !render_ipc_->subscribe || !render_ipc_->unsubscribe || !render_ipc_->publish) return;
         // A self-published event runs on Render even when Hide All skips plugin Draw.
@@ -312,13 +360,18 @@ private:
                 report->items.push_back(std::move(item));
             }
         }
-        for (const auto& item : c_.items) {
-            if (!args.contains("boxes") && (!args.contains("ids") || Contains(wanted,item.id))) report->items.push_back(item);
+        if (!args.contains("boxes")) {
+            if (args.contains("ids")) {
+                report->items.reserve(wanted.size());
+                for (const auto id : wanted) if (const auto* item = c_.items.Find(id)) report->items.push_back(*item);
+            } else {
+                report->items.reserve(c_.items.size());
+                c_.items.ForEach([&](std::size_t, const LiveItem& item) { report->items.push_back(item); });
+            }
         }
-        AppendIgnoredSceneActors(c_,report->ignored);
         Handle pawn{},controller{};
         if (HasObjectHandles(c_.player) && c_.player->get_object_handles(c_.player->user,&pawn,&controller).code == 0)
-            if (const auto actor = c_.engine->Resolve(pawn)) report->ignored.push_back(actor);
+            report->pawn_actor = pawn;
         collision_report_ = std::move(report);
     }
     void AdvanceCollisionReport() {
@@ -328,9 +381,20 @@ private:
         try {
             Check(c_.ready && Same(report.world,c_.world) && report.revision == c_.edit_revision && !Busy(),"error.changed","The world changed; submit the action again");
             const auto started = std::chrono::steady_clock::now();
-            for (unsigned count = 0; report.checked < report.items.size() && count < 4; ++count) {
+            const auto pawn_addr = report.pawn_actor.id ? c_.engine->Resolve(report.pawn_actor) : Address{};
+            std::vector<Address> local_ignored;
+            for (unsigned count = 0; report.checked < report.items.size() && count < 64; ++count) {
                 const auto& item = report.items[report.checked];
-                const auto hit = c_.engine->TraceBox(item.center,item.extent,report.ignored);
+                local_ignored.clear();
+                if (pawn_addr) local_ignored.push_back(pawn_addr);
+                c_.engine->AppendIsmContainerActors(local_ignored);
+                if (c_.items.ActorCount() > 0) {
+                    const double radius = editor::geometry::Length(item.extent) + 10.0;
+                    c_.items.QuerySphereCandidates(item.center, radius, [&](std::size_t, const LiveItem& nearby) {
+                        if (!nearby.ism_managed) AppendIgnoredItemActors(*c_.engine, nearby, local_ignored);
+                    });
+                }
+                const auto hit = c_.engine->TraceBox(item.center,item.extent,local_ignored);
                 if (hit.blocked) report.overlaps.push_back({{"id",item.id ? Json(item.id) : Json(nullptr)},{"index",report.checked},{"center",item.center},{"extent",item.extent},
                     {"position",hit.point},{"normal",hit.normal},{"initial_overlap",hit.initial},{"penetration_depth",hit.depth}});
                 ++report.checked;
@@ -355,6 +419,7 @@ private:
         auto image = std::make_shared<SceneImage>(); image->owner = this; image->request = request; image->world = c_.world;
         image->camera.position = args.at("position").get<Vector>(); image->look_at = args.at("look_at").get<Vector>();
         image->width = args.value("width",960u); image->height = args.value("height",540u); image->fov = args.value("fov",70.0f);
+        image->inherit_vignette = args.value("inherit_vignette",false);
         Check(image->camera.Valid() && Finite(image->look_at) && image->width >= 64 && image->width <= 1920 && image->height >= 64 && image->height <= 1080 &&
             std::isfinite(image->fov) && image->fov >= 15 && image->fov <= 120,"mcp.error_arguments","Invalid tool arguments");
         const auto direction = editor::geometry::Sub(image->look_at,image->camera.position);
@@ -382,7 +447,7 @@ private:
                     scene_camera_ = c_.engine->SpawnAuxiliary("/Script/Engine.SceneCapture2D",image->camera);
                     const auto component = c_.engine->ObjectField(c_.engine->Resolve(scene_camera_.actor),"CaptureComponent2D");
                     Check(c_.engine->IsA(component,"SceneCaptureComponent2D"),"mcp.error_capture","Scene capture failed");
-                    image_component_ = c_.engine->Pin(component); c_.engine->ConfigureSceneCapture(component,image->fov); break;
+                    image_component_ = c_.engine->Pin(component); c_.engine->ConfigureSceneCapture(component,image->fov,image->inherit_vignette); break;
                 }
                 case 1: image->target = c_.engine->CreateSharedTarget(c_.engine->Resolve(image_component_),image->width,image->height); break;
                 case 2: case 3: case 4: c_.engine->CaptureDeferred(image_component_); break;
@@ -419,7 +484,7 @@ private:
             std::uint32_t width{},height{};
             CheckImage(self,self.gpu_->read_rgba8(self.gpu_->user,image->texture,{rgba.data(),rgba.size()},&width,&height).code == 0 && width == image->width && height == image->height);
             const auto png = capture_image::Png(rgba,width,height); CheckImage(self,!png.empty());
-            const auto meta = Json{{"width",width},{"height",height},{"position",image->camera.position},{"rotation",image->camera.rotation},{"look_at",image->look_at},{"fov",image->fov},{"ui_hidden",true},{"independent_camera",true},{"world",self.c_.view.load()->world_path}};
+            const auto meta = Json{{"width",width},{"height",height},{"position",image->camera.position},{"rotation",image->camera.rotation},{"look_at",image->look_at},{"fov",image->fov},{"inherit_vignette",image->inherit_vignette},{"ui_hidden",true},{"independent_camera",true},{"world",self.c_.view.load()->world_path}};
             const auto result = Json{{"content",Json::array({{{"type","image"},{"mimeType","image/png"},{"data",capture_image::Base64(png)}},{{"type","text"},{"text",meta.dump()}}})},{"structuredContent",meta}}.dump();
             if (!image->done.exchange(true)) static_cast<void>(self.service_->complete(self.service_->user,image->request,StringView(result)));
         } catch (const std::exception& error) { self.FailCapture(*image,{{"code","capture_failed"},{"message",error.what()}}); }
@@ -458,8 +523,8 @@ private:
     }
     Json InspectFurniture(const Json& args) {
         const auto id = args.at("id").get<std::uint64_t>();
-        const auto found = std::find_if(c_.items.begin(),c_.items.end(),[&](const auto& item) { return item.id == id; });
-        Check(found != c_.items.end() && c_.engine->Alive(*found),"mcp.error_ids","Invalid or missing object IDs");
+        const auto* found = c_.items.Find(id);
+        Check(found && c_.engine->Alive(*found),"mcp.error_ids","Invalid or missing object IDs");
         auto info = c_.engine->FurnitureInfo(*found,PlayerController()); info["id"] = id;
         return info;
     }
@@ -476,8 +541,8 @@ private:
     }
     Json InspectLighting(const Json& args) {
         const auto id = args.at("id").get<std::uint64_t>();
-        const auto found = std::find_if(c_.items.begin(),c_.items.end(),[&](const auto& item) { return item.id == id; });
-        Check(found != c_.items.end() && c_.engine->Alive(*found),"mcp.error_ids","Invalid or missing object IDs");
+        const auto* found = c_.items.Find(id);
+        Check(found && c_.engine->Alive(*found),"mcp.error_ids","Invalid or missing object IDs");
         const auto mesh = c_.engine->PrimaryComponent(*found);
         return {{"id",id},{"mesh",mesh ? c_.engine->InspectObject(c_.engine->Path(mesh)) : Json(nullptr)},{"lights",InspectLightComponents(*found)}};
     }
@@ -489,11 +554,20 @@ private:
         const auto ids = args.contains("ids") ? Ids(args) : std::vector<std::uint64_t>{};
         const std::unordered_set<std::uint64_t> requested(ids.begin(),ids.end());
         std::vector<const LiveItem*> matched;
-        for (const auto& live : c_.items) {
-            if (args.contains("ids") && !requested.contains(live.id)) continue;
-            if (kind == "interactive" && live.item.furniture_class.empty()) continue;
-            if (kind == "lights" && !live.item.light && live.item.source_lights.empty()) continue;
-            matched.push_back(&live);
+        if (args.contains("ids")) {
+            for (const auto id : requested) {
+                const auto* live = c_.items.Find(id);
+                if (!live) continue;
+                if (kind == "interactive" && live->item.furniture_class.empty()) continue;
+                if (kind == "lights" && !live->item.light && live->item.source_lights.empty()) continue;
+                matched.push_back(live);
+            }
+        } else {
+            c_.items.ForEach([&](std::size_t, const LiveItem& live) {
+                if (kind == "interactive" && live.item.furniture_class.empty()) return;
+                if (kind == "lights" && !live.item.light && live.item.source_lights.empty()) return;
+                matched.push_back(&live);
+            });
         }
         std::sort(matched.begin(),matched.end(),[](auto left,auto right) { return left->id < right->id; });
         const auto controller = PlayerController(); Json items = Json::array();
@@ -520,27 +594,41 @@ private:
             {"filter_basis","stored_bindings"},{"items",std::move(items)}};
     }
     Settings SettingsNow() const { const auto settings = c_.editor_settings.load(); return settings ? *settings : Settings{}; }
-    bool Busy() const { return c_.camera_build.active || job_.phase != Phase::idle || c_.nearby_job.has_value() || HistoryBatch(c_) || c_.history_replay.has_value() || c_.waiting_command.has_value() || c_.history.Current() != nullptr; }
+    bool Busy() const { return c_.terrain_editor.down || c_.camera_build.active || job_.phase != Phase::idle || c_.nearby_job.has_value() || HistoryBatch(c_) || c_.history_replay.has_value() || c_.waiting_command.has_value() || c_.history.Current().has_value(); }
     Json JobInfo() const {
         return {{"id",job_.id},{"operation",job_.operation},{"state",job_.state},{"total",job_.total},
             {"placed",job_.phase == Phase::idle ? job_.completed : c_.items.size() >= job_.initial ? c_.items.size()-job_.initial : 0},{"created_ids",job_.created_ids},{"error",job_.error}};
     }
     Json StatusInfo() const {
+        RefreshSelectionCache(c_);
         Json camera = nullptr;
         if (c_.camera_valid) camera = {{"position",Vector{c_.camera.position[0],c_.camera.position[1],c_.camera.position[2]}},{"rotation",Vector{c_.camera.rotation[0],c_.camera.rotation[1],c_.camera.rotation[2]}}};
         return {{"ready",c_.ready},{"busy",Busy()},{"world",c_.world_path},{"revision",c_.edit_revision},{"count",c_.items.size()},{"locked_count",c_.locked_ids.size()},{"hidden_count",c_.hidden_ids.size()},{"native_edit_count",c_.native_edits.size()},{"limit",SceneLimit(c_)},
-            {"selected_ids",c_.selected_ids},{"selected_native_ids",c_.selected_native_ids},{"selection_pose",SelectionPose(c_)},{"selection_ready",SelectionReady(c_)},{"clipboard_count",c_.clipboard ? c_.clipboard->items.size() : 0},{"can_undo",c_.history.UndoCount() != 0 || c_.history.Current() != nullptr},
+            {"selected_ids",c_.selected_ids},{"selected_native_ids",c_.selected_native_ids},{"selection_pose",c_.published_selection_pose},{"selection_ready",SelectionReady(c_)},{"clipboard_count",c_.clipboard ? c_.clipboard->items.size() : 0},{"can_undo",c_.history.UndoCount() != 0 || c_.history.Current().has_value()},
             {"can_redo",c_.history.RedoCount() != 0},{"history_busy",c_.history_replay.has_value()},{"job",JobInfo()},{"camera",std::move(camera)},
             {"player",{{"valid",c_.player_valid},{"position",c_.player_position}}},
+            {"puddles_disabled",c_.engine->PuddlesDisabled()},
             {"units",{{"position","centimeters"},{"rotation","pitch_yaw_roll_degrees"},{"scale","multipliers"}}},{"game_screenshot_available",ImagesAvailable()}};
     }
     void Begin(std::string operation,Phase phase,std::size_t total = 0) {
         job_ = {}; job_.id = ++next_job_; job_.operation = std::move(operation); job_.state = "running"; job_.phase = phase;
         job_.world = c_.world; job_.initial = c_.items.size(); job_.total = total; job_.settings = SettingsNow();
-        for (const auto& item : c_.items) job_.original_ids.push_back(item.id);
+        job_.first_new_id = c_.next_id;
     }
     void End(std::string state,std::string error = {}) {
-        if (Same(c_.world,job_.world)) for (const auto& item : c_.items) if (!Contains(job_.original_ids,item.id)) job_.created_ids.push_back(item.id);
+        if (Same(c_.world,job_.world) && c_.next_id > job_.first_new_id) {
+            const auto span = c_.next_id - job_.first_new_id;
+            if (span <= c_.items.size()) {
+                job_.created_ids.reserve(static_cast<std::size_t>(span));
+                for (std::uint64_t id = job_.first_new_id; id < c_.next_id; ++id) {
+                    if (c_.items.Contains(id)) job_.created_ids.push_back(id);
+                }
+            } else {
+                c_.items.ForEach([&](std::size_t, const LiveItem& item) {
+                    if (item.id >= job_.first_new_id) job_.created_ids.push_back(item.id);
+                });
+            }
+        }
         job_.completed = job_.created_ids.size(); if (state == "completed") error.clear();
         job_.state = std::move(state); job_.error = std::move(error); job_.phase = Phase::idle;
     }
@@ -557,7 +645,7 @@ private:
         if (!args.contains("ids")) { Check(!required,"mcp.error_ids","Object IDs are required"); return c_.selected_ids; }
         auto ids = args.at("ids").get<std::vector<std::uint64_t>>();
         Check(ids.size() <= Limits::MaximumSceneItems,"mcp.error_ids","Invalid or missing object IDs");
-        for (const auto id : ids) Check(std::any_of(c_.items.begin(),c_.items.end(),[&](const auto& item) { return item.id == id; }),"mcp.error_ids","Invalid or missing object IDs");
+        for (const auto id : ids) Check(c_.items.Contains(id),"mcp.error_ids","Invalid or missing object IDs");
         return ids;
     }
     std::vector<std::uint64_t> SelectionIds(const Json& args,bool required = false) const {
@@ -565,15 +653,23 @@ private:
         const bool expand = args.value("expand_group",true);
         Check(mode == "replace" || mode == "add" || mode == "toggle","mcp.error_arguments","Invalid tool arguments");
         if (expand) {
-            return SelectItems(c_.items,c_.selected_ids,ids,mode == "add" ? SelectionMode::add : mode == "toggle" ? SelectionMode::toggle : SelectionMode::replace);
+            return SelectItems(c_.items,c_.selected_ids,c_.selected_set,ids,mode == "add" ? SelectionMode::add : mode == "toggle" ? SelectionMode::toggle : SelectionMode::replace);
         } else if (mode == "replace") {
             return ids;
         } else {
             auto next = c_.selected_ids;
+            std::unordered_set<std::uint64_t> present = c_.selected_set;
+            std::unordered_set<std::uint64_t> removed;
             for (const auto id : ids) {
-                if (mode == "toggle" && Contains(next,id)) std::erase(next,id);
-                else if (!Contains(next,id)) next.push_back(id);
+                if (mode == "toggle" && present.contains(id)) {
+                    present.erase(id);
+                    removed.insert(id);
+                } else if (present.insert(id).second) {
+                    removed.erase(id);
+                    next.push_back(id);
+                }
             }
+            if (!removed.empty()) std::erase_if(next, [&](std::uint64_t id) { return removed.contains(id); });
             return next;
         }
     }
@@ -674,32 +770,134 @@ private:
         const auto offset = args.value("offset",std::size_t{}),limit = std::min(args.value("limit",std::size_t{100}),std::size_t{128});
         Json items = Json::array();
         for (std::size_t i = std::min(offset,objects.size()); i < objects.size() && items.size() < limit; ++i) {
-            const auto& item = objects[i]; Json value = item.item; value["id"] = item.id; value["collision_available"] = item.has_collision_data;
-            value["locked"] = view->locked_ids && view->locked_ids->contains(item.id);
-            value["hidden"] = c_.hidden_ids.contains(item.id);
+            const auto& item = objects[i];
+            Json value;
+            if (item.item.terrain && limit != 1) {
+                auto summary = item.item; summary.terrain.reset();
+                value = summary; value["terrain"] = TerrainInfo(*item.item.terrain);
+            } else value = item.item;
+            value["id"] = item.id; value["collision_available"] = item.has_collision_data;
+            value["locked"] = item.item.locked;
+            value["hidden"] = item.item.hidden;
             value["anchor"] = Finite(item.anchor) ? item.anchor : item.center;
             value["bounds"] = {{"center",item.center},{"extent",item.extent}}; items.push_back(std::move(value));
         }
-        std::map<std::uint32_t,std::uint32_t> parents;
-        for (const auto& item : objects) if (item.item.group) {
-            auto path = item.item.subgroups; path.push_back(item.item.group);
-            for (std::size_t i = 0; i < path.size(); ++i) parents[path[i]] = i+1 < path.size() ? path[i+1] : 0;
+        Json groups = Json::array();
+        if (const auto& parents = view->scene->GroupParents()) {
+            for (const auto& [id,parent] : *parents) {
+                const auto name = view->group_names->find(id);
+                groups.push_back({{"id",id},{"parent",parent},{"name",name == view->group_names->end() ? std::string{} : name->second}});
+            }
         }
-        Json groups = Json::array(); for (const auto& [id,parent] : parents) { const auto name = view->group_names->find(id); groups.push_back({{"id",id},{"parent",parent},{"name",name == view->group_names->end() ? std::string{} : name->second}}); }
-        return {{"world",view->world_path},{"revision",view->edit_revision},{"total",objects.size()},{"offset",offset},{"items",std::move(items)},{"groups",std::move(groups)},{"selected_ids",view->selected_ids}};
+        return {{"world",view->world_path},{"revision",view->edit_revision},{"total",objects.size()},{"offset",offset},{"items",std::move(items)},{"groups",std::move(groups)},{"selected_ids",*view->selected_ids_ptr}};
     }
     Json Catalog(const Json& args) const {
         const auto view = c_.view.load(); auto query = args.value("query",std::string{});
         for (auto& ch : query) if (ch >= 'A' && ch <= 'Z') ch += 'a'-'A';
         const auto category = args.value("category",0u);
         const auto offset = args.value("offset",std::size_t{}),limit = std::min(args.value("limit",std::size_t{50}),std::size_t{128});
-        Json assets = Json::array(); std::size_t matched{};
-        for (const auto& asset : *view->catalog) {
+        const auto& catalog = *view->catalog;
+        Json assets = Json::array();
+        if (!category && query.empty()) {
+            for (std::size_t i = std::min(offset, catalog.size()); i < catalog.size() && assets.size() < limit; ++i) {
+                const auto& asset = catalog[i];
+                assets.push_back({{"asset",asset.path},{"name",asset.name.label},{"short_name",std::string(CatalogNames::ShortName(asset.path))},{"category",static_cast<std::uint32_t>(asset.name.category)},{"skeletal",asset.skeletal}});
+            }
+            return {{"total",catalog.size()},{"offset",offset},{"assets",std::move(assets)},{"scanning",view->scanning}};
+        }
+        std::size_t matched{};
+        for (const auto& asset : catalog) {
             if ((category && static_cast<std::uint32_t>(asset.name.category) != category) || (!query.empty() && asset.search.find(query) == std::string::npos)) continue;
             if (matched++ < offset || assets.size() >= limit) continue;
             assets.push_back({{"asset",asset.path},{"name",asset.name.label},{"short_name",std::string(CatalogNames::ShortName(asset.path))},{"category",static_cast<std::uint32_t>(asset.name.category)},{"skeletal",asset.skeletal}});
         }
         return {{"total",matched},{"offset",offset},{"assets",std::move(assets)},{"scanning",view->scanning}};
+    }
+    Json TerrainBrush(const Json& args) {
+        const auto& center = args.at("center");
+        const auto radius = args.at("radius").get<double>(), delta = args.at("delta").get<double>();
+        Check(center.is_array() && center.size() == 2 && radius >= 1 && radius <= 100000 && std::abs(delta) <= 100000 &&
+            args.at("ids").is_array() && !args.at("ids").empty() && args.at("ids").size() <= 16,
+            "mcp.error_arguments","Invalid tool arguments");
+        const auto ids = Ids(args,true);
+        Check(!AnyLocked(c_,ids),"status.locked","Selected objects are locked; unlock them first");
+        std::vector<std::pair<std::size_t,Item>> edits;
+        for (const auto id : ids) {
+            const auto idx = c_.items.FindIndex(id);
+            if (!idx) continue;
+            const auto& live = c_.items[*idx];
+            const auto& item = live.item;
+            Check(item.terrain && !item.terrain->IsStrip() && !item.mirror_axes && item.pose.rotation == Vector{} && item.pose.scale == Vector{1,1,1},
+                "error.terrain_pose","Use unrotated terrain tiles with unit scale");
+            auto grid = SculptTerrain(*item.terrain,item.pose.position,center.at(0).get<double>(),center.at(1).get<double>(),radius,delta);
+            if (!grid) continue;
+            Check(grid->Valid(),"error.terrain_spec","Use raw placement, a static mesh and a valid terrain grid");
+            Item next = item; next.terrain = std::move(grid);
+            if (!PrepareItem(next)) return {{"loading",true},{"asset",c_.loading_path}};
+            edits.emplace_back(*idx,std::move(next));
+        }
+        return ReplaceTerrain(edits,EditKind::terrain,{});
+    }
+    Json FitTerrain(const Json& args) {
+        const auto& source = args.at("items");
+        Check(source.is_array() && !source.empty() && source.size()<=16,"mcp.error_arguments","Invalid tool arguments");
+        std::vector<std::pair<std::size_t,Item>> edits;
+        std::vector<std::uint64_t> absorbed;
+        std::unordered_set<std::uint64_t> seen;
+        for (const auto& value : source) {
+            const auto ids = Ids(value,true);
+            Check(!ids.empty() && ids.size()<=256,"mcp.error_ids","Invalid or missing object IDs");
+            Check(!AnyLocked(c_,ids),"status.locked","Selected objects are locked; unlock them first");
+            const auto index = *c_.items.FindIndex(ids.front());
+            Item next = c_.items[index].item;
+            for (auto id : ids) {
+                const auto& item = c_.items.Find(id)->item;
+                Check(seen.insert(id).second && item.group==next.group && item.subgroups==next.subgroups &&
+                    item.collision==next.collision && !item.hidden && !item.mirror_axes && !item.source_mesh &&
+                    item.furniture_class.empty() && !item.light && item.source_lights.empty(),
+                    "mcp.error_arguments","Invalid tool arguments");
+                if (id!=ids.front()) absorbed.push_back(id);
+            }
+            next.pose = Patch({},value.at("pose"),false);
+            next.asset = value.value("asset",next.asset);
+            Check(AssetPath(next.asset),"error.mesh","The engine did not accept this mesh");
+            try { next.terrain = DecodeTerrain(value.at("terrain")); }
+            catch (const std::exception&) {
+                throw std::runtime_error(c_.localizer.Text("error.terrain_spec","Use raw placement, a static mesh and a valid terrain grid"));
+            }
+            if (!PrepareItem(next)) return {{"loading",true},{"asset",c_.loading_path}};
+            edits.emplace_back(index,std::move(next));
+        }
+        return ReplaceTerrain(edits,EditKind::replace,absorbed);
+    }
+    Json ReplaceTerrain(const std::vector<std::pair<std::size_t,Item>>& edits,EditKind kind,
+                        const std::vector<std::uint64_t>& absorbed) {
+        if (edits.empty()) return {{"loading",false},{"updated",0}};
+        // Prepare the complete stroke before replacing a tile. A failed cook
+        // must not leave half a seam at the old height.
+        std::vector<LiveItem> fresh;
+        fresh.reserve(edits.size());
+        try {
+            for (const auto& [idx,next] : edits) fresh.push_back(c_.engine->Spawn(next,c_.items[idx].id,false));
+            BeginEdit(c_,kind);
+            SetSelection(c_,{});
+            for (std::size_t i=0;i<edits.size();++i) {
+                LiveItem old = c_.items[edits[i].first];
+                ReplaceSceneItem(c_, edits[i].first, std::move(fresh[i]));
+                fresh[i] = std::move(old);
+            }
+            for (auto id : absorbed) {
+                auto old = EraseSceneItem(c_,id);
+                c_.discarded_previews.push_back(std::move(*old));
+            }
+            ++c_.edit_revision; ++c_.scene_revision; c_.editor_frame.store({});
+            FinishEdit(c_);
+        } catch (...) {
+            for (const auto& actor : fresh) { try { c_.engine->Destroy(actor); } catch (...) {} }
+            FinishEdit(c_); throw;
+        }
+        for (auto& actor : fresh) c_.discarded_previews.push_back(std::move(actor));
+        return {{"loading",false},{"updated",edits.size()},{"merged",absorbed.size()}};
     }
     Json Call(std::string_view name,const Json& args) {
         if (name == "catalog.search") return Catalog(args);
@@ -707,13 +905,17 @@ private:
         if (name == "scene.list") return Scene(args);
         if (name == "native.list") return NativeList(args);
         Check(c_.active && c_.ready,"mcp.error_world","The current world is not ready for editing");
+        if (name == "scene.set_puddles") {
+            c_.pending_disable_puddles.store(args.at("disabled").get<bool>() ? 1 : 0);
+            return {{"accepted",true}};
+        }
         if (name == "objects.furniture_info") return InspectFurniture(args);
         if (name == "objects.lighting_info") return InspectLighting(args);
         if (name == "objects.capabilities") return Capabilities(args);
         if (name == "objects.game_ui") {
             const auto id = args.at("id").get<std::uint64_t>();
-            const auto item = std::find_if(c_.items.begin(),c_.items.end(),[&](const auto& entry) { return entry.id == id; });
-            Check(item != c_.items.end() && c_.engine->Alive(*item),"mcp.error_ids","Invalid or missing object IDs");
+            const auto* item = c_.items.Find(id);
+            Check(item && c_.engine->Alive(*item),"mcp.error_ids","Invalid or missing object IDs");
             auto info = c_.engine->FurnitureGameUI(*item,PlayerController()); info["id"] = id; return info;
         }
         if (name == "scene.trace") {
@@ -723,16 +925,38 @@ private:
             Handle pawn{},controller{};
             if (HasObjectHandles(c_.player) && c_.player->get_object_handles(c_.player->user,&pawn,&controller).code == 0)
                 if (const auto actor = c_.engine->Resolve(pawn)) ignored.push_back(actor);
-            if (args.value("ignore_placed",true)) AppendIgnoredSceneActors(c_,ignored);
-            const auto hit = c_.engine->TraceRay(start,end,ignored);
+            if (args.value("character_floor",false)) {
+                Check(!args.value("ignore_placed",true) && !args.contains("pawn_capsule") && !args.contains("trace_complex") &&
+                    start[0]==end[0] && start[1]==end[1] && start[2]>end[2] && start[2]-end[2]<=100000,
+                    "mcp.error_arguments","Invalid tool arguments");
+                return c_.engine->CharacterFloor(pawn,start,static_cast<float>(start[2]-end[2]));
+            }
+            if (args.value("ignore_placed",true)) {
+                c_.engine->AppendIsmContainerActors(ignored);
+                if (c_.items.ActorCount() > 0) {
+                    c_.items.QuerySegmentXY(start, end, 10.0, [&](std::size_t, const LiveItem& item) {
+                        if (!item.ism_managed) AppendIgnoredItemActors(*c_.engine, item, ignored);
+                    });
+                }
+            }
+            if (args.contains("pawn_capsule")) {
+                const auto& capsule = args.at("pawn_capsule");
+                const auto radius = capsule.at("radius").get<float>(),half_height = capsule.at("half_height").get<float>();
+                Check(radius > 0 && half_height >= radius && std::isfinite(half_height),"mcp.error_arguments","Invalid tool arguments");
+                const auto hit = c_.engine->TracePawn(start,end,ignored,radius,half_height,args.value("trace_complex",false));
+                if (!hit) return {{"hit",false}};
+                return {{"hit",true},{"position",hit->point},{"normal",hit->normal},{"center",hit->center},
+                        {"distance",hit->distance},{"initial_overlap",hit->initial}};
+            }
+            const auto hit = c_.engine->TraceRay(start,end,ignored,nullptr,args.value("trace_complex",true));
             if (!hit) return {{"hit",false}};
             return {{"hit",true},{"position",hit->first},{"normal",hit->second},{"distance",editor::geometry::Length(editor::geometry::Sub(hit->first,start))}};
         }
         Check(!Busy(),"mcp.error_busy","Another scene operation is still running; poll status before editing again");
         if (name == "objects.close_ui" || name == "objects.piano_key") {
             const auto id = args.at("id").get<std::uint64_t>();
-            const auto item = std::find_if(c_.items.begin(),c_.items.end(),[&](const auto& entry) { return entry.id == id; });
-            Check(item != c_.items.end() && c_.engine->Alive(*item),"mcp.error_ids","Invalid or missing object IDs");
+            const auto* item = c_.items.Find(id);
+            Check(item && c_.engine->Alive(*item),"mcp.error_ids","Invalid or missing object IDs");
             if (name == "objects.close_ui") c_.engine->FurnitureCloseUI(*item,PlayerController(),args.at("kind").get<std::string>());
             else {
                 Check(args.at("slot").is_number_integer() && args.at("scale").is_number_integer(),"mcp.error_arguments","Invalid tool arguments");
@@ -760,6 +984,8 @@ private:
             return {{"loading",false},{"asset",asset},{"objects",std::move(objects)}};
         }
         if (name == "selection.set") { SelectIds(args,true); return StatusInfo(); }
+        if (name == "terrain.fit") return FitTerrain(args);
+        if (name == "terrain.brush") return TerrainBrush(args);
         if (name == "player.teleport") {
             const auto& position = args.at("position");
             Check(position.is_array() && position.size() == 3,"mcp.error_arguments","Invalid tool arguments");
@@ -783,6 +1009,7 @@ private:
             std::vector<QueuedSpawn> items; items.reserve(source.size());
             for (const auto& value : source) {
                 Item item; item.asset = value.at("asset").get<std::string>(); item.pose = Patch({},value.value("pose",Json::object()),false); item.collision = value.value("collision",true); item.hidden = value.value("hidden",false);
+                item.dry_surface = value.value("dry_surface",false);
                 bool has_cd{}; item.custom_data = ParseCustomData(value, has_cd);
                 if (value.contains("light")) item.light = ParseLight(value.at("light"));
                 if (value.contains("source_lights")) item.source_lights = ParseSourceLights(value.at("source_lights"));
@@ -793,9 +1020,18 @@ private:
                 Check(AssetPath(item.asset),"error.mesh","The engine did not accept this mesh");
                 const auto placement = value.value("placement",std::string{"raw"});
                 Check(placement == "raw" || placement == "anchor" || placement == "surface","mcp.error_arguments","Invalid tool arguments");
+                if (value.contains("terrain")) {
+                    if (!value.contains("furniture_class")) item.furniture_class.clear();
+                    Check(placement == "raw" && !item.source_mesh && item.furniture_class.empty(),
+                        "error.terrain_spec","Use raw placement, a static mesh and a valid terrain grid");
+                    try { item.terrain = DecodeTerrain(value.at("terrain")); }
+                    catch (const std::exception&) {
+                        throw std::runtime_error(c_.localizer.Text("error.terrain_spec","Use raw placement, a static mesh and a valid terrain grid"));
+                    }
+                }
                 const SpawnMode mode = placement == "surface" ? SpawnMode::surface : placement == "anchor" ? SpawnMode::anchor : SpawnMode::raw;
                 items.emplace_back(std::move(item), mode, value.value("align_surface",false), value.value("ignore_placed",false));
-                if (!value.contains("furniture_class")) items.back().furniture_policy = FurniturePolicy::automatic;
+                if (!value.contains("furniture_class") && !value.contains("terrain")) items.back().furniture_policy = FurniturePolicy::automatic;
             }
             Begin("spawn",Phase::queue,items.size()); BeginEdit(c_,EditKind::place); c_.restore_queue.assign(items.begin(),items.end()); c_.spawn_selection.clear(); c_.select_spawned = true;
             return {{"accepted",true},{"job",JobInfo()}};
@@ -822,7 +1058,10 @@ private:
             std::unordered_map<std::uint64_t,Item> replacements;
             const bool automatic = furniture && !actor_class.has_value();
             std::vector<std::uint64_t> fallback_ids;
-            for (const auto& live : c_.items) if (targets.contains(live.id)) {
+            for (const auto id : target_ids) {
+                const auto* live_ptr = c_.items.Find(id);
+                if (!live_ptr) continue;
+                const auto& live = *live_ptr;
                 if (furniture) {
                     auto next = FurnitureReplacement(live.item,actor_class,asset,collision);
                     if (!next) continue;
@@ -834,6 +1073,7 @@ private:
                     replacements.emplace(live.id,std::move(*next));
                 } else {
                     auto spec = live.item;
+                    Check(!spec.terrain || !mesh_source,"error.terrain_spec","Use raw placement, a static mesh and a valid terrain grid");
                     spec.source_lights = sources;
                     if (set_mesh_source) spec.source_mesh = mesh_source;
                     if ((live.item.source_mesh != spec.source_mesh || !SameSourceLightLayout(live.item.source_lights,sources)) &&
@@ -847,24 +1087,28 @@ private:
             std::size_t updated{};
             bool selection_cleared{};
             try {
-                for (auto& live : c_.items) if (targets.contains(live.id)) {
-                    if (const auto next = replacements.find(live.id); next != replacements.end()) {
+                for (const auto id : target_ids) {
+                    const auto idx = c_.items.FindIndex(id);
+                    if (!idx) continue;
+                    if (const auto next = replacements.find(id); next != replacements.end()) {
                         LiveItem replacement;
-                        try { replacement = c_.engine->Spawn(next->second,live.id,false); }
+                        try { replacement = c_.engine->Spawn(next->second,id,false); }
                         catch (const std::runtime_error& error) {
                             if (!automatic || c_.engine->Faulted()) throw;
                             // The original object is already a mesh. Keep it and its stable actor handle.
                             WarnFurnitureFallback(c_,next->second.furniture_class,error.what());
-                            fallback_ids.push_back(live.id);
+                            fallback_ids.push_back(id);
                             continue;
                         }
                         try { if (!selection_cleared) { SetSelection(c_,{}); selection_cleared = true; } }
                         catch (...) { try { c_.engine->Destroy(replacement); } catch (...) {} throw; }
-                        try { c_.discarded_previews.push_back(std::move(live)); }
+                        try { c_.discarded_previews.push_back(c_.items[*idx]); }
                         catch (...) { try { c_.engine->Destroy(replacement); } catch (...) {} throw; }
-                        live = std::move(replacement);
+                        ReplaceSceneItem(c_, *idx, std::move(replacement));
                     } else {
-                        if (furniture || live.item.source_lights == sources) continue;
+                        if (furniture || c_.items[*idx].item.source_lights == sources) continue;
+                        auto& live = MutableSceneItem(c_, *idx);
+                        TrackIsmChange track{c_, *idx};
                         c_.engine->SetSourceLights(live,sources);
                     }
                     ++updated;
@@ -882,8 +1126,8 @@ private:
         }
         if (name == "objects.interact") {
             const auto id = args.at("id").get<std::uint64_t>();
-            const auto found = std::find_if(c_.items.begin(),c_.items.end(),[&](const auto& item) { return item.id == id; });
-            Check(found != c_.items.end() && c_.engine->Alive(*found),"mcp.error_ids","Invalid or missing object IDs");
+            const auto* found = c_.items.Find(id);
+            Check(found && c_.engine->Alive(*found),"mcp.error_ids","Invalid or missing object IDs");
             Check(!c_.locked_ids.contains(id),"status.locked","Selected objects are locked; unlock them first");
             const auto controller = PlayerController();
             if (args.contains("index")) {
@@ -902,12 +1146,18 @@ private:
                 : c_.selected_ids;
             Check(!target_ids.empty(),"mcp.error_ids","Invalid or missing object IDs");
             Check(!AnyLocked(c_,target_ids),"status.locked","Selected objects are locked; unlock them first");
-            const std::unordered_set<std::uint64_t> target_set(target_ids.begin(),target_ids.end());
             BeginEdit(c_,EditKind::lighting);
             std::size_t updated{};
             try {
-                for (auto& item : c_.items)
-                    if (target_set.contains(item.id) && item.item.light != light) { c_.engine->SetLight(item,light); ++updated; }
+                for (const auto id : target_ids) {
+                    const auto idx = c_.items.FindIndex(id);
+                    if (idx && c_.items[*idx].item.light != light) {
+                        auto& item = MutableSceneItem(c_, *idx);
+                        TrackIsmChange track{c_, *idx};
+                        c_.engine->SetLight(item,light);
+                        ++updated;
+                    }
+                }
             } catch (...) {
                 FinishEdit(c_);
                 if (updated) { ++c_.edit_revision; ++c_.scene_revision; c_.editor_frame.store({}); }
@@ -926,12 +1176,14 @@ private:
                 : c_.selected_ids;
             Check(!target_ids.empty(), "mcp.error_ids", "Invalid or missing object IDs");
             Check(!AnyLocked(c_, target_ids), "status.locked", "Selected objects are locked; unlock them first");
-            const std::unordered_set<std::uint64_t> target_set(target_ids.begin(), target_ids.end());
             BeginEdit(c_, EditKind::variant);
             try {
-                for (auto& item : c_.items) {
-                    if (target_set.contains(item.id) && c_.engine->Alive(item) && item.item.custom_data != cdata) {
-                        c_.engine->SetCustomData(item, cdata);
+                Engine::IsmFlush flush{*c_.engine};
+                for (const auto id : target_ids) {
+                    const auto idx = c_.items.FindIndex(id);
+                    if (idx && c_.engine->Alive(c_.items[*idx]) && c_.items[*idx].item.custom_data != cdata) {
+                        auto& item = MutableSceneItem(c_, *idx);
+                        c_.engine->SetCustomData(item, cdata, true);
                     }
                 }
             } catch (...) { FinishEdit(c_); throw; }
@@ -952,7 +1204,12 @@ private:
             const auto add_ign = [&](Handle h) { if (const auto a = c_.engine->Resolve(h)) ignored.push_back(a); };
             Handle pawn{}, controller{};
             if (HasObjectHandles(c_.player) && c_.player->get_object_handles(c_.player->user, &pawn, &controller).code == 0) add_ign(pawn);
-            AppendIgnoredSceneActors(c_,ignored);
+            c_.engine->AppendIsmContainerActors(ignored);
+            if (c_.items.ActorCount() > 0) {
+                c_.items.QuerySegmentXY(start, end, 10.0, [&](std::size_t, const LiveItem& item) {
+                    if (!item.ism_managed) AppendIgnoredItemActors(*c_.engine, item, ignored);
+                });
+            }
             auto pick_res = c_.engine->PickNativeAlongRay(start, diff, dist, ignored);
             if (pick_res.candidates.empty()) {
                 return {{"hit", false}, {"hit_fastgeo", pick_res.hit_fastgeo}, {"picked_id", nullptr}, {"candidates", Json::array()}};
@@ -1309,8 +1566,14 @@ private:
             const bool all = args.value("all", false);
             std::vector<std::uint64_t> target_ids;
             if (all) {
-                target_ids.reserve(c_.items.size());
-                for (const auto& item : c_.items) target_ids.push_back(item.id);
+                if (!hide) {
+                    target_ids.assign(c_.hidden_ids.begin(), c_.hidden_ids.end());
+                } else {
+                    target_ids.reserve(c_.items.size());
+                    c_.items.ForEach([&](std::size_t, const LiveItem& item) {
+                        if (!item.item.hidden) target_ids.push_back(item.id);
+                    });
+                }
             } else {
                 target_ids = args.contains("ids")
                     ? (args.value("expand_group",true) ? SelectItems(c_.items,{},Ids(args),SelectionMode::replace) : Ids(args))
@@ -1337,19 +1600,27 @@ private:
             const auto path = args.at("path").get<std::string>(); const auto placement = args.value("placement",std::string{"original"});
             Check(!c_.blueprint_files.State()->busy && (placement == "original" || placement == "front"),"mcp.error_arguments","Invalid tool arguments");
             if (args.contains("pose")) static_cast<void>(Patch({},args.at("pose"),false));
-            Begin("blueprint_import",Phase::file_import); job_.path = path; job_.pose = args.value("pose",Json::object()); job_.settings.blueprint_relative = placement == "front"; job_.blueprint = c_.blueprint_files.State()->blueprint; c_.blueprint_files.Import(path);
+            Begin("blueprint_import",Phase::file_import); job_.path = path; job_.pose = args.value("pose",Json::object()); job_.dry_surfaces = args.value("dry_surfaces",false); job_.settings.blueprint_relative = placement == "front"; job_.blueprint = c_.blueprint_files.State()->blueprint; c_.blueprint_files.Import(path);
             return {{"accepted",true},{"job",JobInfo()}};
         }
         if (name == "blueprint.export") {
             Check(!c_.blueprint_files.State()->busy,"mcp.error_busy","Another scene operation is still running; poll status before editing again");
-            auto items = c_.items; if (args.contains("ids")) { const auto wanted = Ids(args); std::erase_if(items,[&](const auto& item) { return !Contains(wanted,item.id); }); }
+            std::vector<LiveItem> items;
+            if (args.contains("ids")) {
+                const auto wanted = Ids(args);
+                items.reserve(wanted.size());
+                for (const auto id : wanted) if (const auto* item = c_.items.Find(id)) items.push_back(*item);
+            } else {
+                items.reserve(c_.items.size());
+                c_.items.ForEach([&](std::size_t, const LiveItem& item) { items.push_back(item); });
+            }
             Check(!items.empty(),"mcp.error_ids","Invalid or missing object IDs"); const auto path = args.at("path").get<std::string>();
             Begin("blueprint_export",Phase::file_export); job_.path = path; job_.blueprint = c_.blueprint_files.State()->blueprint; c_.blueprint_files.Export(path,std::move(items),c_.world_path,c_.group_names);
             return {{"accepted",true},{"job",JobInfo()}};
         }
         if (name == "groups.rename") {
             const auto id = args.at("group_id").get<std::uint64_t>();
-            Check(id && id <= MaximumGroups && std::any_of(c_.items.begin(),c_.items.end(),[&](const auto& item) { return item.item.group == id || std::find(item.item.subgroups.begin(),item.item.subgroups.end(),id) != item.item.subgroups.end(); }),"mcp.error_group","Select a group to rename it");
+            Check(id && id <= MaximumGroups && c_.items.IsGroupUsed(static_cast<std::uint32_t>(id)),"mcp.error_group","Select a group to rename it");
             Command command{Action::rename_group,c_.world,SettingsNow(),id}; command.group_name = args.at("name").get<std::string>(); Check(!command.group_name.empty() && command.group_name.size() <= 128,"mcp.error_arguments","Invalid tool arguments"); Execute(c_,command); return StatusInfo();
         }
         Action action;
@@ -1409,7 +1680,7 @@ private:
             else if (binding.name == "scene.list") self.ReplyData(request,self.Scene(args));
             else if (binding.name == "native.list") self.ReplyData(request,self.NativeList(args));
             else if (!view->ready) {
-                if (binding.name == "status") self.ReplyData(request,{{"ready",false},{"busy",false},{"world",view->world_path},{"count",view->items.size()},{"native_edit_count",view->native_edits ? view->native_edits->size() : 0},{"status",view->status},{"revision",view->edit_revision},{"selected_ids",view->selected_ids},{"selected_native_ids",view->selected_native_ids},{"game_screenshot_available",false}});
+                if (binding.name == "status") self.ReplyData(request,{{"ready",false},{"busy",false},{"world",view->world_path},{"count",view->items.size()},{"native_edit_count",view->native_edits ? view->native_edits->size() : 0},{"status",view->status},{"revision",view->edit_revision},{"selected_ids",*view->selected_ids_ptr},{"selected_native_ids",view->selected_native_ids},{"game_screenshot_available",false}});
                 else self.ReplyData(request,{{"error",{{"code","world_not_ready"},{"message",view->status}}}},true);
             } else { std::scoped_lock lock(self.calls_mutex_); self.calls_.push_back({request,view->world,binding.name,std::move(args),binding.read_only}); }
         }

@@ -1,6 +1,7 @@
 #pragma once
 #include "blueprint_preview.hpp"
 #include "services.hpp"
+#include <Windows.h>
 #include <anomaly/sdk/localization.hpp>
 #include <atomic>
 #include <filesystem>
@@ -71,7 +72,7 @@ public:
     }
     void Initialize(const AnomalyHostApiV1* host,const anomaly::sdk::Localizer& localizer) {
         localizer_ = &localizer;
-        scheduler_ = Query<AnomalySchedulerServiceV1>(host, ANOMALY_SCHEDULER_SERVICE_V1_ID,
+        scheduler_ = anomaly::sdk::Host(host).QuerySized<AnomalySchedulerServiceV1>(ANOMALY_SCHEDULER_SERVICE_V1_ID,
             offsetof(AnomalySchedulerServiceV1, schedule) + sizeof(AnomalySchedulerServiceV1::schedule));
         storage_ = QueryStorage(host);
     }
@@ -198,13 +199,14 @@ private:
             std::ifstream file(path, std::ios::binary | std::ios::ate);
             if (!file) return;
             const auto size = file.tellg();
+            if (size < 0) return;
+            out.bytes = static_cast<std::size_t>(size);
             if (size < static_cast<std::streamoff>(blueprint_file::HeaderSize) ||
                 size > static_cast<std::streamoff>(std::min<std::size_t>(kMaxSummaryBytes, blueprint_file::MaximumBytes + blueprint_file::HeaderSize))) return;
-            out.bytes = static_cast<std::size_t>(size);
             std::vector<std::uint8_t> bytes(out.bytes);
             file.seekg(0);
             if (!file.read(reinterpret_cast<char*>(bytes.data()), size)) return;
-            SummarizeBlueprint(blueprint_file::Decode(bytes), out);
+            SummarizeBlueprint(blueprint_file::Decode(bytes, blueprint_file::SummaryMemoryLimit), out);
         } catch (...) {}
     }
     void PopulateStorageSummary(const std::string& relative, LibraryEntry& out) const noexcept {
@@ -214,12 +216,12 @@ private:
             std::size_t size{};
             const auto status = storage_->read(storage_->user, anomaly::sdk::StringView(relative), {}, &size);
             if (status.code != 0 && status.code != ANOMALY_STATUS_V1_BUFFER_TOO_SMALL) return;
+            out.bytes = size;
             if (size < blueprint_file::HeaderSize ||
                 size > std::min<std::size_t>(kMaxSummaryBytes, blueprint_file::MaximumBytes + blueprint_file::HeaderSize)) return;
             std::vector<std::uint8_t> bytes(size);
             if (storage_->read(storage_->user, anomaly::sdk::StringView(relative), {bytes.data(), bytes.size()}, &size).code != 0 || size != bytes.size()) return;
-            out.bytes = size;
-            SummarizeBlueprint(blueprint_file::Decode(bytes), out);
+            SummarizeBlueprint(blueprint_file::Decode(bytes, blueprint_file::SummaryMemoryLimit), out);
         } catch (...) {}
     }
     static void ANOMALY_CALL RunScan(void* raw, AnomalyGenerationHandleV1) noexcept {

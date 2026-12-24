@@ -1603,7 +1603,7 @@ if(ANOMALY_BUILD_BUILTIN_PLUGINS)
         MANIFEST plugins/CreativeMode/manifest.json
         PACKAGE_NAME CreativeMode
         OUTPUT_DIRECTORY "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/builtin-plugins/CreativeMode")
-    target_link_libraries(anomaly_builtin_creative_mode PRIVATE nlohmann_json::nlohmann_json Cabinet windowscodecs ole32)
+    target_link_libraries(anomaly_builtin_creative_mode PRIVATE nlohmann_json::nlohmann_json liblzma Cabinet windowscodecs ole32)
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
         "${CMAKE_SOURCE_DIR}/plugins/CreativeMode/assets/mcp-guide.md")
     file(READ "${CMAKE_SOURCE_DIR}/plugins/CreativeMode/assets/mcp-guide.md" ANOMALY_CREATIVE_MCP_GUIDE)

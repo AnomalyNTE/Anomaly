@@ -1,5 +1,5 @@
 #pragma once
-#include "engine.hpp"
+#include "scene_store.hpp"
 #include <deque>
 #include <optional>
 #include <span>
@@ -8,7 +8,7 @@
 
 namespace creative_mode {
 inline bool SamePose(const Pose& a,const Pose& b) { return a.position == b.position && a.rotation == b.rotation && a.scale == b.scale; }
-inline bool SameItem(const Item& a,const Item& b) { return a.asset == b.asset && a.mirror_axes == b.mirror_axes && SamePose(a.pose,b.pose) && a.collision == b.collision && a.group == b.group && a.subgroups == b.subgroups && a.locked == b.locked && a.hidden == b.hidden && a.custom_data == b.custom_data && a.light == b.light && a.furniture_class == b.furniture_class && a.source_lights == b.source_lights && a.source_mesh == b.source_mesh; }
+inline bool SameItem(const Item& a,const Item& b) { return a.asset == b.asset && a.mirror_axes == b.mirror_axes && SamePose(a.pose,b.pose) && a.collision == b.collision && a.group == b.group && a.subgroups == b.subgroups && a.locked == b.locked && a.hidden == b.hidden && a.custom_data == b.custom_data && a.light == b.light && a.furniture_class == b.furniture_class && a.source_lights == b.source_lights && a.source_mesh == b.source_mesh && a.dry_surface == b.dry_surface && SameTerrain(a.terrain,b.terrain); }
 inline bool SameNativeKey(const NativeEdit& a,const NativeEdit& b) {
     if (a.kind != b.kind) return false;
     if (IsFastGeo(a.kind)) {
@@ -27,7 +27,7 @@ inline bool MatchesNativeFilters(const NativeEdit& edit, const NativeFilters& fi
 inline bool SameNativeState(const NativeEdit& a,const NativeEdit& b) {
     return SamePose(a.pose,b.pose) && a.hidden == b.hidden && a.group == b.group && a.custom_data == b.custom_data;
 }
-enum class EditKind { place,remove,transform,duplicate,group,ungroup,restore,clear,rename,lock,replace,collision,hide,variant,lighting,furniture };
+enum class EditKind { place,remove,transform,duplicate,group,ungroup,restore,clear,rename,lock,replace,collision,hide,variant,lighting,furniture,terrain };
 struct HistoryObject { std::uint64_t id{}; Item item; };
 struct HistoryRoot { std::uint64_t id{}; Pose pose; };
 struct HistoryState {
@@ -63,7 +63,8 @@ struct HistoryEntry {
                 SamePose(change.before->pose,change.after->pose) && change.before->collision == change.after->collision &&
                 change.before->hidden == change.after->hidden && change.before->custom_data == change.after->custom_data && change.before->light == change.after->light &&
                 change.before->furniture_class == change.after->furniture_class && change.before->source_lights == change.after->source_lights &&
-                change.before->source_mesh == change.after->source_mesh;
+                change.before->source_mesh == change.after->source_mesh && change.before->dry_surface == change.after->dry_surface &&
+                SameTerrain(change.before->terrain,change.after->terrain);
         });
     }
     std::size_t Bytes() const {
@@ -85,6 +86,8 @@ struct HistoryEntry {
                 item.source_lights.capacity()*sizeof(LightSource);
             for (const auto& light : item.source_lights) size += light.asset.capacity()+1+light.object.capacity()+1;
             if (const auto& mesh = item.source_mesh) size += mesh->asset.capacity()+1+mesh->object.capacity()+1;
+            if (item.terrain) size += sizeof(Terrain)+item.terrain->heights.capacity()*sizeof(float)
+                +item.terrain->strip.capacity()*sizeof(Terrain::Section);
             return size;
         };
         for (const auto& change : changes) { if (change.before) size += item_bytes(*change.before); if (change.after) size += item_bytes(*change.after); }
@@ -102,6 +105,7 @@ inline HistoryEntry HistoryDifference(EditKind kind,const HistoryState& before,c
     }
     if (before.names != after.names) { result.names_before = before.names; result.names_after = after.names; }
     std::unordered_map<std::uint64_t,const Item*> old,newer;
+    old.reserve(before.objects.size()); newer.reserve(after.objects.size());
     for (const auto& object : before.objects) old.emplace(object.id,&object.item);
     for (const auto& object : after.objects) newer.emplace(object.id,&object.item);
     for (const auto& object : before.objects) {
@@ -141,19 +145,130 @@ class EditHistory {
 public:
     static constexpr std::size_t MaximumSteps = 64,MaximumBytes = 64*1024*1024;
     struct Pending { EditKind kind; HistoryState before; std::uint64_t gesture{}; };
-    const Pending* Current() const { return pending_ ? &*pending_ : nullptr; }
-    void ForgetUnavailable(const std::unordered_set<std::uint64_t>& ids) {
-        if (!pending_ || ids.empty()) return;
-        auto& before = pending_->before;
-        std::erase_if(before.native_edits, [&](const NativeEdit& edit) { return ids.contains(edit.id); });
-        std::erase_if(before.native_selection, [&](auto id) { return ids.contains(id); });
-        if (before.applied_plan) {
-            auto plan = std::make_shared<std::vector<NativeEdit>>(*before.applied_plan);
-            std::erase_if(*plan, [&](const NativeEdit& edit) { return ids.contains(edit.id); });
-            before.applied_plan = plan->empty() ? nullptr : std::move(plan);
-        }
+    struct SparsePending {
+        EditKind kind{};
+        std::uint64_t gesture{};
+        std::vector<std::uint64_t> selection_before;
+        HistoryRoot root_before;
+        GroupNames names_before;
+        std::vector<NativeEdit> native_edits_before;
+        std::vector<std::uint64_t> native_selection_before;
+        std::shared_ptr<const std::vector<NativeEdit>> applied_plan_before;
+        std::unordered_map<std::uint64_t, Item> before_items;
+        std::unordered_set<std::uint64_t> added_ids;
+    };
+    struct ActiveInfo { EditKind kind{}; std::uint64_t gesture{}; };
+    std::optional<ActiveInfo> Current() const {
+        if (sparse_) return ActiveInfo{sparse_->kind, sparse_->gesture};
+        if (pending_) return ActiveInfo{pending_->kind, pending_->gesture};
+        return std::nullopt;
     }
-    void Begin(EditKind kind,HistoryState state,std::uint64_t gesture = 0) { pending_ = Pending{kind,std::move(state),gesture}; }
+    bool IsSparse() const noexcept { return sparse_.has_value(); }
+    void ForgetUnavailable(const std::unordered_set<std::uint64_t>& ids) {
+        if (ids.empty()) return;
+        const auto prune = [&](auto& edits, auto& sel, auto& plan_ptr) {
+            std::erase_if(edits, [&](const NativeEdit& edit) { return ids.contains(edit.id); });
+            std::erase_if(sel, [&](auto id) { return ids.contains(id); });
+            if (plan_ptr) {
+                auto plan = std::make_shared<std::vector<NativeEdit>>(*plan_ptr);
+                std::erase_if(*plan, [&](const NativeEdit& edit) { return ids.contains(edit.id); });
+                plan_ptr = plan->empty() ? nullptr : std::move(plan);
+            }
+        };
+        if (pending_) prune(pending_->before.native_edits, pending_->before.native_selection, pending_->before.applied_plan);
+        if (sparse_) prune(sparse_->native_edits_before, sparse_->native_selection_before, sparse_->applied_plan_before);
+    }
+    void Begin(EditKind kind,HistoryState state,std::uint64_t gesture = 0) {
+        sparse_.reset();
+        pending_ = Pending{kind,std::move(state),gesture};
+    }
+    void BeginSparse(EditKind kind,
+                     std::vector<std::uint64_t> selection,
+                     HistoryRoot root,
+                     GroupNames names,
+                     std::vector<NativeEdit> native_edits,
+                     std::vector<std::uint64_t> native_selection,
+                     std::shared_ptr<const std::vector<NativeEdit>> applied_plan,
+                     std::uint64_t gesture = 0) {
+        pending_.reset();
+        sparse_ = SparsePending{
+            kind, gesture, std::move(selection), root, std::move(names),
+            std::move(native_edits), std::move(native_selection), std::move(applied_plan), {}, {}
+        };
+    }
+    void RecordBefore(std::uint64_t id, const Item& item) {
+        if (!sparse_ || sparse_->added_ids.contains(id)) return;
+        sparse_->before_items.try_emplace(id, item);
+    }
+    void RecordAdded(std::uint64_t id) {
+        if (!sparse_ || sparse_->before_items.contains(id)) return;
+        sparse_->added_ids.insert(id);
+    }
+    std::optional<EditKind> CommitSparse(const SceneStore& items,
+                                         std::span<const std::uint64_t> selection_after,
+                                         HistoryRoot root_after,
+                                         const GroupNames& names_after,
+                                         std::span<const NativeEdit> native_after,
+                                         std::span<const std::uint64_t> native_selection_after,
+                                         const std::shared_ptr<const std::vector<NativeEdit>>& applied_plan_after) {
+        if (!sparse_) return {};
+        auto sp = std::move(*sparse_);
+        sparse_.reset();
+        HistoryEntry entry;
+        entry.kind = sp.kind;
+        entry.selection_before = std::move(sp.selection_before);
+        entry.selection_after.assign(selection_after.begin(), selection_after.end());
+        entry.root_before = sp.root_before;
+        entry.root_after = root_after;
+        entry.native_selection_before = std::move(sp.native_selection_before);
+        entry.native_selection_after.assign(native_selection_after.begin(), native_selection_after.end());
+        if (sp.applied_plan_before != applied_plan_after) {
+            entry.plan_before = std::move(sp.applied_plan_before);
+            entry.plan_after = applied_plan_after;
+        }
+        if (sp.names_before != names_after) {
+            entry.names_before = std::move(sp.names_before);
+            entry.names_after = names_after;
+        }
+        entry.changes.reserve(sp.before_items.size() + sp.added_ids.size());
+        for (auto& [id, before_item] : sp.before_items) {
+            const auto* after = items.Find(id);
+            if (!after) {
+                entry.changes.push_back({id, std::move(before_item), {}});
+            } else if (!SameItem(before_item, after->item)) {
+                entry.changes.push_back({id, std::move(before_item), after->item});
+            }
+        }
+        for (const auto id : sp.added_ids) {
+            if (const auto* after = items.Find(id)) {
+                entry.changes.push_back({id, {}, after->item});
+            }
+        }
+        for (const auto& prev : sp.native_edits_before) {
+            const auto found = std::find_if(native_after.begin(), native_after.end(), [&](const NativeEdit& cur) { return SameNativeKey(prev, cur); });
+            if (found != native_after.end()) {
+                if (!SameNativeState(prev, *found)) entry.native_changes.push_back({prev, *found});
+            } else if (IsNativeModified(prev)) {
+                NativeEdit restored = prev; restored.pose = prev.original_pose; restored.hidden = false; restored.group = 0; restored.custom_data = prev.original_custom_data;
+                entry.native_changes.push_back({prev, std::move(restored)});
+            }
+        }
+        for (const auto& cur : native_after) {
+            const bool had = std::any_of(sp.native_edits_before.begin(), sp.native_edits_before.end(), [&](const NativeEdit& prev) { return SameNativeKey(prev, cur); });
+            if (!had && IsNativeModified(cur)) {
+                NativeEdit orig = cur; orig.pose = cur.original_pose; orig.hidden = false; orig.group = 0; orig.custom_data = cur.original_custom_data;
+                entry.native_changes.push_back({std::move(orig), cur});
+            }
+        }
+        if (entry.changes.empty() && !entry.names_before && entry.native_changes.empty()) return {};
+        entry.changes.shrink_to_fit();
+        entry.native_changes.shrink_to_fit();
+        const auto kind = entry.kind;
+        for (const auto& redo : redo_) bytes_ -= redo.Bytes();
+        redo_.clear();
+        Push(undo_, std::move(entry));
+        return kind;
+    }
     std::optional<EditKind> Commit(HistoryState state) {
         if (!pending_) return {};
         auto entry = HistoryDifference(pending_->kind,pending_->before,state); pending_.reset();
@@ -171,7 +286,8 @@ public:
         // A missing asset can stop a batch after some actors were restored.
         // Keep the remaining work on its original stack and the completed
         // portion on the opposite stack, rather than losing either direction.
-        std::unordered_set<std::uint64_t> ids; for (const auto& change : entry.changes) ids.insert(change.id);
+        std::unordered_set<std::uint64_t> ids; ids.reserve(entry.changes.size());
+        for (const auto& change : entry.changes) ids.insert(change.id);
         std::erase_if(actual.objects,[&](const auto& object) { return !ids.contains(object.id); });
         std::erase_if(actual.native_edits, [&](const NativeEdit& edit) {
             return std::none_of(entry.native_changes.begin(), entry.native_changes.end(),
@@ -190,7 +306,7 @@ public:
     std::size_t UndoCount() const { return undo_.size(); }
     std::size_t RedoCount() const { return redo_.size(); }
     std::size_t Bytes() const { return bytes_; }
-    void Clear() { undo_.clear(); redo_.clear(); pending_.reset(); bytes_ = 0; }
+    void Clear() { undo_.clear(); redo_.clear(); pending_.reset(); sparse_.reset(); bytes_ = 0; }
 private:
     void Push(std::deque<HistoryEntry>& stack,HistoryEntry entry) {
         bytes_ += entry.Bytes(); stack.push_back(std::move(entry));
@@ -201,6 +317,7 @@ private:
     }
     std::deque<HistoryEntry> undo_,redo_;
     std::optional<Pending> pending_;
+    std::optional<SparsePending> sparse_;
     std::size_t bytes_{};
 };
 struct HistoryReplay {

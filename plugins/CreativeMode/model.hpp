@@ -1,11 +1,13 @@
 #pragma once
 #include "limits.hpp"
+#include "terrain.hpp"
 #include <array>
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <numbers>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -31,10 +33,29 @@ struct PlacedRenewals {
     double credit{};
     std::uint64_t revision{};
     std::size_t checked{};
+    std::size_t swept_count{};
     bool has_furniture{};
 
-    std::size_t Due(std::size_t count,std::uint64_t scene_revision,bool editing,double delta) {
-        if (revision != scene_revision) {
+    std::size_t Due(std::size_t count,std::uint64_t scene_revision,bool editing,double delta,bool known_furniture = false,bool furniture_present = false) {
+        if (count == 0) {
+            checked = 0;
+            swept_count = 0;
+            has_furniture = false;
+            return 0;
+        }
+        if (known_furniture) {
+            has_furniture = furniture_present;
+            // Only restart a full high-rate sweep when the scene grew past the
+            // count ceiling covered by the previous lease (earlier actors may
+            // still hold a shorter lease from before the scene grew).
+            if (count > swept_count) {
+                checked = 0;
+                swept_count = count;
+            } else if (count < swept_count) {
+                swept_count = count;
+            }
+            revision = scene_revision;
+        } else if (revision != scene_revision) {
             revision = scene_revision;
             checked = 0;
             has_furniture = false;
@@ -42,7 +63,7 @@ struct PlacedRenewals {
         // Finish a full pass under the current lease before reducing work. Furniture
         // also polls interactive light state during renewal and keeps its usual rate.
         double rate = static_cast<double>(count);
-        if (!editing && !has_furniture && checked >= count) {
+        if (!has_furniture && checked >= count && (!editing || count > 2048)) {
             // Target two complete passes per lease, subject to the frame budget.
             rate = std::min(rate,2.0 * count / SceneLeaseSeconds(count));
         }
@@ -296,7 +317,12 @@ struct Item {
     std::string furniture_class;
     std::vector<LightSource> source_lights;
     std::optional<MeshSource> source_mesh;
+    TerrainPtr terrain;
+    bool dry_surface{};
 };
+inline bool ValidTerrainItem(const Item& item) {
+    return !item.terrain || (item.furniture_class.empty() && !item.source_mesh && item.terrain->Valid());
+}
 inline Transform PlacedTransform(const Item& item, const Pose& pose) {
     auto transform = NativeTransform(pose);
     for (unsigned axis = 0; axis < 3; ++axis)
@@ -313,6 +339,7 @@ struct Settings {
     std::string filter, scene_filter, asset{"/Engine/BasicShapes/Cube.Cube"}, folder;
     std::string blueprint_file{"blueprint.anobp"};
     bool blueprint_relative{};
+    bool disable_puddles{};
     bool blueprint_combine{};
     double blueprint_load_speed{1};
     double distance{500}, height{}, move_step{50}, angle_step{15}, grid{50};
@@ -324,8 +351,11 @@ struct Settings {
     bool move_handles{true},rotate_handles{true},scale_handles{true},local_move{},align_surface{};
     double preview_yaw{35},preview_elevation{20},preview_zoom{1};
     std::vector<std::string> favorites,recent_assets,favorite_folders,recent_blueprints;
+    std::set<std::string> hidden_blueprints;
     bool folder_sort_by_count{true};
     bool brush_random_yaw{},brush_random_scale{};
+    TerrainOp terrain_op{TerrainOp::raise};
+    float terrain_radius{24},terrain_strength{35};
     double free_cam_speed{1.0}, free_cam_sensitivity{0.25};
     bool free_cam_stream{};
     NativeFilters native_filters;
@@ -351,10 +381,9 @@ inline bool Valid(const Settings& s) {
     const auto valid_folders = [](const std::vector<std::string>& list, std::size_t limit) {
         return list.size() <= limit && std::all_of(list.begin(), list.end(), [](const std::string& p) { return FolderPath(p); });
     };
-    const auto valid_blueprints = [](const std::vector<std::string>& list, std::size_t limit) {
-        return list.size() <= limit && std::all_of(list.begin(), list.end(), [](const std::string& p) { return BlueprintFilePath(p); });
-    };
-    return range(s.nearby_radius, 10, 200) && s.nearby_query.size() <= 128 &&
+    return s.terrain_op >= TerrainOp::raise && s.terrain_op <= TerrainOp::flatten &&
+        range(s.terrain_radius,1,200) && range(s.terrain_strength,1,100) &&
+        range(s.nearby_radius, 10, 200) && s.nearby_query.size() <= 128 &&
         (!s.nearby_kind || *s.nearby_kind <= NativeKind::fastgeo_ism_instance) &&
         (!s.native_filters.kind || *s.native_filters.kind <= NativeKind::fastgeo_ism_instance) &&
         s.filter.size() <= 128 && s.scene_filter.size() <= 128 && s.blueprint_file.size() <= 4096 &&
@@ -366,7 +395,8 @@ inline bool Valid(const Settings& s) {
         std::isfinite(s.preview_yaw) && range(s.preview_elevation,-85,85) && range(s.preview_zoom,0.25,4) &&
         range(s.free_cam_speed, 0.1, 10.0) && range(s.free_cam_sensitivity, 0.05, 2.0) &&
         valid_paths(s.favorites, 128) && valid_paths(s.recent_assets, 32) && valid_folders(s.favorite_folders, 32) &&
-        valid_blueprints(s.recent_blueprints, 32);
+        s.recent_blueprints.size() <= 32 && std::all_of(s.recent_blueprints.begin(),s.recent_blueprints.end(),BlueprintFilePath) &&
+        std::all_of(s.hidden_blueprints.begin(),s.hidden_blueprints.end(),BlueprintFilePath);
 }
 inline bool RecordRecentAsset(Settings& s, std::string_view path) {
     if (!AssetPath(path)) return false;
@@ -396,18 +426,35 @@ inline bool ToggleFavoriteFolder(Settings& s, std::string_view folder) {
     s.favorite_folders.insert(s.favorite_folders.begin(), std::string(folder));
     return true;
 }
+inline std::string BlueprintLibraryKey(std::string_view path) {
+    // Bare names are storage keys. Disk paths may be typed or returned by the Windows picker.
+    std::string key(path);
+    if (key.find_first_of("/\\") != std::string::npos) {
+        for (auto& ch : key) {
+            if (ch == '/') ch = '\\';
+            else if (ch >= 'A' && ch <= 'Z') ch += 'a' - 'A';
+        }
+    }
+    return key;
+}
+inline void EraseRecentBlueprint(Settings& s, std::string_view key) {
+    std::erase_if(s.recent_blueprints,[&](const auto& path) { return BlueprintLibraryKey(path) == key; });
+}
 inline bool RecordRecentBlueprint(Settings& s, std::string_view path) {
     if (!BlueprintFilePath(path)) return false;
-    if (!s.recent_blueprints.empty() && s.recent_blueprints.front() == path) return false;
-    std::erase(s.recent_blueprints, path);
+    const auto key = BlueprintLibraryKey(path);
+    const bool restored = s.hidden_blueprints.erase(key) != 0;
+    if (!s.recent_blueprints.empty() && s.recent_blueprints.front() == path) return restored;
+    EraseRecentBlueprint(s,key);
     s.recent_blueprints.insert(s.recent_blueprints.begin(), std::string(path));
     if (s.recent_blueprints.size() > 32) s.recent_blueprints.resize(32);
     return true;
 }
-inline bool RemoveRecentBlueprint(Settings& s, std::string_view path) {
-    const auto before = s.recent_blueprints.size();
-    std::erase(s.recent_blueprints, path);
-    return s.recent_blueprints.size() != before;
+inline void RemoveBlueprintFromLibrary(Settings& s, std::string_view path) {
+    auto key = BlueprintLibraryKey(path);
+    EraseRecentBlueprint(s,key);
+    // Only disk files can be rediscovered by a directory scan.
+    if (key.find('\\') != std::string::npos) s.hidden_blueprints.insert(std::move(key));
 }
 struct SavedLayout { std::string world; std::vector<Item> items; GroupNames group_names; };
 struct Document { Settings settings; SavedLayout saved; };
@@ -438,6 +485,12 @@ inline void to_json(nlohmann::json& j, const Item& i) {
         j["sourceLights"] = std::move(lights);
     }
     if (i.source_mesh) j["sourceMesh"] = EncodeMeshSource(*i.source_mesh);
+    if (i.dry_surface) j["drySurface"] = true;
+    if (i.terrain) {
+        j["terrain"] = TerrainInfo(*i.terrain);
+        if (i.terrain->IsStrip()) j["terrain"]["strip"] = i.terrain->strip;
+        else j["terrain"]["heights"] = i.terrain->heights;
+    }
 }
 inline void from_json(const nlohmann::json& j, Item& i) {
     j.at("asset").get_to(i.asset); j.at("pose").get_to(i.pose); j.at("collision").get_to(i.collision);
@@ -461,7 +514,10 @@ inline void from_json(const nlohmann::json& j, Item& i) {
     }
     if (const auto mesh = j.find("sourceMesh"); mesh != j.end() && !mesh->is_null()) i.source_mesh = DecodeMeshSource(*mesh);
     else i.source_mesh.reset();
-    if (!AssetPath(i.asset) || !ValidCustomData(i.custom_data) || i.subgroups.size() > Limits::HierarchyDepth ||
+    i.terrain = j.contains("terrain") ? DecodeTerrain(j.at("terrain")) : nullptr;
+    i.dry_surface = j.value("drySurface",false);
+    if (!AssetPath(i.asset) || (i.terrain && (!i.furniture_class.empty() || i.source_mesh)) ||
+        !ValidCustomData(i.custom_data) || i.subgroups.size() > Limits::HierarchyDepth ||
         (!i.furniture_class.empty() && !FurnitureClassPath(i.furniture_class)) ||
         std::any_of(i.subgroups.begin(),i.subgroups.end(),[](auto id) { return !id || id > MaximumGroups; })) throw std::runtime_error("Invalid placement asset path or group");
 }
@@ -475,13 +531,15 @@ inline nlohmann::json EncodeSettings(const Settings& s) {
         {"height",s.height},{"moveStep",s.move_step},{"angleStep",s.angle_step},{"grid",s.grid},{"snap",s.snap},
         {"collision",s.collision},{"rotation",s.rotation},{"scale",s.scale},{"editorEnabled",s.editor_enabled},
         {"fineTune",s.fine_tune},{"category",s.category},{"objectLimit",s.object_limit},{"followPlayer",s.follow_player},
+        {"disablePuddles",s.disable_puddles},
         {"moveHandles",s.move_handles},{"rotateHandles",s.rotate_handles},{"scaleHandles",s.scale_handles},{"localMove",s.local_move},{"alignSurface",s.align_surface},
         {"folder",s.folder},{"blueprintFile",s.blueprint_file},{"blueprintRelative",s.blueprint_relative},{"blueprintCombine",s.blueprint_combine},
         {"blueprintLoadSpeed",s.blueprint_load_speed},
         {"previewYaw",s.preview_yaw},{"previewElevation",s.preview_elevation},{"previewZoom",s.preview_zoom},
         {"favorites",s.favorites},{"recentAssets",s.recent_assets},{"favoriteFolders",s.favorite_folders},
-        {"recentBlueprints",s.recent_blueprints},{"folderSortByCount",s.folder_sort_by_count},
+        {"recentBlueprints",s.recent_blueprints},{"hiddenBlueprints",s.hidden_blueprints},{"folderSortByCount",s.folder_sort_by_count},
         {"brushRandomYaw",s.brush_random_yaw},{"brushRandomScale",s.brush_random_scale},
+        {"terrainOp",static_cast<int>(s.terrain_op)},{"terrainRadius",s.terrain_radius},{"terrainStrength",s.terrain_strength},
         {"freeCamSpeed",s.free_cam_speed},{"freeCamSensitivity",s.free_cam_sensitivity},{"freeCamStream",s.free_cam_stream}};
 }
 inline Settings DecodeSettings(const nlohmann::json& s) {
@@ -515,6 +573,7 @@ inline Settings DecodeSettings(const nlohmann::json& s) {
     result.object_limit = static_cast<std::uint32_t>(object_limit);
     result.folder = s.value("folder",std::string{}); result.blueprint_file = s.value("blueprintFile",std::string{"blueprint.anobp"});
     result.blueprint_relative = s.value("blueprintRelative",false);
+    result.disable_puddles = s.value("disablePuddles",false);
     result.blueprint_combine = s.value("blueprintCombine",false);
     result.blueprint_load_speed = s.value("blueprintLoadSpeed",1.0);
     result.preview_yaw = s.value("previewYaw",35.0); result.preview_elevation = s.value("previewElevation",20.0); result.preview_zoom = s.value("previewZoom",1.0);
@@ -553,9 +612,13 @@ inline Settings DecodeSettings(const nlohmann::json& s) {
             }
         }
     }
+    result.hidden_blueprints = s.value("hiddenBlueprints",std::set<std::string>{});
     result.folder_sort_by_count = s.value("folderSortByCount", true);
     result.brush_random_yaw = s.value("brushRandomYaw", false);
     result.brush_random_scale = s.value("brushRandomScale", false);
+    result.terrain_op = static_cast<TerrainOp>(s.value("terrainOp",0));
+    result.terrain_radius = s.value("terrainRadius",result.terrain_radius);
+    result.terrain_strength = s.value("terrainStrength",result.terrain_strength);
     result.free_cam_speed = s.value("freeCamSpeed", 1.0);
     result.free_cam_sensitivity = s.value("freeCamSensitivity", 0.25);
     result.free_cam_stream = s.value("freeCamStream", false);

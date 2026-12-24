@@ -1,7 +1,10 @@
 #pragma once
 #include <anomaly/sdk/localization.hpp>
 #include <algorithm>
+#include <array>
 #include <cctype>
+#include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace creative_mode {
@@ -178,6 +181,11 @@ public:
         terms_.push_back({"green",localizer.Text("asset.green","Green"),C::All});
         terms_.push_back({"yellow",localizer.Text("asset.yellow","Yellow"),C::All});
         generic_ = localizer.Text("asset.generic", "Scene prop");
+        variant_template_ = localizer.Text("asset.variant", "{0} {1}");
+        term_index_.reserve(terms_.size() * 2);
+        for (std::size_t i = 0; i < terms_.size(); ++i) {
+            term_index_.emplace(terms_[i].token, i);
+        }
     }
     static std::string_view ShortName(std::string_view path) noexcept {
         const auto dot = path.rfind('.');
@@ -187,57 +195,115 @@ public:
     }
     AssetName Name(std::string_view path) const {
         const auto raw = ShortName(path);
-        const auto words = Words(raw);
         AssetName result;
-        std::vector<std::string> names;
+        std::array<std::string_view, 8> names{};
+        std::size_t name_count{};
         bool classified{};
-        for (const auto& word : words) for (const auto& term : terms_) {
-            if (word != term.token && !(word.size() > 2 && word.back() == 's' && word.substr(0,word.size()-1) == term.token)) continue;
-            if (std::find(names.begin(),names.end(),term.label) == names.end()) names.push_back(term.label);
-            if (!classified && term.category != AssetCategory::All) { result.category = term.category; classified = true; }
-            break;
-        }
-        if (!classified) for (const auto& word : Words(path.substr(0,path.rfind('/'))))
-            for (const auto& term : terms_) if (word == term.token && term.category != AssetCategory::All) {
-                result.category = term.category; classified = true;
-                if (names.empty()) names.push_back(term.label);
+        std::string variant;
+        const auto add_name = [&](std::string_view label) {
+            for (std::size_t i = 0; i < name_count; ++i) if (names[i] == label) return;
+            if (name_count < names.size()) names[name_count++] = label;
+        };
+        const auto lookup_term = [&](std::string_view word) -> const Term* {
+            if (const auto it = term_index_.find(word); it != term_index_.end()) return &terms_[it->second];
+            if (word.size() > 2 && word.back() == 's') {
+                if (const auto it = term_index_.find(word.substr(0, word.size() - 1)); it != term_index_.end())
+                    return &terms_[it->second];
             }
-        if (names.empty()) names.push_back(generic_);
+            return nullptr;
+        };
+        ForEachWord(raw, [&](std::string_view word) {
+            if (!word.empty() && std::isdigit(static_cast<unsigned char>(word[0]))) {
+                if (!variant.empty()) variant += '-';
+                variant.append(word.data(), word.size());
+            }
+            if (const auto* term = lookup_term(word)) {
+                add_name(term->label);
+                if (!classified && term->category != AssetCategory::All) {
+                    result.category = term->category;
+                    classified = true;
+                }
+            }
+        });
+        if (!classified) {
+            const auto slash = path.rfind('/');
+            const auto dir = slash == std::string_view::npos ? path : path.substr(0, slash);
+            ForEachWord(dir, [&](std::string_view word) {
+                const auto it = term_index_.find(word);
+                if (it != term_index_.end() && terms_[it->second].category != AssetCategory::All) {
+                    result.category = terms_[it->second].category;
+                    classified = true;
+                    if (name_count == 0) add_name(terms_[it->second].label);
+                }
+            });
+        }
+        if (name_count == 0) add_name(generic_);
         if (std::any_of(raw.begin(),raw.end(),[](unsigned char c) { return c >= 128; })) {
             result.label = std::string(raw); return result;
         }
-        for (std::size_t i = 0; i < names.size() && i < 4; ++i) { if (!result.label.empty()) result.label += " · "; result.label += names[i]; }
-        std::string variant;
-        for (const auto& word : words) if (!word.empty() && std::isdigit(static_cast<unsigned char>(word[0]))) {
-            if (!variant.empty()) variant += '-'; variant += word;
+        for (std::size_t i = 0; i < name_count && i < 4; ++i) {
+            if (!result.label.empty()) result.label += " · ";
+            result.label.append(names[i].data(), names[i].size());
         }
-        if (variant.empty() && names.front() == generic_) {
+        if (variant.empty() && names[0] == generic_) {
             std::uint32_t hash = 2166136261u;
             for (const auto c : path) hash = (hash ^ static_cast<unsigned char>(c))*16777619u;
             variant = std::to_string(hash % 100000);
         }
         if (!variant.empty()) {
-            const std::array args{std::string_view(result.label),std::string_view(variant)};
-            result.label = localizer_.Format("asset.variant", "{0} {1}", args);
+            result.label = FormatVariant(result.label, variant);
         }
         return result;
     }
 private:
-    static std::vector<std::string> Words(std::string_view text) {
-        std::vector<std::string> words; std::string word;
-        const auto finish = [&] { if (!word.empty()) { words.push_back(std::move(word)); word.clear(); } };
+    std::string FormatVariant(std::string_view label, std::string_view variant) const {
+        if (variant_template_ == "{0} {1}") {
+            std::string out;
+            out.reserve(label.size() + 1 + variant.size());
+            out.append(label);
+            out.push_back(' ');
+            out.append(variant);
+            return out;
+        }
+        const std::array args{label, variant};
+        return localizer_.Format("asset.variant", "{0} {1}", args);
+    }
+    template<class Fn>
+    static void ForEachWord(std::string_view text, Fn&& fn) {
+        char stack_buf[64];
+        std::string heap_buf;
+        std::size_t len = 0;
+        const auto emit = [&] {
+            if (len == 0) return;
+            if (heap_buf.empty()) fn(std::string_view(stack_buf, len));
+            else fn(std::string_view(heap_buf));
+            len = 0;
+            heap_buf.clear();
+        };
+        const auto push_ch = [&](char ch) {
+            if (heap_buf.empty()) {
+                if (len < sizeof(stack_buf)) { stack_buf[len++] = ch; return; }
+                heap_buf.assign(stack_buf, len);
+            }
+            heap_buf.push_back(ch);
+            ++len;
+        };
         for (std::size_t i = 0; i < text.size(); ++i) {
             const auto c = static_cast<unsigned char>(text[i]);
-            if (!std::isalnum(c)) { finish(); continue; }
-            if (!word.empty() && ((std::isupper(c) && std::islower(static_cast<unsigned char>(text[i-1]))) ||
-                (std::isdigit(c) != std::isdigit(static_cast<unsigned char>(text[i-1]))))) finish();
-            word.push_back(static_cast<char>(std::tolower(c)));
+            if (!std::isalnum(c)) { emit(); continue; }
+            if (len > 0) {
+                const auto prev = static_cast<unsigned char>(text[i - 1]);
+                if ((std::isupper(c) && std::islower(prev)) || (std::isdigit(c) != std::isdigit(prev))) emit();
+            }
+            push_ch(static_cast<char>(c >= 'A' && c <= 'Z' ? (c + 'a' - 'A') : c));
         }
-        finish(); return words;
+        emit();
     }
     struct Term { std::string token,label; AssetCategory category; };
     const anomaly::sdk::Localizer& localizer_;
     std::vector<Term> terms_;
+    std::unordered_map<std::string_view, std::size_t> term_index_;
     std::string generic_;
+    std::string variant_template_;
 };
 }

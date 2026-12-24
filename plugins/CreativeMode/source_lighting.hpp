@@ -237,6 +237,10 @@
 public:
     void SetSourceLights(LiveItem& item,const std::vector<LightSource>& sources) {
         if (sources.size() > MaxSourceLights || !std::all_of(sources.begin(),sources.end(),ValidLightSource)) SourceLightingUnavailable();
+        if (item.ism_managed) {
+            if (sources.empty()) { item.item.source_lights.clear(); return; }
+            EnsureActor(item);
+        }
         // Visibility changes need only the live components, even after the source World is collected.
         if (item.source_light_actors.size() == sources.size() && SameSourceLightLayout(item.item.source_lights,sources)) {
             if (item.item.source_lights == sources) return;

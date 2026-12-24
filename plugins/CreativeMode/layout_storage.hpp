@@ -18,7 +18,8 @@ public:
             parts == (size+ChunkBytes-1)/ChunkBytes);
         std::vector<std::uint8_t> bytes(size);
         for (std::size_t i = 0; i < parts; ++i) {
-            const auto length = std::min(ChunkBytes,size-i*ChunkBytes); std::size_t actual{};
+            const auto length = std::min(ChunkBytes,size-i*ChunkBytes);
+            std::size_t actual = length; // storage.read takes capacity in, bytes copied out.
             Require(storage_ && storage_->read && storage_->read(storage_->user,anomaly::sdk::StringView(Path(generation,i)),
                 {bytes.data()+i*ChunkBytes,length},&actual).code == 0 && actual == length);
         }

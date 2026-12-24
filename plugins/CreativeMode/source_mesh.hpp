@@ -47,6 +47,7 @@
     }
     void ApplySourceMesh(LiveItem& item,const MeshSource& source) {
         if (!ValidMeshSource(source)) SourceMeshLightingUnavailable();
+        if (item.ism_managed) EnsureActor(item);
         const auto component = PrimaryComponent(item);
         const auto mesh = LoadedMesh(item.item.asset);
         if (!IsA(component,"StaticMeshComponent") || !IsA(mesh,"StaticMesh") || SourceMeshLightingMesh(component) != mesh)

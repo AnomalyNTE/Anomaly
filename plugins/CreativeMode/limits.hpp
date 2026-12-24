@@ -14,7 +14,9 @@ struct Limits {
     static constexpr std::size_t SpawnBatch = 1024;
     static constexpr std::size_t ScenePage = 16;
     static constexpr std::size_t SourceLightingCacheEntries = 1024;
-    static constexpr std::size_t LayoutBytes = 64*1024*1024;
+    // Uncompressed scene payload. Dense terrain and large instance sets share
+    // this budget; each individual storage request remains capped at 4 MiB.
+    static constexpr std::size_t LayoutBytes = 128*1024*1024;
     static constexpr std::size_t ConfigBytes = 1024*1024;
     static constexpr std::size_t StorageEntryBytes = 4*1024*1024;
     static constexpr std::size_t StorageChunkBytes = StorageEntryBytes*3/4;

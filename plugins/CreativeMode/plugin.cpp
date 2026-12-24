@@ -1,7 +1,6 @@
 #include "engine.hpp"
-#include "plugins/common/creative_selection.hpp"
-#include "plugins/common/camera_creative_ipc.hpp"
-#include "plugins/common/camera_control.hpp"
+#include <anomaly/creative_mode_ipc.hpp>
+#include <anomaly/sdk/camera_control.hpp>
 #include "persistence.hpp"
 #include "model_preview.hpp"
 #include "asset_catalog.hpp"
@@ -11,6 +10,7 @@
 #include "blueprint_picker.hpp"
 #include "selection.hpp"
 #include "history.hpp"
+#include "terrain_sculpt.hpp"
 #include "capture_image.hpp"
 #include "capabilities.hpp"
 #include "owned_actors.hpp"
@@ -156,6 +156,7 @@ void CloseSharedNative(Address shared_handle) noexcept {
 namespace {
 using namespace creative_mode;
 using anomaly::sdk::StringView;
+constexpr std::uint32_t kCameraPriority = 4;
 enum class Action { refresh, preview, place, cancel, move, duplicate, remove, clear, save, restore,
                     select_aim, select_screen, freeze_preview, drop_asset, stop_restore, select_item, deselect, follow_preview, preview_blueprint, blueprint_mode,
                     select_rect,select_all,select_same_asset,copy,paste,group,ungroup,undo,redo,rename_group,toggle_lock,snap_selection,replace_asset,set_collision,snap_preview,
@@ -215,6 +216,27 @@ struct Command {
     bool source_light_enabled{true};
     std::string furniture_class;
 };
+struct SceneView {
+    const SceneSnapshot* snapshot{};
+    std::size_t size() const noexcept { return snapshot ? snapshot->size() : 0; }
+    bool empty() const noexcept { return !snapshot || snapshot->empty(); }
+    const LiveItem& operator[](std::size_t i) const noexcept { return (*snapshot)[i]; }
+    const LiveItem& front() const noexcept { return snapshot->front(); }
+    const LiveItem& back() const noexcept { return snapshot->back(); }
+    SceneSnapshot::ConstIterator begin() const noexcept { return snapshot ? snapshot->begin() : SceneSnapshot::ConstIterator{}; }
+    SceneSnapshot::ConstIterator end() const noexcept { return snapshot ? snapshot->end() : SceneSnapshot::ConstIterator{}; }
+};
+struct SelectionSummary {
+    std::size_t collision_on{};
+    std::size_t collision_off{};
+    bool any_custom_data{};
+    bool any_locked{};
+    bool any_hidden{};
+    std::size_t focused_same_asset_count{};
+    std::string uniform_asset;
+    bool multiple_assets{};
+    std::unordered_map<std::uint32_t, std::size_t> group_counts;
+};
 struct View {
     Handle world;
     std::string world_path, status;
@@ -226,8 +248,9 @@ struct View {
     std::uint32_t scan_index{}, scan_count{};
     std::uint64_t focus{};
     std::shared_ptr<const std::vector<Asset>> catalog = std::make_shared<const std::vector<Asset>>();
-    std::shared_ptr<const std::vector<LiveItem>> scene;
-    std::span<const LiveItem> items;
+    std::shared_ptr<const SceneSnapshot> scene = std::make_shared<const SceneSnapshot>();
+    SceneView items;
+    std::optional<LiveItem> focused_item;
     std::optional<LiveItem> preview;
     struct { std::string world; std::size_t count{}; } saved;
     std::uint64_t edit_revision{};
@@ -237,7 +260,10 @@ struct View {
     std::uint64_t blueprint_id{};
     Pose blueprint_pose;
     std::string blueprint_error;
-    std::vector<std::uint64_t> selected_ids;
+    std::shared_ptr<const std::vector<std::uint64_t>> selected_ids_ptr{std::make_shared<const std::vector<std::uint64_t>>()};
+    std::shared_ptr<const std::unordered_set<std::uint64_t>> selected_set{std::make_shared<const std::unordered_set<std::uint64_t>>()};
+    std::span<const std::uint64_t> selected_ids;
+    std::shared_ptr<const SelectionSummary> selection_summary{std::make_shared<const SelectionSummary>()};
     Pose selection_pose;
     std::optional<double> ground_anchor_z;
     bool selection_ready{true};
@@ -262,8 +288,6 @@ struct SceneRow {
     bool member{};
     bool locked{};
     bool hidden{};
-    std::string label;
-    bool matches{};
 };
 struct RenderState {
     Settings settings;
@@ -273,9 +297,10 @@ struct RenderState {
     std::size_t nearby_page{};
     std::weak_ptr<const NearbyResults> nearby_page_source;
     std::string confirm_delete;
-    std::shared_ptr<const std::vector<LiveItem>> scene_snapshot;
+    std::shared_ptr<const SceneSnapshot> scene_snapshot;
     std::shared_ptr<const std::unordered_set<std::uint64_t>> scene_locked_snapshot;
     std::shared_ptr<const std::unordered_set<std::uint64_t>> scene_hidden_snapshot;
+    std::shared_ptr<const GroupNames> scene_names_snapshot;
     std::unordered_set<std::uint32_t> expanded_groups;
     std::unordered_set<std::uint32_t> expanded_native_groups;
     std::uint64_t scene_expanded_revision{};
@@ -369,6 +394,7 @@ struct RenderState {
     Pose native_pose;
     std::uint64_t native_pose_revision{}, native_pose_id{};
     bool brush_mode{};
+    bool terrain_mode{},terrain_hover{},terrain_drawing{};
     double brush_yaw_delta{};
     double brush_scale_ratio{1.0};
     std::uint64_t brush_wheel_sequence{};
@@ -387,6 +413,26 @@ struct RenderState {
     bool free_cam_moved{};
     Vector free_cam_orbit_pivot{};
     std::uint64_t free_cam_wheel_sequence{};
+};
+struct TerrainInput {
+    Handle world{};
+    editor::Point cursor{};
+    TerrainOp op{};
+    double radius{},strength{};
+    bool pressed{},held{},released{};
+};
+struct TerrainEditor {
+    std::optional<std::uint64_t> revision;
+    std::size_t scene_size{};
+    std::vector<TerrainPatch> tiles;
+    std::vector<HistoryObject> originals;
+    std::vector<Vector> ring;
+    std::optional<Vector> last;
+    editor::Point last_cursor{};
+    float spacing{};
+    ULONGLONG timestamp{};
+    double level{};
+    bool down{};
 };
 struct FreeCamIntent {
     Handle world{};
@@ -435,7 +481,7 @@ struct Context {
     const AnomalyInputServiceV1* input{};
     const AnomalyUe5AhudServiceV1* ahud{};
     const AnomalyUe5StreamingSourceServiceV1* streaming_source{};
-    anomaly::plugins::CameraControl camera_control;
+    anomaly::sdk::CameraControl camera_control;
     const AnomalyNtePlayerTeleportServiceV1* player_teleport{};
     const AnomalyGameLifecycleServiceV1* game_lifecycle{};
     AnomalyGenerationHandleV1 game_stop_cleanup{};
@@ -455,6 +501,8 @@ struct Context {
     std::atomic<std::uint64_t> active_color_gesture{};
     std::atomic<std::shared_ptr<const editor::Frame>> editor_frame;
     std::atomic<std::shared_ptr<const Settings>> editor_settings;
+    std::atomic<int> pending_disable_puddles{-1};
+    double puddle_check_in{};
     std::atomic<bool> snap_input{},snap_grid_requested{},editor_interactive{};
     std::atomic<std::shared_ptr<const editor::TransformIntent>> drag_intent;
     std::atomic<std::shared_ptr<const DropPreviewIntent>> drop_preview_intent;
@@ -464,19 +512,35 @@ struct Context {
     std::atomic<std::uint64_t> gpu_ack{};
     ModelPreview model_preview;
     std::mutex requests_mutex;
+    std::vector<TerrainInput> terrain_input;
+    TerrainEditor terrain_editor;
     std::deque<Command> requests;
     std::deque<QueuedSpawn> restore_queue;
     Handle world{};
     std::string world_path, status;
     SavedLayout saved;
     std::shared_ptr<const std::vector<Asset>> catalog = std::make_shared<const std::vector<Asset>>();
-    std::vector<LiveItem> items;
-    std::shared_ptr<const std::vector<LiveItem>> published_items;
-    std::shared_ptr<const GroupNames> published_names;
+    SceneStore items;
+    std::shared_ptr<const SceneSnapshot> published_items{std::make_shared<const SceneSnapshot>()};
+    std::shared_ptr<const GroupNames> published_names{std::make_shared<const GroupNames>()};
     std::shared_ptr<const std::unordered_set<std::uint64_t>> published_locked{std::make_shared<const std::unordered_set<std::uint64_t>>()};
     std::shared_ptr<const std::unordered_set<std::uint64_t>> published_hidden{std::make_shared<const std::unordered_set<std::uint64_t>>()};
+    std::shared_ptr<const std::vector<std::uint64_t>> published_selected_ids{std::make_shared<const std::vector<std::uint64_t>>()};
+    std::shared_ptr<const std::unordered_set<std::uint64_t>> published_selected_set{std::make_shared<const std::unordered_set<std::uint64_t>>()};
+    std::shared_ptr<const SelectionSummary> published_selection_summary{std::make_shared<const SelectionSummary>()};
+    std::optional<LiveItem> published_focused_item;
+    Pose published_selection_pose{};
+    SelectionInfo published_selection_info{};
+    std::uint64_t published_summary_edit_rev{UINT64_MAX}, published_summary_scene_rev{UINT64_MAX}, published_summary_items_ver{UINT64_MAX};
+    bool published_summary_assembly_ready{};
+    std::uint64_t names_revision{}, published_names_revision{UINT64_MAX};
+    std::uint64_t locked_revision{}, published_locked_revision{UINT64_MAX};
+    std::uint64_t hidden_revision{}, published_hidden_revision{UINT64_MAX};
+    std::uint64_t native_revision{}, published_native_revision{UINT64_MAX};
+    std::uint64_t published_scene_version{UINT64_MAX};
     std::unordered_set<std::uint64_t> locked_ids;
     std::unordered_set<std::uint64_t> hidden_ids;
+    std::unordered_set<std::uint64_t> selected_set;
     std::vector<NativeEdit> native_edits;
     std::optional<NearbyJob> nearby_job;
     std::shared_ptr<const std::vector<NativeEdit>> applied_plan;
@@ -500,6 +564,7 @@ struct Context {
     std::optional<LiveItem> preview;
     std::optional<BlueprintPreview> blueprint_preview;
     std::vector<std::uint64_t> selected_ids,spawn_selection;
+    std::uint64_t promoted_selected_id{};
     std::optional<SelectionAssembly> selection_assembly;
     std::shared_ptr<const Blueprint> clipboard;
     bool select_spawned{};
@@ -567,6 +632,8 @@ void StopFreeCamera(Context& c) noexcept;
 bool RestoreTrackedNative(Context& c) noexcept {
     bool success = true;
     if (!c.engine) return true;
+    try { c.engine->RestorePuddles(); }
+    catch (...) { success = false; }
     for (auto& edit : c.native_edits) {
         try { c.engine->RestoreNative(edit); }
         catch (...) { success = false; }
@@ -593,8 +660,38 @@ void Status(Context& c, std::string message, bool failed = false) {
         c.core->log(c.core->user, failed ? ANOMALY_CORE_LOG_LEVEL_V1_WARNING : ANOMALY_CORE_LOG_LEVEL_V1_INFO,
             StringView("CreativeMode: " + c.status));
 }
-void AppendIgnoredSceneActors(Context& c,std::vector<Address>& ignored) {
-    for (const auto& item : c.items) AppendIgnoredItemActors(*c.engine,item,ignored);
+void TouchHistory(Context& c, std::uint64_t id) {
+    if (c.history.IsSparse()) {
+        if (const auto* item = c.items.Find(id)) c.history.RecordBefore(id, item->item);
+    }
+}
+void RecordAddedHistory(Context& c, std::uint64_t id) {
+    if (c.history.IsSparse()) c.history.RecordAdded(id);
+}
+std::size_t PushSceneItem(Context& c, LiveItem item) {
+    const auto id = item.id;
+    const auto idx = c.items.Push(std::move(item));
+    RecordAddedHistory(c, id);
+    return idx;
+}
+std::optional<LiveItem> EraseSceneItem(Context& c, std::uint64_t id) {
+    TouchHistory(c, id);
+    return c.items.EraseById(id);
+}
+void ReplaceSceneItem(Context& c, std::size_t idx, LiveItem replacement) {
+    TouchHistory(c, c.items[idx].id);
+    c.items.ReplaceAt(idx, std::move(replacement));
+}
+void SetItemGroups(Context& c, std::size_t idx, std::uint32_t group, std::vector<std::uint32_t> subgroups) {
+    TouchHistory(c, c.items[idx].id);
+    c.items.SetGroups(idx, group, std::move(subgroups));
+}
+LiveItem& MutableSceneItem(Context& c, std::size_t idx) {
+    TouchHistory(c, c.items[idx].id);
+    return c.items.MutableAt(idx);
+}
+void AppendIgnoredAuxiliaryActors(Context& c,std::vector<Address>& ignored) {
+    c.engine->AppendIsmContainerActors(ignored);
     for (const auto& item : c.discarded_previews) AppendIgnoredItemActors(*c.engine,item,ignored);
     if (c.preview) AppendIgnoredItemActors(*c.engine,*c.preview,ignored);
     if (c.blueprint_preview) {
@@ -604,6 +701,16 @@ void AppendIgnoredSceneActors(Context& c,std::vector<Address>& ignored) {
     if (c.selection_assembly) AppendIgnoredItemActors(*c.engine,c.selection_assembly->root,ignored);
     AppendIgnoredItemActors(*c.engine,c.load_anchor,ignored);
     AppendIgnoredItemActors(*c.engine,c.free_cam_actor,ignored);
+}
+void AppendIgnoredSceneActors(Context& c,std::vector<Address>& ignored) {
+    for (std::size_t slot = 0; slot < c.items.ActorCount(); ++slot)
+        AppendIgnoredItemActors(*c.engine,c.items[c.items.ActorIndex(slot)],ignored);
+    AppendIgnoredAuxiliaryActors(c,ignored);
+}
+void AppendIgnoredSceneActorsAtXY(Context& c, double x, double y, double margin, std::vector<Address>& ignored) {
+    if (c.items.ActorCount())
+        c.items.QueryXY(x, y, margin, [&](std::size_t, const LiveItem& item) { AppendIgnoredItemActors(*c.engine, item, ignored); });
+    AppendIgnoredAuxiliaryActors(c,ignored);
 }
 void EditFeedback(Context& c,std::string text) { c.edit_feedback = std::move(text); c.feedback_until = GetTickCount64()+3500; }
 void WarnFurnitureFallback(Context& c,std::string_view path,std::string_view reason) {
@@ -666,7 +773,9 @@ bool SelectionReady(const Context& c) {
 Pose SelectionPose(const Context& c) {
     if (c.selected_ids.empty()) return {};
     if (c.selection_assembly && !c.selection_assembly->retiring) return c.selection_assembly->root.item.pose;
-    for (const auto& item : c.items) if (c.selected_ids.size() == 1 && item.id == c.selected_ids.front()) return item.item.pose;
+    if (c.selected_ids.size() == 1) {
+        if (const auto* item = c.items.Find(c.selected_ids.front())) return item->item.pose;
+    }
     const auto bounds = ItemBounds(c.items,c.selected_ids); Pose pose;
     for (std::size_t a = 0; a < 3; ++a) pose.position[a] = std::midpoint(bounds[0][a],bounds[7][a]);
     return pose;
@@ -709,6 +818,7 @@ NativeRestoreResult RestoreNativeTargets(Context& c, std::span<const std::uint64
     c.editor_frame.store({});
     ++c.edit_revision;
     ++c.scene_revision;
+    ++c.native_revision;
     if (failure) std::rethrow_exception(failure);
     return {removed - skipped.size(), skipped.size()};
 }
@@ -795,13 +905,56 @@ Pose NativeSelectionPose(const Context& c) {
     for (std::size_t a = 0; a < 3; ++a) pose.position[a] = std::midpoint(bounds[0][a], bounds[7][a]);
     return pose;
 }
+// A light edit may promote its item before a later engine call fails.
+struct TrackIsmChange {
+    Context& c;
+    std::size_t index;
+    bool was_ism{c.items[index].ism_managed};
+    ~TrackIsmChange() {
+        const auto& item = c.items[index];
+        if (was_ism == item.ism_managed) return;
+        c.items.NotifyIsmChanged(index, was_ism, item.ism_managed);
+        if (c.selection_assembly && c.selection_assembly->index.contains(item.id))
+            c.selection_assembly->retiring = true;
+    }
+};
 void SetSelection(Context& c,std::vector<std::uint64_t> ids,std::uint64_t primary = 0) {
-    if (!ids.empty() && !c.selected_native_ids.empty()) { c.selected_native_ids.clear(); c.native_drag = {}; PruneUnmodifiedNative(c); }
+    if (!ids.empty() && !c.selected_native_ids.empty()) { c.selected_native_ids.clear(); c.native_drag = {}; PruneUnmodifiedNative(c); ++c.native_revision; }
     if (ids != c.selected_ids) { c.edit_feedback.clear(); c.feedback_until = 0; }
     if (ids != c.selected_ids && c.selection_assembly) c.selection_assembly->retiring = true;
     if (!c.duplicate_chain.awaiting_spawn && ids != c.duplicate_chain.active_ids) c.duplicate_chain = {};
     c.selected_ids = std::move(ids);
-    c.focus = Contains(c.selected_ids,primary) ? primary : c.selected_ids.empty() ? 0 : c.selected_ids.back();
+    c.selected_set.clear();
+    c.selected_set.reserve(c.selected_ids.size());
+    for (const auto id : c.selected_ids) c.selected_set.insert(id);
+    c.published_selected_ids = std::make_shared<const std::vector<std::uint64_t>>(c.selected_ids);
+    c.published_selected_set = std::make_shared<const std::unordered_set<std::uint64_t>>(c.selected_set);
+    c.focus = (primary && c.selected_set.contains(primary)) ? primary : c.selected_ids.empty() ? 0 : c.selected_ids.back();
+    const bool batching = !c.restore_queue.empty() || (c.blueprint_preview && c.blueprint_preview->placing);
+    if (c.engine && c.ready && !batching && !c.history_replay) {
+        if (c.promoted_selected_id && (c.selected_ids.size() != 1 || c.selected_ids.front() != c.promoted_selected_id)) {
+            if (const auto idx = c.items.FindIndex(c.promoted_selected_id)) {
+                auto& prev = c.items.MutableAt(*idx);
+                if (!prev.ism_managed) {
+                    TrackIsmChange track{c, *idx};
+                    try { c.engine->DemoteToIsm(prev); } catch (...) {}
+                }
+            }
+            c.promoted_selected_id = 0;
+        }
+        if (c.selected_ids.size() == 1 && c.selected_ids.front() != c.promoted_selected_id) {
+            if (const auto idx = c.items.FindIndex(c.selected_ids.front())) {
+                auto& next = c.items.MutableAt(*idx);
+                if (next.ism_managed && !next.item.hidden) {
+                    TrackIsmChange track{c, *idx};
+                    try {
+                        c.engine->EnsureActor(next);
+                        if (!next.ism_managed) c.promoted_selected_id = next.id;
+                    } catch (...) {}
+                }
+            }
+        }
+    }
     c.highlight = c.focus; c.drag_intent.store({}); c.editor_frame.store({}); ++c.edit_revision;
 }
 void SetNativeSelection(Context& c, std::vector<std::uint64_t> ids) {
@@ -815,7 +968,7 @@ void SetNativeSelection(Context& c, std::vector<std::uint64_t> ids) {
     c.ground_cache = {};
     c.drag_intent.store({});
     c.editor_frame.store({});
-    ++c.edit_revision; ++c.scene_revision;
+    ++c.edit_revision; ++c.scene_revision; ++c.native_revision;
 }
 void SelectNative(Context& c, std::uint64_t target_id, SelectionMode mode, bool expand_group) {
     const auto found = std::find_if(c.native_edits.begin(), c.native_edits.end(), [&](const NativeEdit& e) { return e.id == target_id; });
@@ -841,24 +994,27 @@ void SelectNative(Context& c, std::uint64_t target_id, SelectionMode mode, bool 
     }
 }
 void Select(Context& c,std::span<const std::uint64_t> hits,SelectionMode mode,std::uint64_t primary = 0) {
-    SetSelection(c,SelectItems(c.items,c.selected_ids,hits,mode),primary);
+    SetSelection(c,SelectItems(c.items,c.selected_ids,c.selected_set,hits,mode),primary);
 }
 std::vector<LiveItem> SelectedItems(const Context& c) {
     std::vector<LiveItem> result;
-    const std::unordered_set<std::uint64_t> selected(c.selected_ids.begin(),c.selected_ids.end());
-    for (const auto& item : c.items) if (selected.contains(item.id)) result.push_back(item);
+    result.reserve(c.selected_ids.size());
+    for (const auto id : c.selected_ids) {
+        if (const auto* item = c.items.Find(id)) result.push_back(*item);
+    }
     return result;
 }
 void AdoptSelection(Context& c,LiveItem root,std::vector<std::uint64_t> ids) {
     SetSelection(c,std::move(ids));
     SelectionAssembly assembly; assembly.root = std::move(root); assembly.members.reserve(c.selected_ids.size());
-    const std::unordered_set<std::uint64_t> selected(c.selected_ids.begin(),c.selected_ids.end());
-    for (const auto& item : c.items) if (selected.contains(item.id)) assembly.Include(item);
+    for (const auto id : c.selected_ids) {
+        if (const auto* item = c.items.Find(id)) assembly.Include(*item);
+    }
     assembly.attached = assembly.members.size(); c.selection_assembly = std::move(assembly);
 }
 void TickSelection(Context& c) {
     const auto deadline = std::chrono::steady_clock::now()+std::chrono::milliseconds(2);
-    for (unsigned step = 0; step < 4; ++step) {
+    for (unsigned step = 0; step < 512; ++step) {
         if (c.selection_assembly && c.selection_assembly->retiring) {
             auto& assembly = *c.selection_assembly;
             if (assembly.detached < assembly.attached) {
@@ -871,18 +1027,24 @@ void TickSelection(Context& c) {
                 SelectionAssembly assembly; const auto pose = SelectionPose(c);
                 assembly.members.reserve(c.selected_ids.size());
                 assembly.root = c.engine->SpawnAuxiliary("/Script/Engine.StaticMeshActor",pose); assembly.root.id = c.next_id++;
-                const std::unordered_set<std::uint64_t> selected(c.selected_ids.begin(),c.selected_ids.end());
-                for (const auto& item : c.items) if (selected.contains(item.id)) assembly.Include(item);
+                for (const auto id : c.selected_ids) {
+                    if (const auto* item = c.items.Find(id)) assembly.Include(*item);
+                }
                 c.selection_assembly = std::move(assembly);
             } catch (...) { SetSelection(c,{}); throw; }
         } else if (c.selection_assembly && !c.selection_assembly->Ready()) {
             auto& assembly = *c.selection_assembly;
-            const auto& object = assembly.members[assembly.attached].object;
-            if (!c.engine->Alive(object)) {
-                std::erase_if(c.items,[&](const auto& item) { return item.id == object.id; });
-                auto ids = c.selected_ids; std::erase(ids,object.id); SetSelection(c,std::move(ids));
+            auto& member = assembly.members[assembly.attached];
+            const auto* live = c.items.Find(member.object.id);
+            if (live) member.object = *live;
+            if (!live || !c.engine->Alive(member.object)) {
+                const auto id = member.object.id;
+                EraseSceneItem(c, id);
+                if (c.locked_ids.erase(id)) ++c.locked_revision;
+                if (c.hidden_ids.erase(id)) ++c.hidden_revision;
+                auto ids = c.selected_ids; std::erase(ids,id); SetSelection(c,std::move(ids));
             } else {
-                try { c.engine->Attach(object,assembly.root); ++assembly.attached; }
+                try { c.engine->Attach(member.object,assembly.root); ++assembly.attached; }
                 catch (...) { SetSelection(c,{}); throw; }
             }
         } else break;
@@ -893,24 +1055,72 @@ void MoveSelection(Context& c,Pose pose) {
     if (!SelectionReady(c) || c.selected_ids.empty()) return;
     if (c.selected_ids.size() > 1) {
         auto& assembly = *c.selection_assembly; assembly.ClampScale(pose);
+        if (c.history.IsSparse()) {
+            for (const auto& member : assembly.members) TouchHistory(c, member.object.id);
+        }
         c.engine->Move(assembly.root,pose,false); assembly.Synchronize(c.items);
-        for (const auto& item : c.items) if (assembly.index.contains(item.id) && !item.item.furniture_class.empty()) c.engine->RefreshFurniture(item);
+        std::vector<LiveItem*> ism_batch;
+        ism_batch.reserve(assembly.members.size());
+        for (const auto& member : assembly.members) {
+            if (const auto idx = c.items.FindIndex(member.object.id)) {
+                auto& item = c.items.MutableAt(*idx);
+                if (item.ism_managed) {
+                    ism_batch.push_back(&item);
+                } else if (!item.item.furniture_class.empty()) {
+                    c.engine->RefreshFurniture(item);
+                }
+            }
+        }
+        if (!ism_batch.empty()) c.engine->BatchSyncInstancedTransforms(ism_batch);
     } else {
-        const auto item = std::find_if(c.items.begin(),c.items.end(),[&](const auto& i) { return i.id == c.selected_ids.front(); });
-        if (item != c.items.end()) c.engine->Move(*item,pose);
+        if (const auto idx = c.items.FindIndex(c.selected_ids.front())) {
+            auto& item = MutableSceneItem(c, *idx);
+            c.engine->Move(item,pose);
+            c.items.UpdateSpatial(*idx);
+        }
     }
     ++c.edit_revision; ++c.scene_revision;
 }
-HistoryState HistorySnapshot(const Context& c) {
-    HistoryRoot root;
-    if (c.selection_assembly && c.selection_assembly->Ready()) root = {c.selection_assembly->root.id,c.selection_assembly->root.item.pose};
-    auto state = CaptureHistory(c.items,c.selected_ids,root,c.group_names,c.native_edits,c.selected_native_ids);
+HistoryRoot CurrentHistoryRoot(const Context& c) {
+    if (c.selection_assembly && c.selection_assembly->Ready())
+        return {c.selection_assembly->root.id, c.selection_assembly->root.item.pose};
+    return {};
+}
+HistoryState HistorySnapshot(const Context& c, const HistoryEntry* restrict_to = nullptr) {
+    HistoryState state;
+    state.selection = c.selected_ids;
+    state.root = CurrentHistoryRoot(c);
+    state.names = c.group_names;
+    state.native_edits = c.native_edits;
+    state.native_selection = c.selected_native_ids;
     state.applied_plan = c.applied_plan;
+    if (restrict_to) {
+        state.objects.reserve(restrict_to->changes.size());
+        for (const auto& change : restrict_to->changes) {
+            if (const auto* item = c.items.Find(change.id)) state.objects.push_back({item->id, item->item});
+        }
+    } else {
+        state.objects.reserve(c.items.size());
+        c.items.ForEach([&](std::size_t, const LiveItem& item) { state.objects.push_back({item.id, item.item}); });
+    }
     return state;
 }
 bool HistoryBatch(const Context& c) { return !c.restore_queue.empty() || (c.blueprint_preview && c.blueprint_preview->placing); }
-void BeginEdit(Context& c,EditKind kind,std::uint64_t gesture = 0) { c.history.Begin(kind,HistorySnapshot(c),gesture); }
-void FinishEdit(Context& c) { if (c.history.Current()) { PruneGroupNames(c.group_names,c.items); if (c.history.Commit(HistorySnapshot(c))) ++c.scene_revision; } }
+void BeginEdit(Context& c,EditKind kind,std::uint64_t gesture = 0) {
+    c.history.BeginSparse(kind, c.selected_ids, CurrentHistoryRoot(c), c.group_names,
+        c.native_edits, c.selected_native_ids, c.applied_plan, gesture);
+}
+void FinishEdit(Context& c) {
+    if (!c.history.Current()) return;
+    const auto before_names_size = c.group_names.size();
+    PruneGroupNames(c.group_names, c.items);
+    if (c.group_names.size() != before_names_size) ++c.names_revision;
+    const auto committed = c.history.IsSparse()
+        ? c.history.CommitSparse(c.items, c.selected_ids, CurrentHistoryRoot(c), c.group_names,
+            c.native_edits, c.selected_native_ids, c.applied_plan)
+        : c.history.Commit(HistorySnapshot(c));
+    if (committed) ++c.scene_revision;
+}
 std::string EditName(const anomaly::sdk::Localizer& localizer,EditKind kind) {
     switch (kind) {
     case EditKind::place: return localizer.Text("history.place","placement");
@@ -924,6 +1134,7 @@ std::string EditName(const anomaly::sdk::Localizer& localizer,EditKind kind) {
     case EditKind::rename: return localizer.Text("history.rename","group renaming");
     case EditKind::lock: return localizer.Text("history.lock","lock change");
     case EditKind::replace: return localizer.Text("history.replace","mesh replacement");
+    case EditKind::terrain: return localizer.Text("history.terrain","terrain sculpting");
     case EditKind::collision: return localizer.Text("history.collision","collision change");
     case EditKind::hide: return localizer.Text("history.hide","visibility change");
     case EditKind::variant: return localizer.Text("history.variant","style variant change");
@@ -964,14 +1175,15 @@ void UpdateGroundSnap(Context& c, Handle pawn) {
     const auto add_ignored = [&](Handle handle) {
         if (const auto address = c.engine->Resolve(handle)) ignored.push_back(address);
     };
+    GroundTraceIgnore ignore{*c.engine,ignored};
     const auto ignore_common = [&] {
         add_ignored(pawn);
-        for (const auto& item : c.discarded_previews) AppendIgnoredItemActors(*c.engine,item,ignored);
+        for (const auto& item : c.discarded_previews) ignore(item);
     };
     const LiveItem* single{};
     if (c.blueprint_preview) {
         const auto& group = *c.blueprint_preview;
-        if (group.placing || group.items.empty()) { ClearGroundSnap(c); return; }
+        if (group.placing || group.items.empty() || (group.blueprint && group.items.size() < group.blueprint->items.size())) { ClearGroundSnap(c); return; }
         id = group.root.id; preview = true; anchor = group.root.item.pose.position; corners = group.Corners();
     } else if (c.preview) {
         id = 0; preview = true;
@@ -982,12 +1194,12 @@ void UpdateGroundSnap(Context& c, Handle pawn) {
         const auto& assembly = *c.selection_assembly;
         id = assembly.root.id; preview = false; anchor = assembly.root.item.pose.position; corners = assembly.Corners();
     } else if (c.selected_ids.size() == 1) {
-        const auto found = std::find_if(c.items.begin(), c.items.end(), [&](const LiveItem& item) { return item.id == c.selected_ids.front(); });
-        if (found == c.items.end()) { ClearGroundSnap(c); return; }
+        const auto* found = c.items.Find(c.selected_ids.front());
+        if (!found) { ClearGroundSnap(c); return; }
         id = found->id; preview = false;
         anchor = Finite(found->anchor) ? found->anchor : found->item.pose.position;
         corners = found->corners;
-        single = &*found;
+        single = found;
     } else if (!c.selected_native_ids.empty()) {
         NativeEdit* lowest{};
         double lowest_z = 1e30;
@@ -1042,15 +1254,39 @@ void UpdateGroundSnap(Context& c, Handle pawn) {
     // the entire scene, and the cached result needs no actor addresses.
     ignore_common();
     if (single) {
-        AppendIgnoredItemActors(*c.engine,*single,ignored);
+        ignore(*single);
     } else if (c.blueprint_preview) {
         const auto& group = *c.blueprint_preview;
-        AppendIgnoredItemActors(*c.engine,group.root,ignored);
-        for (const auto& item : group.items) AppendIgnoredItemActors(*c.engine,item,ignored);
+        ignore(group.root);
+        for (const auto& item : group.items) {
+            if (!Finite(item.center) || !Finite(item.extent) ||
+                (std::abs(item.center[0] - anchor[0]) <= item.extent[0] + 10.0 &&
+                 std::abs(item.center[1] - anchor[1]) <= item.extent[1] + 10.0)) {
+                ignore(item);
+            }
+        }
     } else {
         const auto& assembly = *c.selection_assembly;
-        AppendIgnoredItemActors(*c.engine,assembly.root,ignored);
-        for (const auto& member : assembly.members) AppendIgnoredItemActors(*c.engine,member.object,ignored);
+        ignore(assembly.root);
+        if (!c.items.empty() && assembly.members.size() > 256) {
+            c.items.QueryXY(anchor[0], anchor[1], 10.0, [&](std::size_t, const LiveItem& item) {
+                if (assembly.index.contains(item.id)) ignore(item);
+            });
+        } else if (!c.items.empty()) {
+            for (const auto& member : assembly.members) {
+                if (const auto* live = c.items.Find(member.object.id)) {
+                    if (!Finite(live->center) || !Finite(live->extent) ||
+                        (std::abs(live->center[0] - anchor[0]) <= live->extent[0] + 10.0 &&
+                         std::abs(live->center[1] - anchor[1]) <= live->extent[1] + 10.0)) {
+                        ignore(*live);
+                    }
+                } else {
+                    ignore(member.object);
+                }
+            }
+        } else {
+            for (const auto& member : assembly.members) ignore(member.object);
+        }
     }
     try {
         const Vector start{anchor[0], anchor[1], top_z + 20.0};
@@ -1073,20 +1309,112 @@ void TickGroundSnap(Context& c, Handle pawn) {
     }
     ClearGroundSnap(c);
 }
+void RefreshSelectionCache(Context& c) {
+    const bool ready = SelectionReady(c);
+    const auto items_ver = c.items.Version();
+    if (c.published_summary_edit_rev == c.edit_revision &&
+        c.published_summary_scene_rev == c.scene_revision &&
+        c.published_summary_items_ver == items_ver &&
+        c.published_summary_assembly_ready == ready) return;
+    c.published_summary_edit_rev = c.edit_revision;
+    c.published_summary_scene_rev = c.scene_revision;
+    c.published_summary_items_ver = items_ver;
+    c.published_summary_assembly_ready = ready;
+
+    // Single-pass computation of SelectionPose, SelectionInfo, focused_item, and SelectionSummary
+    // (1 hash lookup per selected item instead of 3-4 separate passes).
+    c.published_selection_info = {};
+    c.published_focused_item.reset();
+    auto summary = std::make_shared<SelectionSummary>();
+    const bool use_assembly_pose = c.selection_assembly && !c.selection_assembly->retiring;
+    const bool need_bounds_pose = !use_assembly_pose && c.selected_ids.size() > 1;
+    Vector bmin{}, bmax{};
+    bool first_corner = true;
+    Pose single_pose{};
+    for (const auto id : c.selected_ids) {
+        const auto* item = c.items.Find(id);
+        if (!item) continue;
+        if (id == c.focus) c.published_focused_item = *item;
+        if (c.selected_ids.size() == 1) single_pose = item->item.pose;
+        if (item->item.locked) summary->any_locked = true;
+        if (item->item.hidden) summary->any_hidden = true;
+        if (item->item.collision) ++summary->collision_on;
+        else ++summary->collision_off;
+        if (!item->item.custom_data.empty()) summary->any_custom_data = true;
+        ++c.published_selection_info.objects;
+        if (item->item.group) ++summary->group_counts[item->item.group];
+        else ++c.published_selection_info.independent;
+        if (!summary->multiple_assets) {
+            if (summary->uniform_asset.empty()) summary->uniform_asset = item->item.asset;
+            else if (summary->uniform_asset != item->item.asset) summary->multiple_assets = true;
+        }
+        if (need_bounds_pose) {
+            for (const auto& corner : item->corners) {
+                if (first_corner) { bmin = bmax = corner; first_corner = false; }
+                for (std::size_t a = 0; a < 3; ++a) { bmin[a] = std::min(bmin[a], corner[a]); bmax[a] = std::max(bmax[a], corner[a]); }
+            }
+        }
+    }
+    if (c.focus && !c.published_focused_item) {
+        if (const auto* f = c.items.Find(c.focus)) c.published_focused_item = *f;
+    }
+    if (c.published_focused_item) {
+        summary->focused_same_asset_count = c.items.AssetCount(c.published_focused_item->item.asset);
+    }
+    c.published_selection_info.groups = summary->group_counts.size();
+    if (summary->group_counts.size() == 1 && c.published_selection_info.independent == 0) {
+        const auto [gid, cnt] = *summary->group_counts.begin();
+        if (cnt == c.items.GroupSize(gid)) c.published_selection_info.single_group = gid;
+    }
+    if (c.selected_ids.empty()) {
+        c.published_selection_pose = {};
+    } else if (use_assembly_pose) {
+        c.published_selection_pose = c.selection_assembly->root.item.pose;
+    } else if (c.selected_ids.size() == 1) {
+        c.published_selection_pose = single_pose;
+    } else {
+        Pose pose{};
+        if (!first_corner) {
+            for (std::size_t a = 0; a < 3; ++a) pose.position[a] = std::midpoint(bmin[a], bmax[a]);
+        }
+        c.published_selection_pose = pose;
+    }
+    c.published_selection_summary = std::move(summary);
+}
 void Publish(Context& c) {
-    const auto previous = c.view.load();
     auto v = std::make_shared<View>();
     v->world = c.world; v->world_path = c.world_path; v->status = c.status; v->ready = c.ready;
-    if (!c.published_items || (c.published_revision != c.scene_revision &&
+    const auto items_ver = c.items.Version();
+    const bool scene_dirty = c.published_revision != c.scene_revision || c.published_scene_version != items_ver ||
+        c.published_names_revision != c.names_revision || c.published_locked_revision != c.locked_revision ||
+        c.published_hidden_revision != c.hidden_revision || c.published_native_revision != c.native_revision;
+    if (!c.published_items || (scene_dirty &&
         ((!HistoryBatch(c) && !c.history_replay) || GetTickCount64()-c.published_at >= 100))) {
-        c.published_items = std::make_shared<const std::vector<LiveItem>>(c.items);
-        c.published_names = std::make_shared<const GroupNames>(c.group_names);
-        c.published_locked = std::make_shared<const std::unordered_set<std::uint64_t>>(c.locked_ids);
-        c.published_hidden = std::make_shared<const std::unordered_set<std::uint64_t>>(c.hidden_ids);
-        c.published_native = std::make_shared<const std::vector<NativeEdit>>(c.native_edits);
+        if (!c.published_items || c.published_scene_version != items_ver) {
+            c.published_items = c.items.Snapshot();
+            c.published_scene_version = items_ver;
+        }
+        if (c.published_names_revision != c.names_revision) {
+            c.published_names = std::make_shared<const GroupNames>(c.group_names);
+            c.published_names_revision = c.names_revision;
+        }
+        if (c.published_locked_revision != c.locked_revision) {
+            c.published_locked = std::make_shared<const std::unordered_set<std::uint64_t>>(c.locked_ids);
+            c.published_locked_revision = c.locked_revision;
+        }
+        if (c.published_hidden_revision != c.hidden_revision) {
+            c.published_hidden = std::make_shared<const std::unordered_set<std::uint64_t>>(c.hidden_ids);
+            c.published_hidden_revision = c.hidden_revision;
+        }
+        if (c.published_native_revision != c.native_revision || !c.native_edits.empty() || !c.published_native->empty()) {
+            c.published_native = std::make_shared<const std::vector<NativeEdit>>(c.native_edits);
+            c.published_native_revision = c.native_revision;
+        }
         c.published_revision = c.scene_revision; c.published_at = GetTickCount64();
     }
-    v->scene = c.published_items; v->items = *v->scene;
+    RefreshSelectionCache(c);
+    v->scene = c.published_items; v->items = SceneView{v->scene.get()};
+    v->focused_item = c.published_focused_item;
     v->native_edits = c.published_native;
     v->nearby = c.nearby;
     v->plans = c.persistence.Plans();
@@ -1119,12 +1447,16 @@ void Publish(Context& c) {
         v->camera_pose.scale = {1.0, 1.0, 1.0};
     }
     v->edit_revision = c.edit_revision; v->preview_follow = c.preview_follow;
-    v->selected_ids = c.selected_ids; v->selection_pose = SelectionPose(c); v->ground_anchor_z = c.ground_anchor_z; v->selection_ready = SelectionReady(c);
+    v->selected_ids_ptr = c.published_selected_ids;
+    v->selected_set = c.published_selected_set;
+    v->selected_ids = *v->selected_ids_ptr;
+    v->selection_summary = c.published_selection_summary;
+    v->selection_pose = c.published_selection_pose; v->ground_anchor_z = c.ground_anchor_z; v->selection_ready = SelectionReady(c);
     v->clipboard_count = c.clipboard ? c.clipboard->items.size() : 0;
     v->group_names = c.published_names;
     v->locked_ids = c.published_locked;
     v->hidden_ids = c.published_hidden;
-    v->selection_info = previous->edit_revision == c.edit_revision ? previous->selection_info : InspectSelection(c.items,c.selected_ids);
+    v->selection_info = c.published_selection_info;
     v->history_busy = c.history_replay.has_value(); v->can_undo = c.history.UndoCount() || c.history.Current(); v->can_redo = c.history.RedoCount() != 0;
     if (c.history_replay) {
         const auto name = EditName(c.localizer,c.history_replay->entry.kind); const std::array args{std::string_view(name)};
@@ -1183,6 +1515,10 @@ void MovePreview(Context& c,Pose pose) {
         auto& group = *c.blueprint_preview;
         if (group.placing) return;
         group.ClampScale(pose); c.engine->Move(group.root,pose,false); group.Synchronize();
+        std::vector<LiveItem*> ism_batch;
+        ism_batch.reserve(group.items.size());
+        for (auto& item : group.items) if (item.ism_managed) ism_batch.push_back(&item);
+        if (!ism_batch.empty()) c.engine->BatchSyncInstancedTransforms(ism_batch);
     } else if (c.preview) c.engine->Move(*c.preview,pose);
 }
 void SetPreviewFollow(Context& c,bool enabled) {
@@ -1196,35 +1532,42 @@ bool AnyLocked(const Context& c, std::span<const std::uint64_t> ids) {
 std::unordered_set<std::uint32_t> LockedGroups(const Context& c) {
     std::unordered_set<std::uint32_t> result;
     if (c.locked_ids.empty()) return result;
-    for (const auto& item : c.items) {
-        if (item.item.group && c.locked_ids.contains(item.id)) result.insert(item.item.group);
+    for (const auto id : c.locked_ids) {
+        if (const auto* item = c.items.Find(id); item && item->item.group) result.insert(item->item.group);
     }
     return result;
 }
 void SetItemsLocked(Context& c, std::span<const std::uint64_t> ids, bool locked) {
-    const std::unordered_set<std::uint64_t> targets(ids.begin(), ids.end());
-    for (auto& item : c.items) {
-        if (!targets.contains(item.id)) continue;
+    bool changed{};
+    for (const auto id : ids) {
+        const auto idx = c.items.FindIndex(id);
+        if (!idx) continue;
+        auto& item = MutableSceneItem(c, *idx);
         item.item.locked = locked;
-        if (locked) c.locked_ids.insert(item.id);
-        else c.locked_ids.erase(item.id);
+        if (locked) changed |= c.locked_ids.insert(id).second;
+        else changed |= (c.locked_ids.erase(id) != 0);
     }
+    if (changed) ++c.locked_revision;
 }
 bool AnyHidden(const Context& c, std::span<const std::uint64_t> ids) {
     return std::any_of(ids.begin(), ids.end(), [&](std::uint64_t id) { return c.hidden_ids.contains(id); });
 }
 std::size_t SetItemsHidden(Context& c, std::span<const std::uint64_t> ids, bool hidden) {
-    const std::unordered_set<std::uint64_t> targets(ids.begin(), ids.end());
     std::size_t updated{};
-    for (auto& item : c.items) {
-        if (!targets.contains(item.id)) continue;
+    bool changed{};
+    Engine::IsmFlush flush{*c.engine};
+    for (const auto id : ids) {
+        const auto idx = c.items.FindIndex(id);
+        if (!idx) continue;
+        auto& item = MutableSceneItem(c, *idx);
         if (item.item.hidden != hidden) {
-            c.engine->SetHidden(item, hidden);
+            c.engine->SetHidden(item, hidden, true);
             ++updated;
         }
-        if (hidden) c.hidden_ids.insert(item.id);
-        else c.hidden_ids.erase(item.id);
+        if (hidden) changed |= c.hidden_ids.insert(id).second;
+        else changed |= (c.hidden_ids.erase(id) != 0);
     }
+    if (changed) ++c.hidden_revision;
     return updated;
 }
 LiveItem& Selected(Context& c, std::uint64_t id);
@@ -1251,17 +1594,16 @@ void ApplyTransformIntent(Context& c,const editor::TransformIntent& edit) {
                 c.native_drag_clone = {};
                 c.native_drag_clone.gesture = edit.gesture;
                 c.native_drag_clone.root_start = NativeSelectionPose(c);
-                c.items.reserve(c.items.size() + src.size());
+                c.items.Reserve(c.items.size() + src.size());
                 try {
                     for (const auto& spec : NativeCloneItems(c, src)) {
                         auto live = c.engine->Spawn(spec, c.next_id++, false);
                         c.native_drag_clone.members.emplace_back(live.id, live.item.pose);
-                        c.items.push_back(std::move(live));
+                        PushSceneItem(c, std::move(live));
                     }
                 } catch (...) {
                     for (const auto& [pid, _] : c.native_drag_clone.members) {
-                        const auto it = std::find_if(c.items.begin(), c.items.end(), [&](const LiveItem& li) { return li.id == pid; });
-                        if (it != c.items.end()) { try { c.engine->Destroy(*it); } catch (...) {} c.items.erase(it); }
+                        if (auto dead = EraseSceneItem(c, pid)) { try { c.engine->Destroy(*dead); } catch (...) {} }
                     }
                     c.native_drag_clone = {};
                     FinishEdit(c);
@@ -1270,8 +1612,7 @@ void ApplyTransformIntent(Context& c,const editor::TransformIntent& edit) {
             }
             if (edit.cancel) {
                 for (const auto& [pid, _] : c.native_drag_clone.members) {
-                    const auto it = std::find_if(c.items.begin(), c.items.end(), [&](const LiveItem& li) { return li.id == pid; });
-                    if (it != c.items.end()) { try { c.engine->Destroy(*it); } catch (...) {} c.items.erase(it); }
+                    if (auto dead = EraseSceneItem(c, pid)) { try { c.engine->Destroy(*dead); } catch (...) {} }
                 }
                 c.native_drag_clone = {};
                 FinishEdit(c);
@@ -1295,11 +1636,13 @@ void ApplyTransformIntent(Context& c,const editor::TransformIntent& edit) {
             }
             try {
                 for (const auto& [pid, start_pose] : c.native_drag_clone.members) {
-                    const auto it = std::find_if(c.items.begin(), c.items.end(), [&](const LiveItem& li) { return li.id == pid; });
-                    if (it == c.items.end() || !c.engine->Alive(*it)) continue;
+                    const auto idx = c.items.FindIndex(pid);
+                    if (!idx) continue;
+                    auto& li = MutableSceneItem(c, *idx);
+                    if (!c.engine->Alive(li)) continue;
                     const Pose target = c.native_drag_clone.members.size() == 1
                         ? edit.pose : Engine::NativePoseUnderDelta(start_pose, c.native_drag_clone.root_start, root_target);
-                    if (target.Valid()) c.engine->Move(*it, target);
+                    if (target.Valid()) { c.engine->Move(li, target); c.items.UpdateSpatial(*idx); }
                 }
                 ++c.edit_revision; ++c.scene_revision;
             } catch (...) {
@@ -1332,7 +1675,7 @@ void ApplyTransformIntent(Context& c,const editor::TransformIntent& edit) {
             try {
                 c.engine->MoveNative(*found, edit.pose, edit.complete || edit.cancel);
                 c.ground_cache = {};
-                ++c.edit_revision; ++c.scene_revision;
+                ++c.edit_revision; ++c.scene_revision; ++c.native_revision;
             } catch (...) { FinishEdit(c); throw; }
             if (edit.complete || edit.cancel) FinishEdit(c);
             return;
@@ -1377,7 +1720,7 @@ void ApplyTransformIntent(Context& c,const editor::TransformIntent& edit) {
                 if (target.Valid()) c.engine->MoveNative(*found, target, rebuild);
             }
             c.ground_cache = {};
-            ++c.edit_revision; ++c.scene_revision;
+            ++c.edit_revision; ++c.scene_revision; ++c.native_revision;
         } catch (...) {
             if (rebuild) c.native_drag = {};
             FinishEdit(c);
@@ -1397,11 +1740,9 @@ void ApplyTransformIntent(Context& c,const editor::TransformIntent& edit) {
         if (edit.id != id) return;
         const auto destroy_left_clones = [&] {
             for (const auto left_id : c.drag_clone.left_ids) {
-                c.hidden_ids.erase(left_id);
-                const auto found = std::find_if(c.items.begin(), c.items.end(), [&](const LiveItem& item) { return item.id == left_id; });
-                if (found != c.items.end()) {
-                    try { c.engine->Destroy(*found); } catch (...) {}
-                    c.items.erase(found);
+                if (c.hidden_ids.erase(left_id)) ++c.hidden_revision;
+                if (auto dead = EraseSceneItem(c, left_id)) {
+                    try { c.engine->Destroy(*dead); } catch (...) {}
                 }
             }
             c.drag_clone.left_ids.clear();
@@ -1426,17 +1767,20 @@ void ApplyTransformIntent(Context& c,const editor::TransformIntent& edit) {
             left_items.reserve(copies.size());
             for (const auto& item : copies) left_items.push_back(item.item);
             const auto groups = PlacementGroups(c.items, left_items, false, c.group_names);
-            c.group_names.insert(groups.names.begin(), groups.names.end());
+            if (!groups.names.empty()) { c.group_names.insert(groups.names.begin(), groups.names.end()); ++c.names_revision; }
             c.drag_clone = {edit.gesture, {}, src_anchor, src_rot};
             c.drag_clone.left_ids.reserve(left_items.size());
-            c.items.reserve(c.items.size() + left_items.size());
+            c.items.Reserve(c.items.size() + left_items.size());
             try {
                 for (std::size_t i = 0; i < left_items.size(); ++i) {
                     left_items[i].group = groups.ids[i];
                     left_items[i].subgroups = groups.subgroups[i];
-                    c.items.push_back(c.engine->Spawn(left_items[i], c.next_id++, false));
-                    c.drag_clone.left_ids.push_back(c.items.back().id);
-                    if (c.items.back().item.hidden) c.hidden_ids.insert(c.items.back().id);
+                    auto live = c.engine->Spawn(left_items[i], c.next_id++, false);
+                    const auto lid = live.id;
+                    const bool is_hidden = live.item.hidden;
+                    PushSceneItem(c, std::move(live));
+                    c.drag_clone.left_ids.push_back(lid);
+                    if (is_hidden && c.hidden_ids.insert(lid).second) ++c.hidden_revision;
                 }
                 ++c.edit_revision; ++c.scene_revision;
             } catch (...) {
@@ -1527,10 +1871,10 @@ void PositionOnSurface(Engine& engine, LiveItem& item, const Pose& target, const
     }
 }
 LiveItem& Selected(Context& c, std::uint64_t id) {
-    const auto found = std::find_if(c.items.begin(), c.items.end(), [&](const LiveItem& item) { return item.id == id; });
-    if (found == c.items.end() || !c.engine->Alive(*found))
+    const auto idx = c.items.FindIndex(id);
+    if (!idx || !c.engine->Alive(c.items[*idx]))
         throw std::runtime_error(c.localizer.Text("error.stale", "This placed object no longer exists"));
-    return *found;
+    return MutableSceneItem(c, *idx);
 }
 void CancelPreview(Context& c) {
     if (c.preview) { c.engine->Destroy(*c.preview); c.preview.reset(); }
@@ -1543,9 +1887,14 @@ void CancelPreview(Context& c) {
             if (group.keep_root) for (const auto id : group.placed_ids) c.engine->Detach(Selected(c,id));
             c.discarded_previews.push_back(std::move(group.root));
         }
-        c.group_names.insert(group.placement_names.begin(),group.placement_names.end());
+        if (!group.placement_names.empty()) {
+            c.group_names.insert(group.placement_names.begin(),group.placement_names.end());
+            ++c.names_revision;
+        }
         c.blueprint_preview.reset();
+        const auto prev_names = c.group_names.size();
         PruneGroupNames(c.group_names,c.items);
+        if (c.group_names.size() != prev_names) ++c.names_revision;
         if (placed) FinishEdit(c);
     }
 }
@@ -1564,12 +1913,12 @@ std::uint64_t Add(Context& c,const Item& item,FurniturePolicy policy) {
     const auto limit = SceneLimit(c);
     if (c.items.size() >= limit)
         throw std::runtime_error(c.localizer.Text("error.limit", "The scene object limit has been reached"));
-    // Reserve first so a vector allocation cannot lose an engine-owned actor.
-    if (c.items.size() == c.items.capacity()) c.items.reserve(std::min(limit, std::max(std::size_t{16}, c.items.size() * 2)));
-    c.items.push_back(SpawnPlacement(c,item,c.next_id++,policy));
-    const auto id = c.items.back().id;
-    if (c.items.back().item.locked) c.locked_ids.insert(id);
-    if (c.items.back().item.hidden) c.hidden_ids.insert(id);
+    auto live = SpawnPlacement(c,item,c.next_id++,policy);
+    const auto id = live.id;
+    const bool locked = live.item.locked, hidden = live.item.hidden;
+    PushSceneItem(c, std::move(live));
+    if (locked && c.locked_ids.insert(id).second) ++c.locked_revision;
+    if (hidden && c.hidden_ids.insert(id).second) ++c.hidden_revision;
     ++c.edit_revision; ++c.scene_revision;
     if (c.restore_queue.empty()) { const std::array hits{id}; Select(c,hits,SelectionMode::replace,id); }
     return id;
@@ -1591,6 +1940,7 @@ void CommitMeshPreview(Context& c,LiveItem& item,bool collision,bool hidden = fa
     } else {
         c.engine->SetCollision(item,collision);
         if (hidden) c.engine->SetHidden(item,true);
+        if (!item.ism_managed) c.engine->DemoteToIsm(item);
     }
 }
 std::uint64_t AddQueued(Context& c, const QueuedSpawn& entry, Handle pawn) {
@@ -1598,7 +1948,6 @@ std::uint64_t AddQueued(Context& c, const QueuedSpawn& entry, Handle pawn) {
     const auto limit = SceneLimit(c);
     if (c.items.size() >= limit)
         throw std::runtime_error(c.localizer.Text("error.limit", "The scene object limit has been reached"));
-    if (c.items.size() == c.items.capacity()) c.items.reserve(std::min(limit, std::max(std::size_t{16}, c.items.size() * 2)));
     if (entry.mode == SpawnMode::anchor) {
         auto spec = entry.item;
         spec.collision = false; spec.hidden = false;
@@ -1608,17 +1957,19 @@ std::uint64_t AddQueued(Context& c, const QueuedSpawn& entry, Handle pawn) {
             CommitMeshPreview(c,live,entry.item.collision,entry.item.hidden,entry.furniture_policy);
         } catch (...) { try { c.engine->Destroy(live); } catch (...) {} throw; }
         const auto id = live.id;
-        if (live.item.locked) c.locked_ids.insert(id);
-        if (live.item.hidden) c.hidden_ids.insert(id);
-        c.items.push_back(std::move(live)); ++c.edit_revision; ++c.scene_revision;
+        const bool locked = live.item.locked, hidden = live.item.hidden;
+        PushSceneItem(c, std::move(live));
+        if (locked && c.locked_ids.insert(id).second) ++c.locked_revision;
+        if (hidden && c.hidden_ids.insert(id).second) ++c.hidden_revision;
+        ++c.edit_revision; ++c.scene_revision;
         return id;
     }
     std::vector<Address> ignored;
     if (const auto actor = c.engine->Resolve(pawn)) ignored.push_back(actor);
-    if (entry.ignore_placed) {
-        AppendIgnoredSceneActors(c,ignored);
-    }
     const Vector pos = entry.item.pose.position;
+    if (entry.ignore_placed) {
+        AppendIgnoredSceneActorsAtXY(c, pos[0], pos[1], 10.0, ignored);
+    }
     const auto hit = c.engine->TraceRay({pos[0], pos[1], pos[2] + 200.0}, {pos[0], pos[1], pos[2] - 2000.0}, ignored);
     const Vector point = (hit && Finite(hit->first)) ? hit->first : pos;
     const Vector normal = (hit && Finite(hit->second)) ? hit->second : Vector{0.0, 0.0, 1.0};
@@ -1633,9 +1984,11 @@ std::uint64_t AddQueued(Context& c, const QueuedSpawn& entry, Handle pawn) {
         CommitMeshPreview(c,live,entry.item.collision,entry.item.hidden,entry.furniture_policy);
     } catch (...) { try { c.engine->Destroy(live); } catch (...) {} throw; }
     const auto id = live.id;
-    if (live.item.locked) c.locked_ids.insert(id);
-    if (live.item.hidden) c.hidden_ids.insert(id);
-    c.items.push_back(std::move(live)); ++c.edit_revision; ++c.scene_revision;
+    const bool locked = live.item.locked, hidden = live.item.hidden;
+    PushSceneItem(c, std::move(live));
+    if (locked && c.locked_ids.insert(id).second) ++c.locked_revision;
+    if (hidden && c.hidden_ids.insert(id).second) ++c.hidden_revision;
+    ++c.edit_revision; ++c.scene_revision;
     return id;
 }
 void ClearSelection(Context& c) {
@@ -1760,7 +2113,7 @@ void BeginHistoryReplay(Context& c,bool redo) {
             PruneUnmodifiedNative(c);
             c.ground_cache = {};
             c.editor_frame.store({});
-            ++c.edit_revision; ++c.scene_revision;
+            ++c.edit_revision; ++c.scene_revision; ++c.native_revision;
             feedback();
             c.history.Complete(std::move(*entry), redo);
             return;
@@ -1780,12 +2133,13 @@ void BeginHistoryReplay(Context& c,bool redo) {
         if (!metadata) ClearSelection(c);
         c.history_replay = HistoryReplay{std::move(*entry),redo,metadata};
     } catch (...) {
-        c.history.Interrupted(*entry,HistorySnapshot(c),redo);
+        c.history.Interrupted(*entry,HistorySnapshot(c,&*entry),redo);
         if (!entry->native_changes.empty()) {
             c.ground_cache = {};
             c.editor_frame.store({});
             ++c.edit_revision;
             ++c.scene_revision;
+            ++c.native_revision;
         }
         throw;
     }
@@ -1798,57 +2152,72 @@ void TickHistory(Context& c) {
     try {
         for (unsigned count = 0; replay.cursor < replay.entry.changes.size(); ++count) {
             const auto& change = replay.entry.changes[replay.cursor]; const auto& target = replay.redo ? change.after : change.before;
-            const auto found = std::find_if(c.items.begin(),c.items.end(),[&](const auto& item) { return item.id == change.id; });
-            const bool respawn = target && (found == c.items.end() || found->item.asset != target->asset ||
-                found->item.mirror_axes != target->mirror_axes || found->item.furniture_class != target->furniture_class ||
-                found->item.source_mesh != target->source_mesh);
+            const auto found_idx = c.items.FindIndex(change.id);
+            if (replay.entry.kind == EditKind::terrain && target && target->terrain && found_idx && c.items[*found_idx].item.terrain) {
+                auto& item = c.items.MutableAt(*found_idx);
+                c.engine->ReshapeTerrain(item,target->terrain);
+                c.items.UpdateSpatial(*found_idx);
+                ++replay.cursor; ++c.scene_revision;
+                if (count == 3 || std::chrono::steady_clock::now() >= deadline) break;
+                continue;
+            }
+            const bool respawn = target && (!found_idx || c.items[*found_idx].item.asset != target->asset ||
+                c.items[*found_idx].item.mirror_axes != target->mirror_axes || c.items[*found_idx].item.furniture_class != target->furniture_class ||
+                c.items[*found_idx].item.source_mesh != target->source_mesh || c.items[*found_idx].item.dry_surface != target->dry_surface ||
+                !SameTerrain(c.items[*found_idx].item.terrain,target->terrain));
             if (target && !replay.metadata_only &&
-                (respawn || !SameSourceLightLayout(found->item.source_lights,target->source_lights)) &&
+                (respawn || !SameSourceLightLayout(c.items[*found_idx].item.source_lights,target->source_lights)) &&
                 !EnsureItemAssets(c,*target)) return;
             if (!target) {
-                if (found != c.items.end()) { c.locked_ids.erase(change.id); c.hidden_ids.erase(change.id); c.discarded_previews.push_back(*found); c.items.erase(found); }
-            } else if (found == c.items.end()) {
-                c.items.reserve(c.items.size()+1); c.items.push_back(c.engine->Spawn(*target,change.id,false));
-                if (target->locked) c.locked_ids.insert(change.id);
-                else c.locked_ids.erase(change.id);
-                if (target->hidden) c.hidden_ids.insert(change.id);
-                else c.hidden_ids.erase(change.id);
+                if (found_idx) {
+                    if (c.locked_ids.erase(change.id)) ++c.locked_revision;
+                    if (c.hidden_ids.erase(change.id)) ++c.hidden_revision;
+                    c.discarded_previews.push_back(c.items.EraseAt(*found_idx));
+                }
+            } else if (!found_idx) {
+                c.items.Push(c.engine->Spawn(*target,change.id,false));
+                if (target->locked ? c.locked_ids.insert(change.id).second : (c.locked_ids.erase(change.id) != 0)) ++c.locked_revision;
+                if (target->hidden ? c.hidden_ids.insert(change.id).second : (c.hidden_ids.erase(change.id) != 0)) ++c.hidden_revision;
             } else if (respawn) {
                 auto live = c.engine->Spawn(*target,change.id,false);
-                c.discarded_previews.push_back(std::move(*found));
-                *found = std::move(live);
-                if (target->locked) c.locked_ids.insert(change.id);
-                else c.locked_ids.erase(change.id);
-                if (target->hidden) c.hidden_ids.insert(change.id);
-                else c.hidden_ids.erase(change.id);
+                c.discarded_previews.push_back(c.items[*found_idx]);
+                c.items.ReplaceAt(*found_idx, std::move(live));
+                if (target->locked ? c.locked_ids.insert(change.id).second : (c.locked_ids.erase(change.id) != 0)) ++c.locked_revision;
+                if (target->hidden ? c.hidden_ids.insert(change.id).second : (c.hidden_ids.erase(change.id) != 0)) ++c.hidden_revision;
             } else {
-                if (found->item.custom_data != target->custom_data && !c.engine->SetCustomData(*found,target->custom_data))
+                auto& item = c.items.MutableAt(*found_idx);
+                if (item.item.custom_data != target->custom_data && !c.engine->SetCustomData(item,target->custom_data))
                     throw std::runtime_error(c.localizer.Text("variant.failed", "Could not apply the style change"));
-                if (!SamePose(found->item.pose,target->pose)) c.engine->Move(*found,target->pose);
-                if (found->item.light != target->light) c.engine->SetLight(*found,target->light);
-                if (found->item.source_lights != target->source_lights) c.engine->SetSourceLights(*found,target->source_lights);
-                if (found->item.collision != target->collision) c.engine->SetCollision(*found,target->collision);
-                if (found->item.hidden != target->hidden) c.engine->SetHidden(*found,target->hidden);
-                found->item.group = target->group;
-                found->item.subgroups = target->subgroups;
-                found->item.locked = target->locked;
-                if (target->locked) c.locked_ids.insert(change.id);
-                else c.locked_ids.erase(change.id);
-                if (target->hidden) c.hidden_ids.insert(change.id);
-                else c.hidden_ids.erase(change.id);
+                if (!SamePose(item.item.pose,target->pose)) {
+                    c.engine->Move(item,target->pose);
+                    c.items.UpdateSpatial(*found_idx);
+                }
+                TrackIsmChange track{c, *found_idx};
+                if (item.item.light != target->light) c.engine->SetLight(item,target->light);
+                if (item.item.source_lights != target->source_lights) c.engine->SetSourceLights(item,target->source_lights);
+                if (item.item.collision != target->collision) c.engine->SetCollision(item,target->collision);
+                if (item.item.hidden != target->hidden) c.engine->SetHidden(item,target->hidden);
+                c.items.SetGroups(*found_idx, target->group, target->subgroups);
+                c.items.MutableAt(*found_idx).item.locked = target->locked;
+                if (target->locked ? c.locked_ids.insert(change.id).second : (c.locked_ids.erase(change.id) != 0)) ++c.locked_revision;
+                if (target->hidden ? c.hidden_ids.insert(change.id).second : (c.hidden_ids.erase(change.id) != 0)) ++c.hidden_revision;
             }
             ++replay.cursor; ++c.scene_revision;
-            if (!replay.metadata_only && (count == 3 || std::chrono::steady_clock::now() >= deadline)) break;
+            if (!replay.metadata_only && (count >= 255 || std::chrono::steady_clock::now() >= deadline)) break;
         }
         if (replay.cursor == replay.entry.changes.size()) {
-            if (const auto& names = replay.redo ? replay.entry.names_after : replay.entry.names_before) { c.group_names = *names; ++c.scene_revision; }
+            if (const auto& names = replay.redo ? replay.entry.names_after : replay.entry.names_before) {
+                c.group_names = *names; ++c.names_revision; ++c.scene_revision;
+            }
             const auto& wanted = replay.redo ? replay.entry.selection_after : replay.entry.selection_before;
-            std::vector<std::uint64_t> ids; for (const auto id : wanted) if (std::any_of(c.items.begin(),c.items.end(),[&](const auto& item) { return item.id == id; })) ids.push_back(id);
+            std::vector<std::uint64_t> ids;
+            ids.reserve(wanted.size());
+            for (const auto id : wanted) if (c.items.Contains(id)) ids.push_back(id);
             SetSelection(c,std::move(ids)); HistoryFeedback(c,replay.entry.kind,replay.redo);
             c.history.Complete(std::move(replay.entry),replay.redo); c.history_replay.reset();
         }
     } catch (...) {
-        c.history.Interrupted(replay.entry,HistorySnapshot(c),replay.redo); c.history_replay.reset(); throw;
+        c.history.Interrupted(replay.entry,HistorySnapshot(c,&replay.entry),replay.redo); c.history_replay.reset(); throw;
     }
 }
 void Execute(Context& c,const Command& command);
@@ -1916,27 +2285,27 @@ void ExecuteAction(Context& c, const Command& command) {
             if (group.items.size() != group.blueprint->items.size() || group.placing) break;
             if (c.items.size()+group.items.size() > SceneLimit(c))
                 throw std::runtime_error(c.localizer.Text("error.limit","The scene object limit has been reached"));
-            c.items.reserve(c.items.size()+group.items.size()); group.placing = true; SetPreviewFollow(c,false);
+            c.items.Reserve(c.items.size()+group.items.size()); group.placing = true; SetPreviewFollow(c,false);
             group.keep_root = !c.selection_assembly && c.selected_ids.empty();
             group.placed_ids.reserve(group.items.size());
             break;
         } else if (c.preview) {
             if (c.items.size() >= SceneLimit(c))
                 throw std::runtime_error(c.localizer.Text("error.limit", "The scene object limit has been reached"));
-            c.items.reserve(c.items.size() + 1);
             auto item = std::move(*c.preview); c.preview.reset();
+            std::uint64_t placed_id{};
             try {
                 CommitMeshPreview(c,item,c.preview_settings.collision,item.item.hidden);
                 item.id = c.next_id++;
-                c.items.push_back(std::move(item));
+                placed_id = item.id;
+                PushSceneItem(c, std::move(item));
             } catch (...) { try { c.engine->Destroy(item); } catch (...) {} throw; }
             ++c.edit_revision; ++c.scene_revision;
-            const std::array hits{c.items.back().id}; Select(c,hits,SelectionMode::replace,hits.front());
+            const std::array hits{placed_id}; Select(c,hits,SelectionMode::replace,hits.front());
         } else {
             if (c.items.size() >= SceneLimit(c))
                 throw std::runtime_error(c.localizer.Text("error.limit", "The scene object limit has been reached"));
             const auto target = Placement(c, command.settings);
-            c.items.reserve(c.items.size() + 1);
             Item spec{command.settings.asset, target, false};
             spec.furniture_class = command.furniture_class;
             spec.custom_data = command.custom_data;
@@ -1946,7 +2315,7 @@ void ExecuteAction(Context& c, const Command& command) {
                 CenterAt(*c.engine, item, target.position);
                 CommitMeshPreview(c,item,command.settings.collision);
             } catch (...) { try { c.engine->Destroy(item); } catch (...) {} throw; }
-            const auto id = item.id; c.items.push_back(std::move(item)); ++c.edit_revision; ++c.scene_revision;
+            const auto id = item.id; PushSceneItem(c, std::move(item)); ++c.edit_revision; ++c.scene_revision;
             const std::array hits{id}; Select(c, hits, SelectionMode::replace, id);
         }
         Status(c, c.localizer.Text("status.placed", "Object placed in the current world"));
@@ -1957,12 +2326,12 @@ void ExecuteAction(Context& c, const Command& command) {
         if (!c.selected_native_ids.empty()) SetNativeSelection(c, {});
         break;
     case Action::select_item:
-        if (std::any_of(c.items.begin(),c.items.end(),[&](const LiveItem& item) { return item.id == command.id; })) {
+        if (c.items.Contains(command.id)) {
             if (command.expand_group) {
                 const std::array hits{command.id}; Select(c,hits,command.selection_mode,command.id);
             } else if (command.selection_mode == SelectionMode::toggle) {
                 auto ids = c.selected_ids;
-                if (Contains(ids, command.id)) std::erase(ids, command.id);
+                if (c.selected_set.contains(command.id)) std::erase(ids, command.id);
                 else ids.push_back(command.id);
                 SetSelection(c, std::move(ids), command.id);
             } else {
@@ -1996,7 +2365,7 @@ void ExecuteAction(Context& c, const Command& command) {
         if (c.hidden_ids.empty()) break;
         std::vector<std::uint64_t> ids(c.hidden_ids.begin(), c.hidden_ids.end());
         const auto updated = SetItemsHidden(c, ids, false);
-        c.hidden_ids.clear();
+        if (!c.hidden_ids.empty()) { c.hidden_ids.clear(); ++c.hidden_revision; }
         if (updated) {
             ++c.edit_revision; ++c.scene_revision;
             const auto count_str = std::to_string(updated);
@@ -2013,9 +2382,9 @@ void ExecuteAction(Context& c, const Command& command) {
         }
         const auto& new_asset = command.settings.asset;
         if (!AssetPath(new_asset)) break;
-        const std::unordered_set<std::uint64_t> targets(c.selected_ids.begin(), c.selected_ids.end());
-        const bool any_different = std::any_of(c.items.begin(), c.items.end(), [&](const LiveItem& item) {
-            return targets.contains(item.id) && item.item.asset != new_asset;
+        const bool any_different = std::any_of(c.selected_ids.begin(), c.selected_ids.end(), [&](std::uint64_t id) {
+            const auto* item = c.items.Find(id);
+            return item && item->item.asset != new_asset;
         });
         if (!any_different) break;
         if (c.selection_assembly) {
@@ -2027,29 +2396,32 @@ void ExecuteAction(Context& c, const Command& command) {
             c.selection_assembly.reset();
         }
         std::size_t replaced{};
-        for (auto& item : c.items) {
-            if (!targets.contains(item.id) || item.item.asset == new_asset) continue;
-            const Vector old_anchor = Finite(item.anchor) ? item.anchor : item.item.pose.position;
-            double old_bottom_z = item.corners[0][2];
-            for (const auto& pt : item.corners) old_bottom_z = std::min(old_bottom_z, pt[2]);
-            Item next = item.item;
+        for (const auto id : c.selected_ids) {
+            const auto idx = c.items.FindIndex(id);
+            if (!idx) continue;
+            const auto& old_item = c.items[*idx];
+            if (old_item.item.asset == new_asset) continue;
+            const Vector old_anchor = Finite(old_item.anchor) ? old_item.anchor : old_item.item.pose.position;
+            double old_bottom_z = old_item.corners[0][2];
+            for (const auto& pt : old_item.corners) old_bottom_z = std::min(old_bottom_z, pt[2]);
+            Item next = old_item.item;
             next.asset = new_asset;
             next.furniture_class = command.furniture_class;
-            next.source_lights.clear(); next.source_mesh.reset();
+            next.source_lights.clear(); next.source_mesh.reset(); next.terrain.reset();
             next.collision = false;
             next.custom_data = command.custom_data;
             NormalizeCustomData(next.custom_data);
-            auto live = c.engine->Spawn(next, item.id, true);
+            auto live = c.engine->Spawn(next, old_item.id, true);
             try {
                 const Vector new_anchor = Finite(live.anchor) ? live.anchor : live.item.pose.position;
                 double new_bottom_z = live.corners[0][2];
                 for (const auto& pt : live.corners) new_bottom_z = std::min(new_bottom_z, pt[2]);
                 const Vector target_anchor{old_anchor[0], old_anchor[1], old_bottom_z + (new_anchor[2] - new_bottom_z)};
                 CenterAt(*c.engine, live, target_anchor);
-                CommitMeshPreview(c,live,item.item.collision,item.item.hidden);
+                CommitMeshPreview(c,live,old_item.item.collision,old_item.item.hidden);
             } catch (...) { try { c.engine->Destroy(live); } catch (...) {} throw; }
-            c.discarded_previews.push_back(std::move(item));
-            item = std::move(live);
+            c.discarded_previews.push_back(old_item);
+            ReplaceSceneItem(c, *idx, std::move(live));
             ++replaced;
         }
         if (replaced) {
@@ -2083,18 +2455,19 @@ void ExecuteAction(Context& c, const Command& command) {
         }
         if (command.custom_data_index >= static_cast<int>(MaxCustomDataFloats)) break;
         if (!std::isfinite(command.custom_data_value)) break;
-        const std::unordered_set<std::uint64_t> targets(c.selected_ids.begin(), c.selected_ids.end());
         std::size_t updated{};
-        for (auto& item : c.items) {
-            if (!targets.contains(item.id)) continue;
-            auto next = item.item.custom_data;
+        for (const auto id : c.selected_ids) {
+            const auto idx = c.items.FindIndex(id);
+            if (!idx) continue;
+            auto next = c.items[*idx].item.custom_data;
             if (command.custom_data_index < 0) {
                 next.clear();
             } else {
-                const auto idx = static_cast<std::size_t>(command.custom_data_index);
-                SetColorSlot(next,idx,command.reset_color_slot ? 0.0f : command.custom_data_value);
+                const auto slot = static_cast<std::size_t>(command.custom_data_index);
+                SetColorSlot(next,slot,command.reset_color_slot ? 0.0f : command.custom_data_value);
             }
-            if (next == item.item.custom_data) continue;
+            if (next == c.items[*idx].item.custom_data) continue;
+            auto& item = MutableSceneItem(c, *idx);
             if (!c.engine->SetCustomData(item, next))
                 throw std::runtime_error(c.localizer.Text("variant.failed", "Could not apply the style change"));
             ++updated;
@@ -2111,24 +2484,26 @@ void ExecuteAction(Context& c, const Command& command) {
     }
     case Action::set_light: {
         if (c.preview || c.blueprint_preview) break;
-        const auto found = std::find_if(c.items.begin(),c.items.end(),[&](const auto& item) { return item.id == command.id; });
-        if (found == c.items.end()) break;
-        if (c.locked_ids.contains(found->id)) {
+        const auto idx = c.items.FindIndex(command.id);
+        if (!idx) break;
+        if (c.locked_ids.contains(command.id)) {
             Status(c,c.localizer.Text("status.locked","Selected objects are locked; unlock them first"));
             break;
         }
         if (command.light && !ValidPointLight(*command.light))
             throw std::runtime_error(c.localizer.Text("error.light_settings","Point lighting settings are invalid"));
-        if (found->item.light != command.light) {
-            c.engine->SetLight(*found,command.light);
+        if (c.items[*idx].item.light != command.light) {
+            auto& item = MutableSceneItem(c, *idx);
+            TrackIsmChange track{c, *idx};
+            c.engine->SetLight(item,command.light);
             ++c.edit_revision; ++c.scene_revision;
         }
         break;
     }
     case Action::interact_furniture: {
         if (c.preview || c.blueprint_preview || c.selected_ids.size() != 1 || c.selected_ids.front() != command.id) break;
-        const auto found = std::find_if(c.items.begin(),c.items.end(),[&](const auto& item) { return item.id == command.id; });
-        if (found == c.items.end() || found->item.furniture_class.empty()) break;
+        const auto* found = c.items.Find(command.id);
+        if (!found || found->item.furniture_class.empty()) break;
         if (c.locked_ids.contains(found->id)) {
             Status(c,c.localizer.Text("status.locked","Selected objects are locked; unlock them first"));
             break;
@@ -2140,16 +2515,18 @@ void ExecuteAction(Context& c, const Command& command) {
     }
     case Action::set_source_light_enabled: {
         if (c.preview || c.blueprint_preview) break;
-        const auto found = std::find_if(c.items.begin(),c.items.end(),[&](const auto& item) { return item.id == command.id; });
-        if (found == c.items.end() || found->item.source_lights.empty()) break;
-        if (c.locked_ids.contains(found->id)) {
+        const auto idx = c.items.FindIndex(command.id);
+        if (!idx || c.items[*idx].item.source_lights.empty()) break;
+        if (c.locked_ids.contains(command.id)) {
             Status(c,c.localizer.Text("status.locked","Selected objects are locked; unlock them first"));
             break;
         }
-        auto sources = found->item.source_lights;
+        auto sources = c.items[*idx].item.source_lights;
         for (auto& source : sources) source.enabled = command.source_light_enabled;
-        if (sources != found->item.source_lights) {
-            c.engine->SetSourceLights(*found,sources);
+        if (sources != c.items[*idx].item.source_lights) {
+            auto& item = MutableSceneItem(c, *idx);
+            TrackIsmChange track{c, *idx};
+            c.engine->SetSourceLights(item,sources);
             ++c.edit_revision; ++c.scene_revision;
         }
         break;
@@ -2160,11 +2537,13 @@ void ExecuteAction(Context& c, const Command& command) {
             Status(c, c.localizer.Text("status.locked", "Selected objects are locked; unlock them first"));
             break;
         }
-        const std::unordered_set<std::uint64_t> targets(c.selected_ids.begin(), c.selected_ids.end());
         std::size_t updated{};
-        for (auto& item : c.items) {
-            if (!targets.contains(item.id) || item.item.collision == command.collision) continue;
-            c.engine->SetCollision(item, command.collision);
+        Engine::IsmFlush flush{*c.engine};
+        for (const auto id : c.selected_ids) {
+            const auto idx = c.items.FindIndex(id);
+            if (!idx || c.items[*idx].item.collision == command.collision) continue;
+            auto& item = MutableSceneItem(c, *idx);
+            c.engine->SetCollision(item, command.collision, true);
             ++updated;
         }
         if (updated) {
@@ -2275,7 +2654,7 @@ void ExecuteAction(Context& c, const Command& command) {
         if (c.items.size()+copies.size() > SceneLimit(c)) throw std::runtime_error(c.localizer.Text("error.limit","The scene object limit has been reached"));
         std::vector<Item> source; for (const auto& item : copies) { auto copy = item.item; copy.locked = false; copy.hidden = false; source.push_back(std::move(copy)); }
         const auto groups = PlacementGroups(c.items,source,false,c.group_names);
-        c.group_names.insert(groups.names.begin(),groups.names.end());
+        if (!groups.names.empty()) { c.group_names.insert(groups.names.begin(),groups.names.end()); ++c.names_revision; }
         const bool single = copies.size() == 1;
         const Vector current_anchor = (single && Finite(copies.front().anchor)) ? copies.front().anchor : SelectionPose(c).position;
         const auto raw_rot = NativeTransform(single ? copies.front().item.pose : SelectionPose(c)).rotation;
@@ -2338,31 +2717,47 @@ void ExecuteAction(Context& c, const Command& command) {
             Status(c, c.localizer.Text("status.locked", "Selected objects are locked; unlock them first"));
             break;
         }
-        const std::unordered_set<std::uint64_t> removing(c.selected_ids.begin(),c.selected_ids.end());
-        std::erase_if(c.items,[&](const LiveItem& item) {
-            if (!removing.contains(item.id)) return false;
-            c.locked_ids.erase(item.id);
-            c.hidden_ids.erase(item.id);
-            c.discarded_previews.push_back(item); return true;
-        });
+        const auto removing = c.selected_ids;
+        bool locked_changed{}, hidden_changed{}, removed_any{};
+        for (const auto id : removing) {
+            if (auto dead = EraseSceneItem(c, id)) {
+                locked_changed |= (c.locked_ids.erase(id) != 0);
+                hidden_changed |= (c.hidden_ids.erase(id) != 0);
+                c.discarded_previews.push_back(std::move(*dead));
+                removed_any = true;
+            }
+        }
+        if (locked_changed) ++c.locked_revision;
+        if (hidden_changed) ++c.hidden_revision;
+        if (removed_any) ++c.scene_revision;
         ClearSelection(c);
+        const auto prev_names = c.group_names.size();
         PruneGroupNames(c.group_names,c.items);
+        if (c.group_names.size() != prev_names) ++c.names_revision;
         break;
     }
     case Action::clear:
-        c.restore_queue.clear(); c.spawn_selection.clear(); c.select_spawned = false; CancelPreview(c);
-        for (const auto& item : c.items) c.discarded_previews.push_back(item);
-        c.items.clear();
-        c.locked_ids.clear();
-        c.hidden_ids.clear();
-        c.group_names.clear();
+        c.restore_queue.clear(); c.spawn_selection.clear(); c.select_spawned = false; c.promoted_selected_id = 0; CancelPreview(c);
+        if (c.history.IsSparse()) {
+            c.items.ForEach([&](std::size_t, const LiveItem& item) { c.history.RecordBefore(item.id, item.item); });
+        }
+        c.items.ForEach([&](std::size_t, const LiveItem& item) {
+            if (!item.ism_managed) c.discarded_previews.push_back(item);
+        });
+        c.engine->DestroyAllIsmPools();
+        std::erase_if(c.discarded_previews, [](const LiveItem& item) { return item.ism_managed; });
+        c.items.Clear();
+        if (!c.locked_ids.empty()) { c.locked_ids.clear(); ++c.locked_revision; }
+        if (!c.hidden_ids.empty()) { c.hidden_ids.clear(); ++c.hidden_revision; }
+        if (!c.group_names.empty()) { c.group_names.clear(); ++c.names_revision; }
+        ++c.scene_revision;
         ClearSelection(c);
         Status(c, c.localizer.Text("status.cleared", "All objects created by this plugin have been removed"));
         break;
     case Action::save:
         if (c.blueprint_preview && c.blueprint_preview->placing) break;
-        c.saved.world = c.world_path; c.saved.items.clear(); c.saved.group_names = c.group_names;
-        for (const auto& item : c.items) c.saved.items.push_back(item.item);
+        c.saved.world = c.world_path; c.saved.items.clear(); c.saved.items.reserve(c.items.size()); c.saved.group_names = c.group_names;
+        c.items.ForEach([&](std::size_t, const LiveItem& item) { c.saved.items.push_back(item.item); });
         c.persistence.LayoutChanged(c.saved);
         Status(c, c.localizer.Text("status.saved", "Layout queued for saving; use Restore to place it again in this world"));
         break;
@@ -2370,14 +2765,25 @@ void ExecuteAction(Context& c, const Command& command) {
         if (!c.items.empty() || c.preview || c.blueprint_preview || !c.restore_queue.empty() || c.saved.world != c.world_path)
             throw std::runtime_error(c.localizer.Text("error.restore", "Clear placed objects and return to the saved world before restoring"));
         if (c.saved.items.size() > SceneLimit(c)) throw std::runtime_error(c.localizer.Text("error.limit","The scene object limit has been reached"));
+        c.items.Reserve(c.saved.items.size());
         c.restore_queue.assign(c.saved.items.begin(), c.saved.items.end()); c.spawn_selection.clear(); c.select_spawned = false;
-        c.group_names = c.saved.group_names;
+        // Group raw items by (asset, collision) so SpawnBatch feeds full same-mesh
+        // waves into AddInstances (up to 50x fewer AddInstances & HISM BVH rebuilds).
+        std::stable_sort(c.restore_queue.begin(), c.restore_queue.end(), [](const QueuedSpawn& a, const QueuedSpawn& b) {
+            if (a.item.asset != b.item.asset) return a.item.asset < b.item.asset;
+            return a.item.collision < b.item.collision;
+        });
+        c.group_names = c.saved.group_names; ++c.names_revision;
         break;
     case Action::stop_restore:
         c.restore_queue.clear();
         if (c.select_spawned) SetSelection(c,std::move(c.spawn_selection));
         c.select_spawned = false;
-        PruneGroupNames(c.group_names,c.items);
+        {
+            const auto prev_names = c.group_names.size();
+            PruneGroupNames(c.group_names,c.items);
+            if (c.group_names.size() != prev_names) ++c.names_revision;
+        }
         Status(c, c.localizer.Text("status.cancelled", "Restore stopped; completed placements have been kept"));
         break;
     case Action::select_screen:
@@ -2392,10 +2798,11 @@ void ExecuteAction(Context& c, const Command& command) {
         if (c.preview || c.blueprint_preview) break;
         const auto locked_groups = LockedGroups(c);
         std::vector<std::uint64_t> ids;
-        for (const auto& item : c.items) {
-            if (c.hidden_ids.contains(item.id) || c.locked_ids.contains(item.id) || (item.item.group && locked_groups.contains(item.item.group))) continue;
+        ids.reserve(c.items.size());
+        c.items.ForEach([&](std::size_t, const LiveItem& item) {
+            if (c.hidden_ids.contains(item.id) || c.locked_ids.contains(item.id) || (item.item.group && locked_groups.contains(item.item.group))) return;
             ids.push_back(item.id);
-        }
+        });
         SetSelection(c,std::move(ids));
         break;
     }
@@ -2404,17 +2811,19 @@ void ExecuteAction(Context& c, const Command& command) {
         std::string target_asset;
         const auto source_id = command.id ? command.id : (c.selected_ids.empty() ? std::uint64_t{} : c.selected_ids.front());
         if (source_id) {
-            for (const auto& item : c.items) if (item.id == source_id) { target_asset = item.item.asset; break; }
+            if (const auto* item = c.items.Find(source_id)) target_asset = item->item.asset;
         } else if (AssetPath(command.settings.asset)) {
             target_asset = command.settings.asset;
         }
         if (target_asset.empty()) break;
         const auto locked_groups = LockedGroups(c);
         std::vector<std::uint64_t> ids;
-        for (const auto& item : c.items) {
-            if (c.hidden_ids.contains(item.id) || c.locked_ids.contains(item.id) || (item.item.group && locked_groups.contains(item.item.group))) continue;
-            if (item.item.asset == target_asset) ids.push_back(item.id);
-        }
+        ids.reserve(c.items.AssetCount(target_asset));
+        c.items.ForEach([&](std::size_t, const LiveItem& item) {
+            if (item.item.asset != target_asset) return;
+            if (c.hidden_ids.contains(item.id) || c.locked_ids.contains(item.id) || (item.item.group && locked_groups.contains(item.item.group))) return;
+            ids.push_back(item.id);
+        });
         if (!ids.empty()) {
             const auto count_str = std::to_string(ids.size());
             const std::array args{std::string_view(count_str)};
@@ -2439,7 +2848,6 @@ void ExecuteAction(Context& c, const Command& command) {
             if (c.engine->Alive(assembly.root)) c.engine->Destroy(assembly.root);
             c.selection_assembly.reset();
         }
-        const std::unordered_set<std::uint64_t> sel(c.selected_ids.begin(), c.selected_ids.end());
         std::vector<Address> ignored;
         if (command.action == Action::naturalize_ground) {
             if (HasObjectHandles(c.player)) {
@@ -2448,12 +2856,10 @@ void ExecuteAction(Context& c, const Command& command) {
                     if (const auto actor = c.engine->Resolve(pawn)) ignored.push_back(actor);
                 }
             }
-            for (const auto& item : c.items) {
-                if (sel.contains(item.id)) {
-                    AppendIgnoredItemActors(*c.engine,item,ignored);
-                }
-            }
-            for (const auto& item : c.discarded_previews) AppendIgnoredItemActors(*c.engine,item,ignored);
+            GroundTraceIgnore ignore{*c.engine,ignored};
+            for (const auto id : c.selected_ids)
+                if (const auto* item = c.items.Find(id)) ignore(*item);
+            for (const auto& item : c.discarded_previews) ignore(item);
         }
         c.naturalize_rng ^= GetTickCount64() * 0x9e3779b97f4a7c15ull;
         if (!c.naturalize_rng) c.naturalize_rng = 0x9e3779b97f4a7c15ull;
@@ -2465,8 +2871,10 @@ void ExecuteAction(Context& c, const Command& command) {
             return static_cast<double>(value >> 11) * (1.0 / 9007199254740992.0);
         };
         std::size_t modified{};
-        for (auto& item : c.items) {
-            if (!sel.contains(item.id) || !c.engine->Alive(item)) continue;
+        for (const auto id : c.selected_ids) {
+            const auto idx = c.items.FindIndex(id);
+            if (!idx || !c.engine->Alive(c.items[*idx])) continue;
+            auto& item = MutableSceneItem(c, *idx);
             const Vector anchor = Finite(item.anchor) ? item.anchor : item.item.pose.position;
             if (command.action == Action::naturalize_ground) {
                 double top_z = item.corners[0][2], bottom_z = item.corners[0][2];
@@ -2484,6 +2892,7 @@ void ExecuteAction(Context& c, const Command& command) {
                 }
                 if (target.Valid() && !SamePose(target, item.item.pose)) {
                     c.engine->Move(item, target);
+                    c.items.UpdateSpatial(*idx);
                     ++modified;
                 }
             } else if (command.action == Action::naturalize_yaw) {
@@ -2491,6 +2900,7 @@ void ExecuteAction(Context& c, const Command& command) {
                 const auto rotated = editor::RotatedAround(item.item.pose, anchor, {0.0, 0.0, 1.0}, angle_rad);
                 if (rotated.Valid()) {
                     c.engine->Move(item, rotated);
+                    c.items.UpdateSpatial(*idx);
                     ++modified;
                 }
             } else if (command.action == Action::naturalize_scale) {
@@ -2503,6 +2913,7 @@ void ExecuteAction(Context& c, const Command& command) {
                 const auto scaled = editor::ScaledAround(item.item.pose, pivot, target_scale);
                 if (scaled.Valid()) {
                     c.engine->Move(item, scaled);
+                    c.items.UpdateSpatial(*idx);
                     ++modified;
                 }
             }
@@ -2541,11 +2952,19 @@ void ExecuteAction(Context& c, const Command& command) {
         if (c.selected_ids.size() > 1 && !InspectSelection(c.items,c.selected_ids).single_group) {
             const auto id = FreeGroup(c.items);
             if (!id) break;
-            CombineItems(c.items,c.selected_ids,id); c.group_names.erase(id);
+            for (const auto sel_id : c.selected_ids) {
+                if (const auto idx = c.items.FindIndex(sel_id)) {
+                    auto subs = c.items[*idx].item.subgroups;
+                    if (c.items[*idx].item.group) subs.push_back(c.items[*idx].item.group);
+                    SetItemGroups(c, *idx, id, std::move(subs));
+                }
+            }
+            c.group_names.erase(id);
             if (!command.group_name.empty() && command.group_name.size() <= 128) c.group_names[id] = command.group_name;
+            ++c.names_revision;
             const auto count = std::to_string(c.selected_ids.size()); const std::array args{std::string_view(count)};
             EditFeedback(c,c.localizer.Format("selection.grouped_feedback","Grouped {0} objects",args));
-            ++c.edit_revision;
+            ++c.edit_revision; ++c.scene_revision;
         } else if (c.selected_ids.empty() && c.selected_native_ids.size() > 1 &&
                    !NativeSelectionSingleGroup(c.native_edits, c.selected_native_ids)) {
             const auto group_id = c.next_native_group_id++;
@@ -2561,15 +2980,25 @@ void ExecuteAction(Context& c, const Command& command) {
                 const auto count_str = std::to_string(count);
                 const std::array args{std::string_view(count_str)};
                 EditFeedback(c, c.localizer.Format("native.grouped_feedback", "Grouped {0} native scene objects", args));
-                ++c.edit_revision; ++c.scene_revision;
+                ++c.edit_revision; ++c.scene_revision; ++c.native_revision;
             }
         }
         break;
     case Action::ungroup:
         if (InspectSelection(c.items,c.selected_ids).groups) {
-            UngroupItems(c.items,c.selected_ids); PruneGroupNames(c.group_names,c.items);
+            for (const auto sel_id : c.selected_ids) {
+                if (const auto idx = c.items.FindIndex(sel_id); idx && c.items[*idx].item.group) {
+                    auto subs = c.items[*idx].item.subgroups;
+                    const auto next_group = subs.empty() ? 0u : subs.back();
+                    if (!subs.empty()) subs.pop_back();
+                    SetItemGroups(c, *idx, next_group, std::move(subs));
+                }
+            }
+            const auto prev_names = c.group_names.size();
+            PruneGroupNames(c.group_names,c.items);
+            if (c.group_names.size() != prev_names) ++c.names_revision;
             EditFeedback(c,c.localizer.Text("selection.ungrouped_feedback","Ungrouped the selection"));
-            ++c.edit_revision;
+            ++c.edit_revision; ++c.scene_revision;
         } else if (c.selected_ids.empty() && NativeSelectionHasAnyGroup(c.native_edits, c.selected_native_ids)) {
             std::size_t count{};
             for (auto& edit : c.native_edits) {
@@ -2580,13 +3009,14 @@ void ExecuteAction(Context& c, const Command& command) {
             const auto count_str = std::to_string(count);
             const std::array args{std::string_view(count_str)};
             EditFeedback(c, c.localizer.Format("native.ungrouped_feedback", "Ungrouped {0} native scene objects", args));
-            ++c.edit_revision; ++c.scene_revision;
+            ++c.edit_revision; ++c.scene_revision; ++c.native_revision;
         }
         break;
     case Action::rename_group:
-        if (const auto group = command.id ? static_cast<std::uint32_t>(command.id) : InspectSelection(c.items,c.selected_ids).single_group; group && command.id <= MaximumGroups && !command.group_name.empty() && command.group_name.size() <= 128 &&
-            std::any_of(c.items.begin(),c.items.end(),[&](const auto& item) { return item.item.group == group || std::find(item.item.subgroups.begin(),item.item.subgroups.end(),group) != item.item.subgroups.end(); })) {
-            c.group_names[group] = command.group_name; ++c.edit_revision;
+        if (const auto group = command.id ? static_cast<std::uint32_t>(command.id) : InspectSelection(c.items,c.selected_ids).single_group;
+            group && command.id <= MaximumGroups && !command.group_name.empty() && command.group_name.size() <= 128 &&
+            c.items.IsGroupUsed(group)) {
+            c.group_names[group] = command.group_name; ++c.names_revision; ++c.edit_revision; ++c.scene_revision;
             EditFeedback(c,c.localizer.Text("selection.renamed_feedback","Group renamed"));
         }
         break;
@@ -2608,7 +3038,6 @@ void ExecuteAction(Context& c, const Command& command) {
         const auto target = DropTargetPose(point, normal, command.settings, command.settings.snap);
         auto cdata = command.custom_data;
         NormalizeCustomData(cdata);
-        c.items.reserve(c.items.size()+1);
         if (command.keep_preview) {
             Item spec{command.settings.asset, target, false};
             spec.furniture_class = command.furniture_class;
@@ -2617,18 +3046,20 @@ void ExecuteAction(Context& c, const Command& command) {
             try {
                 PositionOnSurface(*c.engine, item, target, normal);
                 CommitMeshPreview(c,item,command.settings.collision);
-                c.items.push_back(std::move(item)); ++c.edit_revision; ++c.scene_revision;
+                PushSceneItem(c, std::move(item)); ++c.edit_revision; ++c.scene_revision;
             } catch (...) { try { c.engine->Destroy(item); } catch (...) {} throw; }
         } else if (c.preview && c.preview->item.asset == command.settings.asset) {
             auto item = std::move(*c.preview); c.preview.reset();
+            std::uint64_t id{};
             try {
                 if (item.item.custom_data != cdata) c.engine->SetCustomData(item, cdata);
                 PositionOnSurface(*c.engine, item, target, normal);
                 CommitMeshPreview(c,item,command.settings.collision,item.item.hidden);
                 item.id = c.next_id++;
-                c.items.push_back(std::move(item));
+                id = item.id;
+                PushSceneItem(c, std::move(item));
             } catch (...) { try { c.engine->Destroy(item); } catch (...) {} throw; }
-            const auto id = c.items.back().id; ++c.edit_revision; ++c.scene_revision;
+            ++c.edit_revision; ++c.scene_revision;
             const std::array hits{id}; Select(c,hits,SelectionMode::replace,id);
         } else {
             CancelPreview(c);
@@ -2639,7 +3070,7 @@ void ExecuteAction(Context& c, const Command& command) {
             try {
                 PositionOnSurface(*c.engine, item, target, normal);
                 CommitMeshPreview(c,item,command.settings.collision);
-                const auto id = item.id; c.items.push_back(std::move(item)); ++c.edit_revision; ++c.scene_revision;
+                const auto id = item.id; PushSceneItem(c, std::move(item)); ++c.edit_revision; ++c.scene_revision;
                 const std::array hits{id}; Select(c,hits,SelectionMode::replace,id);
             } catch (...) { try { c.engine->Destroy(item); } catch (...) {} throw; }
         }
@@ -2659,7 +3090,7 @@ void ExecuteAction(Context& c, const Command& command) {
             break;
         }
         if (!c.player_teleport || !c.player_teleport->teleport) {
-            c.player_teleport = Query<AnomalyNtePlayerTeleportServiceV1>(c.host, ANOMALY_NTE_PLAYER_TELEPORT_SERVICE_V1_ID,
+            c.player_teleport = anomaly::sdk::Host(c.host).QuerySized<AnomalyNtePlayerTeleportServiceV1>(ANOMALY_NTE_PLAYER_TELEPORT_SERVICE_V1_ID,
                 offsetof(AnomalyNtePlayerTeleportServiceV1, teleport) + sizeof(AnomalyNtePlayerTeleportServiceV1::teleport));
         }
         if (!c.player_teleport || !c.player_teleport->teleport) {
@@ -2768,7 +3199,7 @@ void ExecuteAction(Context& c, const Command& command) {
         PruneUnmodifiedNative(c);
         c.ground_cache = {};
         c.editor_frame.store({});
-        ++c.edit_revision; ++c.scene_revision;
+        ++c.edit_revision; ++c.scene_revision; ++c.native_revision;
         if (changed == 1) {
             EditFeedback(c, next_hidden
                 ? c.localizer.Text("native.hidden_feedback", "Native scene object hidden")
@@ -2869,7 +3300,7 @@ void ExecuteAction(Context& c, const Command& command) {
         if (moved) {
             c.ground_cache = {};
             c.editor_frame.store({});
-            ++c.edit_revision; ++c.scene_revision;
+            ++c.edit_revision; ++c.scene_revision; ++c.native_revision;
         }
         break;
     }
@@ -2900,7 +3331,7 @@ void ExecuteAction(Context& c, const Command& command) {
                 c.engine->MoveNative(*found, command.pose, true);
                 c.ground_cache = {};
                 c.editor_frame.store({});
-                ++c.edit_revision; ++c.scene_revision;
+                ++c.edit_revision; ++c.scene_revision; ++c.native_revision;
             }
         } else {
             const Pose root_start = NativeSelectionPose(c);
@@ -2928,7 +3359,7 @@ void ExecuteAction(Context& c, const Command& command) {
             }
             c.ground_cache = {};
             c.editor_frame.store({});
-            ++c.edit_revision; ++c.scene_revision;
+            ++c.edit_revision; ++c.scene_revision; ++c.native_revision;
         }
         break;
     }
@@ -2952,7 +3383,7 @@ void ExecuteAction(Context& c, const Command& command) {
             else ++unsupported;
         }
         if (updated > 0) {
-            ++c.edit_revision; ++c.scene_revision;
+            ++c.edit_revision; ++c.scene_revision; ++c.native_revision;
             const auto count_str = std::to_string(updated);
             const std::array args{std::string_view(count_str)};
             EditFeedback(c, command.custom_data_index < 0 || command.reset_color_slot
@@ -3035,6 +3466,7 @@ void Execute(Context& c,const Command& command) {
     if (!HistoryBatch(c) && !command.color_gesture) FinishEdit(c);
 }
 #include "mcp_tools.hpp"
+#include "terrain_editor.hpp"
 #include "inspection.hpp"
 #include "camera_bridge.hpp"
 bool AdvanceBlueprint(Context& c) {
@@ -3048,26 +3480,40 @@ bool AdvanceBlueprint(Context& c) {
                 if (!EnsureItemAssets(c,item.item)) return false;
                 PromoteFurniture(c,item,group.blueprint->items[group.committed].collision,
                     group.blueprint->items[group.committed].hidden,FurniturePolicy::strict,group.keep_root ? &group.root : nullptr);
+            } else if (item.ism_managed) {
+                const bool want_col = group.blueprint->items[group.committed].collision;
+                const bool want_hidden = group.blueprint->items[group.committed].hidden;
+                if (want_hidden) {
+                    item.item.collision = want_col;
+                    c.engine->SetHidden(item, true);
+                } else {
+                    c.engine->SetCollision(item, want_col);
+                }
             } else {
                 if (!group.keep_root) c.engine->Detach(item);
                 c.engine->SetCollision(item,group.blueprint->items[group.committed].collision);
             }
             item.id = c.next_id++; item.item.group = group.placement_groups[group.committed]; item.item.subgroups = group.placement_subgroups[group.committed];
             item.item.locked = group.blueprint->items[group.committed].locked;
-            if (item.item.locked) c.locked_ids.insert(item.id);
+            const auto placed_id = item.id;
+            if (item.item.locked && c.locked_ids.insert(placed_id).second) ++c.locked_revision;
             if (group.blueprint->items[group.committed].hidden) {
-                if (item.item.furniture_class.empty()) c.engine->SetHidden(item, true);
-                c.hidden_ids.insert(item.id);
+                if (item.item.furniture_class.empty() && !item.ism_managed) c.engine->SetHidden(item, true);
+                if (c.hidden_ids.insert(placed_id).second) ++c.hidden_revision;
             }
-            group.placed_ids.push_back(item.id);
-            c.items.push_back(std::move(item)); ++group.committed; ++c.edit_revision; ++c.scene_revision;
+            if (!item.ism_managed && item.item.furniture_class.empty()) c.engine->DemoteToIsm(item);
+            group.placed_ids.push_back(placed_id);
+            PushSceneItem(c, std::move(item)); ++group.committed; ++c.edit_revision; ++c.scene_revision;
             if (group.committed == group.items.size()) {
                 if (group.keep_root && group.placed_ids.size() > 1) AdoptSelection(c,std::move(group.root),std::move(group.placed_ids));
                 else {
                     if (group.keep_root) c.engine->Detach(c.items.back());
                     c.engine->Destroy(group.root); SetSelection(c,std::move(group.placed_ids));
                 }
-                c.group_names.insert(group.placement_names.begin(),group.placement_names.end());
+                if (!group.placement_names.empty()) {
+                    c.group_names.insert(group.placement_names.begin(),group.placement_names.end());
+                    ++c.names_revision;
+                }
                 c.blueprint_preview.reset();
                 FinishEdit(c);
             }
@@ -3077,7 +3523,8 @@ bool AdvanceBlueprint(Context& c) {
             // light rig are needed only when promotion creates the real actor.
             if (!EnsureMeshAssets(c,local,true)) return false;
             auto item = local; item.pose = group.ItemPose(group.items.size());
-            auto live = c.engine->Spawn(item,0,true);
+            const bool prefer_ism = group.blueprint->items.size() > 64;
+            auto live = c.engine->Spawn(item,0,true,true,prefer_ism);
             try { c.engine->Attach(live,group.root); group.Include(live); group.items.push_back(std::move(live)); }
             catch (...) { c.engine->Destroy(live); throw; }
         } else return false;
@@ -3088,8 +3535,102 @@ void TickBlueprint(Context& c) {
     const auto settings = c.editor_settings.load();
     const auto speed = settings ? settings->blueprint_load_speed : c.preview_settings.blueprint_load_speed;
     const auto deadline = std::chrono::steady_clock::now()+std::chrono::duration<double,std::milli>(5*speed);
-    const auto maximum = static_cast<unsigned>(std::ceil(10*speed));
-    for (unsigned count = 0; count < maximum && AdvanceBlueprint(c); ++count)
+    const auto maximum = static_cast<unsigned>(std::ceil(512*speed));
+    unsigned count = 0;
+    // Fast batched HISM preview spawning: submit up to 256 ready items per AddInstances wave.
+    while (count < maximum && c.blueprint_preview && !c.blueprint_preview->placing &&
+           c.blueprint_preview->blueprint->items.size() > 64 &&
+           c.blueprint_preview->items.size() < c.blueprint_preview->blueprint->items.size()) {
+        auto& group = *c.blueprint_preview;
+        const std::size_t rem = std::min<std::size_t>({maximum - count, 256, group.blueprint->items.size() - group.items.size()});
+        std::vector<Engine::BatchSpawnSpec> batch;
+        batch.reserve(rem);
+        try {
+            for (std::size_t k = 0; k < rem; ++k) {
+                const auto& local = group.blueprint->items[group.items.size() + k];
+                if (!c.engine->CanUseIsm(local, false)) break;
+                if (!EnsureMeshAssets(c, local, true)) break;
+                auto item = local;
+                item.pose = group.ItemPose(group.items.size() + k);
+                batch.push_back({std::move(item), 0, true});
+            }
+            if (batch.size() < 2) break;
+            auto spawned = c.engine->SpawnBatch(batch);
+            Engine::SpawnRollback rollback{*c.engine, spawned};
+            for (auto& live : spawned) {
+                c.engine->Attach(live, group.root);
+                group.Include(live);
+                group.items.push_back(std::move(live));
+                rollback.TakeOne();
+            }
+            count += static_cast<unsigned>(spawned.size());
+        } catch (const std::exception& error) {
+            c.blueprint_error = error.what();
+            CancelPreview(c);
+            return;
+        }
+        if (std::chrono::steady_clock::now() >= deadline) break;
+    }
+    // Fast batched HISM blueprint commit: detach preview slots + AddInstances in waves of 512.
+    while (count < maximum && c.blueprint_preview && c.blueprint_preview->placing &&
+           c.blueprint_preview->committed < c.blueprint_preview->items.size()) {
+        auto& group = *c.blueprint_preview;
+        const auto limit = SceneLimit(c);
+        const std::size_t room = c.items.size() < limit ? (limit - c.items.size()) : 0;
+        const std::size_t rem = std::min<std::size_t>({maximum - count, 512, group.items.size() - group.committed, room});
+        std::vector<LiveItem*> batch_items;
+        std::vector<std::uint8_t> want_cols, want_hiddens;
+        batch_items.reserve(rem); want_cols.reserve(rem); want_hiddens.reserve(rem);
+        for (std::size_t k = 0; k < rem; ++k) {
+            auto& item = group.items[group.committed + k];
+            if (!item.ism_managed || !item.item.furniture_class.empty()) break;
+            batch_items.push_back(&item);
+            want_cols.push_back(group.blueprint->items[group.committed + k].collision ? 1u : 0u);
+            want_hiddens.push_back(group.blueprint->items[group.committed + k].hidden ? 1u : 0u);
+        }
+        if (batch_items.size() < 2) break;
+        try {
+            c.engine->BatchCommitBlueprintIsm(batch_items, want_cols, want_hiddens);
+            bool locked_changed{}, hidden_changed{};
+            for (std::size_t k = 0; k < batch_items.size(); ++k) {
+                const std::size_t gi = group.committed;
+                auto& item = group.items[gi];
+                item.id = c.next_id++;
+                item.item.group = group.placement_groups[gi];
+                item.item.subgroups = group.placement_subgroups[gi];
+                item.item.locked = group.blueprint->items[gi].locked;
+                const auto placed_id = item.id;
+                if (item.item.locked) locked_changed |= c.locked_ids.insert(placed_id).second;
+                if (want_hiddens[k]) hidden_changed |= c.hidden_ids.insert(placed_id).second;
+                group.placed_ids.push_back(placed_id);
+                PushSceneItem(c, std::move(item));
+                ++group.committed;
+            }
+            if (locked_changed) ++c.locked_revision;
+            if (hidden_changed) ++c.hidden_revision;
+            ++c.edit_revision; ++c.scene_revision;
+            count += static_cast<unsigned>(batch_items.size());
+            if (group.committed == group.items.size()) {
+                if (group.keep_root && group.placed_ids.size() > 1) AdoptSelection(c,std::move(group.root),std::move(group.placed_ids));
+                else {
+                    if (group.keep_root) c.engine->Detach(c.items.back());
+                    c.engine->Destroy(group.root); SetSelection(c,std::move(group.placed_ids));
+                }
+                if (!group.placement_names.empty()) {
+                    c.group_names.insert(group.placement_names.begin(),group.placement_names.end());
+                    ++c.names_revision;
+                }
+                c.blueprint_preview.reset();
+                FinishEdit(c);
+            }
+        } catch (const std::exception& error) {
+            c.blueprint_error = error.what();
+            CancelPreview(c);
+            return;
+        }
+        if (std::chrono::steady_clock::now() >= deadline) break;
+    }
+    for (; count < maximum && AdvanceBlueprint(c); ++count)
         if (std::chrono::steady_clock::now() >= deadline) break;
 }
 void ShowEditorToolbar(Context& c) {
@@ -3207,7 +3748,7 @@ void SyncFreeCamera(Context& c, Handle controller, Handle pawn) {
     const bool want = !c.external_camera && intent && intent->active && Same(intent->world, c.world) && c.editor_interactive.load() && intent->pose.Valid();
     if (want) {
         if (c.free_cam_failed) return;
-        if (!c.camera_control.Request(anomaly::plugins::CameraPriority::Creative)) {
+        if (!c.camera_control.Request(kCameraPriority)) {
             // Keep our intent pending while a higher-priority camera has the view.
             RetireFreeCamera(c);
             return;
@@ -3234,7 +3775,7 @@ void SyncFreeCamera(Context& c, Handle controller, Handle pawn) {
             c.free_cam_pawn = pawn;
             if (intent->stream) {
                 if (!c.streaming_source || !c.streaming_source->set_override || !c.streaming_source->clear_override) {
-                    c.streaming_source = Query<AnomalyUe5StreamingSourceServiceV1>(c.host, ANOMALY_UE5_STREAMING_SOURCE_SERVICE_V1_ID);
+                    c.streaming_source = anomaly::sdk::Host(c.host).QuerySized<AnomalyUe5StreamingSourceServiceV1>(ANOMALY_UE5_STREAMING_SOURCE_SERVICE_V1_ID);
                 }
                 const auto now = GetTickCount64();
                 if (c.streaming_source && c.streaming_source->set_override &&
@@ -3279,20 +3820,21 @@ AnomalyStatusV1 ANOMALY_CALL Load(const AnomalyHostApiV1* host, void** output) n
         auto c = std::make_unique<Context>(); c->host = host; c->localizer = anomaly::sdk::Localizer(host);
         if (!c->camera_control.Initialize(host)) return {ANOMALY_STATUS_V1_UNAVAILABLE};
         c->names = std::make_unique<CatalogNames>(c->localizer);
-        c->core = Query<AnomalyCoreServiceV1>(host, ANOMALY_CORE_SERVICE_V1_ID);
-        c->framework = Query<AnomalyUe5FrameworkServiceV1>(host, ANOMALY_UE5_FRAMEWORK_SERVICE_V1_ID);
-        c->session = Query<AnomalyNteSessionServiceV1>(host, ANOMALY_NTE_SESSION_SERVICE_V1_ID);
-        c->input = Query<AnomalyInputServiceV1>(host, ANOMALY_INPUT_SERVICE_V1_ID);
-        c->player = Query<AnomalyNtePlayerServiceV1>(host, ANOMALY_NTE_PLAYER_SERVICE_V1_ID,
+        const anomaly::sdk::Host services(host);
+        c->core = services.QuerySized<AnomalyCoreServiceV1>(ANOMALY_CORE_SERVICE_V1_ID);
+        c->framework = services.QuerySized<AnomalyUe5FrameworkServiceV1>(ANOMALY_UE5_FRAMEWORK_SERVICE_V1_ID);
+        c->session = services.QuerySized<AnomalyNteSessionServiceV1>(ANOMALY_NTE_SESSION_SERVICE_V1_ID);
+        c->input = services.QuerySized<AnomalyInputServiceV1>(ANOMALY_INPUT_SERVICE_V1_ID);
+        c->player = services.QuerySized<AnomalyNtePlayerServiceV1>(ANOMALY_NTE_PLAYER_SERVICE_V1_ID,
             offsetof(AnomalyNtePlayerServiceV1, camera_snapshot) + sizeof(AnomalyNtePlayerServiceV1::camera_snapshot));
-        c->streaming_source = Query<AnomalyUe5StreamingSourceServiceV1>(host, ANOMALY_UE5_STREAMING_SOURCE_SERVICE_V1_ID);
-        c->game_lifecycle = Query<AnomalyGameLifecycleServiceV1>(host, ANOMALY_GAME_LIFECYCLE_SERVICE_V1_ID);
-        c->player_teleport = Query<AnomalyNtePlayerTeleportServiceV1>(host, ANOMALY_NTE_PLAYER_TELEPORT_SERVICE_V1_ID,
+        c->streaming_source = services.QuerySized<AnomalyUe5StreamingSourceServiceV1>(ANOMALY_UE5_STREAMING_SOURCE_SERVICE_V1_ID);
+        c->game_lifecycle = services.QuerySized<AnomalyGameLifecycleServiceV1>(ANOMALY_GAME_LIFECYCLE_SERVICE_V1_ID);
+        c->player_teleport = services.QuerySized<AnomalyNtePlayerTeleportServiceV1>(ANOMALY_NTE_PLAYER_TELEPORT_SERVICE_V1_ID,
             offsetof(AnomalyNtePlayerTeleportServiceV1, teleport) + sizeof(AnomalyNtePlayerTeleportServiceV1::teleport));
-        const auto* objects = Query<AnomalyUe5ObjectsServiceV1>(host, ANOMALY_UE5_OBJECTS_SERVICE_V1_ID);
-        const auto* names = Query<AnomalyUe5NamesServiceV1>(host, ANOMALY_UE5_NAMES_SERVICE_V1_ID);
-        c->render.textures.SetService(Query<AnomalyTextureServiceV1>(host,ANOMALY_TEXTURE_SERVICE_V1_ID),
-            Query<AnomalyGpuTextureServiceV1>(host,ANOMALY_GPU_TEXTURE_SERVICE_V1_ID,
+        const auto* objects = services.QuerySized<AnomalyUe5ObjectsServiceV1>(ANOMALY_UE5_OBJECTS_SERVICE_V1_ID);
+        const auto* names = services.QuerySized<AnomalyUe5NamesServiceV1>(ANOMALY_UE5_NAMES_SERVICE_V1_ID);
+        c->render.textures.SetService(services.QuerySized<AnomalyTextureServiceV1>(ANOMALY_TEXTURE_SERVICE_V1_ID),
+            services.QuerySized<AnomalyGpuTextureServiceV1>(ANOMALY_GPU_TEXTURE_SERVICE_V1_ID,
                 offsetof(AnomalyGpuTextureServiceV1,request_shared_d3d12)+sizeof(AnomalyGpuTextureServiceV1::request_shared_d3d12)),c->core);
         try {
             if (!c->core || !c->core->read_memory || !c->framework || !c->framework->is_game_thread ||
@@ -3318,7 +3860,7 @@ AnomalyStatusV1 ANOMALY_CALL Start(void* raw) noexcept {
             if (status.code != ANOMALY_STATUS_V1_OK) return status;
         }
         if (c.engine && !c.ahud_subscription.id) {
-            c.ahud = Query<AnomalyUe5AhudServiceV1>(c.host,ANOMALY_UE5_AHUD_SERVICE_V1_ID);
+            c.ahud = anomaly::sdk::Host(c.host).QuerySized<AnomalyUe5AhudServiceV1>(ANOMALY_UE5_AHUD_SERVICE_V1_ID);
             if (!c.ahud || !c.ahud->subscribe || !c.ahud->unsubscribe)
                 return {ANOMALY_STATUS_V1_UNAVAILABLE,0,StringView("World editor requires the native AHUD projection")};
             const auto status = c.ahud->subscribe(c.ahud->user,DrawAhud,&c,&c.ahud_subscription);
@@ -3336,7 +3878,7 @@ AnomalyStatusV1 ANOMALY_CALL Start(void* raw) noexcept {
         std::copy(document.settings.asset.begin(), document.settings.asset.end(), c.render.asset);
         std::copy(document.settings.blueprint_file.begin(),document.settings.blueprint_file.end(),c.render.blueprint_file);
         ExpandFolderAncestors(c.render.expanded_folders, document.settings.folder);
-        c.window = Query<AnomalyWindowServiceV1>(c.host, ANOMALY_WINDOW_SERVICE_V1_ID);
+        c.window = anomaly::sdk::Host(c.host).QuerySized<AnomalyWindowServiceV1>(ANOMALY_WINDOW_SERVICE_V1_ID);
         if (c.window && c.window->register_window && c.window->set_open && c.window->begin && c.window->end && c.window->state) {
             AnomalyWindowSpecV1 spec{sizeof(spec)};
             const auto title = c.localizer.Text("window.title", "CreativeMode");
@@ -3366,6 +3908,7 @@ void ResetWorldRequests(Context& c) {
     c.waiting_command.reset();
     std::scoped_lock lock(c.requests_mutex);
     c.requests.clear();
+    c.terrain_input.clear();
 }
 AnomalyStatusV1 ANOMALY_CALL Stop(void* raw, std::uint32_t) noexcept {
     if (!raw) return {ANOMALY_STATUS_V1_INVALID_ARGUMENT, 0, {}};
@@ -3414,7 +3957,7 @@ void ANOMALY_CALL Update(void* raw, double delta) noexcept {
         AnomalyNteSessionSnapshotV1 session{sizeof(session)};
         const bool session_ready = c.session->snapshot(c.session->user, &session).code == 0 &&
             session.state == ANOMALY_NTE_SESSION_V1_WORLD_READY && session.world.id;
-        c.player = Query<AnomalyNtePlayerServiceV1>(c.host, ANOMALY_NTE_PLAYER_SERVICE_V1_ID,
+        c.player = anomaly::sdk::Host(c.host).QuerySized<AnomalyNtePlayerServiceV1>(ANOMALY_NTE_PLAYER_SERVICE_V1_ID,
             offsetof(AnomalyNtePlayerServiceV1, camera_snapshot) + sizeof(AnomalyNtePlayerServiceV1::camera_snapshot));
         Handle pawn{},controller{},world{};
         if (session_ready && HasObjectHandles(c.player) &&
@@ -3423,16 +3966,21 @@ void ANOMALY_CALL Update(void* raw, double delta) noexcept {
         }
         const bool ready = world.id != 0;
         const bool world_changed = !Same(world, c.world);
-        if (world_changed) { camera_bridge::Stop(c); StopFreeCamera(c); RestoreTrackedNative(c); }
+        if (world_changed) { camera_bridge::Stop(c); StopFreeCamera(c); RestoreTrackedNative(c); c.puddle_check_in = 0; }
         c.engine->SetWorld(world,controller);
         if (world_changed) {
             if (c.mcp) c.mcp->ResetGuide();
-            c.items.clear(); c.preview.reset(); c.restore_queue.clear();
+            c.items.Clear(); c.preview.reset(); c.restore_queue.clear();
             c.renewals = {}; c.renewal_cursor = 0; c.renew_in = 0;
             c.blueprint_preview.reset(); c.discarded_previews.clear(); c.blueprint_error.clear();
-            c.selection_assembly.reset(); c.selected_ids.clear(); c.spawn_selection.clear(); c.select_spawned = false; c.duplicate_chain = {}; c.drag_clone = {};
+            c.selection_assembly.reset(); c.selected_ids.clear(); c.selected_set.clear(); c.promoted_selected_id = 0;
+            c.published_selected_ids = std::make_shared<const std::vector<std::uint64_t>>();
+            c.published_selected_set = std::make_shared<const std::unordered_set<std::uint64_t>>();
+            c.spawn_selection.clear(); c.select_spawned = false; c.duplicate_chain = {}; c.drag_clone = {};
             c.history.Clear(); c.history_replay.reset(); c.edit_feedback.clear(); c.feedback_until = 0;
+            c.terrain_editor = {};
             c.group_names.clear(); c.locked_ids.clear(); c.hidden_ids.clear();
+            ++c.names_revision; ++c.locked_revision; ++c.hidden_revision; ++c.native_revision;
             c.native_edits.clear(); c.selected_native_ids.clear(); c.native_drag = {}; c.native_drag_clone = {}; c.next_native_group_id = 1;
             c.load_anchor = {}; c.loading_path.clear(); c.asset_inspection_timeout.clear(); c.asset_inspection_loading = false; c.world = world; c.world_path.clear();
             c.free_cam_failed = false; c.free_cam_intent.store({});
@@ -3451,6 +3999,16 @@ void ANOMALY_CALL Update(void* raw, double delta) noexcept {
             Status(c, c.localizer.Text("status.ready", "Ready to place objects in the current world"));
         }
         if (!c.bindings_valid) { if (c.mcp) c.mcp->Tick(); Publish(c); return; }
+        if (const auto settings = c.editor_settings.load()) {
+            if (!settings->disable_puddles) c.puddle_check_in = 0;
+            if (c.puddle_check_in > 0) c.puddle_check_in -= delta;
+            else try { c.engine->SyncPuddles(settings->disable_puddles); }
+            catch (const std::exception& e) {
+                // Avoid a full actor lookup every frame while the weather actor is absent.
+                c.puddle_check_in = 1;
+                Status(c,e.what(),true);
+            }
+        }
         c.camera = {sizeof(c.camera)};
         c.camera_valid = c.player && c.player->camera_snapshot &&
             c.player->camera_snapshot(c.player->user, &c.camera).code == 0 &&
@@ -3466,14 +4024,18 @@ void ANOMALY_CALL Update(void* raw, double delta) noexcept {
                 c.player_position = {ps.position[0], ps.position[1], ps.position[2]};
             }
         }
-        if (!c.streaming_source) c.streaming_source = Query<AnomalyUe5StreamingSourceServiceV1>(c.host, ANOMALY_UE5_STREAMING_SOURCE_SERVICE_V1_ID);
+        if (!c.streaming_source) c.streaming_source = anomaly::sdk::Host(c.host).QuerySized<AnomalyUe5StreamingSourceServiceV1>(ANOMALY_UE5_STREAMING_SOURCE_SERVICE_V1_ID);
         if (!c.player_teleport) {
-            c.player_teleport = Query<AnomalyNtePlayerTeleportServiceV1>(c.host, ANOMALY_NTE_PLAYER_TELEPORT_SERVICE_V1_ID,
+            c.player_teleport = anomaly::sdk::Host(c.host).QuerySized<AnomalyNtePlayerTeleportServiceV1>(ANOMALY_NTE_PLAYER_TELEPORT_SERVICE_V1_ID,
                 offsetof(AnomalyNtePlayerTeleportServiceV1, teleport) + sizeof(AnomalyNtePlayerTeleportServiceV1::teleport));
         }
         SyncFreeCamera(c, controller, pawn);
         camera_bridge::Tick(c);
-        c.engine->SetSceneSize(c.items.size()+c.restore_queue.size()+(c.blueprint_preview ? c.blueprint_preview->items.size()-c.blueprint_preview->committed : 0));
+        // Preview actors remain leased while the blueprint is prepared. Include
+        // all not-yet-created items so early batches do not expire before the
+        // final batch has loaded.
+        c.engine->SetSceneSize(c.items.size()+c.restore_queue.size()+(c.blueprint_preview ?
+            c.blueprint_preview->blueprint->items.size()-c.blueprint_preview->committed : 0));
         if (c.mcp) c.mcp->Tick();
         if (c.assets.State()->phase == AssetCatalog::Phase::Prepare) c.assets.Prepare(*c.engine);
         const auto asset_state = c.assets.State();
@@ -3485,35 +4047,41 @@ void ANOMALY_CALL Update(void* raw, double delta) noexcept {
         }
         c.catalog = asset_state->assets;
         c.scanning = asset_state->phase != AssetCatalog::Phase::Ready && asset_state->phase != AssetCatalog::Phase::Failed;
-        if (std::isfinite(delta) && delta > 0 && !c.items.empty()) {
-            const auto renewals = c.renewals.Due(c.items.size(),c.scene_revision,c.editor_interactive.load(),delta);
+        if (std::isfinite(delta) && delta > 0 && c.items.ActorCount() > 0) {
+            const auto actor_count = c.items.ActorCount();
+            const auto renewals = c.renewals.Due(actor_count,c.scene_revision,c.editor_interactive.load(),delta,true,c.items.FurnitureCount() != 0);
             const auto deadline = std::chrono::steady_clock::now()+std::chrono::milliseconds(2);
-            for (std::size_t i = 0; i < renewals && !c.items.empty(); ++i) {
+            for (std::size_t i = 0; i < renewals && c.items.ActorCount() > 0; ++i) {
+                if (c.renewal_cursor >= c.items.ActorCount()) c.renewal_cursor = 0;
+                const auto index = c.items.ActorIndex(c.renewal_cursor);
+                const auto& item = c.items[index];
                 c.renewals.credit -= 1;
-                if (c.renewal_cursor >= c.items.size()) c.renewal_cursor = 0;
-                const auto& item = c.items[c.renewal_cursor];
-                if (c.engine->Alive(item)) {
-                    ++c.renewal_cursor;
-                    try {
-                        c.engine->Renew(item);
-                        c.renewals.Renewed(item.primary_component.id != 0);
-                    } catch (const std::exception& error) {
-                        c.renewals.checked = 0;
-                        if (c.engine->Faulted()) throw;
-                        Status(c,error.what(),true);
+                try {
+                    if (c.engine->AliveAndRenew(item)) {
+                        const bool is_furniture = item.primary_component.id != 0;
+                        ++c.renewal_cursor;
+                        c.renewals.Renewed(is_furniture);
+                    } else {
+                        const auto id = item.id;
+                        c.items.EraseAt(index);
+                        if (c.promoted_selected_id == id) c.promoted_selected_id = 0;
+                        if (c.locked_ids.erase(id)) ++c.locked_revision;
+                        if (c.hidden_ids.erase(id)) ++c.hidden_revision;
+                        ++c.edit_revision; ++c.scene_revision;
+                        if (c.selected_set.contains(id)) { auto ids = c.selected_ids; std::erase(ids,id); SetSelection(c,std::move(ids)); }
                     }
-                }
-                else {
-                    const auto id = item.id;
-                    if (c.renewal_cursor+1 != c.items.size()) c.items[c.renewal_cursor] = std::move(c.items.back());
-                    c.items.pop_back(); c.locked_ids.erase(id); c.hidden_ids.erase(id); ++c.edit_revision; ++c.scene_revision;
-                    if (Contains(c.selected_ids,id)) { auto ids = c.selected_ids; std::erase(ids,id); SetSelection(c,std::move(ids)); }
+                } catch (const std::exception& error) {
+                    ++c.renewal_cursor;
+                    c.renewals.checked = 0;
+                    if (c.engine->Faulted()) throw;
+                    Status(c,error.what(),true);
                 }
                 if (std::chrono::steady_clock::now() >= deadline) break;
             }
         }
         if (std::isfinite(delta) && delta > 0) c.renew_in -= delta;
         if (c.renew_in <= 0) {
+            c.engine->RenewIsmPools();
             if (c.selection_assembly) {
                 if (c.engine->Alive(c.selection_assembly->root)) c.engine->Renew(c.selection_assembly->root);
                 else c.selection_assembly->retiring = true;
@@ -3541,10 +4109,12 @@ void ANOMALY_CALL Update(void* raw, double delta) noexcept {
             for (std::size_t i = 0; i < count; ++i) {
                 group.renewal_credit -= 1;
                 if (group.renewal_cursor < group.committed || group.renewal_cursor >= group.items.size()) group.renewal_cursor = group.committed;
-                c.engine->Renew(group.items[group.renewal_cursor++]);
+                const auto& preview_item = group.items[group.renewal_cursor++];
+                if (!preview_item.ism_managed) c.engine->Renew(preview_item);
                 if (std::chrono::steady_clock::now() >= deadline) break;
             }
         }
+        TickTerrainEditor(c,controller,pawn);
         if (const auto edit = c.drag_intent.exchange({})) ApplyTransformIntent(c,*edit);
         if (auto drop_preview = c.drop_preview_intent.load()) {
             try { ApplyDropPreview(c,*drop_preview); }
@@ -3564,6 +4134,7 @@ void ANOMALY_CALL Update(void* raw, double delta) noexcept {
             command = std::move(c.requests.front()); c.requests.pop_front();
         } }
         if (command && !c.history_replay) {
+            if (c.terrain_editor.down) FinishTerrainStroke(c);
             if (command->action == Action::cancel || command->action == Action::clear) c.waiting_command.reset();
             if ((command->action == Action::preview || command->action == Action::drop_asset) && c.blueprint_preview) CancelPreview(c);
             const bool needs_asset = command->action == Action::preview || command->action == Action::drop_asset ||
@@ -3595,14 +4166,61 @@ void ANOMALY_CALL Update(void* raw, double delta) noexcept {
                 auto completed = std::move(pending); c.waiting_command.reset(); Execute(c,completed);
             }
         } else if (!command && !c.restore_queue.empty()) {
-            auto& entry = c.restore_queue.front();
-            try {
-                if (EnsurePlacementAssets(c,entry.item,entry.furniture_policy)) {
-                    const auto id = AddQueued(c,entry,pawn);
-                    if (c.select_spawned) c.spawn_selection.push_back(id);
-                    c.restore_queue.pop_front();
+            const auto settings = c.editor_settings.load();
+            const auto speed = settings ? settings->blueprint_load_speed : c.preview_settings.blueprint_load_speed;
+            const auto restore_deadline = std::chrono::steady_clock::now() + std::chrono::duration<double, std::milli>(5 * speed);
+            const auto restore_max = static_cast<unsigned>(std::ceil(512 * speed));
+            const auto limit = SceneLimit(c);
+            unsigned count = 0;
+            while (count < restore_max && !c.restore_queue.empty()) {
+                // Fast batched HISM spawning for consecutive ready raw ISM items.
+                const std::size_t room = c.items.size() < limit ? (limit - c.items.size()) : 0;
+                const std::size_t cap = std::min<std::size_t>({restore_max - count, 256, c.restore_queue.size(), room});
+                std::vector<Engine::BatchSpawnSpec> batch;
+                if (cap >= 2) {
+                    batch.reserve(cap);
+                    for (std::size_t k = 0; k < cap; ++k) {
+                        auto& entry = c.restore_queue[k];
+                        if (entry.mode != SpawnMode::raw || !entry.item.furniture_class.empty() || !c.engine->CanUseIsm(entry.item, false)) break;
+                        try {
+                            if (!EnsurePlacementAssets(c, entry.item, entry.furniture_policy)) break;
+                        } catch (...) { c.restore_queue.clear(); c.duplicate_chain = {}; throw; }
+                        batch.push_back({entry.item, c.next_id + k, false});
+                    }
                 }
-            } catch (...) { c.restore_queue.clear(); c.duplicate_chain = {}; throw; }
+                if (batch.size() >= 2) {
+                    try {
+                        auto spawned = c.engine->SpawnBatch(batch);
+                        Engine::SpawnRollback rollback{*c.engine, spawned};
+                        c.next_id += spawned.size();
+                        bool locked_changed{}, hidden_changed{};
+                        for (auto& live : spawned) {
+                            const auto id = live.id;
+                            const bool locked = live.item.locked, hidden = live.item.hidden;
+                            PushSceneItem(c, std::move(live));
+                            rollback.TakeOne();
+                            if (locked) locked_changed |= c.locked_ids.insert(id).second;
+                            if (hidden) hidden_changed |= c.hidden_ids.insert(id).second;
+                            if (c.select_spawned) c.spawn_selection.push_back(id);
+                            c.restore_queue.pop_front();
+                        }
+                        if (locked_changed) ++c.locked_revision;
+                        if (hidden_changed) ++c.hidden_revision;
+                        ++c.edit_revision; ++c.scene_revision;
+                        count += static_cast<unsigned>(spawned.size());
+                    } catch (...) { c.restore_queue.clear(); c.duplicate_chain = {}; throw; }
+                } else {
+                    auto& entry = c.restore_queue.front();
+                    try {
+                        if (!EnsurePlacementAssets(c,entry.item,entry.furniture_policy)) break;
+                        const auto id = AddQueued(c,entry,pawn);
+                        if (c.select_spawned) c.spawn_selection.push_back(id);
+                        c.restore_queue.pop_front();
+                        ++count;
+                    } catch (...) { c.restore_queue.clear(); c.duplicate_chain = {}; throw; }
+                }
+                if (std::chrono::steady_clock::now() >= restore_deadline) break;
+            }
             if (c.restore_queue.empty()) {
                 if (c.select_spawned) {
                     SetSelection(c,std::move(c.spawn_selection)); c.select_spawned = false;
@@ -3633,9 +4251,13 @@ void ANOMALY_CALL Update(void* raw, double delta) noexcept {
         TickSelection(c);
         TickHistory(c);
         const auto cleanup_deadline = std::chrono::steady_clock::now()+std::chrono::milliseconds(2);
-        for (unsigned count = 0; count < 256 && !c.discarded_previews.empty(); ++count) {
-            auto item = std::move(c.discarded_previews.front()); c.discarded_previews.pop_front(); c.engine->Destroy(item);
-            if (std::chrono::steady_clock::now() >= cleanup_deadline) break;
+        if (!c.discarded_previews.empty()) {
+            Engine::IsmFlush flush{*c.engine};
+            for (unsigned count = 0; count < 4096 && !c.discarded_previews.empty(); ++count) {
+                auto item = std::move(c.discarded_previews.front()); c.discarded_previews.pop_front();
+                c.engine->Destroy(item, true);
+                if (std::chrono::steady_clock::now() >= cleanup_deadline) break;
+            }
         }
         // Promotion can reload a furniture class or source collected since preview.
         const bool blueprint_loading = c.blueprint_preview && (c.blueprint_preview->placing ||
@@ -3742,6 +4364,10 @@ void ANOMALY_CALL Draw(void* raw, const AnomalyUiServiceV1* ui) noexcept {
             }
         };
         bool changed = SceneInput(c,*ui);
+        if (const int disable = c.pending_disable_puddles.exchange(-1); disable >= 0) {
+            c.render.settings.disable_puddles = disable != 0;
+            changed = true;
+        }
         UpdateReservedEditorKey(c);
         if (auto picked = c.blueprint_picker.Take()) {
             if (picked->failed) c.render.blueprint_picker_error = c.localizer.Text("blueprint.error_picker","Could not open the file or folder selector");

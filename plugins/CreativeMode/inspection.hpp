@@ -154,7 +154,7 @@ AnomalyStatusV1 ANOMALY_CALL Inspect(void* raw, const AnomalyIpcRequestContextV1
 }
 
 void Register(Context& c) {
-    c.inspector_ipc = Query<AnomalyIpcServiceV1>(c.host, ANOMALY_IPC_SERVICE_V1_ID);
+    c.inspector_ipc = anomaly::sdk::Host(c.host).QuerySized<AnomalyIpcServiceV1>(ANOMALY_IPC_SERVICE_V1_ID);
     if (!c.inspector_ipc || !c.inspector_ipc->register_endpoint || !c.inspector_ipc->unregister_endpoint) return;
     AnomalyIpcEndpointDescriptorV1 spec{sizeof(spec)};
     spec.endpoint_id = Endpoint;
