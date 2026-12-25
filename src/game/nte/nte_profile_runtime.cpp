@@ -1331,7 +1331,10 @@ public:
         const bool actor_pending = !actor_process_event_ready_ &&
             NeedsActorProcessEventHook() &&
             resolution_->FeatureAvailable(kUe5ActorProcessEventFeature);
-        if (!tick_pending && !process_event_pending && !actor_pending) return true;
+        if (!tick_pending && !process_event_pending && !actor_pending &&
+            !adapter_republication_pending_) {
+            return true;
+        }
         // Backoff keeps a target that stays protected from costing anything measurable: the
         // caller polls every second, but a real installation attempt only happens at 1, 2,
         // 4, ... seconds and then at most every 30 seconds.
@@ -1375,10 +1378,13 @@ public:
                     tick_hook_ready_, process_event_hook_ready_,
                     actor_process_event_ready_)) {
                 published = false;
+                adapter_republication_pending_ = true;
                 if (!republication_failure_reported_) {
                     republication_failure_reported_ = true;
                     diagnostics_.push_back("framework services rejected republication");
                 }
+            } else if (adapter_) {
+                adapter_republication_pending_ = false;
             }
             // Settled means nothing retryable is left: a feature this Profile never enables,
             // or a gate that stays unavailable, must not keep the worker polling.
@@ -1389,7 +1395,7 @@ public:
             const bool actor_pending_now = !actor_process_event_ready_ &&
                 NeedsActorProcessEventHook() &&
                 resolution_->FeatureAvailable(kUe5ActorProcessEventFeature);
-            const bool settled = published &&
+            const bool settled = published && !adapter_republication_pending_ &&
                 !tick_pending_now && !process_pending_now && !actor_pending_now;
             next_tick_retry_ = settled
                 ? std::chrono::steady_clock::time_point{}
@@ -1432,6 +1438,7 @@ public:
         tick_retry_target_ = 0;
         tick_retry_damage_targets_ = {};
         republication_failure_reported_ = false;
+        adapter_republication_pending_ = false;
         quarantined_ = false;
         module_path_ = ModulePath(options_.game_module);
         std::vector<BuildProfileCatalogLayer> layers;
@@ -2251,6 +2258,7 @@ private:
     std::chrono::milliseconds tick_retry_backoff_{kTickRetryInitialBackoff};
     std::uint32_t tick_retry_attempts_{};
     bool republication_failure_reported_{};
+    bool adapter_republication_pending_{};
     std::filesystem::path module_path_;
     BuildProfileCatalogSnapshot catalog_;
     std::optional<BuildProfile> profile_;
