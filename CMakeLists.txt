@@ -1858,6 +1858,12 @@ if(ANOMALY_BUILD_BUILTIN_PLUGINS)
         MANIFEST plugins/WalletCollector/manifest.json
         PACKAGE_NAME WalletCollector
         OUTPUT_DIRECTORY "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/builtin-plugins/WalletCollector")
+    if(ANOMALY_BUILD_TEST_FIXTURES)
+        add_executable(anomaly_wallet_collector_settings_fixture
+            plugins/WalletCollector/automation_settings_tests.cpp)
+        target_compile_features(anomaly_wallet_collector_settings_fixture PRIVATE cxx_std_20)
+        target_compile_options(anomaly_wallet_collector_settings_fixture PRIVATE /W4 /permissive- /EHsc /utf-8)
+    endif()
     anomaly_add_plugin(anomaly_builtin_box_auto
         SOURCES plugins/BoxAuto/plugin.cpp
         MANIFEST plugins/BoxAuto/manifest.json
