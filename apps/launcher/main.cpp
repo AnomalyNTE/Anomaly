@@ -525,7 +525,18 @@ std::string VirtualKeyName(const std::uint32_t key) {
     const std::string fallback = "Key " + std::to_string(key);
     const UINT scan_code = MapVirtualKeyW(key, MAPVK_VK_TO_VSC);
     wchar_t buffer[64]{};
-    const LONG parameter = static_cast<LONG>(scan_code << 16U);
+    LONG parameter = static_cast<LONG>((scan_code & 0xFFU) << 16U);
+    switch (key) {
+    case VK_LEFT: case VK_RIGHT: case VK_UP: case VK_DOWN:
+    case VK_HOME: case VK_END: case VK_PRIOR: case VK_NEXT:
+    case VK_INSERT: case VK_DELETE: case VK_RCONTROL: case VK_RMENU:
+    case VK_NUMLOCK: case VK_DIVIDE:
+    case VK_LWIN: case VK_RWIN: case VK_APPS:
+        parameter |= 1L << 24;
+        break;
+    default:
+        break;
+    }
     if (GetKeyNameTextW(parameter, buffer, static_cast<int>(std::size(buffer))) <= 0) {
         return fallback;
     }
