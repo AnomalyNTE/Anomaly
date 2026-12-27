@@ -1,9 +1,9 @@
-#include <anomaly/sdk/config_save_queue.hpp>
+// Derived from Anomaly InfiniteStamina 1.5.0. Keep the existing gameplay
+// contract, but discover late movement attributes and protect their lifetime.
 #include <anomaly/sdk/cpp.hpp>
 #include <anomaly/sdk/localization.hpp>
 #include <anomaly/sdk/profile.hpp>
 
-#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -30,16 +30,12 @@ using namespace anomaly::sdk;
 using Address = std::uintptr_t;
 using Handle = AnomalyGenerationHandleV1;
 
-constexpr std::string_view kPluginId = "anomaly.infinite-stamina";
+constexpr std::string_view kPluginId = "nekoniko.infinite-stamina";
 constexpr std::string_view kPluginName = "Infinite Stamina";
-constexpr std::string_view kPluginAuthor = "Anomaly";
-constexpr std::string_view kPluginVersion = "1.4.6";
+constexpr std::string_view kPluginAuthor = "NEKONIKO";
+constexpr std::string_view kPluginVersion = "1.7.0";
 constexpr std::string_view kProfileFile = "compatibility.profile.json";
 constexpr std::string_view kProfileContract = "infinite-stamina-v2";
-constexpr std::string_view kSettingsSchemaId = "infinite-stamina-settings";
-constexpr std::uint32_t kSettingsSchemaVersion = 1u;
-constexpr std::string_view kSettingsSchemaJson =
-    R"({"type":"object","additionalProperties":false,"required":["shinkuPermanentRage"],"properties":{"shinkuPermanentRage":{"type":"boolean"}}})";
 
 // Only engine reflection and unreflected container offsets are versioned in the profile.
 // Gameplay properties are resolved by UE reflection name and type.
@@ -108,8 +104,6 @@ struct NativeTargets {
 
     Address update_tag_map{};
     std::uint32_t effect_granted_tags_offset{};
-
-    Address set_max_walk_speed{};
 };
 
 struct ManagedHook {
@@ -160,7 +154,7 @@ struct PawnBindings {
     std::int32_t character_movement{};
     std::int32_t custom_logic_list{};
     std::int32_t gait{};
-    std::int32_t cur_allowed_gait{};
+    std::int32_t display_id{};
 };
 
 struct StateBindings {
@@ -187,7 +181,6 @@ struct WidgetBindings {
 struct MovementBindings {
     Address object_class{};
     std::int32_t max_walk_speed{};
-    std::int32_t jump_z_velocity{};
 };
 
 struct MeshBindings {
@@ -197,9 +190,7 @@ struct MeshBindings {
 
 struct AnimBindings {
     Address object_class{};
-    std::int32_t velocity_length{};
     std::int32_t gait{};
-    std::int32_t allowed_gait{};
     BoolField press_move{};
 };
 
@@ -210,6 +201,44 @@ struct EfficiencyEntry {
     std::int32_t current_offset{};
     float original_base{};
     float original_current{};
+    bool owns_base{}, owns_current{}, active{};
+};
+
+struct FieldMemo {
+    Address cls{};
+    std::string_view name;
+    std::int32_t offset{};
+    std::uint64_t retry{};
+};
+
+struct FlightObservation {
+    bool heiyu{}, identified{}, sampled{}, unavailable{};
+    bool nixia{};
+    std::string character_id;
+    std::uint32_t display_index{};
+    std::uint64_t lookup_ms{}, sample_ms{}, window_ms{}, last_skill_mask{};
+    std::uint64_t frames{}, spent{}, refilled{}, readback_failures{}, sample_count{};
+    float minimum{}, last_max{};
+    bool event_ready{};
+    std::uint64_t cursor{}, log_window{};
+    unsigned reports{};
+};
+
+// Purely observational; no service handles, object addresses or game state.
+struct StaminaObservation {
+    std::uint64_t until{}, pending_ms{}, samples{}, below{}, confirmed{};
+    std::uint64_t next_full{}, next_below{}, gaps{};
+    float minimum{}, cap{}, last{}, first_before{}, first_after{}, first_next{};
+    bool pending{}, first_read{}, first_paired{};
+};
+
+struct FullStrengthLock {
+    LiveObject pawn{}, state{}, notify_current{}, notify_max{};
+    std::int32_t current{}, maximum{}, display{};
+    std::uint32_t display_index{};
+    std::uint64_t next_lookup{}, calls{}, writes{}, failures{};
+    bool logged{};
+    std::array<char,32> role_id{};
 };
 
 struct SprintIntent {
@@ -225,11 +254,12 @@ struct RageObjectRef {
 
 struct Context {
     explicit Context(const AnomalyHostApiV1* api) : localizer(api) {}
+    const AnomalyHostApiV1* host{};
+    const AnomalyNteSkillsServiceV1* skills{};
+    const AnomalyNteCombatServiceV1* combat{};
     Localizer localizer;
-    ConfigSaveQueue config_queue;
     const AnomalyCoreServiceV1* core{};
     const AnomalyGameLifecycleServiceV1* lifecycle{};
-    const AnomalyConfigServiceV1* config{};
     const AnomalyInputServiceV1* input{};
     const AnomalyHookServiceV1* hooks{};
     const AnomalyPatchServiceV1* patches{};
@@ -246,11 +276,9 @@ struct Context {
     ManagedHook show_bar_hook{};
     ManagedHook shinku_setter_hook{};
     ManagedHook buff_remove_hook{};
-    ManagedHook max_walk_speed_hook{};
 
     std::atomic<bool> running{false};
     std::atomic<bool> stopping{false};
-    std::atomic<bool> always_on{false};
 
     // Shared between Game thread and native detours.
     std::atomic<Address> hud_target_widget{0};
@@ -259,17 +287,11 @@ struct Context {
     std::atomic<bool> q_ultra_held{false};
     std::atomic<Address> active_logic_addr{0};
     std::atomic<bool> shinku_preserved{false};
-    std::atomic<bool> runclamp_on{false};
-    std::atomic<float> runclamp_native{700.0f};
-    std::atomic<Address> active_cm_addr{0};
 
     // Guarded by rage_ref_mutex when written in HookBuffRemove and read on Game thread.
     std::mutex rage_ref_mutex;
     RageObjectRef rage_def_ref{};
     RageObjectRef rage_asc_ref{};
-
-    // Render thread UI state.
-    int ui_open{1};
 
     // Game thread only. Cached reflected class metadata (never unvalidated instance pointers).
     Handle get_pawn{};
@@ -289,7 +311,16 @@ struct Context {
     // Efficiency lock state (Game thread only, validated by ObjectHandle).
     LiveObject eff_pawn{};
     LiveObject eff_state{};
-    std::array<EfficiencyEntry, 16> eff_entries{};
+    std::array<EfficiencyEntry, 64> eff_entries{};
+    std::array<FieldMemo, 96> field_cache{};
+    std::size_t field_next{};
+    std::uint64_t next_attributes{}, next_hud{}, next_logic{}, retry_pawn{}, retry_state{};
+    std::uint64_t discovery_count{}, value_writes{}, restores{}, write_failures{}, skill_retry{};
+    FlightObservation flight{};
+    StaminaObservation meter{};
+    FullStrengthLock full_lock{};
+    Handle full_lock_subscription{};
+    bool full_reported{};
     int eff_count{};
     bool eff_missing_logged{};
     bool eff_found_logged{};
@@ -304,24 +335,10 @@ struct Context {
     std::uint64_t hud_lookup_retry_ms{};
     unsigned hud_hides{};
 
-    // Shinku form & movement state (Game thread only).
+    // Shinku sprint-only hold state (Game thread only).
     bool prev_hold{};
-    bool prev_always{};
-    bool prev_in_form{};
-    bool walk_mode{};
-    bool ctrl_prev{};
-    bool q_prev{};
     std::uint64_t off_clean_until_ms{};
-    std::uint64_t off_exit_until_ms{};
     SprintIntent sprint_intent{};
-
-    // Jump restoration state (Game thread only, validated by ObjectHandle).
-    LiveObject jump_cm{};
-    std::int32_t jump_offset{};
-    float jump_base_value{3698.0f};
-    bool jump_modified{};
-    bool jump_prev_form{};
-    bool jump_initialized{};
 
     // Last observed Shinku logic object for StopCleanup (validated by ObjectHandle).
     LiveObject last_logic{};
@@ -469,7 +486,8 @@ std::int32_t Property(const Context& c, Address owner, std::string_view name,
                 offset > owner_size - size) {
                 return 0;
             }
-            if ((size == 2 || size == 4 || size == 8) && (offset % size != 0)) {
+            const auto alignment = field_type == "NameProperty" ? 4 : size;
+            if ((size == 2 || size == 4 || size == 8) && (offset % alignment != 0)) {
                 return 0;
             }
             return offset;
@@ -636,7 +654,6 @@ NativeTargets ParseNativeTargets(const ProfileSnapshot& snapshot, const AnomalyC
         }
     }
 
-    targets.set_max_walk_speed = snapshot.Address("set-max-walk-speed");
     return targets;
 }
 
@@ -718,6 +735,7 @@ void ANOMALY_CALL HookBuffRemove(void* elem, void* ctx) noexcept {
                         c->shinku_preserved.store(true, std::memory_order_release);
                         return;
                     }
+                    c->shinku_preserved.store(false, std::memory_order_release);
                 }
             }
         } catch (...) {}
@@ -728,208 +746,12 @@ void ANOMALY_CALL HookBuffRemove(void* elem, void* ctx) noexcept {
     }
 }
 
-void ANOMALY_CALL HookSetMaxWalkSpeed(void* cm, float speed) noexcept {
-    auto* c = g_active_context.load(std::memory_order_acquire);
-    if (!c) return;
-    const Address orig = c->max_walk_speed_hook.original;
-    HookLease lease(c->hooks, c->max_walk_speed_hook.handle);
-    if (lease && !c->stopping.load(std::memory_order_acquire)) {
-        try {
-            const Address active_cm = c->active_cm_addr.load(std::memory_order_acquire);
-            if (c->runclamp_on.load(std::memory_order_acquire) && active_cm &&
-                reinterpret_cast<Address>(cm) == active_cm && speed > 900.0f) {
-                speed = c->runclamp_native.load(std::memory_order_acquire);
-            }
-        } catch (...) {}
-    }
-    if (orig) {
-        using SetSpeedFn = void (*)(void*, float);
-        reinterpret_cast<SetSpeedFn>(orig)(cm, speed);
-    }
-}
-
-// ---------------- Persistence (anomaly.config + ConfigSaveQueue) ----------------
-
-std::string SerializeSettings(bool always_on) {
-    return always_on ? "{\"shinkuPermanentRage\":true}" : "{\"shinkuPermanentRage\":false}";
-}
-
-void LoadSettings(Context& c, const Host& host, const AnomalyHostApiV1* api) {
-    c.config = QueryService<AnomalyConfigServiceV1>(host, ANOMALY_CONFIG_SERVICE_V1_ID);
-    const auto* json = QueryService<AnomalyJsonServiceV1>(host, ANOMALY_JSON_SERVICE_V1_ID);
-    if (!c.config || !c.config->register_schema || !c.config->read || !c.config->write_atomic) {
-        c.config = nullptr;
-        return;
-    }
-    Handle schema_handle{};
-    const AnomalyByteSpanV1 schema_bytes{
-        reinterpret_cast<const std::uint8_t*>(kSettingsSchemaJson.data()), kSettingsSchemaJson.size()};
-    if (!Succeeded(c.config->register_schema(c.config->user, StringView(kSettingsSchemaId),
-            kSettingsSchemaVersion, schema_bytes, &schema_handle))) {
-        c.config = nullptr;
-        return;
-    }
-    c.config_queue.Bind(api, c.config, kSettingsSchemaId, kSettingsSchemaVersion);
-    std::array<std::uint8_t, 256> buffer{};
-    std::uint32_t version{};
-    std::size_t size = buffer.size();
-    if (!Succeeded(c.config->read(c.config->user, StringView(kSettingsSchemaId), &version,
-            {buffer.data(), buffer.size()}, &size)) ||
-        version != kSettingsSchemaVersion || size == 0 || size > buffer.size()) {
-        return;
-    }
-    if (!json || !json->parse || !json->object_find || !json->boolean_value || !json->release) {
-        return;
-    }
-    Handle root{};
-    if (!Succeeded(json->parse(json->user, {reinterpret_cast<const char*>(buffer.data()), size}, &root))) {
-        return;
-    }
-    Handle field{};
-    if (Succeeded(json->object_find(json->user, root, StringView("shinkuPermanentRage"), &field))) {
-        std::int32_t value{};
-        if (Succeeded(json->boolean_value(json->user, field, &value))) {
-            c.always_on.store(value != 0, std::memory_order_release);
-        }
-        static_cast<void>(json->release(json->user, field));
-    }
-    static_cast<void>(json->release(json->user, root));
-}
-
 // ---------------- Efficiency attribute locking (Game thread only) ----------------
 
-std::int32_t EffOffsetOnClass(const Context& c, Address cls, std::int32_t& base_off, std::int32_t& cur_off) {
-    if (!cls) return 0;
-    const auto data_size = static_cast<std::int32_t>(c.layout.attribute_data_size);
-    const std::int32_t off = PropInChain(c, cls, "StrengthUseEfficiency", "StructProperty", data_size);
-    if (off > 0) {
-        base_off = static_cast<std::int32_t>(c.layout.attribute_base_value);
-        cur_off = static_cast<std::int32_t>(c.layout.attribute_current_value);
-        return off;
-    }
-    return 0;
-}
-
-void AddEffAttr(Context& c, Address attr) {
-    if (!attr || c.eff_count >= static_cast<int>(c.eff_entries.size())) return;
-    const LiveObject owner = CaptureLiveObject(c, attr);
-    if (!owner.handle.id) return;
-    std::int32_t base_off{}, cur_off{};
-    const std::int32_t off = EffOffsetOnClass(c, owner.object_class, base_off, cur_off);
-    if (!off) return;
-    const Address eff = attr + off;
-    for (int i = 0; i < c.eff_count; ++i) {
-        if (c.eff_entries[i].attr_address == eff) return;
-    }
-    float orig_base{}, orig_cur{};
-    if (!Read(c, eff + base_off, orig_base) || !Read(c, eff + cur_off, orig_cur) ||
-        !std::isfinite(orig_base) || !std::isfinite(orig_cur)) {
-        return;
-    }
-    c.eff_entries[c.eff_count++] = {owner, eff, base_off, cur_off, orig_base, orig_cur};
-}
-
-void ResolveEfficiency(Context& c, Address pawn, Address state) {
-    if (c.eff_count > 0 || (!state && !pawn)) return;
-    constexpr std::array<std::string_view, 5> kDirectAttrProps{
-        "AbilityAttributeSet", "CharacterAttribute", "DefaultMovementAttributeSet",
-        "FirstJumpMovementAttributeSet", "SecondJumpMovementAttributeSet"};
-    for (Address obj : {pawn, state}) {
-        if (!obj) continue;
-        const Address cls = Pointer(c, obj + c.layout.object_class);
-        if (!cls) continue;
-        for (std::string_view prop : kDirectAttrProps) {
-            const auto off = PropInChain(c, cls, prop, "ObjectProperty", sizeof(Address));
-            if (!off) continue;
-            if (const Address attr = Pointer(c, obj + off)) AddEffAttr(c, attr);
-        }
-    }
-    Address asc{};
-    for (Address obj : {pawn, state}) {
-        if (!obj) continue;
-        const Address cls = Pointer(c, obj + c.layout.object_class);
-        if (!cls) continue;
-        for (std::string_view prop : {"HTAbilitySystemComponent", "AbilitySystemComponent"}) {
-            const auto off = PropInChain(c, cls, prop, "ObjectProperty", sizeof(Address));
-            if (off) {
-                asc = Pointer(c, obj + off);
-                if (asc) break;
-            }
-        }
-        if (asc) break;
-    }
-    if (!asc) return;
-    const Address asc_cls = Pointer(c, asc + c.layout.object_class);
-    if (!asc_cls) return;
-    const std::int32_t arr_off = PropInChain(c, asc_cls, "SpawnedAttributes", "ArrayProperty", 16);
-    if (arr_off > 0) {
-        const Address data = Pointer(c, asc + arr_off);
-        std::int32_t num{};
-        if (data && Read(c, asc + arr_off + c.layout.array_num, num) && num > 0 && num <= 64) {
-            for (std::int32_t i = 0; i < num && c.eff_count < static_cast<int>(c.eff_entries.size()); ++i) {
-                if (const Address attr = Pointer(c, data + static_cast<Address>(i) * sizeof(Address))) {
-                    AddEffAttr(c, attr);
-                }
-            }
-        }
-    }
-    const auto attr_off = PropInChain(c, asc_cls, "AbilityAttributeSet", "ObjectProperty", sizeof(Address));
-    if (attr_off > 0) {
-        if (const Address attr = Pointer(c, asc + attr_off)) AddEffAttr(c, attr);
-    }
-}
-
-void RestoreEfficiency(Context& c) noexcept {
-    for (int i = 0; i < c.eff_count; ++i) {
-        const auto& e = c.eff_entries[i];
-        if (!IsLiveObject(c, e.owner)) continue;
-        static_cast<void>(Write(c, e.attr_address + e.base_offset, e.original_base));
-        static_cast<void>(Write(c, e.attr_address + e.current_offset, e.original_current));
-    }
-    c.eff_count = 0;
-    c.eff_pawn = {};
-    c.eff_state = {};
-}
-
-void LockEfficiency(Context& c, const LiveObject& pawn, const LiveObject& state) {
-    if (!SameLiveObject(c.eff_pawn, pawn) || !SameLiveObject(c.eff_state, state)) {
-        if (c.eff_count > 0) RestoreEfficiency(c);
-        c.eff_pawn = pawn;
-        c.eff_state = state;
-        c.eff_found_logged = false;
-        c.eff_missing_logged = false;
-    }
-    if (c.eff_count == 0) ResolveEfficiency(c, pawn.address, state.address);
-    if (c.eff_count == 0) {
-        if (!c.eff_missing_logged) {
-            c.eff_missing_logged = true;
-            LogMessage(c, ANOMALY_CORE_LOG_LEVEL_V1_WARNING,
-                "Infinite Stamina: StrengthUseEfficiency attribute set could not be resolved");
-        }
-        return;
-    }
-    if (!c.eff_found_logged) {
-        c.eff_found_logged = true;
-        char buf[128]{};
-        std::snprintf(buf, sizeof(buf), "Infinite Stamina: locked StrengthUseEfficiency on %d attribute set(s)",
-            c.eff_count);
-        LogMessage(c, ANOMALY_CORE_LOG_LEVEL_V1_INFO, buf);
-    }
-    for (int i = 0; i < c.eff_count; ++i) {
-        const auto& e = c.eff_entries[i];
-        if (!IsLiveObject(c, e.owner)) {
-            c.eff_count = 0;
-            break;
-        }
-        float base_val{}, cur_val{};
-        if (Read(c, e.attr_address + e.base_offset, base_val) && base_val != 0.0f) {
-            static_cast<void>(Write(c, e.attr_address + e.base_offset, 0.0f));
-        }
-        if (Read(c, e.attr_address + e.current_offset, cur_val) && cur_val != 0.0f) {
-            static_cast<void>(Write(c, e.attr_address + e.current_offset, 0.0f));
-        }
-    }
-}
+#include "efficiency.inl"
+#include "meter.inl"
+#include "flight.inl"
+#include "full_lock.inl"
 
 // ---------------- HUD stamina bar hiding (Game thread only) ----------------
 
@@ -966,6 +788,17 @@ Address ResolveHudWidget(Context& c, Address pawn, Address pawn_class) {
 }
 
 void HideStrengthBar(Context& c, Address pawn, Address pawn_class) {
+    const auto now_ms = NowMs();
+    // Keep the native meter available on Heiyu. Never hide it to imply
+    // that a separate form-duration constraint has been lifted.
+    if (c.flight.heiyu) {
+        c.hud_target_widget.store(0, std::memory_order_release);
+        c.hud_last_widget = c.hud_last_ms = c.next_hud = 0;
+        c.hud_collapsed = false;
+        return;
+    }
+    if (now_ms < c.next_hud) return;
+    c.next_hud = now_ms + (c.hud_collapsed && c.show_bar_hook.handle.id ? 300 : 90);
     const Address widget = ResolveHudWidget(c, pawn, pawn_class);
     c.hud_target_widget.store(widget, std::memory_order_release);
     if (!widget) {
@@ -978,7 +811,6 @@ void HideStrengthBar(Context& c, Address pawn, Address pawn_class) {
         c.hud_collapsed = false;
         c.hud_last_ms = 0;
     }
-    const std::uint64_t now_ms = NowMs();
     constexpr std::uint64_t kHudPollIntervalMs = 300;
     constexpr std::uint64_t kHudLookupRetryMs = 2000;
     const bool hook_active = c.show_bar_hook.handle.id != 0;
@@ -1033,15 +865,14 @@ void HideStrengthBar(Context& c, Address pawn, Address pawn_class) {
     }
 }
 
-// ---------------- Shinku Rising Flame & movement management (Game thread only) ----------------
+// ---------------- Shinku infinite sprint (Game thread only, no permanent Rising Flame) ----------------
 
 bool KeyDown(const AnomalyInputSnapshotV1& input, unsigned vk) noexcept {
     return vk < 256u && (input.keys[vk / 8u] & (1u << (vk % 8u))) != 0;
 }
 
-bool PollInput(Context& c, std::uint64_t now_ms, bool& shift_down, bool& ctrl_down, bool& q_down) noexcept {
+bool PollInput(Context& c, std::uint64_t now_ms, bool& shift_down, bool& q_down) noexcept {
     shift_down = false;
-    ctrl_down = false;
     q_down = false;
     if (!c.focus_check_ms || now_ms - c.focus_check_ms > 100) {
         c.focus_check_ms = now_ms;
@@ -1057,29 +888,15 @@ bool PollInput(Context& c, std::uint64_t now_ms, bool& shift_down, bool& ctrl_do
     }
     shift_down = ((snap.modifiers & ANOMALY_INPUT_MODIFIER_V1_SHIFT) != 0) ||
                  KeyDown(snap, VK_LSHIFT) || KeyDown(snap, VK_RSHIFT);
-    ctrl_down = ((snap.modifiers & ANOMALY_INPUT_MODIFIER_V1_CONTROL) != 0) ||
-                KeyDown(snap, VK_LCONTROL) || KeyDown(snap, VK_RCONTROL);
     q_down = KeyDown(snap, 'Q');
     return true;
 }
 
-void SynthesizeQTap() noexcept {
-    INPUT inputs[2]{};
-    inputs[0].type = INPUT_KEYBOARD;
-    inputs[0].ki.wVk = static_cast<WORD>('Q');
-    inputs[0].ki.wScan = 0x10;
-    inputs[0].ki.dwFlags = KEYEVENTF_KEYUP;
-    inputs[1].type = INPUT_KEYBOARD;
-    inputs[1].ki.wVk = static_cast<WORD>('Q');
-    inputs[1].ki.wScan = 0x10;
-    static_cast<void>(SendInput(2, inputs, sizeof(INPUT)));
-}
-
-bool UpdateSprintIntent(SprintIntent& s, bool shift, bool press_move, std::uint64_t now_ms) noexcept {
-    if (shift && press_move) {
+bool UpdateSprintIntent(SprintIntent& s, bool raw_sprint, std::uint64_t now_ms) noexcept {
+    if (raw_sprint) {
         s.active = true;
         s.last_ms = now_ms;
-    } else if (s.active && now_ms - s.last_ms > 120) {
+    } else if (s.active && now_ms - s.last_ms > 180) {
         s.active = false;
     }
     return s.active;
@@ -1126,9 +943,8 @@ bool ExitShinkuForm(Context& c, Address logic) noexcept {
         ValidateRageRef(c, def_ref) && ValidateRageRef(c, asc_ref)) {
         const Address tag_array = def_ref.address + c.targets.effect_granted_tags_offset;
         std::int32_t tag_count{};
-        if (Read(c, tag_array + c.layout.array_num, tag_count)) {
-            const int tries = (tag_count > 0 && tag_count < 8) ? tag_count : 2;
-            for (int i = 0; i < tries && ReadShinkuState(c, logic, state) && state == 2; ++i) {
+        if (Read(c, tag_array + c.layout.array_num, tag_count) && tag_count > 0 && tag_count < 16) {
+            for (int i = 0; i < 2 && ReadShinkuState(c, logic, state) && state == 2; ++i) {
                 CallUpdateTagMap(c.targets.update_tag_map, asc_ref.address, tag_array);
             }
         }
@@ -1163,36 +979,20 @@ Address FindShinkuLogicObj(const Context& c, Address pawn) {
     return 0;
 }
 
-void WriteGait(const Context& c, Address pawn, Address anim, std::uint8_t value) noexcept {
-    std::uint8_t cur{};
-    if (c.pawn_bindings.gait && Read(c, pawn + c.pawn_bindings.gait, cur) && cur != value) {
-        static_cast<void>(Write(c, pawn + c.pawn_bindings.gait, value));
-    }
-    if (c.pawn_bindings.cur_allowed_gait && Read(c, pawn + c.pawn_bindings.cur_allowed_gait, cur) && cur != value) {
-        static_cast<void>(Write(c, pawn + c.pawn_bindings.cur_allowed_gait, value));
-    }
-    if (anim) {
-        if (c.anim_bindings.gait && Read(c, anim + c.anim_bindings.gait, cur) && cur != value) {
-            static_cast<void>(Write(c, anim + c.anim_bindings.gait, value));
-        }
-        if (c.anim_bindings.allowed_gait && Read(c, anim + c.anim_bindings.allowed_gait, cur) && cur != value) {
-            static_cast<void>(Write(c, anim + c.anim_bindings.allowed_gait, value));
-        }
-    }
-}
-
-void RestoreJumpZ(Context& c) noexcept {
-    if (!c.jump_modified || !c.jump_offset || !IsLiveObject(c, c.jump_cm)) return;
-    float current{};
-    if (Read(c, c.jump_cm.address + c.jump_offset, current) &&
-        std::fabs(current - c.jump_base_value) > 0.5f) {
-        static_cast<void>(Write(c, c.jump_cm.address + c.jump_offset, c.jump_base_value));
-    }
-    c.jump_modified = false;
-}
-
 void UpdateShinku(Context& c, Address pawn) {
-    const Address logic = FindShinkuLogicObj(c, pawn);
+    const auto now_ms = NowMs();
+    if (now_ms < c.next_logic) return;
+    const Address logic = c.targets.shinku_state_offset ? FindShinkuLogicObj(c, pawn) : 0;
+    if (!logic) {
+        c.next_logic = now_ms + 250;
+        c.shinku_block.store(false, std::memory_order_release);
+        c.q_ultra_held.store(false, std::memory_order_release);
+        c.active_logic_addr.store(0, std::memory_order_release);
+        c.prev_hold = false;
+        c.sprint_intent = {};
+        return;
+    }
+    c.next_logic = 0;
     const Address cm = c.pawn_bindings.character_movement ? Pointer(c, pawn + c.pawn_bindings.character_movement) : 0;
     const Address mesh = c.pawn_bindings.mesh ? Pointer(c, pawn + c.pawn_bindings.mesh) : 0;
 
@@ -1201,7 +1001,6 @@ void UpdateShinku(Context& c, Address pawn) {
         if (cm_cls && c.movement_bindings.object_class != cm_cls) {
             c.movement_bindings = {cm_cls};
             c.movement_bindings.max_walk_speed = PropInChain(c, cm_cls, "MaxWalkSpeed", "FloatProperty", sizeof(float));
-            c.movement_bindings.jump_z_velocity = PropInChain(c, cm_cls, "JumpZVelocity", "FloatProperty", sizeof(float));
         }
     }
 
@@ -1219,23 +1018,11 @@ void UpdateShinku(Context& c, Address pawn) {
                 const Address anim_cls = Pointer(c, anim + c.layout.object_class);
                 if (anim_cls && c.anim_bindings.object_class != anim_cls) {
                     c.anim_bindings = {anim_cls};
-                    c.anim_bindings.velocity_length = PropInChain(c, anim_cls, "VelocityLength", "FloatProperty", sizeof(float));
                     c.anim_bindings.gait = EnumOrBytePropInChain(c, anim_cls, "Gait");
-                    c.anim_bindings.allowed_gait = EnumOrBytePropInChain(c, anim_cls, "AllowedGait");
                     c.anim_bindings.press_move = BoolPropInChain(c, anim_cls, "bIsPressMove");
                 }
             }
         }
-    }
-
-    if (!logic || !c.targets.shinku_state_offset) {
-        c.shinku_block.store(false, std::memory_order_release);
-        c.q_ultra_held.store(false, std::memory_order_release);
-        c.active_logic_addr.store(0, std::memory_order_release);
-        c.runclamp_on.store(false, std::memory_order_release);
-        c.active_cm_addr.store(0, std::memory_order_release);
-        c.last_logic = {};
-        return;
     }
 
     c.last_logic = CaptureLiveObject(c, logic);
@@ -1245,127 +1032,91 @@ void UpdateShinku(Context& c, Address pawn) {
     if (!ReadShinkuState(c, logic, state)) {
         c.shinku_block.store(false, std::memory_order_release);
         c.q_ultra_held.store(false, std::memory_order_release);
-        c.runclamp_on.store(false, std::memory_order_release);
         return;
     }
 
-    const std::uint64_t now_ms = NowMs();
-    const bool always = c.always_on.load(std::memory_order_acquire);
     const bool in_form = (state == 2);
 
     bool press_move{};
-    if (anim && c.anim_bindings.press_move) {
-        static_cast<void>(ReadBool(c, anim, c.anim_bindings.press_move, press_move));
+    const bool has_press_move = anim && c.anim_bindings.press_move &&
+        ReadBool(c, anim, c.anim_bindings.press_move, press_move);
+
+    std::uint8_t pawn_gait{};
+    std::uint8_t anim_gait{};
+    const bool has_pawn_gait = c.pawn_bindings.gait && Read(c, pawn + c.pawn_bindings.gait, pawn_gait);
+    const bool has_anim_gait = anim && c.anim_bindings.gait && Read(c, anim + c.anim_bindings.gait, anim_gait);
+    const bool gait_sprinting = (has_pawn_gait && pawn_gait == 3) || (has_anim_gait && anim_gait == 3);
+
+    bool shift_down{}, q_down{};
+    static_cast<void>(PollInput(c, now_ms, shift_down, q_down));
+    c.q_ultra_held.store(q_down, std::memory_order_release);
+
+    bool sprint_active{};
+    if (q_down) {
+        c.sprint_intent = {};
+    } else {
+        // Maintain sprint for both hold-Shift and tap-Shift + hold-movement playstyles.
+        const bool raw_sprint = has_press_move ? (press_move && (shift_down || gait_sprinting)) : shift_down;
+        sprint_active = UpdateSprintIntent(c.sprint_intent, raw_sprint, now_ms);
     }
 
-    bool shift_down{}, ctrl_down{}, q_down{};
-    const bool input_live = PollInput(c, now_ms, shift_down, ctrl_down, q_down);
-    c.q_ultra_held.store(q_down, std::memory_order_release);
-    const bool intent = UpdateSprintIntent(c.sprint_intent, shift_down, press_move, now_ms);
-
-    const bool hold = in_form && always;
+    const bool hold = in_form && sprint_active && !q_down;
     if (!in_form) {
         c.shinku_preserved.store(false, std::memory_order_release);
     }
-    if (c.prev_hold && !hold) c.off_clean_until_ms = now_ms + 1500;
-    if (c.prev_always && !always) c.off_exit_until_ms = now_ms + 1500;
-
-    // Resample walk/run mode on OFF->ON or entering form.
-    if (((!c.prev_always && always) || (!c.prev_in_form && in_form)) &&
-        cm && c.movement_bindings.max_walk_speed) {
-        float mw{};
-        if (Read(c, cm + c.movement_bindings.max_walk_speed, mw)) {
-            if (mw > 40.0f && mw < 200.0f) c.walk_mode = true;
-            else if (mw >= 600.0f && mw < 900.0f) c.walk_mode = false;
-        }
+    if (c.prev_hold && !hold) {
+        c.off_clean_until_ms = now_ms + 500;
     }
-
     c.prev_hold = hold;
-    c.prev_always = always;
-    c.prev_in_form = in_form;
     c.shinku_block.store(hold, std::memory_order_release);
 
-    // Allow Q ultimate to trigger when permanently in Rising Flame form: leave form on a fresh
-    // focused Q press and synthesize a fresh Q tap so the game sees the ultimate condition ready.
-    if (always && in_form && input_live && q_down && !c.q_prev) {
-        c.shinku_block.store(false, std::memory_order_release);
-        if (ExitShinkuForm(c, logic)) {
-            SynthesizeQTap();
-        }
-    }
-    c.q_prev = q_down;
-
-    if (!always && in_form && (now_ms < c.off_exit_until_ms || c.shinku_preserved.load(std::memory_order_acquire))) {
+    // Once the player stops sprinting (or presses Q), immediately leave Rising Flame if we
+    // previously suppressed the native 8.5s Buff_Shinku_RageMove expiry removal.
+    if (in_form && !hold && c.shinku_preserved.load(std::memory_order_acquire)) {
         static_cast<void>(ExitShinkuForm(c, logic));
     }
 
-    if (!always && !in_form && cm && c.movement_bindings.max_walk_speed && now_ms < c.off_clean_until_ms) {
+    if (!in_form && cm && c.movement_bindings.max_walk_speed && now_ms < c.off_clean_until_ms) {
         float mw{};
         if (Read(c, cm + c.movement_bindings.max_walk_speed, mw) && mw > 900.0f) {
             static_cast<void>(Write(c, cm + c.movement_bindings.max_walk_speed, 700.0f));
-            WriteGait(c, pawn, anim, 2);
-        }
-    }
-
-    if (ctrl_down && !c.ctrl_prev) {
-        c.walk_mode = !c.walk_mode;
-    }
-    c.ctrl_prev = ctrl_down;
-
-    const bool normal_run = always && in_form && press_move && !intent;
-    const float run_value = c.walk_mode ? 90.0f : 700.0f;
-    c.active_cm_addr.store(cm, std::memory_order_release);
-    c.runclamp_native.store(run_value, std::memory_order_release);
-    c.runclamp_on.store(normal_run, std::memory_order_release);
-
-    if (normal_run && cm && c.movement_bindings.max_walk_speed) {
-        float mw{};
-        if (Read(c, cm + c.movement_bindings.max_walk_speed, mw) && mw != run_value) {
-            static_cast<void>(Write(c, cm + c.movement_bindings.max_walk_speed, run_value));
-        }
-        WriteGait(c, pawn, anim, c.walk_mode ? 1 : 2);
-    }
-
-    // Jump height boost inside Rising Flame form when enabled, restored on exit or OFF.
-    if (cm && c.movement_bindings.jump_z_velocity) {
-        float jz{};
-        if (Read(c, cm + c.movement_bindings.jump_z_velocity, jz) && std::isfinite(jz)) {
-            const bool restore_now = (c.jump_prev_form && !in_form) || (!c.jump_initialized && !in_form);
-            c.jump_initialized = true;
-            c.jump_prev_form = in_form;
-            if (!in_form && !c.jump_modified && jz > 0.0f && jz < 4200.0f) {
-                c.jump_base_value = jz;
-            }
-            if ((restore_now || (!always && !in_form)) && c.jump_modified &&
-                std::fabs(jz - c.jump_base_value) > 0.5f) {
-                static_cast<void>(Write(c, cm + c.movement_bindings.jump_z_velocity, c.jump_base_value));
-                c.jump_modified = false;
-            }
-            if (always && in_form && jz < 3000.0f) {
-                c.jump_cm = CaptureLiveObject(c, cm);
-                c.jump_offset = c.movement_bindings.jump_z_velocity;
-                static_cast<void>(Write(c, cm + c.movement_bindings.jump_z_velocity, 4300.0f));
-                c.jump_modified = true;
-            }
         }
     }
 }
 
-void ClearActivePlayerRefs(Context& c) noexcept {
-    c.pawn_bindings = {};
-    c.state_bindings = {};
-    c.eff_count = 0;
-    c.eff_pawn = {};
-    c.eff_state = {};
-    c.hud_last_widget = 0;
+void ResetAuxiliary(Context& c) noexcept {
+    ResetFullLock(c);
+    EndStamina(c, "left");
+    FlightSummary(c, "left");
+    c.flight = {};
+    c.hud_last_widget = c.hud_last_ms = c.next_hud = 0;
     c.hud_collapsed = false;
     c.hud_target_widget.store(0, std::memory_order_release);
     c.shinku_block.store(false, std::memory_order_release);
     c.q_ultra_held.store(false, std::memory_order_release);
     c.active_logic_addr.store(0, std::memory_order_release);
-    c.runclamp_on.store(false, std::memory_order_release);
-    c.active_cm_addr.store(0, std::memory_order_release);
+    c.shinku_preserved.store(false, std::memory_order_release);
     c.last_logic = {};
+    c.prev_hold = false;
+    c.off_clean_until_ms = 0;
+    c.sprint_intent = {};
+    c.next_logic = c.next_attributes = 0;
+    c.eff_missing_logged = c.eff_found_logged = false;
+}
+
+void ClearActivePlayerRefs(Context& c) noexcept {
+    if (c.eff_pawn.handle.id || c.eff_state.handle.id) {
+        RestoreEfficiency(c);
+        ResetAuxiliary(c);
+        c.pawn_bindings = {};
+        c.state_bindings = {};
+        c.field_cache = {};
+        c.field_next = 0;
+        c.retry_pawn = c.retry_state = 0;
+    } else if (c.eff_count && NowMs() >= c.next_attributes) {
+        SweepInactive(c);
+        c.next_attributes = NowMs() + 300;
+    }
 }
 
 // ---------------- Main Game-thread tick ----------------
@@ -1389,6 +1140,7 @@ void Refill(Context& c) {
     GetPawnParams params{};
     const auto invoked = c.events->invoke(c.events->user, controller, c.get_pawn, &params, sizeof(params));
     if (!Succeeded(invoked)) {
+        ClearActivePlayerRefs(c);
         c.get_pawn = {};
         Report(c, "status.invoke", "Could not query the controlled character (status {0})", invoked.code);
         return;
@@ -1401,10 +1153,14 @@ void Refill(Context& c) {
     const Address pawn = params.result;
     const Address pawn_class = Pointer(c, pawn + c.layout.object_class);
     if (!pawn_class) {
+        ClearActivePlayerRefs(c);
         Report(c, "status.pawn_class", "Could not read the controlled character class");
         return;
     }
-    if (c.pawn_bindings.object_class != pawn_class) {
+    const auto now = NowMs();
+    if (c.pawn_bindings.object_class != pawn_class ||
+        (!c.pawn_bindings.player_state && now >= c.retry_pawn)) {
+        c.retry_pawn = now + 350;
         c.pawn_bindings = {pawn_class};
         const Address pawn_owner = FindClass(c, pawn_class, "Pawn");
         c.pawn_bindings.player_state = Property(c, pawn_owner, "PlayerState", "ObjectProperty", sizeof(Address));
@@ -1413,29 +1169,42 @@ void Refill(Context& c) {
         c.pawn_bindings.character_movement = PropInChain(c, pawn_class, "CharacterMovement", "ObjectProperty", sizeof(Address));
         c.pawn_bindings.custom_logic_list = PropInChain(c, pawn_class, "CustomLogicObjList", "ArrayProperty", 16);
         c.pawn_bindings.gait = EnumOrBytePropInChain(c, pawn_class, "Gait");
-        c.pawn_bindings.cur_allowed_gait = EnumOrBytePropInChain(c, pawn_class, "CurAllowedGait");
     }
     if (!c.pawn_bindings.player_state) {
+        ClearActivePlayerRefs(c);
         Warn(c);
         return;
     }
     const Address state = Pointer(c, pawn + c.pawn_bindings.player_state);
     if (!state) {
-        c.eff_count = 0;
-        c.eff_pawn = {};
-        c.eff_state = {};
-        c.hud_last_widget = 0;
-        c.hud_collapsed = false;
-        c.hud_target_widget.store(0, std::memory_order_release);
+        ClearActivePlayerRefs(c);
         Report(c, "status.no_state", "Waiting for the character's player state");
         return;
     }
     const Address state_class = Pointer(c, state + c.layout.object_class);
     if (!state_class) {
+        ClearActivePlayerRefs(c);
         Report(c, "status.state_class", "Could not read the player state class");
         return;
     }
-    if (c.state_bindings.object_class != state_class) {
+    const auto live_pawn = CaptureLiveObject(c, pawn);
+    const auto live_state = CaptureLiveObject(c, state);
+    if (!live_pawn.handle.id || !live_state.handle.id ||
+        live_pawn.object_class != pawn_class || live_state.object_class != state_class) {
+        ClearActivePlayerRefs(c);
+        Warn(c);
+        return;
+    }
+    if (!SameLiveObject(c.eff_pawn, live_pawn) || !SameLiveObject(c.eff_state, live_state)) {
+        if (c.eff_count) RestoreEfficiency(c);
+        ResetAuxiliary(c);
+        c.eff_pawn = live_pawn;
+        c.eff_state = live_state;
+    }
+    const auto& sf = c.state_bindings;
+    if (sf.object_class != state_class || (now >= c.retry_state &&
+        (!sf.strength_current || !sf.strength_max || sf.strength_current == sf.strength_max))) {
+        c.retry_state = now + 350;
         c.state_bindings = {state_class};
         const Address owner = FindClass(c, state_class, "HTPlayerState");
         c.state_bindings.strength_current = Property(c, owner, "StrengthCurrent", "FloatProperty", sizeof(float));
@@ -1443,32 +1212,49 @@ void Refill(Context& c) {
     }
     const auto& fields = c.state_bindings;
     if (!fields.strength_current || !fields.strength_max || fields.strength_current == fields.strength_max) {
+        StaminaGap(c);
         Warn(c);
         return;
     }
     float current{}, maximum{};
     if (!Read(c, state + fields.strength_current, current) || !Read(c, state + fields.strength_max, maximum) ||
         !std::isfinite(current) || !std::isfinite(maximum) || current < 0.0f || maximum <= 0.0f) {
+        StaminaGap(c);
         Warn(c);
         return;
     }
 
-    const LiveObject live_pawn = CaptureLiveObject(c, pawn);
-    const LiveObject live_state = CaptureLiveObject(c, state);
-    if (live_pawn.handle.id && live_state.handle.id) {
-        LockEfficiency(c, live_pawn, live_state);
-    }
-    HideStrengthBar(c, pawn, pawn_class);
-    UpdateShinku(c, pawn);
+    bool known = false;
+    try { known = IdentifyCharacter(c, pawn, now); } catch (...) {}
+    BindFullLock(c, known, live_pawn, live_state, now);
 
-    // Preserve over-cap stamina; refill whenever stamina drops below maximum.
-    if (current + 0.001f < maximum) {
-        const auto written = c.core->write_memory(c.core->user, state + fields.strength_current,
-            {reinterpret_cast<const std::uint8_t*>(&maximum), sizeof(maximum)});
-        if (!Succeeded(written)) {
-            Report(c, "status.write", "Could not refill stamina (status {0})", written.code);
-            return;
-        }
+    // Run the core path first. Incomplete HUD or optional skill services must
+    // never starve stamina maintenance. Validated controlled roles use the
+    // exact reflected maximum; unidentified frames retain the prior fallback.
+    const bool spent = current + 0.001f < maximum;
+    const bool strict_full = known;
+    const bool needs_write = strict_full ? current != maximum : spent;
+    bool confirmed = false, readable = false;
+    float value{};
+    if (needs_write) {
+        readable = Write(c, state + fields.strength_current, maximum) &&
+                   Read(c, state + fields.strength_current, value) && std::isfinite(value);
+        confirmed = readable && (strict_full ? value == maximum : value + 0.001f >= maximum);
+        if (confirmed) ++c.value_writes;
+        else ++c.write_failures;
+    }
+    if (!known) StaminaGap(c);
+    else
+        SampleStamina(c, current, maximum, spent, readable, value, confirmed, now);
+    try { SampleFlight(c, current, maximum, spent, confirmed, now); } catch (...) {}
+    LockEfficiency(c, live_pawn, live_state);
+    try { HideStrengthBar(c, pawn, pawn_class); } catch (...) {
+        c.hud_target_widget.store(0, std::memory_order_release);
+    }
+    UpdateShinku(c, pawn);
+    if (needs_write && !confirmed) {
+        Report(c, "status.write", "Stamina readback failed (status {0})", ANOMALY_STATUS_V1_FAILED);
+        return;
     }
     Report(c, "status.active", "Stamina refill is active", ANOMALY_STATUS_V1_OK);
 }
@@ -1507,7 +1293,12 @@ AnomalyStatusV1 ReleaseResources(Context& c) noexcept {
     auto merge = [&result](AnomalyStatusV1 s) {
         if (Succeeded(result) && !Succeeded(s)) result = s;
     };
-    merge(ReleaseHook(c, c.max_walk_speed_hook));
+    if (c.full_lock_subscription.id && c.events && c.events->unsubscribe) {
+        auto status = c.events->unsubscribe(c.events->user, c.full_lock_subscription);
+        if (status.code == ANOMALY_STATUS_V1_NOT_FOUND) status = Ok();
+        if (Succeeded(status)) c.full_lock_subscription = {};
+        merge(status);
+    }
     merge(ReleaseHook(c, c.buff_remove_hook));
     merge(ReleaseHook(c, c.shinku_setter_hook));
     merge(ReleaseHook(c, c.show_bar_hook));
@@ -1529,6 +1320,18 @@ AnomalyStatusV1 ReleaseResources(Context& c) noexcept {
 }
 
 void ResetRunState(Context& c) noexcept {
+    c.full_lock = {};
+    c.meter = {};
+    c.field_cache = {};
+    c.field_next = 0;
+    c.next_attributes = c.next_hud = c.next_logic = 0;
+    c.retry_state = c.retry_pawn = 0;
+    c.flight = {};
+    c.skills = nullptr;
+    c.combat = nullptr;
+    c.skill_retry = 0;
+    c.discovery_count = c.value_writes = c.restores = c.write_failures = 0;
+    c.full_reported = false;
     c.get_pawn = {};
     c.pawn_bindings = {};
     c.state_bindings = {};
@@ -1560,28 +1363,14 @@ void ResetRunState(Context& c) noexcept {
     c.q_ultra_held.store(false, std::memory_order_release);
     c.active_logic_addr.store(0, std::memory_order_release);
     c.shinku_preserved.store(false, std::memory_order_release);
-    c.runclamp_on.store(false, std::memory_order_release);
-    c.runclamp_native.store(700.0f, std::memory_order_release);
-    c.active_cm_addr.store(0, std::memory_order_release);
     {
         std::scoped_lock lock(c.rage_ref_mutex);
         c.rage_def_ref = {};
         c.rage_asc_ref = {};
     }
     c.prev_hold = false;
-    c.prev_always = c.always_on.load(std::memory_order_acquire);
-    c.prev_in_form = false;
-    c.walk_mode = false;
-    c.ctrl_prev = false;
-    c.q_prev = false;
     c.off_clean_until_ms = 0;
-    c.off_exit_until_ms = 0;
     c.sprint_intent = {};
-    c.jump_cm = {};
-    c.jump_offset = 0;
-    c.jump_modified = false;
-    c.jump_prev_form = false;
-    c.jump_initialized = false;
     c.last_logic = {};
     c.focus_check_ms = 0;
     c.game_focused = false;
@@ -1596,16 +1385,19 @@ AnomalyStatusV1 ANOMALY_CALL StopCleanup(void* raw) noexcept {
         c.stopping.store(true, std::memory_order_release);
         c.shinku_block.store(false, std::memory_order_release);
         c.q_ultra_held.store(false, std::memory_order_release);
-        c.runclamp_on.store(false, std::memory_order_release);
         c.hud_target_widget.store(0, std::memory_order_release);
 
-        if (IsLiveObject(c, c.last_logic) &&
-            (c.shinku_preserved.load(std::memory_order_acquire) || c.always_on.load(std::memory_order_acquire))) {
+        if (IsLiveObject(c, c.last_logic) && c.shinku_preserved.load(std::memory_order_acquire)) {
             static_cast<void>(ExitShinkuForm(c, c.last_logic.address));
         }
-        RestoreJumpZ(c);
-        RestoreEfficiency(c);
-        ClearActivePlayerRefs(c);
+        const bool restored = RestoreEfficiency(c);
+        ResetAuxiliary(c);
+        char line[224]{};
+        std::snprintf(line, sizeof(line),
+            "Infinite Stamina: discoveries=%llu confirmed=%llu restored=%llu pending=%d failures=%llu",
+            c.discovery_count, c.value_writes, c.restores, c.eff_count, c.write_failures);
+        LogMessage(c, restored ? ANOMALY_CORE_LOG_LEVEL_V1_INFO : ANOMALY_CORE_LOG_LEVEL_V1_WARNING, line);
+        if (!restored) return {ANOMALY_STATUS_V1_FAILED};
         return Ok();
     } catch (...) {
         return {ANOMALY_STATUS_V1_FAILED};
@@ -1623,54 +1415,9 @@ void ANOMALY_CALL Update(void* raw, double) noexcept {
         }
         Refill(c);
     } catch (...) {
+        StaminaGap(c);
         try { Warn(c); } catch (...) {}
     }
-}
-
-void ANOMALY_CALL Draw(void* raw, const AnomalyUiServiceV1* ui) noexcept {
-    if (!raw || !ui) return;
-    try {
-        auto& c = *static_cast<Context*>(raw);
-        if (!c.running.load(std::memory_order_acquire) || c.stopping.load(std::memory_order_acquire)) return;
-        constexpr std::size_t kRequiredUiSize = offsetof(AnomalyUiServiceV1, checkbox) + sizeof(ui->checkbox);
-        if (ui->struct_size < kRequiredUiSize || !ui->begin_window || !ui->end_window || !ui->checkbox) {
-            return;
-        }
-        const auto title = c.localizer.Text("window.title", "Infinite Stamina");
-        UiWindow window(ui, title, &c.ui_open, 0u);
-        if (!window) return;
-
-        int checked = c.always_on.load(std::memory_order_acquire) ? 1 : 0;
-        const auto toggle_label = c.localizer.Text(
-            "settings.shinku_always_on", "Shinku permanent Rising Flame and infinite sprint");
-        if (ui->checkbox(ui->user, StringView(toggle_label), &checked)) {
-            const bool next = (checked != 0);
-            c.always_on.store(next, std::memory_order_release);
-            static_cast<void>(c.config_queue.Queue(SerializeSettings(next)));
-        }
-
-        const auto draw_text = [&](std::string_view text) {
-            if (ui->struct_size >= offsetof(AnomalyUiServiceV1, text_wrapped) + sizeof(ui->text_wrapped) &&
-                ui->text_wrapped) {
-                ui->text_wrapped(ui->user, StringView(text));
-            } else if (ui->text) {
-                ui->text(ui->user, StringView(text));
-            }
-        };
-
-        const auto controls = c.localizer.Text(
-            "help.shinku_controls",
-            "When enabled: Shift sprints indefinitely and Ctrl toggles slow walk / run; disabling restores native behavior");
-        draw_text(controls);
-
-        const bool shinku_hooks_ready = c.shinku_setter_hook.handle.id != 0 && c.buff_remove_hook.handle.id != 0;
-        if (!shinku_hooks_ready) {
-            const auto hint = c.localizer.Text(
-                "status.shinku_unavailable",
-                "Shinku form hooks are not active; basic infinite stamina remains active");
-            draw_text(hint);
-        }
-    } catch (...) {}
 }
 
 AnomalyStatusV1 ANOMALY_CALL Load(const AnomalyHostApiV1* api, void** output) noexcept {
@@ -1678,6 +1425,7 @@ AnomalyStatusV1 ANOMALY_CALL Load(const AnomalyHostApiV1* api, void** output) no
     *output = nullptr;
     try {
         auto c = std::make_unique<Context>(api);
+        c->host = api;
         const Host host(api);
         c->core = QueryService<AnomalyCoreServiceV1>(host, ANOMALY_CORE_SERVICE_V1_ID);
         c->lifecycle = QueryService<AnomalyGameLifecycleServiceV1>(host, ANOMALY_GAME_LIFECYCLE_SERVICE_V1_ID);
@@ -1708,7 +1456,6 @@ AnomalyStatusV1 ANOMALY_CALL Load(const AnomalyHostApiV1* api, void** output) no
         }
         c->layout = ParseLayout(snapshot.Document());
         c->targets = ParseNativeTargets(snapshot, c->core);
-        LoadSettings(*c, host, api);
 
         *output = c.release();
         return Ok();
@@ -1722,6 +1469,7 @@ AnomalyStatusV1 ANOMALY_CALL Start(void* raw) noexcept {
     auto& c = *static_cast<Context*>(raw);
     AnomalyStatusV1 status{ANOMALY_STATUS_V1_FAILED};
     try {
+        if (c.eff_count || c.full_lock_subscription.id) return {ANOMALY_STATUS_V1_FAILED};
         ResetRunState(c);
         c.stopping.store(false, std::memory_order_release);
 
@@ -1731,6 +1479,16 @@ AnomalyStatusV1 ANOMALY_CALL Start(void* raw) noexcept {
         }
 
         g_active_context.store(&c, std::memory_order_release);
+        if (c.events && c.events->subscribe && c.events->unsubscribe) {
+            if (Succeeded(c.events->subscribe(c.events->user, OnFullStrengthEvent, &c,
+                                              &c.full_lock_subscription)) && c.full_lock_subscription.id) {
+                LogMessage(c, ANOMALY_CORE_LOG_LEVEL_V1_INFO,
+                    "Infinite Stamina: local full-lock observer subscribed; all controlled characters");
+            } else {
+                LogMessage(c, ANOMALY_CORE_LOG_LEVEL_V1_WARNING,
+                    "Infinite Stamina: local full-lock notifications unavailable; update fallback only");
+            }
+        }
 
         if (c.targets.no_drain_ready && c.patches && c.patches->apply) {
             const AnomalyByteSpanV1 replacement{c.targets.no_drain_replacement.data(), c.targets.no_drain_replacement.size()};
@@ -1765,13 +1523,7 @@ AnomalyStatusV1 ANOMALY_CALL Start(void* raw) noexcept {
             }
         }
 
-        if (c.targets.set_max_walk_speed) {
-            if (!InstallHook(c, c.max_walk_speed_hook, c.targets.set_max_walk_speed,
-                    reinterpret_cast<void*>(&HookSetMaxWalkSpeed), "infinite-stamina-max-walk-speed")) {
-                LogMessage(c, ANOMALY_CORE_LOG_LEVEL_V1_WARNING, "Infinite Stamina: max walk speed hook unavailable");
-            }
-        }
-
+        LogMessage(c, ANOMALY_CORE_LOG_LEVEL_V1_INFO, "Infinite Stamina 1.7.0 ready; dynamic movement tracking");
         c.running.store(true, std::memory_order_release);
         return Ok();
     } catch (...) {
@@ -1795,9 +1547,7 @@ AnomalyStatusV1 ANOMALY_CALL Stop(void* raw, std::uint32_t) noexcept {
         c.stopping.store(true, std::memory_order_release);
         c.shinku_block.store(false, std::memory_order_release);
         c.q_ultra_held.store(false, std::memory_order_release);
-        c.runclamp_on.store(false, std::memory_order_release);
         c.hud_target_widget.store(0, std::memory_order_release);
-        static_cast<void>(c.config_queue.Flush());
         return ReleaseResources(c);
     } catch (...) {
         return {ANOMALY_STATUS_V1_FAILED};
@@ -1817,6 +1567,6 @@ ANOMALY_SDK_EXPORT AnomalyStatusV1 ANOMALY_CALL AnomalyPluginEntryV1(AnomalyPlug
     if (!out || out->struct_size < sizeof(*out)) return {ANOMALY_STATUS_V1_INVALID_ARGUMENT};
     *out = {sizeof(*out), ANOMALY_PLUGIN_API_V1_MAJOR, ANOMALY_PLUGIN_API_V1_MINOR,
         StringView(kPluginId), StringView(kPluginName), StringView(kPluginAuthor),
-        StringView(kPluginVersion), Load, Start, Stop, Unload, Update, Draw, nullptr};
+        StringView(kPluginVersion), Load, Start, Stop, Unload, Update, nullptr, nullptr};
     return Ok();
 }
