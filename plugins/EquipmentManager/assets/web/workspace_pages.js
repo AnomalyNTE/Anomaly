@@ -12,6 +12,7 @@ import { createRolePanel } from "./role_panel.js";
 import { createCultivationPanel } from "./cultivation.js";
 import { createWarehouseRules } from "./warehouse_rules.js";
 import { createQuickTidy } from "./quick_tidy.js";
+import { createTidyPage } from "./tidy_page.js";
 
 export function createWorkspacePages({ api, t, node, workspace, inventory, features, settings,
   persist, isReady, currentRole, getDraft, loadDraft, selectedItem, reloadWorkspace,
@@ -76,6 +77,8 @@ export function createWorkspacePages({ api, t, node, workspace, inventory, featu
     readRolePreferences: () => read("optimizer_roles"),
     saveRolePreferences: (value) => write("optimizer_roles", value),
     openAdvanced: () => navigation.go("warehouse_rules") });
+  const organize = createTidyPage({ mount: $("tidy-root"), api, t, node, inventory, canRun, refreshInventory, trackOperation,
+    readPreference: () => read("tidy_page"), savePreference: (value) => write("tidy_page", value) });
   for (const description of document.querySelectorAll(".page-heading p.meta")) description.remove();
   navigation = createNavigation({
     mount: $("primary-navigation"), t, node, features,
@@ -84,6 +87,7 @@ export function createWorkspacePages({ api, t, node, workspace, inventory, featu
     entries: [
       { id: "equipment", label: "web.nav_equipment", element: $("equipment-page") },
       { id: "multi", label: "web.nav_multi", feature: "optimize_multi", element: $("multi-page"), controller: multi },
+      { id: "tidy", label: "web.nav_organize", element: $("tidy-page"), controller: organize },
       { id: "library", label: "web.nav_library", group: "tools", toolGroup: "manage", feature: "library", element: $("library-page"), controller: library },
       { id: "roles", label: "web.nav_roles", group: "tools", toolGroup: "manage", feature: "roles", element: $("roles-page"), controller: roles },
       { id: "accounts", label: "web.nav_accounts", group: "tools", toolGroup: "manage", feature: "accounts", element: $("accounts-page"), controller: accounts },
