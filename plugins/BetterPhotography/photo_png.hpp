@@ -31,29 +31,115 @@ public:
         const auto utf8=path.u8string();
         output_.assign(reinterpret_cast<const char*>(utf8.data()),utf8.size());
         final_=L"\\\\?\\"+name;
-        Check(GetFileAttributesW(final_.c_str())==INVALID_FILE_ATTRIBUTES);
-        GUID guid{}; wchar_t id[40]{};
-        Check(SUCCEEDED(CoCreateGuid(&guid)) && StringFromGUID2(guid,id,40));
-        temp_=final_.parent_path()/(std::wstring(L".camera-photo-")+id+L".tmp");
-        file_=CreateFileW(temp_.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
-        Check(file_!=INVALID_HANDLE_VALUE); owned_=true;
         Check(mz_deflateInit(&stream_,MZ_BEST_SPEED)==MZ_OK);
         compressed_.resize(256*1024);
+        if(p_.settings.save_tiles) {
+            Check(!HasExistingTile());
+            const auto probe=MakeTempPath();
+            const HANDLE handle=CreateFileW(probe.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
+            Check(handle!=INVALID_HANDLE_VALUE);
+            CloseHandle(handle);
+            DeleteFileW(probe.c_str());
+            line_.resize(3*p_.Width()+1);
+            return;
+        }
+        Check(GetFileAttributesW(final_.c_str())==INVALID_FILE_ATTRIBUTES);
+        temp_=MakeTempPath();
+        file_=CreateFileW(temp_.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
+        Check(file_!=INVALID_HANDLE_VALUE); owned_=true;
         rgb_.resize(Stride()*(p_.step_y+2*p_.blend));
         carry_.resize(Stride()*2*p_.blend);
         line_.resize(Stride()+1);
+        Header(p_.settings.width,p_.settings.height);
+    }
+    const std::string& OutputPath() const {return output_;}
+    std::uint32_t Count() const {return count_;}
+private:
+    void Header(std::uint32_t width,std::uint32_t height) {
         const std::uint8_t signature[]={137,80,78,71,13,10,26,10};
         Write(signature,sizeof(signature));
         std::uint8_t ihdr[13]={};
-        Big(ihdr,p_.settings.width); Big(ihdr+4,p_.settings.height);
+        Big(ihdr,width); Big(ihdr+4,height);
         ihdr[8]=8;ihdr[9]=2;
         Chunk("IHDR",ihdr,sizeof(ihdr));
         const std::uint8_t perceptual=0;
         Chunk("sRGB",&perceptual,1);
     }
-    const std::string& OutputPath() const {return output_;}
+    std::filesystem::path MakeTempPath() const {
+        GUID guid{}; wchar_t id[40]{};
+        Check(SUCCEEDED(CoCreateGuid(&guid)) && StringFromGUID2(guid,id,40));
+        return final_.parent_path()/(std::wstring(L".camera-photo-")+id+L".tmp");
+    }
+    bool HasExistingTile() const {
+        const auto prefix=final_.stem().wstring()+L"_";
+        const auto pattern=final_.parent_path()/(prefix+L"*_*.png");
+        WIN32_FIND_DATAW data{};
+        const HANDLE find=FindFirstFileW(pattern.c_str(),&data);
+        if(find==INVALID_HANDLE_VALUE) {
+            const DWORD error=GetLastError();
+            return error!=ERROR_FILE_NOT_FOUND && error!=ERROR_NO_MORE_FILES;
+        }
+        struct CloseFind { HANDLE h; ~CloseFind(){FindClose(h);} } guard{find};
+        auto in_range=[](std::wstring_view text,std::uint32_t limit) {
+            if(text.empty() || (text.size()>1 && text[0]==L'0')) return false;
+            std::uint64_t value{};
+            for(const wchar_t ch:text) {
+                if(ch<L'0' || ch>L'9') return false;
+                value=value*10+static_cast<std::uint64_t>(ch-L'0');
+                if(value>=limit) return false;
+            }
+            return true;
+        };
+        do {
+            const std::wstring_view name(data.cFileName);
+            if(name.size()<=prefix.size()+4) continue;
+            if(_wcsnicmp(name.data(),prefix.data(),prefix.size())!=0 ||
+               _wcsicmp(name.data()+name.size()-4,L".png")!=0) continue;
+            const auto mid=name.substr(prefix.size(),name.size()-prefix.size()-4);
+            const auto sep=mid.find(L'_');
+            if(sep==std::wstring_view::npos) continue;
+            if(in_range(mid.substr(0,sep),p_.columns) && in_range(mid.substr(sep+1),p_.rows)) return true;
+        } while(FindNextFileW(find,&data));
+        return false;
+    }
+    // Encode one complete, guarded tile before opening its destination. Each
+    // successful write stands alone even if the next area fails to load.
+    void SaveTile(std::span<const std::uint8_t> rgba) {
+        if(count_) Check(mz_deflateReset(&stream_)==MZ_OK);
+        tile_.clear();
+        Header(p_.Width(),p_.Height());
+        for(std::uint32_t y=0;y<p_.Height();++y) {
+            const auto* px=rgba.data()+4*p_.Width()*y;
+            line_[0]=1;
+            std::copy_n(px,3,line_.data()+1);
+            for(std::uint32_t x=1;x<p_.Width();++x)
+                for(unsigned c=0;c<3;++c)
+                    line_[1+3*x+c]=static_cast<std::uint8_t>(px[4*x+c]-px[4*(x-1)+c]);
+            Compress(false);
+        }
+        Compress(true);Chunk("IEND",nullptr,0);
+        const auto name=final_.stem().wstring()+L"_"+std::to_wstring(count_%p_.columns)+L"_"+std::to_wstring(count_/p_.columns)+L".png";
+        const auto path=final_.parent_path()/name;
+        temp_=MakeTempPath();
+        file_=CreateFileW(temp_.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
+        Check(file_!=INVALID_HANDLE_VALUE); owned_=true;
+        DWORD written{};
+        const bool flushed=WriteFile(file_,tile_.data(),static_cast<DWORD>(tile_.size()),&written,nullptr) &&
+            written==tile_.size() && FlushFileBuffers(file_);
+        CloseHandle(file_);file_=INVALID_HANDLE_VALUE;
+        const bool published=flushed && MoveFileExW(temp_.c_str(),path.c_str(),MOVEFILE_WRITE_THROUGH)!=0;
+        if(published) owned_=false;
+        else { DeleteFileW(temp_.c_str()); owned_=false; }
+        Check(published);
+        ++count_;
+    }
+public:
     void Add(std::span<const std::uint8_t> rgba,const std::atomic_bool& cancel) {
         Check(count_<p_.Count() && rgba.size()==std::size_t(p_.Width())*p_.Height()*4);
+        if(p_.settings.save_tiles) {
+            if(!cancel) SaveTile(rgba);
+            return;
+        }
         // Retain only an inner band of each guard. Smoothstep along X then Y
         // at the same world sample, including the four-tile intersection.
         const auto col=count_%p_.columns,row=count_/p_.columns;
@@ -90,7 +176,9 @@ public:
         ++count_;
     }
     void Finish() {
-        Check(count_==p_.Count() && lines_==p_.settings.height);
+        Check(count_==p_.Count());
+        if(p_.settings.save_tiles) return;
+        Check(lines_==p_.settings.height);
         Compress(true);Chunk("IEND",nullptr,0);
         Check(FlushFileBuffers(file_)!=0);
         CloseHandle(file_);file_=INVALID_HANDLE_VALUE;
@@ -111,6 +199,11 @@ private:
         for(unsigned i=0;i<4;++i) out[i]=static_cast<std::uint8_t>(v>>(24-i*8));
     }
     void Write(const void* data,std::uint32_t count) {
+        if(p_.settings.save_tiles) {
+            const auto bytes=static_cast<const std::uint8_t*>(data);
+            tile_.insert(tile_.end(),bytes,bytes+count);
+            return;
+        }
         DWORD written{};
         Check(WriteFile(file_,data,count,&written,nullptr) && written==count);
     }
@@ -138,6 +231,6 @@ private:
     HANDLE file_{INVALID_HANDLE_VALUE};
     bool owned_{};
     std::uint32_t count_{},lines_{};
-    std::vector<std::uint8_t> compressed_,rgb_,carry_,line_;
+    std::vector<std::uint8_t> compressed_,rgb_,carry_,line_,tile_;
 };
 }

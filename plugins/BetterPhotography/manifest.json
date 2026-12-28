@@ -13,6 +13,7 @@
   "builds": ["nte-*"],
   "loadPhase": "game-ready",
   "services": [
+    { "id": "anomaly.camera-control", "minVersion": 1 },
     { "id": "anomaly.ipc", "minVersion": 1 },
     { "id": "anomaly.mcp", "minVersion": 1 },
     { "id": "anomaly.ui", "minVersion": 1 },

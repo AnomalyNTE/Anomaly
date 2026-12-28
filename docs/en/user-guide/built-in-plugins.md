@@ -127,7 +127,7 @@ Adjusts camera distance and FOV, blocks forced camera turns, and provides a free
 - **Block forced camera turns**: off by default; ignores auto-tracking, recentering, lock-on interpolation, and recoil rotation while keeping your manual look input (does not skip cutscenes or override menu input locks).
 - **Free camera**: toggled with `F6` by default; optionally enable **Stream world around camera** so distant areas load around the free cam's position.
 
-When several plugins request the camera, priority runs from **Camera Director → CreativeMode free camera → Teleport Camera → BetterPose → Camera Tools**. Lower-priority cameras suspend view, FOV and streaming overrides. When the current camera stops, the highest-priority camera still enabled resumes.
+When several plugins request the camera, priority runs from **Better Photography (tile streaming) → Camera Director → CreativeMode free camera → Teleport Camera → BetterPose → Camera Tools**. Lower-priority cameras suspend view, FOV and streaming overrides. When the current camera stops or capture ends, the highest-priority camera still enabled resumes.
 
 ### Camera Director
 
@@ -147,10 +147,13 @@ Leave the free camera on while framing a shot. Adding or replacing a keyframe re
 
 `anomaly.better-photography`
 
-Choose a new filename and select **Capture PNG** to save a lossless image up to 65,536 pixels per side. The window shows tile progress and lets you **Cancel capture**.
+Choose a new filename and select **Capture PNG** to save a lossless image. Each side can be up to 65,536 pixels in perspective or 131,072 pixels in overhead mode. The window shows tile progress and lets you **Cancel capture**.
 
 - In **Perspective**, choose **Current view 2×**, **3×** or **4×**. The camera stays in place and takes detailed close-ups across the frame. At 3× a 1920 × 1080 view becomes a 5760 × 3240 image with at least nine exposures. Choose **Custom** to enter dimensions and a camera position manually.
-- For **Orthographic overhead**, first open the main world map and zoom to the area you want. Click **Select on world map** in the plugin, then drag with the left mouse button. Release to apply or right-click to cancel. The plugin sets the centre and coverage, keeps the long edge in pixels and adjusts the short edge to match the rectangle. Close the map and check that camera Z is above the terrain. Only loaded scenery is visible. This works independently of Better Map. You can also set the centre and coverage width manually.
+- For **Orthographic overhead**, first open the main world map and zoom to the area you want. Click **Select on world map** in the plugin, then drag with the left mouse button. Release to apply or right-click to cancel. The plugin sets the centre and coverage, keeps the long edge in pixels and adjusts the short edge to match the rectangle. Close the map and check that camera Z is above the terrain. Only loaded scenery is visible. This works independently of Better Map. You can also set the centre and coverage width manually. Without tile streaming, only the overhead camera disables dynamic shadows.
+- For distant areas, enable **Load detailed scenery for each tile**. The game view follows each tile to load scenery and textures without moving the character. The plugin requests the highest available mesh and foliage detail and temporarily disables cascaded shadow maps in the game to prevent repeated dark rectangles. Other shadows remain enabled, but fine shadows may be missing. The view, shadows and detail settings are restored on completion or cancellation. Keep the game rendering throughout. Stitching a wide streamed image without separate tile output uses up to ~1 GiB of RAM for its working strip buffer inside the game process.
+- With **Manual camera** and **Load detailed scenery for each tile** enabled, set **Survey Z** above the highest terrain and enter a positive **Height above surface**. The camera adds that height to the highest collision surface in each tile, or to sea level if no surface is found. Zero keeps a fixed camera Z. The orthographic scale stays the same.
+- With **Save separate PNG tiles with overlap** enabled, `map.png` produces `map_0_0.png`, `map_1_0.png` and so on, using zero-based column and row numbers. Each PNG retains its overlapping edges and survives cancellation. No combined file is written. Use a new filename prefix.
 
 **Freeze game time** is on by default. The original clock settings return on completion or cancellation. Wait for synchronized video exports to finish before freezing time. Large images require free disk space and a viewer that can read the image in sections.
 

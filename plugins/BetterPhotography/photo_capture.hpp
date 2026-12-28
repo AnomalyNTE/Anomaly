@@ -1,6 +1,7 @@
 #pragma once
 #include "engine.hpp"
 #include <anomaly/sdk/cpp.hpp>
+#include <anomaly/sdk/camera_control.hpp>
 #include "photo_png.hpp"
 #include "frozen_clock.hpp"
 #include <atomic>
@@ -15,8 +16,8 @@ struct PhotoSnapshot {
     std::string state{"idle"},path,error;
     std::uint64_t frames{},total{};
     std::uint32_t render_width{},render_height{},settled{},settle_total{};
-    std::uint32_t columns{},rows{},width{},height{};
-    double game_seconds{};
+    std::uint32_t columns{},rows{},width{},height{},streamed{};
+    double game_seconds{},camera_z{};
     bool time_sync{};
     bool time_restored{};
 };
@@ -58,6 +59,8 @@ public:
     void Initialize(const AnomalyHostApiV1* host,const anomaly::sdk::Localizer& localizer) {
         localizer_=&localizer;
         const anomaly::sdk::Host services(host);
+        camera_control_.Initialize(host);
+        player_=services.QuerySized<AnomalyNtePlayerServiceV1>(ANOMALY_NTE_PLAYER_SERVICE_V1_ID);
         scheduler_ = services.QuerySized<AnomalySchedulerServiceV1>(ANOMALY_SCHEDULER_SERVICE_V1_ID);
         gpu_ = services.QuerySized<AnomalyGpuTextureServiceV1>(ANOMALY_GPU_TEXTURE_SERVICE_V1_ID,
             offsetof(AnomalyGpuTextureServiceV1,read_rgba8)+sizeof(AnomalyGpuTextureServiceV1::read_rgba8));
@@ -90,10 +93,12 @@ public:
         const auto frame = frame_.load();
         return (job && (!job->done || !scene_cleaned_)) || (frame && frame->phase.load() != finished);
     }
+    static constexpr std::uint32_t kCameraPriority = 6;
     void StartPhoto(Engine& engine,Handle world,PhotoSettings photo) {
         if(!Available() || !encoder_thread_.joinable()) throw std::runtime_error(unavailable_);
         if(Busy()) throw std::runtime_error(busy_error_);
         if(!world.id || !ValidPhoto(photo)) throw std::runtime_error(capture_error_);
+        RestorePendingDetails(engine,true);
         auto job=std::make_shared<Job>(PhotoPlan(std::move(photo),maximum_width_,maximum_height_));
         job->world=world;
         const auto& plan=job->photo;
@@ -109,6 +114,7 @@ public:
         catch(...) {clock_cleaned_=scene_cleaned_=true;throw;}
         current_.store(job);
         capture_world_ = job->world; phase_ = 0;
+        control_deadline_=GetTickCount64()+3000;
         sample_prepared_=false; settle_remaining_=0;
         frame_.store({});
         {
@@ -136,10 +142,15 @@ public:
                 return;
             }
             game_clock_.Tick(engine);
+            if(job->photo.settings.stream_tiles && !clock_cleaned_ && !camera_control_.Request(kCameraPriority)) {
+                if(!phase_ && GetTickCount64()<control_deadline_) return;
+                throw std::runtime_error(localizer_->Text("camera.player_unavailable","The player camera is unavailable"));
+            }
             if(job->snapshot.time_sync) {
                 std::scoped_lock lock(job->mutex);job->snapshot.game_seconds=game_clock_.Seconds();
             }
             if (capture_.actor.id) engine.Renew(capture_);
+            if (anchor_.actor.id) engine.Renew(anchor_);
             if (frame) {
                 if (frame->phase.load() != finished) {
                     if (GetTickCount64() > frame->deadline) throw std::runtime_error(photo_timeout_);
@@ -166,6 +177,19 @@ public:
                 const auto component = engine.ObjectField(engine.Resolve(capture_.actor),"CaptureComponent2D");
                 if (!engine.IsA(component,"SceneCaptureComponent2D")) throw std::runtime_error(capture_error_);
                 component_ = engine.Pin(component);
+                if(job->photo.settings.stream_tiles) {
+                    if(player_->get_object_handles(player_->user,nullptr,&controller_).code || !controller_.id)
+                        throw std::runtime_error(localizer_->Text("camera.player_unavailable","The player camera is unavailable"));
+                    previous_target_=engine.ViewTarget(controller_);
+                    // Cascaded shadow maps project a tile-relative rectangle in
+                    // orthographic views. Keep other shadows, including bridge silhouettes.
+                    for(auto detail:{Engine::Detail::foliage,Engine::Detail::scene,Engine::Detail::cascades}) {
+                        if(const auto original=engine.GetDetail(detail)) {
+                            saved_detail_.emplace_back(detail,original);
+                            engine.SetDetail(detail,0);
+                        }
+                    }
+                }
                 engine.ConfigureSceneCapture(component,job->photo);
                 phase_ = 1; break;
             }
@@ -196,7 +220,63 @@ public:
                     return;
                 }
                 const auto tile=static_cast<std::uint32_t>(encoded);
-                if(job->photo.settings.top_down) engine.Move(capture_,job->photo.Camera(tile),false);
+                if(job->photo.settings.stream_tiles) {
+                    if(!stream_wait_) {
+                        const auto pose=job->photo.Camera(tile);
+                        if(!job->photo.settings.clearance_m) engine.Move(capture_,pose);
+                        // The aerial camera can be far above the streaming grid; stay at or below the camera Z.
+                        const Pose ground{{pose.position[0],pose.position[1],
+                            std::min(pose.position[2],std::min(20000.,job->photo.OrthoWidth()*.5))},pose.rotation};
+                        if(!anchor_.actor.id) {
+                            anchor_=engine.SpawnAuxiliary("/Script/Engine.CameraActor",ground);
+                            source_=engine.AddTileSource(anchor_.actor);
+                            engine.ViewTarget(controller_,anchor_.actor);
+                        } else engine.Move(anchor_,ground);
+                        // Allow the partition to evaluate the new transform before
+                        // asking whether the requested cells have been activated.
+                        stream_wait_=render_frame_.load()+3;
+                        // A cold mountain-to-city load can exceed 30 s at LOD 0.
+                        settle_deadline_=GetTickCount64()+120000;
+                        return;
+                    }
+                    if(GetTickCount64()>settle_deadline_)
+                        throw std::runtime_error(localizer_->Text("photo.stream_timeout","Timed out loading scenery for this tile"));
+                    if(render_frame_.load()<stream_wait_ || !engine.TileReady(source_)) return;
+                    if(!height_set_) {
+                        auto pose=job->photo.Camera(tile);
+                        if(job->photo.settings.clearance_m) {
+                            const double surface=engine.TileSurface(job->photo,pose);
+                            pose.position[2]=surface+job->photo.settings.clearance_m*100.;
+                            engine.Move(capture_,pose);
+                            // Recheck streaming after bringing the texture view above
+                            // the loaded terrain instead of leaving it under the hill.
+                            auto view=anchor_.item.pose;
+                            view.position[2]=std::min(pose.position[2],surface+view.position[2]);
+                            engine.Move(anchor_,view);
+                            height_set_=true;
+                            stream_wait_=render_frame_.load()+3;
+                            return;
+                        }
+                        if(pose.position[2]>anchor_.item.pose.position[2]) {
+                            const double surface=engine.TileSurface(job->photo,pose);
+                            auto view=anchor_.item.pose;
+                            const double lifted=std::min(pose.position[2],surface+view.position[2]);
+                            if(lifted>view.position[2]+100.) {
+                                view.position[2]=lifted;
+                                engine.Move(anchor_,view);
+                                height_set_=true;
+                                stream_wait_=render_frame_.load()+3;
+                                return;
+                            }
+                        }
+                    }
+                    height_set_=false;
+                    stream_wait_=0;
+                    std::scoped_lock lock(job->mutex);
+                    job->snapshot.camera_z=capture_.item.pose.position[2];
+                    ++job->snapshot.streamed;
+                }
+                else if(job->photo.settings.top_down) engine.Move(capture_,job->photo.Camera(tile),false);
                 else engine.SetPhotoProjection(engine.Resolve(component_),job->photo,tile);
                 { std::scoped_lock lock(job->mutex); job->snapshot.settled=0; }
                 engine.CaptureScene(component_);
@@ -242,6 +322,18 @@ public:
             job->ready.notify_all();
         }
     }
+    // Game only. Retry restoring global detail CVars once a world becomes ready
+    // again if an earlier restore happened during a world unload/transition.
+    void RestorePendingDetails(Engine& engine,bool require_world) {
+        if(saved_detail_.empty()) return;
+        std::vector<std::pair<Engine::Detail,int>> remaining;
+        for(const auto& [detail,original]:saved_detail_) {
+            try {engine.SetDetail(detail,original,require_world);}
+            catch(const std::exception& error){cleanup_error_=error.what();remaining.emplace_back(detail,original);}
+            catch(...){cleanup_error_=localizer_->Text("photo.detail_failed","Could not verify the requested level of detail");remaining.emplace_back(detail,original);}
+        }
+        saved_detail_=std::move(remaining);
+    }
     // Registered Game stop cleanup runs after scoped callbacks drain. A queued
     // readback may have been revoked without invoking its callback, so its
     // producer can now be retired without waiting for a frame acknowledgement.
@@ -249,6 +341,7 @@ public:
         Cancel();
         frame_.store({});
         ClearScene(engine,ready && Same(world,capture_world_));
+        RestorePendingDetails(engine,false);
         return cleanup_error_;
     }
     // Lifecycle only, after scoped callbacks drain. This joins only the private
@@ -323,7 +416,7 @@ private:
                     photo.Add(pixels.rgba,job->cancel);
                     {
                         std::scoped_lock lock(job->mutex);
-                        if(!job->cancel) job->snapshot.frames=i+1;
+                        if(!job->cancel || job->photo.settings.save_tiles) job->snapshot.frames=photo.Count();
                     }
                 }
                 {
@@ -347,6 +440,19 @@ private:
     void RestoreClock(Engine& engine,bool same_world) {
         if(clock_cleaned_) return;
         clock_cleaned_=true;
+        if(same_world && previous_target_.id && anchor_.actor.id) {
+            try {
+                if(Same(engine.ViewTarget(controller_),anchor_.actor))
+                    engine.ViewTarget(controller_,previous_target_);
+            } catch(const std::exception& error){cleanup_error_=error.what();}
+              catch(...){cleanup_error_=localizer_->Text("camera.player_unavailable","The player camera is unavailable");}
+        }
+        if(same_world && anchor_.actor.id) {
+            try { engine.Destroy(anchor_); } catch(...) {}
+        }
+        anchor_={}; source_={}; stream_wait_=0; height_set_=false;
+        previous_target_={};controller_={};camera_control_.Release();
+        RestorePendingDetails(engine,same_world);
         try {game_clock_.Restore(engine,same_world);}
         catch(const std::exception& error){cleanup_error_=error.what();}
         catch(...){cleanup_error_=localizer_->Text("camera.time_restore_failed","The original game time settings could not be restored");}
@@ -361,9 +467,11 @@ private:
         RestoreClock(engine,same_world);
         imported_.store({});
         if (same_world) {
+            try { if (anchor_.actor.id) engine.Destroy(anchor_); } catch (...) {}
             try { if (target_.id) engine.ReleaseSharedTarget(component_,target_); } catch (...) {}
             try { if (capture_.actor.id) engine.Destroy(capture_); } catch (...) {}
         }
+        anchor_={}; source_={}; stream_wait_=0; height_set_=false;
         capture_ = {}; component_ = {}; target_ = {}; capture_world_ = {}; phase_ = 0;
         sample_prepared_=false;settle_remaining_=0;
         scene_cleaned_=true;
@@ -379,8 +487,15 @@ private:
     std::atomic<std::shared_ptr<Frame>> frame_;
     std::atomic<std::shared_ptr<ImportedTarget>> imported_;
     std::atomic<std::uint64_t> render_frame_{};
-    LiveItem capture_;
-    Handle component_{},target_{},capture_world_{};
+    LiveItem capture_,anchor_;
+    const AnomalyNtePlayerServiceV1* player_{};
+    anomaly::sdk::CameraControl camera_control_;
+    Handle controller_{},previous_target_{};
+    std::uint64_t control_deadline_{};
+    std::vector<std::pair<Engine::Detail,int>> saved_detail_;
+    Handle component_{},target_{},capture_world_{},source_{};
+    std::uint64_t stream_wait_{};
+    bool height_set_{};
     unsigned phase_{};
     bool sample_prepared_{};
     bool clock_cleaned_{true},scene_cleaned_{true};

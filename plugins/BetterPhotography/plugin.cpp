@@ -104,6 +104,8 @@ Json Status(Context& c) {
         {"capture_limits",{{"width",c.capture.MaximumWidth()},{"height",c.capture.MaximumHeight()}}},
         {"photo_settings",EncodePhoto(c.settings)},
         {"photo",{{"state",photo->state},{"tiles",photo->frames},{"total",photo->total},{"path",photo->path},
+            {"streamed_tiles",photo->streamed},{"tile_z_cm",photo->camera_z},
+            {"guard_px",PhotoPlan::guard},{"blend_px",PhotoPlan::blend},
             {"columns",photo->columns},{"rows",photo->rows},{"width",photo->width},{"height",photo->height},
             {"render_width",photo->render_width},{"render_height",photo->render_height},{"freeze_time",photo->time_sync},
             {"game_seconds",photo->game_seconds},{"time_restored",photo->time_restored},{"error",photo->error}}},
@@ -247,7 +249,7 @@ void RegisterMcp(Context& c) {
         if(c.mcp->register_tool(c.mcp->user,&spec,Mcp,&binding,&binding.handle).code) throw std::runtime_error("Camera MCP registration failed");
     };
     add("status","mcp.status","Photo status","Read the camera, photo settings, tile progress and time restoration status",Json::object(),Json::array(),true);
-    add("camera.photo_export","mcp.photo","Stitch PNG","Set photo.view_scale to 2, 3 or 4 for close-ups of the current framing, or use top_down and span_m for an orthographic photo. Game time is frozen by default. Use a new PNG path and poll status.photo.",{{"photo",PhotoSchema()}},Json::array({"photo"}));
+    add("camera.photo_export","mcp.photo","Stitch PNG","Set photo.view_scale to 2, 3 or 4 for close-ups of the current framing, or use top_down and span_m (optionally with stream_tiles, clearance_m and save_tiles) for an orthographic photo. Game time is frozen by default. Use a new PNG path and poll status.photo.",{{"photo",PhotoSchema()}},Json::array({"photo"}));
     add("camera.photo_cancel","mcp.photo_cancel","Cancel photo","Cancel the current stitched photo and restore world time",Json::object(),Json::array());
 }
 AnomalyStatusV1 ANOMALY_CALL Cleanup(void* raw) noexcept {
@@ -364,6 +366,7 @@ void ANOMALY_CALL Update(void* raw,double) noexcept {
         }
         c.engine->SetWorld(world,controller); c.ready=world.id!=0;
         if(c.ready && !c.prepared) { c.engine->Preflight(); c.world_path=c.engine->Path(c.engine->World()); c.prepared=true; }
+        if(c.ready) c.capture.RestorePendingDetails(*c.engine,true);
         AnomalyNteCameraSnapshotV1 camera{sizeof(camera)};
         // The manager snapshot predates the final view-point overrides. It
         // can supply a missing lens, but never a substitute recording pose.

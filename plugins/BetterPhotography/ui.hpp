@@ -178,10 +178,12 @@ bool DrawPhotoSettings(Context& c,const AnomalyUiServiceV1& ui,const View& v,Vie
                 parsed>=T(low) && parsed<=T(high);
             if(field.valid && parsed!=value) {field.last=value=parsed;changed=true;}
         }
-        if(!field.valid && issue.empty()) {
-            const auto min=std::to_string(low),max=std::to_string(high);
-            const std::array<std::string_view,3> args{caption,min,max};
-            issue=c.localizer.Format("photo.range","{0}: enter {1} to {2}",args);
+        if(!field.valid || value<T(low) || value>T(high)) {
+            if(issue.empty()) {
+                const auto min=std::to_string(low),max=std::to_string(high);
+                const std::array<std::string_view,3> args{caption,min,max};
+                issue=c.localizer.Format("photo.range","{0}: enter {1} to {2}",args);
+            }
         }
     };
     // Keep labels on their own row: a preceding input changes the text baseline.
@@ -207,7 +209,9 @@ bool DrawPhotoSettings(Context& c,const AnomalyUiServiceV1& ui,const View& v,Vie
     const bool inline_freeze=width>=2*mode_min+2*gap+switch_width;
     const float mode_width=std::floor((width-gap-(inline_freeze?switch_width+gap:0))*.5f);
     if(CameraChoice(ui,perspective,!p.top_down,true,mode_width) && p.top_down) {
-        p.top_down=p.manual=false;p.view_scale=2;changed=true;
+        p.top_down=p.manual=p.stream_tiles=p.save_tiles=false;p.clearance_m=0;p.view_scale=2;changed=true;
+        p.width=std::min<std::uint32_t>(p.width,p.SideLimit());
+        p.height=std::min<std::uint32_t>(p.height,p.SideLimit());
     }
     same();
     if(CameraChoice(ui,overhead,p.top_down,true,mode_width) && !p.top_down) {
@@ -216,6 +220,8 @@ bool DrawPhotoSettings(Context& c,const AnomalyUiServiceV1& ui,const View& v,Vie
     if(inline_freeze) same();
     changed|=toggle(freeze,p.freeze_time);
     if(p.top_down) {
+        changed|=toggle(label("photo.stream_tiles","Load detailed scenery for each tile"),p.stream_tiles);
+        changed|=toggle(label("photo.save_tiles","Save separate PNG tiles with overlap"),p.save_tiles);
         const bool available=c.map_available && ui.overlay_line && ui.overlay_rect_filled &&
             ui.overlay_text && ui.overlay_measure_text && view.width;
         if(button("photo.map_select","Select on world map",available && v.ready && !c.picker.Busy()))
@@ -245,8 +251,8 @@ bool DrawPhotoSettings(Context& c,const AnomalyUiServiceV1& ui,const View& v,Vie
     using Parameter=PhotoField<double>;
     const bool narrow=width<27*layout.font_size;
     const std::array sizes{
-        Count{"##photo-w",label("photo.width","Width (px)"),p.width,64,65536},
-        Count{"##photo-h",label("photo.height","Height (px)"),p.height,64,65536},
+        Count{"##photo-w",label("photo.width","Width (px)"),p.width,64,p.SideLimit()},
+        Count{"##photo-h",label("photo.height","Height (px)"),p.height,64,p.SideLimit()},
         Count{"##photo-tile",label("photo.tile","Tile limit (px)"),p.tile_size,512,4096},
         Count{"##photo-settle",label("photo.settle_frames","Settle frames"),p.settle_frames,1,8}
     };
@@ -262,6 +268,7 @@ bool DrawPhotoSettings(Context& c,const AnomalyUiServiceV1& ui,const View& v,Vie
             text(c.localizer.Format("photo.span_height","Ground height: {0} m",args));
         }
         changed|=toggle(label("photo.manual","Manual camera"),p.manual);
+        if(!p.manual || !p.stream_tiles) p.clearance_m=0;
         if(p.manual) {
             if(!narrow) same();
             if(button("photo.copy","Use current position",v.camera_valid)) {
@@ -272,8 +279,12 @@ bool DrawPhotoSettings(Context& c,const AnomalyUiServiceV1& ui,const View& v,Vie
             fields("photo-position",std::array{
                 Parameter{"##photo-x",label("photo.x","X (cm)"),p.camera.position[0],-limit,limit},
                 Parameter{"##photo-y",label("photo.y","Y (cm)"),p.camera.position[1],-limit,limit},
-                Parameter{"##photo-z",label("photo.z","Camera Z (cm)"),p.camera.position[2],-limit,limit}
+                Parameter{"##photo-z",p.clearance_m?label("photo.ceiling","Survey Z (cm)"):label("photo.z","Camera Z (cm)"),p.camera.position[2],p.clearance_m?1:-limit,limit}
             },3);
+            if(p.stream_tiles) {
+                const Parameter clearance{"##photo-clearance",label("photo.clearance","Height above surface (m, 0 = fixed Z)"),p.clearance_m,0,10000};
+                text(clearance.caption); number(clearance);
+            }
             const std::array lens{
                 Parameter{"##photo-yaw",label("key.yaw","Yaw (°)"),p.camera.rotation[1],-360,360},
                 Parameter{"##photo-pitch",label("key.pitch","Pitch (°)"),p.camera.rotation[0],-90,90},
@@ -282,7 +293,7 @@ bool DrawPhotoSettings(Context& c,const AnomalyUiServiceV1& ui,const View& v,Vie
             };
             fields("photo-lens",std::span(lens).first(p.top_down?1:4),p.top_down?1:narrow?2:4);
         }
-        if(p.top_down) text(label("photo.map_note","Use a height above the terrain. Only loaded scenery is visible."));
+        if(p.top_down) text(label("photo.map_note","Use a height above the terrain. Tile loading waits for world cells, but detail depends on the available assets."));
     }
     const auto browse=label("photo.browse","Browse");
     const auto browse_width=std::max(5*layout.font_size,CameraTextWidth(ui,browse)+2*layout.frame_padding_x);
@@ -316,6 +327,7 @@ void DrawContents(Context& c,const AnomalyUiServiceV1& ui,const View& v) {
     auto output=p;
     if(issue.empty()) {
         if(p.path!=r.photo_path.data()) issue=Text(c,"photo.path_error","Enter a file name ending in .png");
+        else if(!ValidPhoto(p)) issue=Text(c,"photo.invalid","Check the PNG output path, dimensions and camera settings");
         else if(!SizeFromView(output,view)) issue=Text(c,"photo.viewport_error","Check the viewport size or choose a smaller scale.");
         else if(!v.capture_available) issue=Text(c,"photo.unavailable","Photo capture services are unavailable");
         else if(!v.ready) issue=Text(c,"status.waiting","Waiting for the current world");
