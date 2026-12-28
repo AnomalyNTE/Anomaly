@@ -40,7 +40,7 @@
     "detail.landmark_timeout": "传送点等待超时，继续寻路",
     "detail.no_points": "没有可用的钱包点",
     "detail.next_wallet_delay": "等待查询延迟后查找下一个钱包",
-    "detail.resumed": "已关闭严格开关，继续当前路线",
+    "detail.resumed": "已关闭严格开关，跳过停住的目标并继续路线",
     "detail.route_ready": "路线已就绪：{0} 个点",
     "detail.route_exhausted": "路线已结束，已捡 {0}/{1} 个钱包",
     "detail.goal_reached": "已完成目标：{0}/{1} 个钱包",
@@ -66,7 +66,6 @@
     "detail.pickup_timeout": "等待拾取确认超时",
     "detail.retry": "{0}；重试 {1}/{2}",
     "detail.skipped": "{0}；已跳过",
-    "detail.strict_retry_wait": "钱包未捡到；不跳过，等待后继续重试当前钱包",
     "detail.halted_miss": "{0}；未捡到钱包，已停住，不会前往下一个"
   }
 }
