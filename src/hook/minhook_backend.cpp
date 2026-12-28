@@ -2,23 +2,52 @@
 
 #include <MinHook.h>
 
+#include <cstdint>
 #include <memory>
+#include <mutex>
 
 namespace anomaly {
 namespace {
 
+// MinHook keeps one process-global hook table, while every HookManager owns its
+// own backend. Uninitializing on the first backend teardown would disable and
+// free the hooks still owned by the other backends, so lifetime is refcounted
+// and only the backend that performed MH_Initialize releases it.
+std::mutex g_minhook_mutex;
+std::uint32_t g_minhook_users{};
+bool g_minhook_owned{};
+
+bool AcquireMinHook() noexcept {
+    std::scoped_lock lock(g_minhook_mutex);
+    const MH_STATUS status = MH_Initialize();
+    if (status != MH_OK && status != MH_ERROR_ALREADY_INITIALIZED) return false;
+    if (status == MH_OK) g_minhook_owned = true;
+    ++g_minhook_users;
+    return true;
+}
+
+void ReleaseMinHook() noexcept {
+    std::scoped_lock lock(g_minhook_mutex);
+    if (g_minhook_users == 0) return;
+    --g_minhook_users;
+    if (g_minhook_users == 0 && g_minhook_owned) {
+        static_cast<void>(MH_Uninitialize());
+        g_minhook_owned = false;
+    }
+}
+
 class MinHookBackend final : public HookBackend {
 public:
     bool Initialize() noexcept override {
-        const MH_STATUS status = MH_Initialize();
-        initialized_ = status == MH_OK || status == MH_ERROR_ALREADY_INITIALIZED;
-        owns_initialization_ = status == MH_OK;
-        return initialized_;
+        if (initialized_) return true;
+        if (!AcquireMinHook()) return false;
+        initialized_ = true;
+        return true;
     }
     void Uninitialize() noexcept override {
-        if (owns_initialization_) static_cast<void>(MH_Uninitialize());
+        if (!initialized_) return;
         initialized_ = false;
-        owns_initialization_ = false;
+        ReleaseMinHook();
     }
     bool Create(void* target, void* detour, void** original) noexcept override {
         return initialized_ && MH_CreateHook(target, detour, original) == MH_OK;
@@ -41,7 +70,6 @@ public:
 
 private:
     bool initialized_{};
-    bool owns_initialization_{};
 };
 
 }  // namespace
