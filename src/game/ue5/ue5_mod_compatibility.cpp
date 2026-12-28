@@ -904,23 +904,34 @@ Ue5ModInspection Ue5ModCompatibility::Impl::Run(const std::filesystem::path& can
                 "/Script/Engine/BlueprintGeneratedClass" ||
             ScriptName(after.Reference(after.exports[after_index].type), scripts) !=
                 "/Script/Engine/BlueprintGeneratedClass") return false;
-        const auto has_instances = [&](const Container& container) {
+        const auto allows_extension = [&](const Container& container) {
             for (const auto& [id, entry] : container.store) {
                 if (id == before.id || std::find(entry.imports.begin(), entry.imports.end(), before.id) == entry.imports.end())
                     continue;
+                // A delta patch can repeat the package store for unchanged exports.
+                // Every game layer is inspected below, so defer to its actual chunk
+                // only when the ordered imports used by Zen references agree.
+                if (!container.packages.contains(id)) {
+                    const auto matching_layer = [&](const auto& layer) {
+                        return layer->packages.contains(id) && layer->store.at(id).imports == entry.imports;
+                    };
+                    if (std::none_of(baseline_containers.begin(), baseline_containers.end(), matching_layer))
+                        return false;
+                    continue;
+                }
                 Package dependent(container, id, codecs, false);
                 for (const auto& e : dependent.exports) for (const auto object : {e.type, e.super}) {
                     const auto reference = dependent.Reference(object);
                     if (reference.package_id == before.id && before.FindExport(reference) == before_index)
-                        return true;
+                        return false;
                 }
             }
-            return false;
+            return true;
         };
-        if (has_instances(mod)) return false;
+        if (!allows_extension(mod)) return false;
         std::set<const Container*> inspected;
         for (const auto& container : baseline_containers)
-            if (inspected.insert(container.get()).second && has_instances(*container)) return false;
+            if (inspected.insert(container.get()).second && !allows_extension(*container)) return false;
         // Other mods are possible dependents, never authoritative game definitions.
         // This also applies to sibling containers in one mod and memory-backed paks.
         plan.checked_peers = true;
@@ -928,7 +939,7 @@ Ue5ModInspection Ue5ModCompatibility::Impl::Run(const std::filesystem::path& can
             if (peer == candidate) continue;
             peer.replace_extension(L".utoc");
             if (!FindMemoryFile(peer) && !std::filesystem::is_regular_file(peer)) continue;
-            if (has_instances(Container(peer, codecs))) return false;
+            if (!allows_extension(Container(peer, codecs))) return false;
         }
         return true;
     };
