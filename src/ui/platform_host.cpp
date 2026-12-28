@@ -4273,11 +4273,9 @@ private:
                     Text(anomaly::MessageId::CommonBack))) {
                 compact_plugin_detail_ = false;
             }
-            ImGui::SameLine();
-            ImGui::SetCursorPosY(ImGui::GetCursorPosY() +
-                (Scaled(30.0f) - ImGui::GetTextLineHeight()) * 0.5f);
-            ImGui::TextUnformatted(
-                selected->name.empty() ? selected->id.c_str() : selected->name.c_str());
+            ui::SameLineCentredText(
+                selected->name.empty() ? selected->id.c_str() : selected->name.c_str(),
+                ImGui::GetColorU32(ImGuiCol_Text), ImGui::GetStyle().ItemSpacing.x);
             ImGui::BeginChild("PlatformCompactPluginDetail", ImVec2(0.0f, 0.0f), false,
                 ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
             DrawPluginPublicDetail(*selected);
