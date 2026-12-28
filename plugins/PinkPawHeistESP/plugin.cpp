@@ -22,6 +22,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -53,7 +54,7 @@ constexpr std::size_t kMaximumSettingsDocumentBytes = 1024;
 constexpr auto kExtractionWorldPollInterval = std::chrono::seconds(1);
 constexpr auto kExtractionStateReadDelay = std::chrono::seconds(1);
 constexpr auto kExtractionStateRetryInterval = std::chrono::milliseconds(250);
-constexpr auto kMapPositionPublishInterval = std::chrono::milliseconds(200);
+constexpr auto kMapPositionPublishInterval = std::chrono::milliseconds(50);
 // A game-button click is one request; the game needs a moment to answer with the next window.
 constexpr auto kButtonRetryInterval = std::chrono::milliseconds(1200);
 constexpr auto kMapLootSnapshotInterval = std::chrono::seconds(2);
@@ -132,6 +133,7 @@ struct MapSyncState final {
     bool position_active{};
     bool force_snapshot{};
     bool clear_pending{};
+    bool clear_navigation{};
 };
 
 enum class ExtractionActivation {
@@ -1902,20 +1904,26 @@ bool PublishMapText(const std::string_view text) noexcept {
     return status.code == ANOMALY_STATUS_V1_OK;
 }
 
-bool NewMapClientConnected() noexcept {
+std::optional<std::uint32_t> MapClientCount() noexcept {
     const AnomalyWebSocketServiceV1* const websocket = g_context.websocket;
     if (websocket == nullptr || !HasField<AnomalyWebSocketServiceV1,
             decltype(AnomalyWebSocketServiceV1::server_info)>(
             websocket, offsetof(AnomalyWebSocketServiceV1, server_info)) ||
         websocket->server_info == nullptr) {
-        return false;
+        return std::nullopt;
     }
     AnomalyWebSocketServerInfoV1 info{sizeof(info)};
     if (websocket->server_info(websocket->user, &info).code != ANOMALY_STATUS_V1_OK) {
-        return false;
+        return std::nullopt;
     }
-    const bool increased = info.connected_clients > g_map_sync.connected_clients;
-    g_map_sync.connected_clients = info.connected_clients;
+    return info.connected_clients;
+}
+
+bool NewMapClientConnected() noexcept {
+    const auto clients = MapClientCount();
+    if (!clients) return false;
+    const bool increased = *clients > g_map_sync.connected_clients;
+    g_map_sync.connected_clients = *clients;
     return increased;
 }
 
@@ -1924,7 +1932,23 @@ double MapTimestamp() noexcept {
         std::chrono::system_clock::now().time_since_epoch()).count();
 }
 
-std::string BuildNavigationStateJson(const AnomalyNtePlayerSnapshotV1& player) {
+std::optional<double> MapHeading(const AnomalyNtePlayerServiceV1* service,
+                                 const AnomalyGenerationHandleV1 player) noexcept {
+    if (!HasField<AnomalyNtePlayerServiceV1, decltype(AnomalyNtePlayerServiceV1::camera_snapshot)>(
+            service, offsetof(AnomalyNtePlayerServiceV1, camera_snapshot)) ||
+        service->camera_snapshot == nullptr) return std::nullopt;
+    AnomalyNteCameraSnapshotV1 camera{sizeof(camera)};
+    if (service->camera_snapshot(service->user, &camera).code != ANOMALY_STATUS_V1_OK ||
+        camera.struct_size < sizeof(camera) || !IsCurrentSnapshot(camera.flags) ||
+        camera.player.id != player.id || camera.player.generation != player.generation ||
+        !std::isfinite(camera.rotation[1])) return std::nullopt;
+    // World yaw starts at +X. The web map's pointer starts at north (-Y).
+    const double heading = std::fmod(camera.rotation[1] + 90.0, 360.0);
+    return heading < 0.0 ? heading + 360.0 : heading;
+}
+
+std::string BuildNavigationStateJson(const AnomalyNtePlayerSnapshotV1& player,
+                                     const std::optional<double> heading) {
     std::string output;
     output.reserve(192U);
     output += "{\"type\":\"navi-state\",\"version\":1,\"position\":{\"x\":";
@@ -1933,7 +1957,13 @@ std::string BuildNavigationStateJson(const AnomalyNtePlayerSnapshotV1& player) {
     static_cast<void>(AppendJsonNumber(output, player.position[1]));
     output += ",\"z\":";
     static_cast<void>(AppendJsonNumber(output, player.position[2]));
-    output += "},\"angle\":null,\"angleConfidence\":0,\"timestamp\":";
+    output += "},\"angle\":";
+    if (heading) {
+        static_cast<void>(AppendJsonNumber(output, *heading));
+        output += ",\"angleConfidence\":1,\"timestamp\":";
+    } else {
+        output += "null,\"angleConfidence\":0,\"timestamp\":";
+    }
     static_cast<void>(AppendJsonNumber(output, MapTimestamp()));
     output.push_back('}');
     return output;
@@ -2114,38 +2144,48 @@ bool PublishLootDelta() {
     return true;
 }
 
-bool FlushMapClear() {
-    if (!g_map_sync.clear_pending) return true;
-    CancelLootSnapshot();
-    if (!PublishMapText("{\"type\":\"loot-clear\",\"version\":1}")) return false;
-    if (!PublishMapText(BuildNavigationClearJson())) return false;
+void ClearMapSyncLocalState(const bool clear_navigation) noexcept {
     g_map_sync.clear_pending = false;
+    g_map_sync.clear_navigation = false;
     g_map_sync.observed_cache.reset();
     g_map_sync.current_loot.clear();
     g_map_sync.published_loot.clear();
-    g_map_sync.position_active = false;
+    if (clear_navigation) {
+        g_map_sync.position_active = false;
+        g_map_sync.next_position_publish = {};
+    }
     g_map_sync.force_snapshot = true;
+}
+
+bool FlushMapClear() {
+    if (!g_map_sync.clear_pending) return true;
+    CancelLootSnapshot();
+    const bool clear_navigation = g_map_sync.clear_navigation;
+    if (!PublishMapText("{\"type\":\"loot-clear\",\"version\":1}")) return false;
+    if (clear_navigation && !PublishMapText(BuildNavigationClearJson())) return false;
+    ClearMapSyncLocalState(clear_navigation);
     return true;
 }
 
-void RequestMapClear() noexcept {
+void RequestMapClear(const bool clear_navigation = true) noexcept {
     g_map_sync.active = false;
     g_map_sync.clear_pending = true;
+    g_map_sync.clear_navigation = g_map_sync.clear_navigation || clear_navigation;
     CancelLootSnapshot();
-    g_map_sync.next_position_publish = {};
+    if (clear_navigation) g_map_sync.next_position_publish = {};
     g_map_sync.next_snapshot_publish = {};
 }
 
-void SynchronizeMap(const AnomalyNtePlayerSnapshotV1* const player) {
+void SynchronizeMap(const AnomalyNtePlayerSnapshotV1* const player,
+                    const AnomalyNtePlayerServiceV1* service, const bool publish_loot) {
     if (!FlushMapClear()) return;
     if (!g_map_sync.active) {
         g_map_sync.active = true;
         g_map_sync.force_snapshot = true;
     }
-    if (NewMapClientConnected()) g_map_sync.force_snapshot = true;
     const Clock::time_point now = Clock::now();
     if (player != nullptr && now >= g_map_sync.next_position_publish &&
-        PublishMapText(BuildNavigationStateJson(*player))) {
+        PublishMapText(BuildNavigationStateJson(*player, MapHeading(service, player->handle)))) {
         g_map_sync.position_active = true;
         g_map_sync.next_position_publish = now + kMapPositionPublishInterval;
     } else if (player == nullptr && g_map_sync.position_active &&
@@ -2154,6 +2194,9 @@ void SynchronizeMap(const AnomalyNtePlayerSnapshotV1* const player) {
         g_map_sync.next_position_publish = {};
     }
 
+    // Position is useful in the city too. Only the heist owns loot snapshots.
+    if (!publish_loot) return;
+    if (NewMapClientConnected()) g_map_sync.force_snapshot = true;
     if (g_map_sync.snapshot.active && g_map_sync.force_snapshot) {
         CancelLootSnapshot();
     }
@@ -2192,7 +2235,7 @@ void SynchronizeMap(const AnomalyNtePlayerSnapshotV1* const player) {
     }
 }
 
-void SynchronizeMapIfPossible() noexcept {
+void SynchronizeMapIfPossible(const bool publish_loot) noexcept {
     if (g_context.websocket == nullptr || g_context.host == nullptr) return;
     try {
         if (!g_websocket_map_enabled.load(std::memory_order_acquire)) {
@@ -2200,6 +2243,15 @@ void SynchronizeMapIfPossible() noexcept {
             if (g_map_sync.clear_pending) static_cast<void>(FlushMapClear());
             return;
         }
+        if (const auto clients = MapClientCount(); clients && *clients == 0U) {
+            g_map_sync.connected_clients = 0U;
+            CancelLootSnapshot();
+            if (g_map_sync.clear_pending) ClearMapSyncLocalState(g_map_sync.clear_navigation);
+            g_map_sync.next_position_publish = {};
+            return;
+        }
+        if (!publish_loot && !g_map_sync.clear_pending &&
+            Clock::now() < g_map_sync.next_position_publish) return;
         AnomalyNtePlayerSnapshotV1 snapshot{sizeof(snapshot)};
         const AnomalyNtePlayerSnapshotV1* current_player{};
         const auto player = QueryService<AnomalyNtePlayerServiceV1>(
@@ -2214,7 +2266,7 @@ void SynchronizeMapIfPossible() noexcept {
             IsCurrentPlayer(snapshot) && IsFinitePosition(snapshot.position)) {
             current_player = &snapshot;
         }
-        SynchronizeMap(current_player);
+        SynchronizeMap(current_player, player.service, publish_loot);
     } catch (...) {
     }
 }
@@ -3957,16 +4009,9 @@ void ANOMALY_CALL Update(void*, double) {
     } else if (g_in_pink_paw_world) {
         ClearCache();
         ClearExtractionCache();
-        RequestMapClear();
+        RequestMapClear(false);
     }
-    if (active) {
-        SynchronizeMapIfPossible();
-    } else {
-        try {
-            static_cast<void>(FlushMapClear());
-        } catch (...) {
-        }
-    }
+    SynchronizeMapIfPossible(active);
     g_in_pink_paw_world = active;
     g_in_bank.store(active, std::memory_order_release);
     ProcessBankAction();

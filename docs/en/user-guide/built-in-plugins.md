@@ -251,7 +251,7 @@ Customizes the UID displayed in the bottom-left corner without touching any acco
 
 Highlights loot boxes, per-item values, coordinates, and extraction points inside Pink Paw Heist with a minimum-value filter; stays visible even when the main menu is closed.
 
-- **Live WebSocket feed**: enabled by default on `ws://127.0.0.1:14514` (port editable in the panel), broadcasting live position and loot updates for external map tools.
+- **Live WebSocket feed**: enabled by default on `ws://127.0.0.1:14514` (port editable in the panel); while a web map client is connected, broadcasts live position and camera heading up to 20 Hz (including outside Pink Paw Heist in the city), while loot snapshots and deltas remain scoped to Pink Paw Heist.
 - **Bank loop (developer mode)**: automates entering the bank, collecting loot above your value threshold (plus optional access cards), extracting, and waiting 8 seconds before the next round, with configurable round count (`0` = unlimited) and **Skip bank cutscenes** on by default. Click **Stop bank loop** anytime.
 
 ### Quick Ultimate
