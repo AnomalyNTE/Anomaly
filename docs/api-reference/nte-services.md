@@ -63,16 +63,26 @@ typedef struct AnomalyNtePickupServiceV1 {
 服务可用且尚未提交请求时，快照为 `VALID + IDLE + OK`。
 
 `nearby` 是半径内的 `HTRandomItemActor`、`PropBox_` 或 `InteractBox_` 数量；`triggered`
-是成功调用 `TriggerInteract` 的数量；`confirmed` 由后续完整实体快照中的对象消失、
-`bInteractFinish` 变化，或截止时一次 `BPCanTryInteract == false` 得到；`checking` 是仍在确认
-窗口内的数量；`unconfirmed` 是窗口结束后仍可交互或最终状态不可读的数量；`skipped` 汇总
-不可读、不可拾取或未通过 `BPCanTryInteract` 的候选。
+是实际进入 `TriggerInteract` 原生调用的尝试数，包含调用报告失败或恢复函数标志位失败的尝试；
+`confirmed` 由后续完整实体快照中的对象消失、`bInteractFinish` 变化，或截止时一次
+`BPCanTryInteract == false` 得到；`checking` 是仍在确认窗口内的数量；`unconfirmed`
+汇总窗口结束后仍可交互、最终状态不可读，以及进入原生调用后未能确认成功分派的尝试；
+`skipped` 汇总未进入原生调用的不可读、不可拾取或未通过 `BPCanTryInteract` 的候选。
 
 确认路径只读取现有实体缓存和一个状态字节，最短间隔 100 ms；窗口内不重复调用反射函数。
 最多 2 秒后才执行一次最终 `BPCanTryInteract`。超时保持 `OK + unconfirmed`，不会把已触发
 请求改写为 `FAILED`，也不会让快照永久停留在 `CHECKING`。
 
-快照 `flags` 使用 `VALID`、`CHECKING_FLAG` 与 `HAS_UNCONFIRMED`。`sequence` 每次请求递增，
+快照 `flags` 使用 `VALID`、`CHECKING_FLAG`、`HAS_UNCONFIRMED` 与 `ATTEMPT_CLASSIFIED`。
+带 `ATTEMPT_CLASSIFIED` 时，`triggered == confirmed == unconfirmed == 0` 证明此快照没有
+进入任何原生触发尝试；因此 `FAILED` 或 `UNAVAILABLE` 且三者全为零的报告可以安全地重新检查。
+缺少该标志的旧 Host 即使计数全零也不能据此推断未触发。若某次进入原生调用后无法恢复
+UFunction 标志位，Host 会清除该报告的 `ATTEMPT_CLASSIFIED`、保留触发计数与 `HAS_UNCONFIRMED`，
+并置 `NATIVE_RESTORE_FAILED`。该标志在本次 Host generation 内粘滞：后续服务处于降级状态，
+不再扫描候选或进入原生调用；新请求直接以 `COMPLETE + FAILED + NATIVE_RESTORE_FAILED`
+结束，也不带 `ATTEMPT_CLASSIFIED`。停止、重新开始、切换 World 或重载插件都不会清除，
+必须重启游戏进程。客户端应立即停止自动拾取并明确报警，不能当作可安全重试的空报告。
+`sequence` 每次请求递增，
 World、对象注册表或 Host generation 变化会清理当前请求并返回 `UNAVAILABLE`。服务只有在
 活动 Profile 的 `nte-pickup-layout-v1`、UE5 ProcessEvent ABI、对象/名称/玩家/实体依赖均
 验证通过后才发布。`TriggerInteract`、`BPCanTryInteract`、`BPGetInteractEntries` 的

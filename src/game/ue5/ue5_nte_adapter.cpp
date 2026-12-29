@@ -1,6 +1,7 @@
 #include "anomaly/ue5_nte_adapter.hpp"
 #include "anomaly/nte_damage_capture.hpp"
 #include "anomaly/nte_monster_names.hpp"
+#include "anomaly/nte_pickup_native_guard.hpp"
 #include "anomaly/nte_ui_buttons.hpp"
 #include "anomaly/ue5_ftext.hpp"
 #include "anomaly/ue5_assets.hpp"
@@ -1139,6 +1140,10 @@ struct Ue5NteAdapter::State {
     } pickup_confirmation;
     AnomalyNtePickupSnapshotV1 pickup_snapshot{sizeof(AnomalyNtePickupSnapshotV1)};
     std::uint64_t pickup_sequence{};
+    // Sticky for this adapter generation across stops and World changes: once
+    // the UFunction flags could not be restored, no further native pickup may
+    // run until the game/process is restarted.
+    bool pickup_native_degraded{};
     // Created with the Profile. Ticked after the locked sampling pass because a click runs
     // arbitrary game code; it takes this State's mutex only for name and object lookups.
     std::unique_ptr<NteUiButtons> ui_buttons;
@@ -2508,6 +2513,9 @@ struct Ue5NteAdapter::State {
             ? ANOMALY_NTE_PICKUP_V1_IDLE
             : ANOMALY_NTE_PICKUP_V1_COMPLETE;
         pickup_snapshot.status = status;
+        // An invalidation can interrupt an in-flight native trigger. Its
+        // cleared counters therefore must not advertise an attempt-free
+        // snapshot; omitting ATTEMPT_CLASSIFIED makes clients stop safely.
         if (pickup_sequence != 0) pickup_snapshot.flags = ANOMALY_NTE_PICKUP_V1_VALID;
     }
 
@@ -12171,7 +12179,13 @@ struct Ue5NteAdapter::State {
         const std::uintptr_t receiver,
         const std::uintptr_t function,
         void* const parameters,
-        const std::size_t parameter_size) const noexcept {
+        const std::size_t parameter_size,
+        bool& entered_native) noexcept {
+        entered_native = false;
+        // A failed restore may have left the engine function flags dirty.
+        // Never touch that function again in this Host generation, even after
+        // a non-strict skip, Stop/Start, or a World change.
+        if (pickup_native_degraded || !process_event_invoker) return false;
         std::uintptr_t flags_address{};
         std::uint32_t original_flags{};
         const auto native_flag = Layout(profile, "ufunction.nativeFlag");
@@ -12186,10 +12200,22 @@ struct Ue5NteAdapter::State {
                 flags_address, &invocation_flags, sizeof(invocation_flags))) {
             return false;
         }
+        // From here on the native call may have run even if it reports failure
+        // or the flag restore fails. Never let such an attempt look untouched.
+        entered_native = true;
         const bool invoked = InvokePickupRawLocked(
             receiver, function, parameters, parameter_size);
-        const bool restored = memory->Write(
-            flags_address, &original_flags, sizeof(original_flags));
+        // Restore is safety-critical: bounded retry + read-back verification.
+        // A persistent failure latches the adapter-wide pickup fault rather
+        // than merely ending this candidate batch.
+        const bool restored = nte_pickup::RestoreNativeFlagsWithRetries(
+            original_flags, pickup_native_degraded,
+            [&](const std::uint32_t value) noexcept {
+                return memory->Write(flags_address, &value, sizeof(value));
+            },
+            [&](std::uint32_t& value) noexcept {
+                return ReadValue(*memory, flags_address, value);
+            });
         return invoked && restored;
     }
 
@@ -12297,7 +12323,9 @@ struct Ue5NteAdapter::State {
         const std::uintptr_t controller,
         const std::uintptr_t actor,
         const std::int32_t interact_index,
-        const std::uintptr_t function) const noexcept {
+        const std::uintptr_t function,
+        bool& entered_native) noexcept {
+        entered_native = false;
         const auto parameter_size = Layout(profile, "pickup.trigger.parmsSize");
         if (parameter_size <= 0 ||
             static_cast<std::size_t>(parameter_size) > kMaximumPickupParameterSize) {
@@ -12319,7 +12347,8 @@ struct Ue5NteAdapter::State {
         std::memcpy(parameters.data() + index_offset, &interact_index, sizeof(interact_index));
         parameters[static_cast<std::size_t>(client_offset)] = 0;
         return InvokePickupNativeLocked(
-            controller, function, parameters.data(), static_cast<std::size_t>(parameter_size));
+            controller, function, parameters.data(), static_cast<std::size_t>(parameter_size),
+            entered_native);
     }
 
     void CompletePickupLocked(const std::uint32_t status) noexcept {
@@ -12407,6 +12436,16 @@ struct Ue5NteAdapter::State {
 
     void PerformPickupLocked() noexcept {
         if (!pickup_request.queued) return;
+        if (pickup_native_degraded) {
+            // Defense in depth: normal requests already complete as faults in
+            // PickupRequestNearby. Never scan, reflect, or trigger after a
+            // restore failure.
+            pickup_snapshot.flags =
+                (pickup_snapshot.flags & ~ANOMALY_NTE_PICKUP_V1_ATTEMPT_CLASSIFIED) |
+                ANOMALY_NTE_PICKUP_V1_NATIVE_RESTORE_FAILED;
+            CompletePickupLocked(ANOMALY_STATUS_V1_FAILED);
+            return;
+        }
         if (!SemanticFeatureRunning("nte.pickup")) {
             CompletePickupLocked(ANOMALY_STATUS_V1_UNAVAILABLE);
             return;
@@ -12477,6 +12516,7 @@ struct Ue5NteAdapter::State {
 
         std::vector<PickupConfirmationCandidate> confirmation;
         confirmation.reserve(candidates.size());
+        bool stop_after_ambiguous_attempt{};
         for (const Candidate& candidate : candidates) {
             std::uintptr_t actor_class{};
             if (!PickupEntityStillCurrentLocked(*candidate.entity, actor_class)) {
@@ -12522,13 +12562,18 @@ struct Ue5NteAdapter::State {
                     candidate.entity->actor,
                     Layout(profile, "pickup.actor.interactFinish"), baseline_address) &&
                     ReadValue(*memory, baseline_address, baseline);
-                if (!InvokeTriggerInteractLocked(
-                        live.controller, candidate.entity->actor, choices[choice_index],
-                        trigger_function)) {
+                bool entered_native{};
+                const bool invoked = InvokeTriggerInteractLocked(
+                    live.controller, candidate.entity->actor, choices[choice_index],
+                    trigger_function, entered_native);
+                if (!invoked && !entered_native) {
                     continue;
                 }
+                // Count the attempt as soon as the native call is entered. A
+                // failure or flag-restore failure after that point is
+                // ambiguous, not evidence that the object was left untouched.
                 ++pickup_snapshot.triggered;
-                if (baseline_read) {
+                if (invoked && baseline_read) {
                     confirmation.push_back({
                         candidate.entity->actor, live.controller, can_try_function,
                         candidate.entity->object_index, candidate.entity->object_serial,
@@ -12536,10 +12581,12 @@ struct Ue5NteAdapter::State {
                 } else {
                     ++pickup_snapshot.unconfirmed;
                 }
+                stop_after_ambiguous_attempt = !invoked;
                 sent = true;
                 break;
             }
             if (!sent) ++pickup_snapshot.skipped;
+            if (stop_after_ambiguous_attempt) break;
         }
         pickup_request = {};
         pickup_confirmation = {};
@@ -12551,6 +12598,16 @@ struct Ue5NteAdapter::State {
                     : ANOMALY_STATUS_V1_FAILED);
             return;
         }
+        if (pickup_native_degraded) {
+            // Keep triggered/unconfirmed as evidence of the ambiguous native
+            // entry, but withdraw the attempt-free promise. Clients must stop
+            // rather than retry the now-contaminated engine state.
+            pickup_snapshot.flags =
+                (pickup_snapshot.flags & ~ANOMALY_NTE_PICKUP_V1_ATTEMPT_CLASSIFIED) |
+                ANOMALY_NTE_PICKUP_V1_NATIVE_RESTORE_FAILED;
+            CompletePickupLocked(ANOMALY_STATUS_V1_FAILED);
+            return;
+        }
         if (pickup_confirmation.candidates.empty()) {
             CompletePickupLocked(ANOMALY_STATUS_V1_OK);
             return;
@@ -12559,7 +12616,8 @@ struct Ue5NteAdapter::State {
         pickup_confirmation.next_check = now + std::chrono::milliseconds(100);
         pickup_confirmation.deadline = now + std::chrono::seconds(2);
         pickup_snapshot.flags = ANOMALY_NTE_PICKUP_V1_VALID |
-            ANOMALY_NTE_PICKUP_V1_CHECKING_FLAG;
+            ANOMALY_NTE_PICKUP_V1_CHECKING_FLAG |
+            ANOMALY_NTE_PICKUP_V1_ATTEMPT_CLASSIFIED;
         pickup_snapshot.state = ANOMALY_NTE_PICKUP_V1_CHECKING;
         pickup_snapshot.status = ANOMALY_STATUS_V1_OK;
         pickup_snapshot.checking = static_cast<std::uint32_t>(
@@ -12594,12 +12652,24 @@ struct Ue5NteAdapter::State {
             return Status(ANOMALY_STATUS_V1_CONFLICT, "pickup request is already active");
         }
         ++state.pickup_sequence;
-        state.pickup_request = {
-            request->radius, request->maximum_items, 0, true};
+        state.pickup_request = {};
         state.pickup_confirmation = {};
         state.pickup_snapshot = {sizeof(state.pickup_snapshot)};
-        state.pickup_snapshot.flags = ANOMALY_NTE_PICKUP_V1_VALID;
         state.pickup_snapshot.sequence = state.pickup_sequence;
+        if (state.pickup_native_degraded) {
+            // Return a terminal, loudly identified fault without scheduling a
+            // Game tick scan or any native call. Do not advertise classified
+            // zero attempts: the engine may still hold dirty function flags.
+            state.pickup_snapshot.flags =
+                ANOMALY_NTE_PICKUP_V1_VALID | ANOMALY_NTE_PICKUP_V1_NATIVE_RESTORE_FAILED;
+            state.pickup_snapshot.state = ANOMALY_NTE_PICKUP_V1_COMPLETE;
+            state.pickup_snapshot.status = ANOMALY_STATUS_V1_FAILED;
+            return Status(ANOMALY_STATUS_V1_OK);
+        }
+        state.pickup_request = {
+            request->radius, request->maximum_items, 0, true};
+        state.pickup_snapshot.flags =
+            ANOMALY_NTE_PICKUP_V1_VALID | ANOMALY_NTE_PICKUP_V1_ATTEMPT_CLASSIFIED;
         state.pickup_snapshot.state = ANOMALY_NTE_PICKUP_V1_QUEUED;
         state.pickup_snapshot.status = ANOMALY_STATUS_V1_OK;
         state.pickup_demand.store(true, std::memory_order_release);
@@ -12620,7 +12690,8 @@ struct Ue5NteAdapter::State {
         *snapshot = state.pickup_snapshot;
         snapshot->struct_size = struct_size;
         if (snapshot->sequence == 0) {
-            snapshot->flags = ANOMALY_NTE_PICKUP_V1_VALID;
+            snapshot->flags =
+                ANOMALY_NTE_PICKUP_V1_VALID | ANOMALY_NTE_PICKUP_V1_ATTEMPT_CLASSIFIED;
             snapshot->state = ANOMALY_NTE_PICKUP_V1_IDLE;
             snapshot->status = ANOMALY_STATUS_V1_OK;
         }
