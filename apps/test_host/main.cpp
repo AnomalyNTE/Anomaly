@@ -389,19 +389,20 @@ public:
     bool Initialize() noexcept override { return true; }
     void Uninitialize() noexcept override {}
 
-    bool Create(void* target, void*, void** original) noexcept override {
+    bool Create(void* target, void*, void** original, anomaly::HookBackendError*) noexcept override {
         if (target == nullptr || original == nullptr) return false;
         *original = target;
         return true;
     }
 
-    bool Enable(void*) noexcept override { return true; }
-    bool Disable(void*) noexcept override {
+    bool Enable(void*, anomaly::HookBackendError*) noexcept override { return true; }
+    bool Disable(void*, anomaly::HookBackendError*) noexcept override {
         ++probe_->individual_disable_calls;
         return true;
     }
 
-    bool Remove(void*) noexcept override {
+    bool Remove(void*, anomaly::HookBackendError*,
+        std::chrono::steady_clock::time_point) noexcept override {
         ++probe_->remove_calls;
         return true;
     }

@@ -70,7 +70,7 @@ typedef struct AnomalyHostApiV1 {
 } AnomalyHostApiV1;
 ```
 
-`query_service` is the only entry point for obtaining service tables. The C++ wrapper `anomaly::sdk::Host(host).Query<T>(id, version)` validates the host, service version and table header. Use `QuerySized<T>(id)` to require a complete table. It returns `nullptr` on failure. For a compatible prefix, use `QuerySized<T>(id, minimum, version)`, where `minimum` is the byte offset just past the last required field. The version defaults to 1. Check optional function pointers separately.
+`query_service` is the only entry point for obtaining any service table. The C++ wrapper `anomaly::sdk::Host(host).Query<T>(id, version)` is safer.
 
 ---
 
@@ -123,20 +123,12 @@ typedef struct AnomalyPluginStateServiceV1 {
 
 Version 1, capability `mods`; see `anomaly/sdk/services/mods.h`. `synchronize` runs on Worker and
 verifies container selection without clearing resident UObjects.
-Hot mode returns `CONFLICT` when a selection awaits world reload.
+Hot mode returns `CONFLICT` when original-game script definitions remain or a selection awaits world reload.
 
 The optional `AnomalyModEntryV1.catalog_revision` changes with the root directory or container
 metadata. Check `struct_size >= offsetof(AnomalyModEntryV1, catalog_revision) + sizeof(entry.catalog_revision)`.
 Zero means unavailable. The value is local to the current service lifetime. An ON/OFF change
 alone leaves the revision unchanged.
-
-`synchronize` reports the batch result. In ordinary hot mode, independent mods can still apply when
-another mod fails or needs a world reload. After synchronization, call `enumerate` again and match the
-key, enabled flag and catalog revision. Read `hot_state` (`AnomalyModHotStateV1`) only when
-`struct_size >= offsetof(AnomalyModEntryV1, hot_state) + sizeof(entry.hot_state)`. Treat a missing
-field on an older host as `UNKNOWN` (no hot result for this selection). `APPLIED` confirms a mount
-or disable, not an object refresh. `RELOAD_REQUIRED` means staged; `FAILED` means the change failed.
-If the batch did not succeed, refresh local assets only for entries confirmed as `APPLIED`.
 
 The optional V1 tail adds `prepare_world_reload`, `commit_world_reload` and `finish_world_reload`.
 Check `struct_size` through `finish_world_reload` before reading these fields. Worker preparation
@@ -148,13 +140,10 @@ belong to the calling plugin generation and are revoked with its Scope.
 
 After commit, further changes are staged for another world reload. The caller must verify old object
 serials after the new world is ready; container mounting alone does not prove resource replacement.
-Preparation pins the source files and includes previously unloaded packages in the closure.
-Before the first Game dispatch, process startup can reuse the previous native property validation
-only if the game module and all saved mod files still match by path, size and modification time,
-and their mount priorities are unchanged. A missing record, changed input or failed startup
-preflight returns the selection to normal hot loading. Live attach and world reload validate
-native properties again. Missing game IoStore data prevents a legacy package from being treated
-as a complete closure.
+Preparation pins generated overlays as well as source files. It includes previously unloaded
+packages in the closure and saves the original selection for the next process-start bootstrap.
+Each process revalidates conversions. Missing game IoStore data prevents a legacy package
+from being treated as a complete closure.
 Restore retired names if commit returns `UNAVAILABLE` or `NOT_FOUND` before mutation.
 `FAILED` may indicate a partial swap. `CONFLICT` indicates an already committed transaction.
 A failed native commit must not be reported as an applied mod.
@@ -230,10 +219,6 @@ The host freezes and drains ordinary callbacks, then invokes cleanups in reverse
 ## `anomaly.camera-control`
 
 `AnomalyCameraControlServiceV1` (version 1, requires `game-events`) coordinates exclusive control of the player view. Each plugin generation has one request. Calls outside that generation's own Game callbacks return `ANOMALY_STATUS_V1_UNAVAILABLE`.
-
-C++ plugins can include `<anomaly/sdk/camera_control.hpp>` and call `Initialize(host)` on an `anomaly::sdk::CameraControl` instance at load time. In Game callbacks, call `Request(priority)` with the plugin's chosen priority. Only a `true` result grants control. Call `Release()` to withdraw an active or pending request.
-
-For offscreen capture, C++ plugins can link the SDK's `Anomaly::camera_capture` static library, include `<anomaly/plugin_camera_capture.hpp>` and supply their own compatibility profiles. Each plugin owns its capture state and uses `camera_capture::ClockLease` from `<anomaly/plugin_capture_clock.hpp>` to coordinate changes to world time. Capture alone does not request control of the player view.
 
 Call `request(user, priority)` on every Game update while you need the camera. Supply a positive `uint32_t` priority. Higher values take precedence, with earlier requests first on ties. Only a positive request returning `ANOMALY_STATUS_V1_OK` grants control of the view, rotation, FOV and camera-based streaming.
 

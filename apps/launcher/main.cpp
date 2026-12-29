@@ -525,18 +525,7 @@ std::string VirtualKeyName(const std::uint32_t key) {
     const std::string fallback = "Key " + std::to_string(key);
     const UINT scan_code = MapVirtualKeyW(key, MAPVK_VK_TO_VSC);
     wchar_t buffer[64]{};
-    LONG parameter = static_cast<LONG>((scan_code & 0xFFU) << 16U);
-    switch (key) {
-    case VK_LEFT: case VK_RIGHT: case VK_UP: case VK_DOWN:
-    case VK_HOME: case VK_END: case VK_PRIOR: case VK_NEXT:
-    case VK_INSERT: case VK_DELETE: case VK_RCONTROL: case VK_RMENU:
-    case VK_NUMLOCK: case VK_DIVIDE:
-    case VK_LWIN: case VK_RWIN: case VK_APPS:
-        parameter |= 1L << 24;
-        break;
-    default:
-        break;
-    }
+    const LONG parameter = static_cast<LONG>(scan_code << 16U);
     if (GetKeyNameTextW(parameter, buffer, static_cast<int>(std::size(buffer))) <= 0) {
         return fallback;
     }
@@ -1432,6 +1421,10 @@ private:
 
     void InitializePathsImpl() {
         const auto loaded = anomaly::launcher::LoadLauncherConfiguration(configuration_path_);
+        const auto mainland_launcher_processes =
+            anomaly::launcher::EnumerateAttachableProcesses(L"NTELauncher.exe");
+        const auto global_launcher_processes =
+            anomaly::launcher::EnumerateAttachableProcesses(L"NTEGlobalLauncher.exe");
         auto configuration = loaded.configuration;
         if (!configuration.mainland_china.game_directory.empty() &&
             PathsEqual(configuration.mainland_china.game_directory, configuration.global.game_directory)) {
@@ -1443,19 +1436,28 @@ private:
                     anomaly::launcher::NteClient::Global);
             (keep_mainland ? configuration.global : configuration.mainland_china).game_directory.clear();
         }
-        const auto discover = [this, &configuration](const anomaly::launcher::NteClient client) {
+        const auto discover = [this, &configuration](
+                                  const anomaly::launcher::NteClient client,
+                                  const auto& launcher_processes) {
             anomaly::launcher::LauncherDiscoveryOptions options;
             options.client = client;
             options.payload_root = payload_root_;
             options.other_game_directory = client == anomaly::launcher::NteClient::Global
                 ? configuration.mainland_china.game_directory : configuration.global.game_directory;
+            for (const auto& process : launcher_processes) {
+                if (!process.executable_path.empty()) {
+                    options.running_launcher_executables.push_back(process.executable_path);
+                }
+            }
             return anomaly::launcher::DiscoverLauncherConfiguration(
                 client == anomaly::launcher::NteClient::Global
                     ? configuration.global : configuration.mainland_china,
                 options);
         };
-        configuration.mainland_china = discover(anomaly::launcher::NteClient::MainlandChina);
-        configuration.global = discover(anomaly::launcher::NteClient::Global);
+        configuration.mainland_china = discover(
+            anomaly::launcher::NteClient::MainlandChina, mainland_launcher_processes);
+        configuration.global = discover(
+            anomaly::launcher::NteClient::Global, global_launcher_processes);
         // A launcher that stores no language yet follows the one its runtime ini already names,
         // which is what an installation upgraded from an older build has. From here on the
         // configuration owns the value and the ini is only the seed.
@@ -2089,8 +2091,8 @@ anomaly::glass::SurfaceOptions LauncherCardSurface(const float rounding) {
 
 void ApplyLauncherDpiScale() noexcept {
     ImGuiIO& io = ImGui::GetIO();
-    // This launcher has one baked font. Minimal atlas retention discards its source
-    // name, so the host's name-based font selection cannot be used after upload.
+    // The launcher uses one baked font at every DPI. Keep its nominal size
+    // independent of the global scale applied below.
     if (io.FontDefault != nullptr && io.FontDefault->FontSize > 0.0f) {
         io.FontDefault->Scale = ue5mem::PlatformUiBaseFontSize() / io.FontDefault->FontSize;
     }

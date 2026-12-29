@@ -32,11 +32,11 @@ public:
     using SetHealthFunction = std::uintptr_t(__fastcall*)(std::uintptr_t, float);
 
     Impl(
-        std::unique_ptr<HookBackend> backend,
+        std::shared_ptr<HookManager> hooks,
         Callback callback,
         ExecCallback exec_callback, ReadHealth read_health, AppliedDamage applied_damage,
         ReplicatedDamage replicated_damage)
-        : hooks_(std::move(backend)), callback_(std::move(callback)),
+        : hooks_(hooks ? std::move(hooks) : std::make_shared<HookManager>(CreateMinHookBackend())), callback_(std::move(callback)),
           exec_callback_(std::move(exec_callback)), read_health_(std::move(read_health)),
           applied_damage_(std::move(applied_damage)),
           replicated_damage_(std::move(replicated_damage)) {
@@ -58,7 +58,7 @@ public:
 
         target_ = targets.character_on_damaged;
         original_ = nullptr;
-        if (!hooks_.Create(
+        if (!hooks_->Create(
                 std::string(kOwner), kGeneration, "character-on-damaged",
                 target_, reinterpret_cast<void*>(&Thunk),
                 reinterpret_cast<void**>(&original_))) {
@@ -70,13 +70,13 @@ public:
         for (std::size_t index{}; index < exec_count_; ++index) {
             const auto& entry = targets.combat_exec_functions[index];
             if (entry.function == nullptr || entry.target == nullptr ||
-                !hooks_.Create(
+                !hooks_->Create(
                     std::string(kOwner), kGeneration,
                     "combat-exec-" + std::to_string(index),
                     entry.target,
                     reinterpret_cast<void*>(ThunkForSlot(index)),
                     reinterpret_cast<void**>(&exec_originals_[index]))) {
-                static_cast<void>(hooks_.RemoveOwner(kOwner, kGeneration));
+                static_cast<void>(hooks_->RemoveOwner(kOwner, kGeneration));
                 owner_registered_ = false;
                 ClearTarget();
                 return false;
@@ -85,15 +85,15 @@ public:
             exec_targets_[index] = entry.target;
         }
         passthrough_.store(
-            reinterpret_cast<NativeFunction>(target_), std::memory_order_release);
+            original_, std::memory_order_release);
         for (std::size_t index{}; index < exec_count_; ++index) {
             exec_passthroughs_[index].store(
-                reinterpret_cast<ExecFunction>(exec_targets_[index]),
+                exec_originals_[index],
                 std::memory_order_release);
         }
         active_.store(this, std::memory_order_release);
-        if (!hooks_.EnableOwner(kOwner, kGeneration)) {
-            if (hooks_.RemoveOwner(kOwner, kGeneration)) {
+        if (!hooks_->EnableOwner(kOwner, kGeneration)) {
+            if (hooks_->RemoveOwner(kOwner, kGeneration)) {
                 owner_registered_ = false;
                 Impl* expected = this;
                 static_cast<void>(active_.compare_exchange_strong(
@@ -103,15 +103,15 @@ public:
             return false;
         }
         if (targets.apply_damage != nullptr && read_health_ && applied_damage_ &&
-            hooks_.Create(std::string(kOwner), kGeneration, "apply-health-damage",
+            hooks_->Create(std::string(kOwner), kGeneration, "apply-health-damage",
                 targets.apply_damage, reinterpret_cast<void*>(&ApplyThunk),
                 reinterpret_cast<void**>(&apply_original_))) {
-            apply_passthrough_.store(reinterpret_cast<ApplyFunction>(targets.apply_damage),
+            apply_passthrough_.store(apply_original_,
                 std::memory_order_release);
-            if (hooks_.Enable(kOwner, kGeneration, targets.apply_damage)) {
+            if (hooks_->Enable(kOwner, kGeneration, targets.apply_damage)) {
                 apply_target_ = targets.apply_damage;
             } else {
-                static_cast<void>(hooks_.Remove(kOwner, kGeneration, targets.apply_damage));
+                static_cast<void>(hooks_->Remove(kOwner, kGeneration, targets.apply_damage));
             }
         }
         const bool replicated_started = StartReplicated(targets);
@@ -127,9 +127,9 @@ public:
         if (!owner_registered_) return true;
         const auto bounded_timeout =
             (std::max)(timeout, std::chrono::milliseconds::zero());
-        const bool detours_disabled = hooks_.DisableOwner(kOwner, kGeneration);
+        const bool detours_disabled = hooks_->DisableOwner(kOwner, kGeneration);
         if (!detours_disabled &&
-            !hooks_.RemoveOwner(kOwner, kGeneration, bounded_timeout)) {
+            !hooks_->RemoveOwner(kOwner, kGeneration, bounded_timeout)) {
             return false;
         }
         {
@@ -139,7 +139,7 @@ public:
                 expected, nullptr, std::memory_order_acq_rel));
         }
         if (detours_disabled &&
-            !hooks_.RemoveOwner(kOwner, kGeneration, bounded_timeout)) {
+            !hooks_->RemoveOwner(kOwner, kGeneration, bounded_timeout)) {
             return false;
         }
         owner_registered_ = false;
@@ -159,7 +159,7 @@ public:
     }
 
     [[nodiscard]] std::vector<HookRecordView> Snapshot() const {
-        return hooks_.Snapshot();
+        return hooks_->Snapshot();
     }
 
 private:
@@ -194,23 +194,23 @@ private:
         std::size_t created{};
         while (created < entries.size()) {
             const auto& entry = entries[created];
-            if (!hooks_.Create(std::string(kOwner), kGeneration, entry.label,
+            if (!hooks_->Create(std::string(kOwner), kGeneration, entry.label,
                     entry.target, entry.detour, entry.original)) break;
             ++created;
         }
-        fight_result_passthrough_.store(reinterpret_cast<FightResultFunction>(fight_result_target_),
+        fight_result_passthrough_.store(fight_result_original_,
             std::memory_order_release);
-        pending_hit_passthrough_.store(reinterpret_cast<PendingFightHitFunction>(pending_hit_target_),
+        pending_hit_passthrough_.store(pending_hit_original_,
             std::memory_order_release);
-        set_health_passthrough_.store(reinterpret_cast<SetHealthFunction>(set_health_target_),
+        set_health_passthrough_.store(set_health_original_,
             std::memory_order_release);
         if (created == entries.size() && std::ranges::all_of(entries, [this](const HookEntry& entry) {
-                return hooks_.Enable(kOwner, kGeneration, entry.target);
+                return hooks_->Enable(kOwner, kGeneration, entry.target);
             })) {
             return true;
         }
         while (created != 0) {
-            static_cast<void>(hooks_.Remove(kOwner, kGeneration, entries[--created].target));
+            static_cast<void>(hooks_->Remove(kOwner, kGeneration, entries[--created].target));
         }
         return false;
     }
@@ -218,26 +218,26 @@ private:
     void ClearTarget() noexcept {
         original_ = nullptr;
         target_ = nullptr;
-        passthrough_.store(nullptr, std::memory_order_release);
+
         apply_original_ = nullptr;
         apply_target_ = nullptr;
-        apply_passthrough_.store(nullptr, std::memory_order_release);
+
         fight_result_original_ = nullptr;
         fight_result_target_ = nullptr;
-        fight_result_passthrough_.store(nullptr, std::memory_order_release);
+
         pending_hit_original_ = nullptr;
         pending_hit_target_ = nullptr;
         pending_hit_return_ = 0;
-        pending_hit_passthrough_.store(nullptr, std::memory_order_release);
+
         set_health_original_ = nullptr;
         set_health_target_ = nullptr;
         set_health_return_ = 0;
-        set_health_passthrough_.store(nullptr, std::memory_order_release);
+
         for (std::size_t index{}; index < kUe5CombatExecFunctionCapacity; ++index) {
             exec_originals_[index] = nullptr;
             exec_functions_[index] = nullptr;
             exec_targets_[index] = nullptr;
-            exec_passthroughs_[index].store(nullptr, std::memory_order_release);
+
         }
         exec_count_ = 0;
     }
@@ -250,14 +250,14 @@ private:
         void* const damage_causer) noexcept {
         Impl* self{};
         NativeFunction original{};
-        PluginScope::CallbackLease lease;
+        HookManager::CallbackLease lease;
         {
             std::scoped_lock process_lock(process_mutex_);
             self = active_.load(std::memory_order_acquire);
             if (self != nullptr) {
                 original = self->original_;
                 if (original != nullptr) {
-                    lease = self->hooks_.AcquireCallback(
+                    lease = self->hooks_->AcquireCallback(
                         kOwner, kGeneration, self->target_);
                 }
                 if (!lease) self = nullptr;
@@ -306,12 +306,12 @@ private:
         const std::uintptr_t context, const std::uintptr_t result_record) noexcept {
         Impl* self{};
         FightResultFunction original{};
-        PluginScope::CallbackLease lease;
+        HookManager::CallbackLease lease;
         {
             std::scoped_lock process_lock(process_mutex_);
             self = active_.load(std::memory_order_acquire);
             if (self != nullptr) {
-                lease = self->hooks_.AcquireCallback(kOwner, kGeneration, self->fight_result_target_);
+                lease = self->hooks_->AcquireCallback(kOwner, kGeneration, self->fight_result_target_);
             }
             original = lease ? self->fight_result_original_
                 : fight_result_passthrough_.load(std::memory_order_acquire);
@@ -331,12 +331,12 @@ private:
         const std::uintptr_t context, const std::uintptr_t victim) noexcept {
         Impl* self{};
         PendingFightHitFunction original{};
-        PluginScope::CallbackLease lease;
+        HookManager::CallbackLease lease;
         {
             std::scoped_lock process_lock(process_mutex_);
             self = active_.load(std::memory_order_acquire);
             if (self != nullptr) {
-                lease = self->hooks_.AcquireCallback(kOwner, kGeneration, self->pending_hit_target_);
+                lease = self->hooks_->AcquireCallback(kOwner, kGeneration, self->pending_hit_target_);
             }
             original = lease ? self->pending_hit_original_
                 : pending_hit_passthrough_.load(std::memory_order_acquire);
@@ -357,12 +357,12 @@ private:
         const std::uintptr_t component, const float requested_hp) noexcept {
         Impl* self{};
         SetHealthFunction original{};
-        PluginScope::CallbackLease lease;
+        HookManager::CallbackLease lease;
         {
             std::scoped_lock process_lock(process_mutex_);
             self = active_.load(std::memory_order_acquire);
             if (self != nullptr) {
-                lease = self->hooks_.AcquireCallback(kOwner, kGeneration, self->set_health_target_);
+                lease = self->hooks_->AcquireCallback(kOwner, kGeneration, self->set_health_target_);
             }
             original = lease ? self->set_health_original_
                 : set_health_passthrough_.load(std::memory_order_acquire);
@@ -411,13 +411,13 @@ private:
         const std::uint8_t transferred, const std::uintptr_t definition) noexcept {
         Impl* self{};
         ApplyFunction original{};
-        PluginScope::CallbackLease lease;
+        HookManager::CallbackLease lease;
         {
             std::scoped_lock process_lock(process_mutex_);
             self = active_.load(std::memory_order_acquire);
             if (self != nullptr && self->apply_target_ != nullptr) {
                 original = self->apply_original_;
-                lease = self->hooks_.AcquireCallback(kOwner, kGeneration, self->apply_target_);
+                lease = self->hooks_->AcquireCallback(kOwner, kGeneration, self->apply_target_);
             }
             if (!lease) {
                 self = nullptr;
@@ -466,14 +466,14 @@ private:
         void* const result) noexcept {
         Impl* self{};
         ExecFunction original{};
-        PluginScope::CallbackLease lease;
+        HookManager::CallbackLease lease;
         {
             std::scoped_lock process_lock(process_mutex_);
             self = active_.load(std::memory_order_acquire);
             if (self != nullptr && slot < self->exec_count_) {
                 original = self->exec_originals_[slot];
                 if (original != nullptr) {
-                    lease = self->hooks_.AcquireCallback(
+                    lease = self->hooks_->AcquireCallback(
                         kOwner, kGeneration, self->exec_targets_[slot]);
                 }
                 if (!lease) self = nullptr;
@@ -522,7 +522,7 @@ private:
         }
     }
 
-    HookManager hooks_;
+    std::shared_ptr<HookManager> hooks_;
     Callback callback_;
     ExecCallback exec_callback_;
     ReadHealth read_health_;
@@ -592,7 +592,16 @@ Ue5DamageFunctionHook::Ue5DamageFunctionHook(
     ExecCallback exec_callback, ReadHealth read_health, AppliedDamage applied_damage,
     ReplicatedDamage replicated_damage)
     : impl_(std::make_unique<Impl>(
-          std::move(backend), std::move(callback), std::move(exec_callback),
+          std::make_shared<HookManager>(std::move(backend)), std::move(callback), std::move(exec_callback),
+          std::move(read_health), std::move(applied_damage), std::move(replicated_damage))) {}
+
+Ue5DamageFunctionHook::Ue5DamageFunctionHook(
+    std::shared_ptr<HookManager> hooks,
+    Callback callback,
+    ExecCallback exec_callback, ReadHealth read_health, AppliedDamage applied_damage,
+    ReplicatedDamage replicated_damage)
+    : impl_(std::make_unique<Impl>(
+          std::move(hooks), std::move(callback), std::move(exec_callback),
           std::move(read_health), std::move(applied_damage), std::move(replicated_damage))) {}
 
 Ue5DamageFunctionHook::~Ue5DamageFunctionHook() {

@@ -1,15 +1,14 @@
 #include "anomaly/launcher/configuration.hpp"
 
 #include <nlohmann/json.hpp>
-#include <TlHelp32.h>
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <cwctype>
 #include <fstream>
-#include <memory>
 #include <optional>
 #include <string_view>
 #include <system_error>
@@ -49,12 +48,15 @@ std::string HexColorText(const anomaly::PlatformUiColor color) {
 anomaly::PlatformUiColor ReadHexColor(const nlohmann::json& object, const char* key,
     const anomaly::PlatformUiColor fallback) {
     if (!object.contains(key) || !object.at(key).is_string()) return fallback;
-    std::string value = object.at(key).get<std::string>();
-    if (value.size() == 7 && value.front() == '#') value.erase(value.begin());
+    std::string_view value = object.at(key).get_ref<const std::string&>();
+    if (value.size() == 7 && value.front() == '#') value.remove_prefix(1);
     if (value.size() != 6) return fallback;
-    unsigned red{}, green{}, blue{};
-    if (std::sscanf(value.c_str(), "%2x%2x%2x", &red, &green, &blue) != 3) return fallback;
-    return {red / 255.0f, green / 255.0f, blue / 255.0f, 1.0f};
+    unsigned rgb{};
+    const auto parsed = std::from_chars(value.data(), value.data() + value.size(), rgb, 16);
+    if (parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size()) return fallback;
+    return {static_cast<float>((rgb >> 16) & 255U) / 255.0f,
+            static_cast<float>((rgb >> 8) & 255U) / 255.0f,
+            static_cast<float>(rgb & 255U) / 255.0f, 1.0f};
 }
 
 std::wstring_view LauncherExecutableName(const NteClient client) noexcept {
@@ -201,10 +203,17 @@ std::filesystem::path ExecutableFromCommand(std::wstring value) {
         return closing == std::wstring::npos
             ? std::filesystem::path{} : std::filesystem::path(value.substr(1, closing - 1));
     }
-    const std::size_t comma = value.find(L',');
-    if (comma != std::wstring::npos) value.resize(comma);
-    const std::size_t executable = Fold(value).find(L".exe");
-    if (executable != std::wstring::npos) value.resize(executable + 4);
+    // DisplayIcon can append an icon index. Commas in the directory name
+    // belong to the path, and an uninstall command can also have arguments.
+    const auto folded = Fold(value);
+    for (auto at = folded.find(L".exe"); at != std::wstring::npos;
+         at = folded.find(L".exe", at + 4)) {
+        const auto end = at + 4;
+        if (end == value.size() || value[end] == L',' || std::iswspace(value[end])) {
+            value.resize(end);
+            break;
+        }
+    }
     return std::filesystem::path(value);
 }
 
@@ -247,7 +256,8 @@ void CollectAppPath(
         if (RegOpenKeyExW(paths.Get(), subkey.c_str(), 0,
                 KEY_READ | registry_view, key.Put()) != ERROR_SUCCESS) continue;
         if (const auto executable = ReadRegistryString(key.Get(), nullptr)) {
-            result.launcher_executables.emplace_back(*executable);
+            const auto path = ExecutableFromCommand(*executable);
+            if (!path.empty()) result.launcher_executables.push_back(path);
         }
         if (const auto path = ReadRegistryString(key.Get(), L"Path")) {
             result.roots.emplace_back(*path);
@@ -333,28 +343,8 @@ void AddNamedRoots(
     for (const auto name : names) roots.push_back(parent / name);
 }
 
-void CollectRunningLaunchers(SystemLocations& result, const NteClient client) {
-    const HANDLE raw_snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (raw_snapshot == INVALID_HANDLE_VALUE) return;
-    const std::unique_ptr<void, decltype(&CloseHandle)> snapshot(raw_snapshot, &CloseHandle);
-    PROCESSENTRY32W entry{.dwSize = sizeof(entry)};
-    if (!Process32FirstW(snapshot.get(), &entry)) return;
-    do {
-        if (!MatchesLauncherName(entry.szExeFile, client)) continue;
-        const std::unique_ptr<void, decltype(&CloseHandle)> process(
-            OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, entry.th32ProcessID), &CloseHandle);
-        if (!process) continue;
-        std::array<wchar_t, 32768> path{};
-        DWORD length = static_cast<DWORD>(path.size());
-        if (QueryFullProcessImageNameW(process.get(), 0, path.data(), &length)) {
-            result.launcher_executables.emplace_back(std::wstring(path.data(), length));
-        }
-    } while (Process32NextW(snapshot.get(), &entry));
-}
-
 SystemLocations CollectSystemLocations(const NteClient client) {
     SystemLocations result;
-    CollectRunningLaunchers(result, client);
     for (const HKEY hive : {HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE}) {
         CollectAppPath(result, hive, KEY_WOW64_64KEY, client);
         CollectAppPath(result, hive, KEY_WOW64_32KEY, client);
@@ -488,7 +478,10 @@ LauncherConfigurationLoadResult LoadLauncherConfiguration(
         if (!document.is_object()) {
             throw std::invalid_argument("unsupported launcher configuration shape");
         }
-        const int schema_version = document.value("schemaVersion", 0);
+        const auto& schema_version = document.at("schemaVersion");
+        if (!schema_version.is_number_integer()) {
+            throw std::invalid_argument("invalid launcher configuration version");
+        }
         if (schema_version == 1 && document.contains("proxy") &&
             document.at("proxy").is_object() && document.contains("attach") &&
             document.at("attach").is_object()) {
@@ -599,7 +592,7 @@ LauncherConfigurationSaveResult SaveLauncherConfiguration(
             return result;
         }
         std::error_code error;
-        std::filesystem::create_directories(path.parent_path(), error);
+        if (path.has_parent_path()) std::filesystem::create_directories(path.parent_path(), error);
         if (error) {
             result.win32_error = static_cast<DWORD>(error.value());
             result.message = "launcher configuration directory could not be created";
@@ -650,6 +643,11 @@ LauncherConfigurationSaveResult SaveLauncherConfiguration(
             }},
         };
         const std::string text = document.dump(2) + '\n';
+        if (text.size() > kMaximumConfigurationBytes) {
+            result.win32_error = ERROR_FILE_TOO_LARGE;
+            result.message = "launcher configuration exceeds 64 KiB";
+            return result;
+        }
         temporary = path.wstring() + L".tmp-" + std::to_wstring(GetCurrentProcessId()) +
             L"-" + std::to_wstring(GetCurrentThreadId());
         std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
@@ -805,7 +803,9 @@ NteClientLaunchCommand ResolveClientLaunchCommand(
     // client against whichever directory owns that Config, because LaunchFilePath is relative to it.
     std::vector<std::filesystem::path> config_candidates;
     AddUnique(config_candidates, launcher.parent_path() / kLauncherUpdateConfigFile);
-    AddUnique(config_candidates, launcher.parent_path() / launcher.stem() / kLauncherUpdateConfigFile);
+    if (!MatchesLauncherName(launcher, NteClient::MainlandChina)) {
+        AddUnique(config_candidates, launcher.parent_path() / launcher.stem() / kLauncherUpdateConfigFile);
+    }
     AddUnique(config_candidates, launcher.parent_path() / L"NTELauncher" / kLauncherUpdateConfigFile);
     for (const auto& config_ini : config_candidates) {
         const std::wstring name = read_value(config_ini, L"LaunchFilePath");

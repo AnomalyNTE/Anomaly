@@ -185,6 +185,8 @@ typedef enum AnomalyUiTabItemFlagsV1 {
 需要在插件窗口关闭后继续显示的覆盖层应通过 `AnomalyPluginDescriptorV1::on_overlay` 提交，而不是依赖
 `on_draw`。`on_overlay` 不参与窗口显示状态，适合骨骼、轨迹和持续存在的调试标记。
 
+`input_uint32` 接受 0 到 4294967295 的十进制整数，允许前导 `+` 和首尾空格。负数、溢出或混有其他字符的输入会保留原值。加减按钮以插件传入的值为起点，到达边界后停止，按住 Ctrl 时优先使用非零的 `step_fast`。只有值发生变化时才返回 1。
+
 `set_next_item_width(width)` 仅影响下一个输入或滑块。负值表示从当前内容区域右边缘保留的距离，例如 `-52` 为右侧标签保留 52 像素，数值输入框占用其余宽度；原生加减按钮保持正常尺寸。调用前检查 `struct_size` 和函数指针。`begin_child` 的 `ANOMALY_UI_CHILD_V1_AUTO_RESIZE_Y`（`1u << 5u`）让面板按实际内容计算高度；不要用占满剩余高度的子面板冒充内容高度。
 
 ### 前景叠加层与液态玻璃
@@ -387,6 +389,8 @@ typedef struct AnomalyInputServiceV1 {
 // AnomalyHotkeyFlagsV1: NONE=0, ALLOW_EXTRA_MODIFIERS=1<<0,
 //                       ALLOW_WHILE_UI_CAPTURED=1<<1, ONLY_WHILE_UI_CAPTURED=1<<2
 ```
+
+嵌入式窗口收到按下与抬起消息时，即使两条消息都发生在两帧之间，下一帧也能通过 `was_pressed` 读到这次短按。热键按按下时的修饰键组合匹配。
 
 `register_hotkey` 注册热键回调；默认修饰键精确匹配，可用标志放宽。`capture_state` 报告 UI 是否正在捕获鼠标 / 键盘 / 文本。
 

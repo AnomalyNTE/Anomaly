@@ -1,4 +1,5 @@
 {
+  "$comment": "AUTO-GENERATED from shared schemas/templates/build-profile.schema.json.in - DO NOT EDIT DIRECTLY",
   "title": "Anomaly build profile",
   "type": "object",
   "additionalProperties": false,

@@ -1,3 +1,4 @@
+// AUTO-GENERATED from ABCFramework/sdk/templates/; edit the template instead.
 #pragma once
 #include "anomaly/sdk/base.h"
 #define ANOMALY_UE5_BUILD_SERVICE_V1_ID "anomaly.ue5.build"
@@ -84,7 +85,7 @@ typedef struct AnomalyUe5ProcessEventServiceV1 {
         void* user, AnomalyGenerationHandleV1 handle);
     // Appended V1 extension; check struct_size before reading invoke.
     // Synchronous, Game thread only. Handles use the ue5.objects domain, not
-    // ue5.world or nte.player snapshot identities. nte.player.get_object_handles
+    // ue5.world snapshot identities. Object handles from this service
     // also produces compatible receiver handles.
     // parameters is a caller-owned in/out buffer with capacity >= UFunction::ParmsSize;
     // out/return fields are available on return. Null is valid for zero-parameter calls.

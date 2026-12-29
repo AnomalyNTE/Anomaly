@@ -36,11 +36,11 @@ Function VirtualFunction(void* object, const std::uint32_t byte_offset) noexcept
 class NteNavigationInputPolicy::Impl final {
 public:
     Impl(
-        std::unique_ptr<HookBackend> backend,
+        std::shared_ptr<HookManager> hooks,
         const std::uint32_t controller_get_player_character_vtable_offset,
         const std::uint32_t character_set_custom_ignore_move_input_vtable_offset,
         const std::uint32_t character_set_custom_limit_input_vtable_offset)
-        : hooks_(std::move(backend)),
+        : hooks_(hooks ? std::move(hooks) : std::make_shared<HookManager>(CreateMinHookBackend())),
           get_player_character_offset_(controller_get_player_character_vtable_offset),
           set_custom_ignore_move_input_offset_(
               character_set_custom_ignore_move_input_vtable_offset),
@@ -55,7 +55,7 @@ public:
         std::scoped_lock process_lock(process_mutex_);
         if (active_.load(std::memory_order_acquire) != nullptr) return false;
         original_ = nullptr;
-        if (!hooks_.Create(
+        if (!hooks_->Create(
                 std::string(kOwner), kGeneration, "navigation-input-policy", target,
                 reinterpret_cast<void*>(&Detour),
                 reinterpret_cast<void**>(&original_))) {
@@ -63,11 +63,11 @@ public:
         }
         owner_registered_ = true;
         passthrough_.store(
-            reinterpret_cast<ClientIgnoreGameAndUiInputFn>(target),
+            original_,
             std::memory_order_release);
         active_.store(this, std::memory_order_release);
-        if (!hooks_.EnableOwner(kOwner, kGeneration)) {
-            if (hooks_.RemoveOwner(kOwner, kGeneration)) {
+        if (!hooks_->EnableOwner(kOwner, kGeneration)) {
+            if (hooks_->RemoveOwner(kOwner, kGeneration)) {
                 owner_registered_ = false;
                 Impl* expected = this;
                 static_cast<void>(active_.compare_exchange_strong(
@@ -89,9 +89,9 @@ public:
         }
         started_.store(false, std::memory_order_release);
         const auto bounded = (std::max)(timeout, std::chrono::milliseconds::zero());
-        const bool disabled = hooks_.DisableOwner(kOwner, kGeneration);
+        const bool disabled = hooks_->DisableOwner(kOwner, kGeneration);
         if (!disabled) {
-            if (!hooks_.RemoveOwner(kOwner, kGeneration, bounded)) return false;
+            if (!hooks_->RemoveOwner(kOwner, kGeneration, bounded)) return false;
         }
         if (disabled) {
             std::scoped_lock process_lock(process_mutex_);
@@ -99,7 +99,7 @@ public:
             static_cast<void>(active_.compare_exchange_strong(
                 expected, nullptr, std::memory_order_acq_rel));
         }
-        if (disabled && !hooks_.RemoveOwner(kOwner, kGeneration, bounded)) return false;
+        if (disabled && !hooks_->RemoveOwner(kOwner, kGeneration, bounded)) return false;
         if (!disabled) {
             std::scoped_lock process_lock(process_mutex_);
             Impl* expected = this;
@@ -134,12 +134,12 @@ private:
         const bool apply_all_characters) noexcept {
         Impl* self{};
         ClientIgnoreGameAndUiInputFn original{};
-        PluginScope::CallbackLease lease;
+        HookManager::CallbackLease lease;
         {
             std::scoped_lock process_lock(process_mutex_);
             self = active_.load(std::memory_order_acquire);
             if (self != nullptr && self->original_ != nullptr) {
-                lease = self->hooks_.AcquireCallback(kOwner, kGeneration);
+                lease = self->hooks_->AcquireCallback(kOwner, kGeneration);
                 if (lease) original = self->original_;
                 else self = nullptr;
             }
@@ -174,7 +174,7 @@ private:
         return true;
     }
 
-    HookManager hooks_;
+    std::shared_ptr<HookManager> hooks_;
     const std::uint32_t get_player_character_offset_{};
     const std::uint32_t set_custom_ignore_move_input_offset_{};
     const std::uint32_t set_custom_limit_input_offset_{};
@@ -199,7 +199,17 @@ NteNavigationInputPolicy::NteNavigationInputPolicy(
     const std::uint32_t character_set_custom_ignore_move_input_vtable_offset,
     const std::uint32_t character_set_custom_limit_input_vtable_offset)
     : impl_(std::make_unique<Impl>(
-          std::move(backend), controller_get_player_character_vtable_offset,
+          std::make_shared<HookManager>(std::move(backend)), controller_get_player_character_vtable_offset,
+          character_set_custom_ignore_move_input_vtable_offset,
+          character_set_custom_limit_input_vtable_offset)) {}
+
+NteNavigationInputPolicy::NteNavigationInputPolicy(
+    std::shared_ptr<HookManager> hooks,
+    const std::uint32_t controller_get_player_character_vtable_offset,
+    const std::uint32_t character_set_custom_ignore_move_input_vtable_offset,
+    const std::uint32_t character_set_custom_limit_input_vtable_offset)
+    : impl_(std::make_unique<Impl>(
+          std::move(hooks), controller_get_player_character_vtable_offset,
           character_set_custom_ignore_move_input_vtable_offset,
           character_set_custom_limit_input_vtable_offset)) {}
 

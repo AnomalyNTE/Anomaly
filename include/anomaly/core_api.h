@@ -52,6 +52,7 @@ typedef struct AnomalyStartInfo {
 } AnomalyStartInfo;
 
 #define ANOMALY_START_INFO_V1_SIZE 56u
+#define ANOMALY_START_FLAG_COMPATIBILITY_MODE 0x00000001u
 
 typedef struct AnomalyRuntimeStateInfo {
     uint32_t struct_size;

@@ -1,3 +1,4 @@
+/* AUTO-GENERATED from ABCFramework/sdk/templates/services/plugin_state.h.in - DO NOT EDIT DIRECTLY */
 #pragma once
 #include "anomaly/sdk/base.h"
 #define ANOMALY_PLUGIN_STATE_SERVICE_V1_ID "anomaly.plugin-state"

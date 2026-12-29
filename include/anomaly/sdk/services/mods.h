@@ -1,3 +1,4 @@
+/* AUTO-GENERATED from ABCFramework/sdk/templates/services/mods.h.in - DO NOT EDIT DIRECTLY */
 #pragma once
 #include "anomaly/sdk/base.h"
 #define ANOMALY_MODS_SERVICE_V1_ID "anomaly.mods"
@@ -27,9 +28,11 @@ typedef struct AnomalyModEntryV1 {
     // Optional tail: the directory containing this mod, relative to ~mods, with '/' separators.
     // Empty for a mod directly under ~mods. Preserves the original folder name casing.
     AnomalyStringViewV1 parent_folder;
+#if 1
     // Optional tail. Changes when the source directory or container set changes.
     // Compare only within this service lifetime. Zero means unavailable.
     uint64_t catalog_revision;
+#endif
     // Optional tail: AnomalyModHotStateV1 for this selection after a hot pass.
     // APPLIED includes successful disables. It does not imply resident objects were refreshed.
     uint32_t hot_state;

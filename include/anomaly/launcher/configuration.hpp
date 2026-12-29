@@ -47,6 +47,7 @@ struct LauncherThemeArtwork final {
 inline constexpr std::array<int, 4> kLauncherPageSizes{10, 20, 50, 100};
 
 [[nodiscard]] inline int LauncherNearestPageSize(const int value) noexcept {
+    if (value <= kLauncherPageSizes.front()) return kLauncherPageSizes.front();
     int nearest = kLauncherPageSizes.front();
     for (const int size : kLauncherPageSizes) {
         if (std::abs(size - value) < std::abs(nearest - value)) nearest = size;

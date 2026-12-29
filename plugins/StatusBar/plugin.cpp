@@ -6,6 +6,8 @@
 // on_draw (Render) times frames and draws the bar. Readings are guarded by
 // Context::mutex; frame timing is owned by on_draw alone.
 #include "anomaly/sdk/cpp.hpp"
+#include "anomaly/sdk/config_save_queue.hpp"
+#include <nlohmann/json.hpp>
 #include "anomaly/sdk/localization.hpp"
 
 #include <Windows.h>
@@ -55,6 +57,8 @@ constexpr std::size_t kItemCount = 10;
 constexpr auto kSampleInterval = std::chrono::seconds(1);
 constexpr auto kPublishInterval = std::chrono::milliseconds(500);
 constexpr std::string_view kSettingsPath = "settings.txt";
+constexpr std::string_view kSettingsId = "status-bar-settings";
+constexpr std::string_view kSettingsSchema = R"({"type":"string","maxLength":1024})";
 
 enum class Position : int {
     TopLeft = 0, TopCenter = 1, TopRight = 2, BottomLeft = 3, BottomCenter = 4, BottomRight = 5
@@ -361,7 +365,8 @@ struct Context final {
     const AnomalyFontServiceV1* font{};
     const AnomalyTextureServiceV1* texture{};
     anomaly::sdk::Localizer localizer;
-    const AnomalyStorageServiceV1* storage{};
+    anomaly::sdk::ConfigSaveQueue saves;
+    bool save_pending{};  // Queue failed to accept the current snapshot.
     Texts texts;
 
     // Resources requested in Start and released in Stop.
@@ -378,8 +383,6 @@ struct Context final {
     std::condition_variable wake;
     bool stopping{};
     Readings readings;
-    bool save_pending{};
-    Settings pending_save;
     std::thread sampler;
 };
 
@@ -432,8 +435,9 @@ Settings ParseSettings(const std::string_view document) {
         const std::string_view key = line.substr(0, equals);
         const std::string_view text = line.substr(equals + 1);
         if (key == "spacing") {
+            if (text.empty() || text.size() > 3) continue;
             int spacing = 0;
-            bool digits = !text.empty() && text.size() <= 3;
+            bool digits = true;
             for (const char digit : text) {
                 if (digit < '0' || digit > '9') digits = false;
                 spacing = spacing * 10 + (digit - '0');
@@ -468,7 +472,7 @@ std::string FormatSettings(const Settings& settings) {
     return document;
 }
 
-Settings LoadSettings(const AnomalyStorageServiceV1* storage) {
+Settings LoadLegacySettings(const AnomalyStorageServiceV1* storage) {
     if (storage == nullptr) return {};
     std::array<std::uint8_t, 1024> buffer{};
     std::size_t size = buffer.size();
@@ -478,27 +482,43 @@ Settings LoadSettings(const AnomalyStorageServiceV1* storage) {
     return ParseSettings(std::string_view(reinterpret_cast<const char*>(buffer.data()), size));
 }
 
-// Runs on the sampler thread or in Stop: the host refuses storage I/O from on_draw.
-void WriteSettings(const AnomalyStorageServiceV1* storage, const Settings& settings) {
-    if (storage == nullptr) return;
-    try {
-        const std::string document = FormatSettings(settings);
-        static_cast<void>(storage->write_atomic(
-            storage->user, StringView(kSettingsPath),
-            {reinterpret_cast<const std::uint8_t*>(document.data()), document.size()}));
-    } catch (...) {
-        // Not saved; the change still applies for this session.
+// Keep the line-based codec for existing user settings. The config service
+// owns the new document and the host drains its Worker tasks before Stop.
+AnomalyStatusV1 LoadSettings(Context& context, const AnomalyHostApiV1* host,
+    const AnomalyStorageServiceV1* legacy) {
+    const auto config = anomaly::sdk::Host(host).Query<AnomalyConfigServiceV1>(
+        ANOMALY_CONFIG_SERVICE_V1_ID, ANOMALY_CONFIG_SERVICE_V1_VERSION);
+    if (!config) {
+        context.settings = LoadLegacySettings(legacy);
+        return anomaly::sdk::Ok();
     }
+    if (!STATUS_HAS_FIELD(config.get(), AnomalyConfigServiceV1, write_atomic) ||
+        !config->register_schema || !config->read) return {ANOMALY_STATUS_V1_UNAVAILABLE, 0, {}};
+    AnomalyGenerationHandleV1 schema{};
+    const auto registered = config->register_schema(config->user, StringView(kSettingsId), 1,
+        {reinterpret_cast<const std::uint8_t*>(kSettingsSchema.data()), kSettingsSchema.size()}, &schema);
+    if (!Succeeded(registered)) return registered;
+    context.saves.Bind(host, config.get(), kSettingsId, 1);
+    std::array<std::uint8_t, 2048> buffer{};
+    std::size_t size = buffer.size();
+    std::uint32_t version{};
+    const auto read = config->read(config->user, StringView(kSettingsId), &version,
+        {buffer.data(), buffer.size()}, &size);
+    if (read.code == ANOMALY_STATUS_V1_NOT_FOUND) {
+        context.settings = LoadLegacySettings(legacy);
+    } else if (Succeeded(read) && version == 1 && size <= buffer.size()) {
+        const auto value = nlohmann::json::parse(buffer.data(), buffer.data() + size, nullptr, false);
+        if (value.is_string()) context.settings = ParseSettings(value.get_ref<const std::string&>());
+    }
+    return anomaly::sdk::Ok();
 }
 
-// Called from on_draw: hands the settings to the sampler thread, which writes them.
-void QueueSave(Context& context) {
-    {
-        std::scoped_lock lock(context.mutex);
-        context.pending_save = context.settings;
+void QueueSave(Context& context) noexcept {
+    try {
+        context.save_pending = !context.saves.Queue(nlohmann::json(FormatSettings(context.settings)).dump());
+    } catch (...) {
         context.save_pending = true;
     }
-    context.wake.notify_all();
 }
 
 void SamplerLoop(Context* context) {
@@ -507,14 +527,6 @@ void SamplerLoop(Context* context) {
     std::unique_lock lock(context->mutex);
     auto next_sample = std::chrono::steady_clock::now();
     while (!context->stopping) {
-        if (context->save_pending) {
-            const Settings settings = context->pending_save;
-            context->save_pending = false;
-            lock.unlock();
-            WriteSettings(context->storage, settings);
-            lock.lock();
-            continue;
-        }
         if (std::chrono::steady_clock::now() >= next_sample) {
             lock.unlock();
             Readings readings = counters.Read();
@@ -524,7 +536,7 @@ void SamplerLoop(Context* context) {
             next_sample = std::chrono::steady_clock::now() + kSampleInterval;
         }
         context->wake.wait_until(lock, next_sample, [context] {
-            return context->stopping || context->save_pending;
+            return context->stopping;
         });
     }
 }
@@ -879,12 +891,14 @@ AnomalyStatusV1 ANOMALY_CALL Load(const AnomalyHostApiV1* host, void** plugin_co
     context->localizer = anomaly::sdk::Localizer(host);
     const auto* storage = Query<AnomalyStorageServiceV1>(
         host, ANOMALY_STORAGE_SERVICE_V1_ID, ANOMALY_STORAGE_SERVICE_V1_VERSION);
-    context->storage = STATUS_HAS_FIELD(storage, AnomalyStorageServiceV1, write_atomic) &&
-                       storage->read != nullptr
-        ? storage : nullptr;
     try {
         BuildTexts(context->texts, context->localizer);
-        context->settings = LoadSettings(context->storage);
+        const auto status = LoadSettings(*context, host,
+            STATUS_HAS_FIELD(storage, AnomalyStorageServiceV1, read) ? storage : nullptr);
+        if (!Succeeded(status)) {
+            delete context;
+            return status;
+        }
     } catch (...) {
         delete context;
         return {ANOMALY_STATUS_V1_FAILED, 0, {}};
@@ -931,7 +945,6 @@ AnomalyStatusV1 ANOMALY_CALL Start(void* plugin_context) {
             std::scoped_lock lock(context->mutex);
             context->stopping = false;
             context->readings = {};
-            context->save_pending = false;
         }
         context->sampler = std::thread(SamplerLoop, context);
     } catch (...) {
@@ -950,14 +963,10 @@ AnomalyStatusV1 ANOMALY_CALL Stop(void* plugin_context, std::uint32_t) {
     }
     context->wake.notify_all();
     if (context->sampler.joinable()) context->sampler.join();
-    // A change made in the last moments before stopping is written here, off the
-    // render thread.
-    if (context->save_pending) {
-        context->save_pending = false;
-        WriteSettings(context->storage, context->pending_save);
-    }
+    if (context->save_pending) QueueSave(*context);
+    const bool saved = !context->save_pending && context->saves.Flush();
     ReleaseResources(*context);
-    return anomaly::sdk::Ok();
+    return saved ? anomaly::sdk::Ok() : AnomalyStatusV1{ANOMALY_STATUS_V1_FAILED, 0, {}};
 }
 
 void ANOMALY_CALL Unload(void* plugin_context) {

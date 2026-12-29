@@ -1,5 +1,7 @@
 #pragma once
 
+#include "anomaly/hook_manager.hpp"
+
 #include "anomaly/nte_esc_menu_button.hpp"
 #include "anomaly/pattern_service.hpp"
 #include "anomaly/symbol_resolver.hpp"
@@ -24,7 +26,8 @@ public:
         ProfileResolutionSnapshot resolution,
         SnapshotProvider snapshot_provider,
         InvokeButton invoke_button,
-        Logger logger = {});
+        Logger logger = {},
+        std::shared_ptr<HookManager> hooks = {});
     ~NteEscMenuBridge();
 
     NteEscMenuBridge(const NteEscMenuBridge&) = delete;

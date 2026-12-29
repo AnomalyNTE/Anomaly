@@ -67,7 +67,7 @@ typedef struct AnomalyHostApiV1 {
 } AnomalyHostApiV1;
 ```
 
-`query_service` 是获取服务表的唯一入口。C++ 封装 `anomaly::sdk::Host(host).Query<T>(id, version)` 校验宿主、服务版本和表头。需要完整服务表时用 `QuerySized<T>(id)`，失败返回 `nullptr`。仅依赖部分字段时可用 `QuerySized<T>(id, minimum, version)`，其中 `minimum` 是最后一个必需字段末尾的字节偏移，版本默认为 1。可选函数指针仍需单独检查。
+`query_service` 是获取一切服务表的唯一入口。用 C++ wrapper `anomaly::sdk::Host(host).Query<T>(id, version)` 更安全。
 
 ---
 
@@ -188,18 +188,16 @@ C++ 侧直接用 SDK 的 `anomaly::sdk::Localizer`（`include/anomaly/sdk/locali
 | `enumerate` | Lifecycle / Worker | 同步遍历目录索引分析结果及共享开关，回调返回 0 停止遍历 |
 | `set_enabled` | Lifecycle / Worker | 保存开关；启用时关闭资源重叠或相同车型模型替换项，成功仅表示选择已保存 |
 | `assets` | Lifecycle / Worker | 遍历完整索引中的 `/game/...` 包路径，去掉扩展名；任一容器不可读时返回不可用 |
-| `synchronize` | Worker | 应用保存的选择并核对挂载集合，不执行 UObject 清理。选择等待世界重载时返回 CONFLICT |
+| `synchronize` | Worker | 应用保存的选择并核对挂载集合；不执行 UObject 清理，仍保留原版脚本或选择暂存时返回 CONFLICT，不能报告为完整应用 |
 | `prepare_world_reload` | Worker | V1 尾部扩展；冻结一次完整选择，固定源文件，并同步遍历 Mod 包及游戏/补丁的反向依赖闭包，返回事务 handle；visitor 返回 0 则取消 |
-| `commit_world_reload` | Game | 只能在指定旧世界结束 Actor、退役旧包名后调用。卸载旧容器并按准备好的读序挂载原始 Mod，不执行文案、配置或目录 I/O |
+| `commit_world_reload` | Game | 只能在指定旧世界结束 Actor、退役旧包名后调用；卸载旧容器及原版回退包，按准备好的读序挂载原始 Mod，不执行文案/配置/目录 I/O |
 | `finish_world_reload` | 任意 | 释放未使用或已提交的事务；宿主同样在插件 Scope 撤销时释放，不能跨插件或 generation 使用 handle |
 
 读取这三个尾字段前检查 `struct_size >= offsetof(AnomalyModsServiceV1, finish_world_reload) + sizeof(service.finish_world_reload)`。
 准备阶段不会把 Mod 的蓝图、结构体或枚举替换成游戏版本；挂载成功也不证明旧 UObject 已回收。
 调用方必须在新世界就绪后核对旧包与导出对象的 serial handle，并单独报告仍驻留的资源。
-提交后，本进程后续开关、目录或文件变化只暂存，下一次完整世界重载才生效，避免在活动世界混用脚本布局。
-准备阶段在 Worker 固定源文件并校验原包，闭包包含当前会话已卸载的 Mod 包。
-进程启动时，只有在首次 Game 调度前，且游戏模块和整批已校验 Mod 的路径、大小、修改时间及 Mod 读序仍匹配时，才能复用上次的原生属性校验结果。
-记录缺失、文件变化或启动预检失败时，整批转入正常热加载检查。运行中附加和世界重载均需重新执行原生属性检查。
+提交后，本进程后续开关、目录或文件变化只暂存，下一次完整世界重载才生效，避免恢复原版回退包或在活动世界混用脚本布局。
+准备阶段在 Worker 固定源文件及转换包，闭包包含当前会话已卸载的 Mod 包。下一进程使用保存的非空选择，按当前基线重新校验转换。
 提交返回 `UNAVAILABLE` 或 `NOT_FOUND` 表示尚未变更挂载，调用方应恢复已退役的包名。
 `FAILED` 可能表示部分挂载已改变，`CONFLICT` 表示事务已经提交，此时不能直接恢复旧包名。
 涉及 GameInstance/进程级系统或旧资源仍被持有时最多要求重启游戏，不得回退到兼容模式，也不得报告为完整应用。
@@ -220,12 +218,6 @@ C++ 侧直接用 SDK 的 `anomaly::sdk::Localizer`（`include/anomaly/sdk/locali
 可选尾字段 `catalog_revision` 在目录或容器元数据改变时更新，仅切换配置开关时保持不变。
 读取前检查 `struct_size >= offsetof(AnomalyModEntryV1, catalog_revision) + sizeof(entry.catalog_revision)`。
 零表示不可用，数值仅在当前服务生命周期内可比较。
-
-`synchronize` 返回整批结果。普通热加载时，个别 Mod 失败或等待世界重载（`CONFLICT`）不妨碍独立项生效。
-同步后可重新 `enumerate`，按相同选择 key、开关和目录版本读取可选尾字段 `hot_state`（`AnomalyModHotStateV1`）。
-先检查 `struct_size >= offsetof(AnomalyModEntryV1, hot_state) + sizeof(entry.hot_state)`；旧宿主缺少此字段时按 `UNKNOWN` 处理。
-`APPLIED` 表示该项已挂载或已按要求关闭，不代表驻留对象已刷新；`RELOAD_REQUIRED` 表示暂存；`FAILED` 表示未能应用。
-`UNKNOWN` 表示当前选择没有可用的热加载结果。整批同步未成功时，只对已确认 `APPLIED` 的项执行局部刷新。
 
 尾字段 `parent_folder` 是模组所在文件夹相对 `~mods` 的路径，使用 `/` 分隔并保留目录名大小写。根目录项返回空字符串。
 读取前检查 `struct_size >= offsetof(AnomalyModEntryV1, parent_folder) + sizeof(entry.parent_folder)`。
@@ -249,10 +241,6 @@ C++ 侧直接用 SDK 的 `anomaly::sdk::Localizer`（`include/anomaly/sdk/locali
 ## `anomaly.camera-control`
 
 `AnomalyCameraControlServiceV1`（版本 1，需 `game-events`）协调多个插件对玩家视角的独占控制。每个插件 generation 只有一个请求，必须从该代插件自己的 Game 回调中调用，否则返回 `ANOMALY_STATUS_V1_UNAVAILABLE`。
-
-C++ 插件可包含 `<anomaly/sdk/camera_control.hpp>`，在加载时调用 `anomaly::sdk::CameraControl` 的 `Initialize(host)`。在 Game 回调中用 `Request(priority)` 申请控制权，仅返回 `true` 时可以控制镜头。优先级由插件指定。用 `Release()` 撤销请求，包括仍在等待的请求。
-
-需要离屏采集的 C++ 插件可以链接 SDK 的 `Anomaly::camera_capture` 静态库，包含 `<anomaly/plugin_camera_capture.hpp>`，并提供各自的兼容 Profile。各插件独立持有采集状态，使用 `<anomaly/plugin_capture_clock.hpp>` 中的 `camera_capture::ClockLease` 协调世界时间。采集库不会自动申请玩家镜头控制权。
 
 需要控制相机时，每次 Game 更新都调用 `request(user, priority)`，传入正的 `uint32_t` 优先级。数值越大越优先，同级按首次请求顺序处理。只有正优先级请求返回 `ANOMALY_STATUS_V1_OK` 时，插件才能接管视角、旋转、FOV 和相机跟随的场景加载。
 

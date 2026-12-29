@@ -1,4 +1,5 @@
 {
+  "$comment": "AUTO-GENERATED from shared schemas/templates/repository-index.schema.json.in - DO NOT EDIT DIRECTLY",
   "title": "Anomaly Repository Index v1",
   "type": "object",
   "additionalProperties": false,

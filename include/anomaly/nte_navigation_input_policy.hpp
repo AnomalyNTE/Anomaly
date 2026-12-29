@@ -20,6 +20,11 @@ public:
         std::uint32_t controller_get_player_character_vtable_offset,
         std::uint32_t character_set_custom_ignore_move_input_vtable_offset,
         std::uint32_t character_set_custom_limit_input_vtable_offset);
+    NteNavigationInputPolicy(
+        std::shared_ptr<HookManager> hooks,
+        std::uint32_t controller_get_player_character_vtable_offset,
+        std::uint32_t character_set_custom_ignore_move_input_vtable_offset,
+        std::uint32_t character_set_custom_limit_input_vtable_offset);
     ~NteNavigationInputPolicy();
 
     NteNavigationInputPolicy(const NteNavigationInputPolicy&) = delete;

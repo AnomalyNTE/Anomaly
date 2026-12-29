@@ -1,4 +1,5 @@
 {
+  "$comment": "AUTO-GENERATED from shared schemas/templates/plugin-profile.schema.json.in - DO NOT EDIT DIRECTLY",
   "title": "Anomaly Plugin Compatibility Profile",
   "type": "object",
   "additionalProperties": false,

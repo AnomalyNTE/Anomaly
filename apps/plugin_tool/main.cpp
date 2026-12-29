@@ -1,18 +1,16 @@
 #include "anomaly/plugin_manifest.hpp"
 #include "anomaly/plugin_package.hpp"
 #include "anomaly/artifact_bundle.hpp"
+#include "anomaly/artifact_crypto.hpp"
+#include <abc/path_utf8.hpp>
 
 #include <Windows.h>
-#include <bcrypt.h>
 
 #include <algorithm>
-#include <array>
 #include <filesystem>
 #include <fstream>
-#include <iomanip>
 #include <iostream>
 #include <optional>
-#include <sstream>
 #include <string>
 #include <vector>
 
@@ -26,37 +24,18 @@ std::optional<std::string> ReadText(const std::filesystem::path& path) {
     return value;
 }
 
-std::string Sha256(const std::filesystem::path& path) {
-    std::ifstream input(path, std::ios::binary);
-    if (!input) return {};
-    BCRYPT_ALG_HANDLE algorithm{};
-    BCRYPT_HASH_HANDLE hash{};
-    DWORD object_size{}, copied{};
-    std::array<unsigned char, 32> digest{};
-    if (!BCRYPT_SUCCESS(BCryptOpenAlgorithmProvider(&algorithm, BCRYPT_SHA256_ALGORITHM, nullptr, 0)) ||
-        !BCRYPT_SUCCESS(BCryptGetProperty(algorithm, BCRYPT_OBJECT_LENGTH,
-            reinterpret_cast<PUCHAR>(&object_size), sizeof(object_size), &copied, 0))) return {};
-    std::vector<unsigned char> object(object_size);
-    if (!BCRYPT_SUCCESS(BCryptCreateHash(algorithm, &hash, object.data(), object_size, nullptr, 0, 0))) {
-        BCryptCloseAlgorithmProvider(algorithm, 0); return {};
+bool SameName(const std::filesystem::path& path, const wchar_t* expected) {
+    return CompareStringOrdinal(path.c_str(), -1, expected, -1, TRUE) == CSTR_EQUAL;
+}
+
+bool Within(const std::filesystem::path& root, const std::filesystem::path& child) {
+    auto part = child.begin();
+    for (const auto& component : root) {
+        if (component.empty()) continue;
+        if (part == child.end() || !SameName(*part, component.c_str())) return false;
+        ++part;
     }
-    std::array<char, 64 * 1024> buffer{};
-    while (input) {
-        input.read(buffer.data(), buffer.size());
-        const auto count = input.gcount();
-        if (count > 0 && !BCRYPT_SUCCESS(BCryptHashData(hash,
-                reinterpret_cast<PUCHAR>(buffer.data()), static_cast<ULONG>(count), 0))) {
-            BCryptDestroyHash(hash); BCryptCloseAlgorithmProvider(algorithm, 0); return {};
-        }
-    }
-    const bool ok = BCRYPT_SUCCESS(BCryptFinishHash(
-        hash, digest.data(), static_cast<ULONG>(digest.size()), 0));
-    BCryptDestroyHash(hash); BCryptCloseAlgorithmProvider(algorithm, 0);
-    if (!ok) return {};
-    std::ostringstream encoded;
-    encoded << std::hex << std::setfill('0');
-    for (const auto value : digest) encoded << std::setw(2) << static_cast<unsigned>(value);
-    return encoded.str();
+    return true;
 }
 
 struct ValidatedPackage {
@@ -68,7 +47,7 @@ std::optional<ValidatedPackage> Validate(const std::filesystem::path& input, boo
     std::error_code error;
     const auto root = std::filesystem::weakly_canonical(input, error);
     if (error || !std::filesystem::is_directory(root, error)) {
-        std::cerr << "package directory is unavailable: " << input.string() << '\n';
+        std::cerr << "package directory is unavailable: " << abc::PathToUtf8(input) << '\n';
         return std::nullopt;
     }
     const auto json = ReadText(root / L"manifest.json");
@@ -90,30 +69,55 @@ std::optional<ValidatedPackage> Validate(const std::filesystem::path& input, boo
     if (print_success) {
         std::cout << "valid id=" << parsed.manifest->id << " version="
                   << parsed.manifest->version.ToString() << " entry="
-                  << entry.path.filename().string() << '\n';
+                  << abc::PathToUtf8(entry.path.filename()) << '\n';
     }
     return ValidatedPackage{std::move(*parsed.manifest), root};
 }
+
+struct StagingDirectory {
+    std::filesystem::path root;
+    ~StagingDirectory() {
+        if (root.empty()) return;
+        std::error_code ignored;
+        std::filesystem::remove_all(root, ignored);
+    }
+};
 
 int Pack(const std::filesystem::path& input, const std::filesystem::path& output_root) {
     const auto package = Validate(input, false);
     if (!package) return 2;
     std::error_code error;
-    const auto destination = std::filesystem::absolute(output_root) / package->manifest.id;
-    const auto staging = destination.parent_path() /
+    const auto output = std::filesystem::weakly_canonical(output_root, error);
+    const auto destination = output / package->manifest.id;
+    if (error || Within(package->root, destination) || Within(destination, package->root)) {
+        std::cerr << "input and output packages must not overlap\n";
+        return 3;
+    }
+    const auto scratch = output /
         (destination.filename().wstring() + L".staging-" + std::to_wstring(GetCurrentProcessId()));
-    std::filesystem::remove_all(staging, error); error.clear();
-    std::filesystem::create_directories(staging, error);
+    std::filesystem::create_directories(output, error);
+    if (error || !std::filesystem::create_directory(scratch, error)) {
+        std::cerr << "create staging failed: " << error.message() << '\n';
+        return 3;
+    }
+    StagingDirectory cleanup{scratch};
+    const auto staging = scratch / L"next";
+    std::filesystem::create_directory(staging, error);
     if (error) { std::cerr << "create staging failed: " << error.message() << '\n'; return 3; }
     std::vector<std::filesystem::path> files;
     for (std::filesystem::recursive_directory_iterator it(package->root, error), end;
          !error && it != end; it.increment(error)) {
-        const auto relative = std::filesystem::relative(it->path(), package->root, error);
-        if (error) break;
-        if (relative.begin() != relative.end() && relative.begin()->wstring() == L".cache") {
+        const auto attributes = GetFileAttributesW(it->path().c_str());
+        if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+            std::cerr << "copy failed: unavailable entry or reparse point\n";
+            return 4;
+        }
+        const auto relative = it->path().lexically_relative(package->root);
+        if (!relative.empty() && SameName(*relative.begin(), L".cache")) {
             if (it->is_directory()) it.disable_recursion_pending();
             continue;
         }
+        if (SameName(relative, L"package.sha256") && it->is_regular_file()) continue;
         const auto target = staging / relative;
         if (it->is_directory()) std::filesystem::create_directories(target, error);
         else if (it->is_regular_file()) {
@@ -128,25 +132,44 @@ int Pack(const std::filesystem::path& input, const std::filesystem::path& output
     std::sort(files.begin(), files.end());
     std::ofstream hashes(staging / L"package.sha256", std::ios::binary | std::ios::trunc);
     for (const auto& relative : files) {
-        const auto digest = Sha256(staging / relative);
-        if (digest.empty()) { std::cerr << "hash failed: " << relative.string() << '\n'; return 5; }
-        hashes << digest << "  " << relative.generic_string() << '\n';
+        const auto digest = anomaly::Sha256FileHex(staging / relative);
+        if (digest.empty()) { std::cerr << "hash failed: " << abc::PathToUtf8(relative) << '\n'; return 5; }
+        hashes << digest << "  " << abc::GenericPathToUtf8(relative) << '\n';
     }
     hashes.close();
     if (!hashes) { std::cerr << "hash manifest write failed\n"; return 5; }
+    // Move the entire old package first. Deleting its files one at a time
+    // loses the manifest and assets when a consumer still holds the DLL.
+    const auto previous = scratch / L"previous";
     for (int attempt = 0; attempt < 20; ++attempt) {
-        error.clear();
-        std::filesystem::remove_all(destination, error);
-        if (!error) std::filesystem::rename(staging, destination, error);
-        if (!error) break;
-        if (error.value() != ERROR_ACCESS_DENIED && error.value() != ERROR_SHARING_VIOLATION &&
-            error.value() != ERROR_LOCK_VIOLATION) {
-            break;
+        const bool replace = std::filesystem::exists(destination, error);
+        if (replace) {
+            if (!std::filesystem::is_directory(destination, error)) {
+                std::cerr << "commit failed: destination is not a package directory\n";
+                return 6;
+            }
+            std::filesystem::rename(destination, previous, error);
         }
+        if (!error) {
+            std::filesystem::rename(staging, destination, error);
+            if (!error) break;
+            if (replace) {
+                std::error_code restore;
+                std::filesystem::rename(previous, destination, restore);
+                if (restore) {
+                    cleanup.root.clear();
+                    std::cerr << "commit failed: previous package retained at "
+                              << abc::PathToUtf8(previous) << '\n';
+                    return 6;
+                }
+            }
+        }
+        if (error.value() != ERROR_ACCESS_DENIED && error.value() != ERROR_SHARING_VIOLATION &&
+            error.value() != ERROR_LOCK_VIOLATION) break;
         Sleep(25);
     }
     if (error) { std::cerr << "commit failed: " << error.message() << '\n'; return 6; }
-    std::cout << "packed id=" << package->manifest.id << " output=" << destination.string()
+    std::cout << "packed id=" << package->manifest.id << " output=" << abc::PathToUtf8(destination)
               << " files=" << files.size() + 1 << '\n';
     return 0;
 }
@@ -177,13 +200,20 @@ int wmain(int argc, wchar_t** argv) {
             if (std::wstring_view(argv[index]) == L"--output") output = argv[++index];
         }
         if (output.empty()) { Usage(); return 1; }
-        if (!Validate(argv[2], false)) return 2;
-        const auto result = anomaly::CreateArtifactBundle(argv[2], output);
+        const auto package = Validate(argv[2], false);
+        if (!package) return 2;
+        std::error_code error;
+        const auto target = std::filesystem::weakly_canonical(output, error);
+        if (error || Within(package->root, target)) {
+            std::cerr << "bundle output must be outside the input package\n";
+            return 7;
+        }
+        const auto result = anomaly::CreateArtifactBundle(package->root, output);
         if (!result.Ok()) {
             std::cerr << "bundle failed: " << result.message << '\n';
             return 7;
         }
-        std::cout << "bundled output=" << output.string() << " files=" << result.entries
+        std::cout << "bundled output=" << abc::PathToUtf8(output) << " files=" << result.entries
                   << " bytes=" << result.bytes << '\n';
         return 0;
     }

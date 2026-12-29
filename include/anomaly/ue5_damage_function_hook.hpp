@@ -56,6 +56,11 @@ public:
         Callback callback,
         ExecCallback exec_callback = {}, ReadHealth read_health = {},
         AppliedDamage applied_damage = {}, ReplicatedDamage replicated_damage = {});
+    Ue5DamageFunctionHook(
+        std::shared_ptr<HookManager> hooks,
+        Callback callback,
+        ExecCallback exec_callback = {}, ReadHealth read_health = {},
+        AppliedDamage applied_damage = {}, ReplicatedDamage replicated_damage = {});
     ~Ue5DamageFunctionHook();
 
     Ue5DamageFunctionHook(const Ue5DamageFunctionHook&) = delete;

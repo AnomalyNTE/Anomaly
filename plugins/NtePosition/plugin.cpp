@@ -145,7 +145,15 @@ void DrawStatus(
         DrawText(ui, g_context.localizer.Format(
             "status.result", "{0}: {1}", arguments));
     } else {
-        const std::size_t displayed_size = message.size() < 112 ? message.size() : 112;
+        std::size_t displayed_size = message.size();
+        if (displayed_size > 112) {
+            displayed_size = 112;
+            // If the first omitted byte continues a UTF-8 character, omit the whole character.
+            while (displayed_size > 0 &&
+                   (static_cast<unsigned char>(message[displayed_size]) & 0xc0) == 0x80) {
+                --displayed_size;
+            }
+        }
         const std::array arguments{
             std::string_view(label), status_name, message.substr(0, displayed_size)};
         DrawText(ui, g_context.localizer.Format(

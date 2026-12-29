@@ -116,6 +116,8 @@ int main() {
         if (change.bounds[0] != std::array{0.5f, 15.0f} ||
             change.bounds[1] != std::array{9.0f, 60.0f})
             throw std::runtime_error("distance sliders did not constrain each other's ranges");
+        // The Worker save runs after the settings debounce interval.
+        std::this_thread::sleep_for(std::chrono::milliseconds(550));
         PersistSettingsTask(&context, {});
         saved = persisted;
         context.settings = {};

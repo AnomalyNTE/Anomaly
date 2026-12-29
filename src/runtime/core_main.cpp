@@ -69,6 +69,7 @@ struct CoreContext {
     ue5mem::AnalyzerConfig config;
     std::shared_ptr<const anomaly::Translator> translator;
     anomaly::CoreMemoryServices memory_services;
+    std::shared_ptr<anomaly::HookManager> process_hooks;
     std::unique_ptr<anomaly::CrashReporter> crash_reporter;
     std::shared_ptr<anomaly::DiagnosticPipeService> diagnostic_pipe;
     std::shared_ptr<anomaly::StructuredLogger> logger;
@@ -101,6 +102,9 @@ std::string EscapeJson(std::string_view value);
 struct RuntimeControl {
     std::mutex mutex;
     anomaly::CoreInstanceClaim process_claim;
+    std::shared_ptr<anomaly::ResourceLedger> process_hook_ledger = std::make_shared<anomaly::ResourceLedger>();
+    std::shared_ptr<anomaly::HookManager> process_hooks = std::make_shared<anomaly::HookManager>(
+        anomaly::CreateMinHookBackend(), process_hook_ledger);
     std::optional<bool> pak_compatibility_mode;
     // Cache routing and the signature gate remain patched across sessions in this process.
     // Keep the original validated binding with them; rescanning patched prologues cannot recover it.
@@ -480,6 +484,19 @@ DWORD InitializeCore(const std::shared_ptr<CoreContext>& context, std::stop_toke
             << logger_failure << '\n';
     }
 
+    context->process_hooks->SetErrorReporter([weak = std::weak_ptr<anomaly::StructuredLogger>(context->logger)](
+        const anomaly::HookBackendError& error) {
+        if (const auto logger = weak.lock()) {
+            anomaly::LogDetails details;
+            details.event_id = "hook.backend_failure";
+            details.fields = {{"code", std::to_string(static_cast<unsigned>(error.code))},
+                {"ip", std::to_string(error.ip)}};
+            static_cast<void>(logger->Log(error.code == anomaly::HookBackendError::Code::OwnershipLost
+                ? anomaly::LogLevel::Warning : anomaly::LogLevel::Error,
+                "hook", error.detail, std::move(details)));
+        }
+    });
+
     // Hosts go first: an upscaler host must install its swapchain/device hooks
     // before Unreal initializes graphics, and it must see an unpatched process.
     LoadHostPayloads(context);
@@ -665,10 +682,8 @@ DWORD PrepareDiagnosticPipe(
     if (stop_token.stop_requested()) return ERROR_CANCELLED;
     const auto pipe_name =
         ue5mem::BuildPipeName(context->config.pipe_prefix, GetCurrentProcessId());
-    auto analyzer = std::make_shared<const ue5mem::Analyzer>(
-        context->runtime_root,
-        context->config,
-        [context, services] {
+    abc::AnalyzerOptions analyzer_options;
+    analyzer_options.runtime_status = [context, services] {
             const auto graph = services.lock();
             std::string runtime = graph == nullptr
                 ? std::string("null")
@@ -690,26 +705,43 @@ DWORD PrepareDiagnosticPipe(
             runtime += ",\"repository\":" + repository +
                 ",\"plugin_diagnostics\":" + plugin_diagnostics + '}';
             return runtime;
-        },
-        context->memory_services,
-        [context] {
+        };
+    analyzer_options.memory_services = context->memory_services;
+    analyzer_options.profile_status = [context] {
             return context->profile_runtime == nullptr
                 ? std::string("{\"ok\":true,\"state\":\"no-profile\",\"symbols\":[],\"features\":[]}")
                 : context->profile_runtime->DiagnosticsJson();
-        },
-        [weak = std::weak_ptr<anomaly::NteProfileRuntime>(context->profile_runtime)](
+        };
+    analyzer_options.snapshot_key = "unreal";
+    analyzer_options.help_commands = {"ping", "status", "modules", "sections <module|.>", "regions <module|.>", "scan <module|.> <section> <pattern>", "xrefs <module|.> <target>", "ue", "ue actors <filter|*> [limit] [cursor]", "ue objects <filter|*> [limit] [cursor]", "ue functions <filter|*> [limit] [cursor]", "ue fname <id>", "ue ftext <address>", "ue combat", "ue buffs", "pak [status|reload|mount <path> [order]|release <id>|unmountall]", "read <address> <size<=1048576>", "write <address> <hex bytes>", "patch <address> <hex bytes>", "protect <address> <size> <r|rw|x|rx|rwx>", "alloc <size> [protection]", "free <address>", "chain <base> [offset ...]", "rip <instruction> <disp_offset> <instruction_size>", "ptr <address>", "f32 <address> [count]", "f64 <address> [count]", "snapshot [filename]"};
+    std::function<std::string(std::string_view)> reflection_query = [weak = std::weak_ptr<anomaly::NteProfileRuntime>(context->profile_runtime)](
             std::string_view arguments) {
             const auto runtime = weak.lock();
             return runtime == nullptr
                 ? std::string{"{\"ok\":false,\"error\":\"UE reflection queries are unavailable\"}"}
                 : runtime->ExecuteReflectionQuery(arguments);
-        },
-        [context](std::string_view arguments) {
+        };
+    analyzer_options.commands.push_back({"ue",
+        [query = std::move(reflection_query)](const abc::Analyzer& analyzer, std::string_view arguments) {
+            if (arguments.empty()) return analyzer.ProfileSnapshot();
+            if (!query) return std::string{"{\"ok\":false,\"error\":\"UE reflection queries are unavailable\"}"};
+            try { return query(arguments); }
+            catch (...) { return std::string{"{\"ok\":false,\"error\":\"UE reflection query failed\"}"}; }
+        }});
+    std::function<std::string(std::string_view)> pak_command = [context](std::string_view arguments) {
             const auto runtime = PakModRuntimeSnapshot(context);
             return runtime == nullptr
                 ? std::string{"{\"ok\":false,\"error\":\"pak mod runtime is unavailable\"}"}
                 : runtime->Execute(arguments);
-        });
+        };
+    analyzer_options.commands.push_back({"pak",
+        [command = std::move(pak_command)](const abc::Analyzer&, std::string_view arguments) {
+            if (!command) return std::string{"{\"ok\":false,\"error\":\"pak mod runtime is unavailable\"}"};
+            try { return command(arguments); }
+            catch (...) { return std::string{"{\"ok\":false,\"error\":\"pak mod command failed\"}"}; }
+        }});
+    auto analyzer = std::make_shared<const ue5mem::Analyzer>(context->runtime_root,
+        context->config, std::move(analyzer_options));
     auto pipe = std::make_shared<anomaly::DiagnosticPipeService>(
         anomaly::PipeServiceOptions{std::move(analyzer), pipe_name});
     const DWORD result = pipe->Prepare();
@@ -765,6 +797,7 @@ DWORD PrepareNteProfile(
     options.game_id = context->config.game_id;
     options.game_module = context->game_module;
     options.memory_services = context->memory_services;
+    options.hooks = context->process_hooks;
     options.section_readiness_timeout = std::chrono::seconds(20);
     options.snapshot_sampling.player_tick_interval = static_cast<std::uint32_t>((std::min)(
         context->config.player_snapshot_tick_interval,
@@ -1149,9 +1182,9 @@ void StopPakMods(const std::shared_ptr<CoreContext>& context) noexcept {
     if (runtime) static_cast<void>(anomaly::ProcessAdapterServices().Revoke(ANOMALY_MODS_SERVICE_V1_ID, runtime->Service()));
     if (runtime == nullptr) return;
     runtime->Stop();
+    anomaly::RemoveUe5PakSignatureVerificationBypass();
     // The Core remains resident. Engine reads queued before Unmount may still need the cache
     // routing hook; Stop drains and detaches its session-owned reporting sink instead.
-    anomaly::RemoveUe5PakSignatureVerificationBypass();
 }
 
 std::string EscapeJson(std::string_view value) {
@@ -1225,7 +1258,7 @@ DWORD PreparePluginHost(
                 }
                 return static_cast<bool>(runtime->Dispatchers().Post(
                     domain, std::move(owner), generation, std::move(callback)));
-            });
+            }, std::unique_ptr<anomaly::HookBackend>{}, context->process_hooks);
         plugins->SetTranslator(context->translator);
         if (context->telemetry) {
             plugins->SetUsageObserver([session = context->session, telemetry = context->telemetry](
@@ -1240,21 +1273,7 @@ DWORD PreparePluginHost(
                 }
             });
         }
-        const auto session = context->session;
-        plugins->SetQueuedCallbackCanceller(
-            [session](std::string_view owner, std::uint64_t generation) {
-                if (const auto runtime = session.lock()) {
-                    static_cast<void>(runtime->Dispatchers().CancelOwnerGeneration(
-                        owner, generation));
-                }
-            });
-        plugins->SetGameStopInvoker(
-            [session](std::function<void()> operation, std::chrono::milliseconds timeout) -> std::uint32_t {
-                const auto runtime = session.lock();
-                if (!runtime) return ERROR_NOT_READY;
-                return runtime->Dispatchers().Invoke(anomaly::ExecutionDomain::Game,
-                    std::move(operation), timeout);
-            });
+        abc::BindPluginDispatchers(*plugins, context->session);
         RuntimeLog(context, anomaly::LogLevel::Info, "plugin.game-cleanup.ready",
             "Game cleanup dispatcher configured with yielding maintenance gate");
         const auto esc_menu_logo = LoadNteEscMenuLogoBytes();
@@ -1383,9 +1402,8 @@ DWORD RunPlatform(const std::shared_ptr<CoreContext>& context, std::stop_token s
             }
             return built;
         };
-    diagnostics.hooks = [weak = std::weak_ptr<anomaly::NteProfileRuntime>(context->profile_runtime)] {
-        const auto runtime = weak.lock();
-        return runtime ? runtime->Hooks() : std::vector<anomaly::HookRecordView>{};
+    diagnostics.hooks = [hooks = context->process_hooks] {
+        return hooks ? hooks->Snapshot() : std::vector<anomaly::HookRecordView>{};
     };
     diagnostics.retry_profile_hooks =
         [weak = std::weak_ptr<anomaly::NteProfileRuntime>(context->profile_runtime)] {
@@ -1484,74 +1502,13 @@ DWORD RunPlatform(const std::shared_ptr<CoreContext>& context, std::stop_token s
         const auto session = weak.lock();
         return session == nullptr ? 0 : session->Dispatchers().PumpGame();
     };
-    diagnostics.render_pump = [weak = context->session]() -> std::size_t {
-        const auto session = weak.lock();
-        return session == nullptr ? 0 : session->Dispatchers().PumpRender();
-    };
-    diagnostics.lifecycle_invoke = [context](std::function<void()> operation) -> std::uint32_t {
-        const auto session = context->session.lock();
-        if (session == nullptr) return ERROR_NOT_READY;
-        const auto state = session->Snapshot().state;
-        if (state == ANOMALY_RUNTIME_STATE_STOP_REQUESTED ||
-            state == ANOMALY_RUNTIME_STATE_STOPPING_PLUGINS ||
-            state == ANOMALY_RUNTIME_STATE_STOPPING_SERVICES ||
-            state == ANOMALY_RUNTIME_STATE_FAILED ||
-            state == ANOMALY_RUNTIME_STATE_STOPPED) {
-            return ERROR_CANCELLED;
-        }
-        // UI submission is bounded; the lifecycle callback itself owns the
-        // plugin serialization lock and reports a typed failure on timeout.
-        return session->Dispatchers().Invoke(
-            anomaly::ExecutionDomain::Lifecycle, std::move(operation), std::chrono::seconds(5));
-    };
-    diagnostics.lifecycle_post = [context](std::function<void()> operation) -> std::uint32_t {
-        const auto session = context->session.lock();
-        if (session == nullptr) return ERROR_NOT_READY;
-        const auto state = session->Snapshot().state;
-        if (state == ANOMALY_RUNTIME_STATE_STOP_REQUESTED ||
-            state == ANOMALY_RUNTIME_STATE_STOPPING_PLUGINS ||
-            state == ANOMALY_RUNTIME_STATE_STOPPING_SERVICES ||
-            state == ANOMALY_RUNTIME_STATE_FAILED ||
-            state == ANOMALY_RUNTIME_STATE_STOPPED) {
-            return ERROR_CANCELLED;
-        }
-        const auto task = session->Dispatchers().Post(
-            anomaly::ExecutionDomain::Lifecycle,
-            "anomaly.platform.ui", 1, std::move(operation));
-        return task ? ERROR_SUCCESS : ERROR_NOT_READY;
-    };
-    diagnostics.lifecycle_drain = [context](std::chrono::milliseconds timeout) -> bool {
-        const auto session = context->session.lock();
-        if (session == nullptr) return true;
-        const auto bounded = (std::max)(timeout, std::chrono::milliseconds::zero());
-        const auto deadline = bounded == std::chrono::milliseconds::max()
-            ? std::chrono::steady_clock::time_point::max()
-            : std::chrono::steady_clock::now() + bounded;
-        const auto remaining = [&] {
-            if (deadline == std::chrono::steady_clock::time_point::max()) {
-                return std::chrono::milliseconds::max();
-            }
-            const auto now = std::chrono::steady_clock::now();
-            if (now >= deadline) return std::chrono::milliseconds::zero();
-            return std::chrono::ceil<std::chrono::milliseconds>(deadline - now);
-        };
-        // The lifecycle pump may already be leaving RUNNING when the render
-        // worker begins its teardown. Cancel queued UI posts before draining;
-        // otherwise a stopped pump would strand their owner captures until
-        // dispatcher destruction.
-        static_cast<void>(session->Dispatchers().CancelOwnerGeneration(
-            "anomaly.platform.ui", 1));
-        if (!session->Dispatchers().Drain("anomaly.platform.ui", 1, remaining())) {
-            return false;
-        }
-        return session->Dispatchers().DrainInvocations(remaining());
-    };
+    abc::BindPlatformDispatchers(diagnostics, context->session);
     diagnostics.logger = context->logger;
     if (context->config.platform_embedded) {
         ue5mem::RunEmbeddedPlatform(
             context->runtime_root, context->config, stop_token, context->memory_services,
             context->profile_runtime == nullptr ? nullptr : context->profile_runtime->Adapter(),
-            std::move(diagnostics), PluginHostSnapshot(context));
+            std::move(diagnostics), PluginHostSnapshot(context), context->process_hooks);
     } else {
         ue5mem::RunPlatform(
             context->runtime_root, context->config, stop_token, context->memory_services,
@@ -1938,6 +1895,9 @@ extern "C" __declspec(dllexport) DWORD WINAPI AnomalyStart(
         core_context->log_directory = start_context.log_directory;
         core_context->game_module = start_context.game_module;
         core_context->pak_binding = control.pak_binding;
+        core_context->process_hooks = control.process_hooks;
+        if (!anomaly::ConfigureMemoryFileHooks(control.process_hooks) ||
+            !anomaly::ConfigureUe5PakHooks(control.process_hooks)) return ERROR_INVALID_STATE;
         core_context->pak_process_startup = start_info->bootstrap_type == ANOMALY_BOOTSTRAP_TYPE_DWMAPI_PROXY &&
             !control.pak_compatibility_mode.has_value();
         try {
@@ -1960,7 +1920,7 @@ extern "C" __declspec(dllexport) DWORD WINAPI AnomalyStart(
             // Start before service/profile initialization: the engine scans startup paks early.
             if (core_context->pak_compatibility_mode && core_context->pak_startup_enabled &&
                 !pak_signature_bypass) {
-                pak_signature_bypass = std::make_unique<anomaly::NtePakSignatureBypass>();
+                pak_signature_bypass = std::make_unique<anomaly::NtePakSignatureBypass>(control.process_hooks);
                 pak_signature_bypass->Start(
                     start_info->runtime_root, start_info->game_module, start_info->log_directory);
             }

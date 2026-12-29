@@ -1,12 +1,10 @@
 #pragma once
 
 #include "anomaly/service_graph.hpp"
-
-#include <string>
+#include <abc/service_graph_diagnostics.hpp>
 
 namespace anomaly {
 
-[[nodiscard]] std::string SerializeServiceGraphSnapshotJson(
-    const ServiceGraphSnapshot& snapshot);
+using abc::SerializeServiceGraphSnapshotJson;
 
 }  // namespace anomaly

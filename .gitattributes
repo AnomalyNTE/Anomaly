@@ -1,1 +1,4 @@
+include/*/sdk/** text eol=lf
+schemas/*.schema.json text eol=lf
+schemas/.abc-generated-schema-files text eol=lf
 abi/anomaly-sdk-v1-windows-x64.json text eol=lf

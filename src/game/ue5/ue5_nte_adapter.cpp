@@ -1215,6 +1215,7 @@ struct Ue5NteAdapter::State {
 
     // Framework-owned streaming override shared by every consumer of
     // anomaly.ue5.streaming-source and by the teleport preload.
+    std::shared_ptr<HookManager> hooks;
     std::unique_ptr<Ue5StreamingSourceOverride> streaming_source_override;
     ArrivalHold arrival_hold;
     std::uint64_t player_generation{};
@@ -6498,6 +6499,20 @@ struct Ue5NteAdapter::State {
             length_shift <= 0 || length_shift >= 16) {
             return Status(ANOMALY_STATUS_V1_UNAVAILABLE, "name layout is unavailable");
         }
+        // resolve_utf8 decodes both narrow and UTF-16 entries. Length in a
+        // wide entry counts UTF-16 code units, not bytes of the UTF-8 query.
+        std::array<wchar_t, 1024> wide;
+        const int units = MultiByteToWideChar(
+            CP_UTF8, MB_ERR_INVALID_CHARS, name.data(), static_cast<int>(name.size()),
+            wide.data(), static_cast<int>(wide.size()));
+        if (units <= 0) return Status(ANOMALY_STATUS_V1_INVALID_ARGUMENT, "name is invalid");
+        const std::string_view wide_bytes(
+            reinterpret_cast<const char*>(wide.data()), units * sizeof(wchar_t));
+        const auto encoded_name = [&](std::uint16_t header) -> std::string_view {
+            const auto length = static_cast<std::size_t>(header >> length_shift);
+            if (header & 1U) return length == static_cast<std::size_t>(units) ? wide_bytes : std::string_view{};
+            return length == name.size() ? name : std::string_view{};
+        };
         const auto entries_per_block = static_cast<std::uint64_t>(1) << block_bits;
         const auto block_at = [&](const std::uint32_t block_index, std::uintptr_t& block) {
             std::int64_t slot_offset{};
@@ -6574,11 +6589,12 @@ struct Ue5NteAdapter::State {
                 }
                 for (std::uint64_t entry_index = entries; entry_index-- > 0;) {
                     const std::size_t off = static_cast<std::size_t>(entry_index * entry_stride);
-                    if (off + sizeof(std::uint16_t) + name.size() > buf_size) continue;
+                    if (off + sizeof(std::uint16_t) > buf_size) continue;
                     std::uint16_t header{};
                     std::memcpy(&header, buf + off, sizeof(header));
-                    if (static_cast<std::size_t>(header >> length_shift) != name.size()) continue;
-                    if (std::memcmp(buf + off + sizeof(header), name.data(), name.size()) != 0) continue;
+                    const auto bytes = encoded_name(header);
+                    if (bytes.empty() || off + sizeof(header) + bytes.size() > buf_size) continue;
+                    if (std::memcmp(buf + off + sizeof(header), bytes.data(), bytes.size()) != 0) continue;
                     name_id = (block_index << block_bits) | static_cast<std::uint32_t>(entry_index);
                     return Status(ANOMALY_STATUS_V1_OK);
                 }
@@ -6615,10 +6631,11 @@ struct Ue5NteAdapter::State {
                 }
                 std::uint16_t header{};
                 if (!ReadValue(*memory, entry, header)) break;
-                if (static_cast<std::size_t>(header >> length_shift) != name.size()) continue;
-                std::string value(name.size(), '\0');
+                const auto bytes = encoded_name(header);
+                if (bytes.empty()) continue;
+                std::string value(bytes.size(), '\0');
                 if (!memory->Read(entry + sizeof(header), value.data(), value.size())) break;
-                if (value != name) continue;
+                if (value != bytes) continue;
                 name_id = (block_index << block_bits) | static_cast<std::uint32_t>(entry_index);
                 return Status(ANOMALY_STATUS_V1_OK);
             }
@@ -10674,7 +10691,7 @@ struct Ue5NteAdapter::State {
                           "PlayerController streaming source is unavailable");
         }
         if (streaming_source_override == nullptr) {
-            streaming_source_override = std::make_unique<Ue5StreamingSourceOverride>();
+            streaming_source_override = std::make_unique<Ue5StreamingSourceOverride>(hooks);
         }
         if (!streaming_source_override->Install(live.controller, streaming_source)) {
             return Status(ANOMALY_STATUS_V1_FAILED,
@@ -11602,18 +11619,19 @@ struct Ue5NteAdapter::State {
         return false;
     }
 
-    [[nodiscard]] static const EntityRecord* FindEntityByHandleLocked(
+    [[nodiscard]] const EntityRecord* FindEntityByHandleLocked(
         const EntityFrameCache& cache,
-        const AnomalyGenerationHandleV1 handle) noexcept {
+        const AnomalyGenerationHandleV1 handle) const noexcept {
         if (handle.id == 0 || handle.generation != cache.generation) return nullptr;
-        if (const auto found = cache.entity_index_by_id.find(handle.id);
-            found != cache.entity_index_by_id.end() && found->second < cache.entities.size()) {
-            return &cache.entities[found->second];
-        }
-        const auto found = std::ranges::find_if(cache.entities, [handle](const EntityRecord& entity) {
-            return entity.entity_id == handle.id;
-        });
-        return found == cache.entities.end() ? nullptr : &*found;
+        const auto found = cache.entity_index_by_id.find(handle.id);
+        if (found == cache.entity_index_by_id.end()) return nullptr;
+        const auto& entity = cache.entities[found->second];
+        // A frame may span several ticks. Keep its cached geometry, but never
+        // read live properties through a slot that has since been recycled.
+        std::uintptr_t object_class{};
+        if (entity.object_identity_available &&
+            !EntityStillCurrentLocked(entity, object_class)) return nullptr;
+        return &entity;
     }
 
     [[nodiscard]] bool EntityReflectionCallAvailableLocked() const noexcept {
@@ -11641,7 +11659,7 @@ struct Ue5NteAdapter::State {
         }
         const auto cache = state.entity_frame_cache;
         if (!cache) return Status(ANOMALY_STATUS_V1_UNAVAILABLE, "entity frame is unavailable");
-        const EntityRecord* entity = FindEntityByHandleLocked(*cache, handle);
+        const EntityRecord* entity = state.FindEntityByHandleLocked(*cache, handle);
         if (entity == nullptr) return Status(ANOMALY_STATUS_V1_NOT_FOUND, "stale entity handle");
 
         ReflectedEntityProperty property;
@@ -11697,7 +11715,7 @@ struct Ue5NteAdapter::State {
         }
         const auto cache = state.entity_frame_cache;
         if (!cache) return Status(ANOMALY_STATUS_V1_UNAVAILABLE, "entity frame is unavailable");
-        const EntityRecord* entity = FindEntityByHandleLocked(*cache, handle);
+        const EntityRecord* entity = state.FindEntityByHandleLocked(*cache, handle);
         if (entity == nullptr) return Status(ANOMALY_STATUS_V1_NOT_FOUND, "stale entity handle");
 
         ReflectedEntityProperty property;
@@ -11760,7 +11778,7 @@ struct Ue5NteAdapter::State {
         }
         const auto cache = state.entity_frame_cache;
         if (!cache) return Status(ANOMALY_STATUS_V1_UNAVAILABLE, "entity frame is unavailable");
-        const EntityRecord* entity = FindEntityByHandleLocked(*cache, handle);
+        const EntityRecord* entity = state.FindEntityByHandleLocked(*cache, handle);
         if (entity == nullptr) return Status(ANOMALY_STATUS_V1_NOT_FOUND, "stale entity handle");
 
         ReflectedEntityProperty property;
@@ -11895,7 +11913,7 @@ struct Ue5NteAdapter::State {
         }
         const auto cache = state.actor_frame_cache;
         if (!cache) return Status(ANOMALY_STATUS_V1_UNAVAILABLE, "actor frame is unavailable");
-        const EntityRecord* entity = FindEntityByHandleLocked(*cache, handle);
+        const EntityRecord* entity = state.FindEntityByHandleLocked(*cache, handle);
         if (entity == nullptr) return Status(ANOMALY_STATUS_V1_NOT_FOUND, "stale entity handle");
 
         ReflectedEntityProperty property;
@@ -11950,7 +11968,7 @@ struct Ue5NteAdapter::State {
         }
         const auto cache = state.actor_frame_cache;
         if (!cache) return Status(ANOMALY_STATUS_V1_UNAVAILABLE, "actor frame is unavailable");
-        const EntityRecord* entity = FindEntityByHandleLocked(*cache, handle);
+        const EntityRecord* entity = state.FindEntityByHandleLocked(*cache, handle);
         if (entity == nullptr) return Status(ANOMALY_STATUS_V1_NOT_FOUND, "stale entity handle");
 
         ReflectedEntityProperty property;
@@ -12012,7 +12030,7 @@ struct Ue5NteAdapter::State {
         }
         const auto cache = state.actor_frame_cache;
         if (!cache) return Status(ANOMALY_STATUS_V1_UNAVAILABLE, "actor frame is unavailable");
-        const EntityRecord* entity = FindEntityByHandleLocked(*cache, handle);
+        const EntityRecord* entity = state.FindEntityByHandleLocked(*cache, handle);
         if (entity == nullptr) return Status(ANOMALY_STATUS_V1_NOT_FOUND, "stale entity handle");
 
         ReflectedEntityProperty property;
@@ -12139,7 +12157,7 @@ struct Ue5NteAdapter::State {
         }
     }
 
-    [[nodiscard]] bool PickupEntityStillCurrentLocked(
+    [[nodiscard]] bool EntityStillCurrentLocked(
         const EntityRecord& entity,
         std::uintptr_t& object_class) const noexcept {
         object_class = 0;
@@ -12479,7 +12497,7 @@ struct Ue5NteAdapter::State {
         confirmation.reserve(candidates.size());
         for (const Candidate& candidate : candidates) {
             std::uintptr_t actor_class{};
-            if (!PickupEntityStillCurrentLocked(*candidate.entity, actor_class)) {
+            if (!EntityStillCurrentLocked(*candidate.entity, actor_class)) {
                 ++pickup_snapshot.skipped;
                 continue;
             }
@@ -14601,6 +14619,13 @@ struct Ue5NteAdapter::State::ProcessEventServiceEndpoint final {
         });
     }
 
+    // OnProcessEventPre admits only the bound game thread. While that thread
+    // dispatches, waiting for any active subscription would wait on its own stack.
+    [[nodiscard]] bool DispatchingOnThisThread(const State& state) const noexcept {
+        return state.game_thread_id.load(std::memory_order_acquire) == GetCurrentThreadId() &&
+            !callback_gate_.IsDrained();
+    }
+
     void Dispatch(const std::uintptr_t object, const std::uintptr_t function,
                   void* const parameters) noexcept {
         if (object == 0 || function == 0) return;
@@ -14665,7 +14690,8 @@ private:
         }
     }
 
-    AnomalyStatusV1 Unsubscribe(const AnomalyGenerationHandleV1 handle) noexcept {
+    AnomalyStatusV1 Unsubscribe(
+        const State& state, const AnomalyGenerationHandleV1 handle) noexcept {
         std::shared_ptr<Subscription> subscription;
         {
             std::scoped_lock lock(mutex_);
@@ -14686,6 +14712,7 @@ private:
             subscriptions_snapshot_.store(std::move(next), std::memory_order_release);
         }
         subscription->gate.Close();
+        if (DispatchingOnThisThread(state)) return Status(ANOMALY_STATUS_V1_OK);
         return subscription->gate.DrainUntil(std::chrono::steady_clock::time_point::max())
             ? Status(ANOMALY_STATUS_V1_OK)
             : Status(ANOMALY_STATUS_V1_TIMEOUT, "ProcessEvent subscription drain timed out");
@@ -14761,7 +14788,7 @@ private:
         void* user, const AnomalyGenerationHandleV1 handle) noexcept {
         auto* endpoint = static_cast<ProcessEventServiceEndpoint*>(user);
         auto lease = endpoint->Acquire();
-        return lease ? endpoint->Unsubscribe(handle) : StoppedStatus();
+        return lease ? endpoint->Unsubscribe(*lease.StateOwner(), handle) : StoppedStatus();
     }
 
     std::weak_ptr<State> state_;
@@ -15153,7 +15180,8 @@ Ue5NteAdapter::Ue5NteAdapter(
     FeatureLayoutValidatorRegistry feature_layout_validators,
     ProcessEventInvoker process_event_invoker,
     ObjectLookup object_lookup,
-    std::shared_ptr<NteNavigationInputPolicy> navigation_input_policy)
+    std::shared_ptr<NteNavigationInputPolicy> navigation_input_policy,
+    std::shared_ptr<HookManager> hooks)
     : state_(std::make_shared<State>()) {
     state_->fingerprint = std::move(fingerprint);
     state_->profile = std::move(profile);
@@ -15164,6 +15192,7 @@ Ue5NteAdapter::Ue5NteAdapter(
     state_->process_event_invoker = std::move(process_event_invoker);
     state_->object_lookup = std::move(object_lookup);
     state_->navigation_input_policy = std::move(navigation_input_policy);
+    state_->hooks = std::move(hooks);
     {
         State* const owner = state_.get();
         NteUiButtonsBindings bindings;
@@ -15407,7 +15436,10 @@ bool Ue5NteAdapter::Stop(std::chrono::milliseconds timeout) noexcept {
     state->ClearSemanticStateForStopLocked();
     state_lock.unlock();
 
-    if (called_by_active_callback) return false;
+    if (called_by_active_callback ||
+        (process_event_endpoint && process_event_endpoint->DispatchingOnThisThread(*state))) {
+        return false;
+    }
     if (ahud_endpoint && !ahud_endpoint->DrainUntil(deadline)) return false;
     if (process_event_endpoint && !process_event_endpoint->DrainUntil(deadline)) return false;
     if (callback_endpoint && !callback_endpoint->DrainUntil(deadline)) return false;
