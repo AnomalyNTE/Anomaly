@@ -328,6 +328,10 @@ std::string BuildSnapshot() {
     AppendUnsigned(output, ANOMALY_NTE_PICKUP_V1_CHECKING_FLAG);
     output.append(",\n    \"ANOMALY_NTE_PICKUP_V1_HAS_UNCONFIRMED\": ");
     AppendUnsigned(output, ANOMALY_NTE_PICKUP_V1_HAS_UNCONFIRMED);
+    output.append(",\n    \"ANOMALY_NTE_PICKUP_V1_ATTEMPT_CLASSIFIED\": ");
+    AppendUnsigned(output, ANOMALY_NTE_PICKUP_V1_ATTEMPT_CLASSIFIED);
+    output.append(",\n    \"ANOMALY_NTE_PICKUP_V1_NATIVE_RESTORE_FAILED\": ");
+    AppendUnsigned(output, ANOMALY_NTE_PICKUP_V1_NATIVE_RESTORE_FAILED);
     output.append(",\n    \"ANOMALY_NTE_UI_BUTTON_REASON_V1_NONE\": ");
     AppendUnsigned(output, ANOMALY_NTE_UI_BUTTON_REASON_V1_NONE);
     output.append(",\n    \"ANOMALY_NTE_UI_BUTTON_REASON_V1_COLLAPSED_SELF\": ");

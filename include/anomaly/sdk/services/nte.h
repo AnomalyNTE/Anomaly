@@ -323,6 +323,17 @@ typedef uint32_t AnomalyNtePickupFlagsV1;
 #define ANOMALY_NTE_PICKUP_V1_VALID (1u << 0u)
 #define ANOMALY_NTE_PICKUP_V1_CHECKING_FLAG (1u << 1u)
 #define ANOMALY_NTE_PICKUP_V1_HAS_UNCONFIRMED (1u << 2u)
+// Set by Hosts that account for every entry into the native trigger call.
+// When this bit is present, triggered == confirmed == unconfirmed == 0 proves
+// that no trigger invocation was attempted for this snapshot, including when
+// status is FAILED or UNAVAILABLE. Without it those counters alone are not a
+// promise that a failed call had no side effects.
+#define ANOMALY_NTE_PICKUP_V1_ATTEMPT_CLASSIFIED (1u << 3u)
+// Sticky until this Host generation ends: restoring the native UFunction flag
+// failed after an invocation, so this service refuses all further native
+// pickups. ATTEMPT_CLASSIFIED is omitted from fault snapshots; the first fault
+// keeps the ambiguous attempt counters and HAS_UNCONFIRMED as evidence.
+#define ANOMALY_NTE_PICKUP_V1_NATIVE_RESTORE_FAILED (1u << 4u)
 
 typedef struct AnomalyNtePickupSnapshotV1 {
     uint32_t struct_size;

@@ -2,11 +2,11 @@
   "schemaVersion": 2,
   "id": "anomaly.wallet-collector",
   "name": "WalletCollector",
-  "description": "Plans a route and collects the configured number of wallets by navigation.",
+  "description": "Plans a route and collects the configured number of wallets with bounded retries, stopping on explicit native faults.",
   "author": "Anomaly",
   "license": "AGPL-3.0-only",
   "audience": "user",
-  "version": "1.0.0",
+  "version": "1.3.1",
   "entry": "plugin.dll",
   "api": {
     "major": 1,
@@ -85,6 +85,14 @@
     {
       "id": "anomaly.json",
       "minVersion": 1
+    },
+    {
+      "id": "anomaly.config",
+      "minVersion": 1
+    },
+    {
+      "id": "anomaly.scheduler",
+      "minVersion": 1
     }
   ],
   "capabilities": [
@@ -99,6 +107,8 @@
     "memory-read",
     "ue5-names",
     "ue5-objects",
-    "json"
+    "json",
+    "configuration",
+    "scheduler"
   ]
 }

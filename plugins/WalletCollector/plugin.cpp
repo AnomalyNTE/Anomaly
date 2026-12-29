@@ -5,6 +5,9 @@
 #include "anomaly/sdk/services/ui.h"
 #include "anomaly/sdk/services/ue5.h"
 #include "scanner_profile.hpp"
+#include "pickup_policy.hpp"
+#include "automation_settings.hpp"
+#include "settings_persistence.hpp"
 #include "anomaly/sdk/localization.hpp"
 
 #include <algorithm>
@@ -50,17 +53,14 @@ constexpr double kNavigationRestartDelaySeconds = 0.2;
 constexpr double kLandmarkTransferTimeoutSeconds = 15.0;
 constexpr double kLandmarkArrivalRadiusCentimeters = 500.0;
 constexpr double kSettleSeconds = 0.75;
-constexpr double kPickupRetryDelaySeconds = 0.75;
-constexpr double kPickupVerificationDelaySeconds = 1.0;
 constexpr double kPickupTimeoutSeconds = 8.0;
 constexpr double kPickupRadiusCentimeters = 200.0;
 constexpr std::uint32_t kPickupMaximumItems = 1;
-constexpr std::uint32_t kMaximumPickupRetries = 3;
 constexpr std::uint32_t kMaximumNavigationAttempts = 5;
 constexpr std::uint32_t kMaximumTwoOptPasses = 6;
 constexpr std::uint32_t kMaximumMapLandmarks = 4096;
-constexpr std::uint32_t kDefaultWalletTarget = 10;
-constexpr std::uint32_t kMaximumWalletTarget = 500;
+using wallet_collector::settings_persistence::kDefaultWalletTarget;
+using wallet_collector::settings_persistence::kMaximumWalletTarget;
 
 struct ArrayHeader final {
   std::uintptr_t data{};
@@ -110,10 +110,13 @@ enum class AutomationState : std::uint32_t {
   moving,
   settling,
   pickup_checking,
-  pickup_verify_delay,
   retry_delay,
+  resend_delay,
   advance,
+  next_wallet_delay,
   completed,
+  halted,
+  native_fault,
 };
 
 enum class CollectionMode : std::uint32_t {
@@ -154,6 +157,11 @@ struct Context final {
   std::uint64_t world_generation{};
   std::uint64_t update_count{};
   std::atomic_bool developer_mode{};
+  wallet_collector::settings_persistence::Store settings_store;
+  wallet_collector::settings_persistence::LoadResult settings_load_result{
+      wallet_collector::settings_persistence::LoadResult::unavailable};
+  std::atomic_bool settings_save_failed{};
+  std::atomic_bool settings_confirmed_saved{};
 
   std::mutex mutex;
   std::vector<RoutePoint> interact_boxes;
@@ -166,19 +174,37 @@ struct Context final {
   std::atomic_bool stop_requested{};
   AutomationState automation_state{AutomationState::idle};
   CollectionMode collection_mode{CollectionMode::navigation};
+  // The saved choice survives a session where developer mode temporarily
+  // forces the effective collection_mode to navigation.
+  CollectionMode preferred_collection_mode{CollectionMode::navigation};
   CollectionMode active_collection_mode{CollectionMode::navigation};
   std::vector<RoutePoint> route;
   std::vector<MapLandmark> landmarks;
   std::uint64_t landmarks_sequence{};
   std::size_t route_index{};
   std::uint32_t pickup_retries{};
+  std::uint32_t teleport_resends{};
+  // Latched for the lifetime of this plugin instance. A native flag-restore
+  // failure disables pickup until the game (and therefore the Host binding)
+  // is restarted; Start, Stop, and world changes must not clear this latch.
+  bool pickup_native_fault_latched{};
   std::uint32_t navigation_attempt{};
   std::uint32_t collected{};
   std::uint32_t skipped{};
   std::uint32_t wallet_target{kDefaultWalletTarget};
   std::uint32_t active_wallet_target{kDefaultWalletTarget};
+  std::uint32_t scanned_wallet_total{};
+  double query_delay_seconds{
+      wallet_collector::automation_settings::kDefaultQueryDelaySeconds};
+  double retry_delay_seconds{
+      wallet_collector::automation_settings::kDefaultRetryDelaySeconds};
+  std::uint32_t max_pickup_retries{
+      wallet_collector::automation_settings::kDefaultPickupRetries};
+  std::uint32_t max_teleport_resends{
+      wallet_collector::automation_settings::kDefaultTeleportResends};
+  bool only_advance_after_pickup{
+      wallet_collector::automation_settings::kDefaultOnlyAdvanceAfterPickup};
   std::uint64_t pickup_baseline_sequence{};
-  bool pickup_verification_pending{};
   bool landmark_transfer_attempted{};
   double automation_elapsed{};
   double movement_stalled_elapsed{};
@@ -222,6 +248,49 @@ bool CoreReady(const AnomalyCoreServiceV1* core) noexcept {
                   decltype(AnomalyCoreServiceV1::read_memory)>(
              core, offsetof(AnomalyCoreServiceV1, read_memory)) &&
          core->read_memory != nullptr;
+}
+
+void LogWarning(const Context& context, const std::string_view message) noexcept {
+  if (!HasField<AnomalyCoreServiceV1, decltype(AnomalyCoreServiceV1::log)>(
+          context.core, offsetof(AnomalyCoreServiceV1, log)) ||
+      context.core->log == nullptr)
+    return;
+  try {
+    context.core->log(context.core->user, ANOMALY_CORE_LOG_LEVEL_V1_WARNING,
+                      anomaly::sdk::StringView(message));
+  } catch (...) {}
+}
+
+wallet_collector::settings_persistence::Settings SnapshotSettingsLocked(
+    const Context& context) noexcept {
+  wallet_collector::settings_persistence::Settings settings;
+  settings.wallet_target = context.wallet_target;
+  settings.query_delay_seconds = context.query_delay_seconds;
+  settings.retry_delay_seconds = context.retry_delay_seconds;
+  settings.max_pickup_retries = context.max_pickup_retries;
+  settings.max_teleport_resends = context.max_teleport_resends;
+  settings.only_advance_after_pickup = context.only_advance_after_pickup;
+  settings.teleport_mode =
+      context.preferred_collection_mode == CollectionMode::teleport;
+  return settings;
+}
+
+// Settings are serialized and queued outside context.mutex. The queue copies
+// the latest snapshot; each edit simply restarts its 500 ms idle debounce.
+void PersistSettings(Context& context) noexcept {
+  if (!context.settings_store.writable()) return;
+  wallet_collector::settings_persistence::Settings settings;
+  {
+    std::scoped_lock lock(context.mutex);
+    settings = SnapshotSettingsLocked(context);
+  }
+  const bool queued = context.settings_store.Queue(settings);
+  context.settings_save_failed.store(!queued, std::memory_order_release);
+  if (!queued) {
+    constexpr std::string_view warning =
+        "WalletCollector: settings were changed in memory but could not be queued for automatic saving; Stop will retry the final save";
+    LogWarning(context, warning);
+  }
 }
 
 bool SignatureReady(const AnomalySignatureServiceV1* signature) noexcept {
@@ -341,12 +410,22 @@ std::string AutomationStateName(const Context& context,
       return context.localizer.Text("state.settling", "Settling");
     case AutomationState::pickup_checking:
       return context.localizer.Text("state.checking", "Checking pickup");
-    case AutomationState::pickup_verify_delay:
-      return context.localizer.Text("state.verifying", "Verifying pickup");
     case AutomationState::retry_delay:
       return context.localizer.Text("state.retrying", "Retrying pickup");
     case AutomationState::advance:
       return context.localizer.Text("state.advancing", "Advancing");
+    case AutomationState::next_wallet_delay:
+      return context.localizer.Text("state.query_delay",
+                                    "Waiting to find the next wallet");
+    case AutomationState::resend_delay:
+      return context.localizer.Text("state.resending",
+                                    "Preparing same-point teleport resend");
+    case AutomationState::halted:
+      return context.localizer.Text("state.halted",
+                                    "Stopped: wallet not collected");
+    case AutomationState::native_fault:
+      return context.localizer.Text("state.native_fault",
+                                    "Stopped: native pickup fault");
     case AutomationState::completed:
       return context.localizer.Text("state.completed", "Completed");
     default:
@@ -578,18 +657,99 @@ bool TryBeginLandmarkTransfer(Context& context,
   return true;
 }
 
+// Caller holds context.mutex. A missed wallet is never counted as collected.
+// With the strict switch enabled, halt on the current route position and do
+// not increment skipped. Only the non-strict mode advances past the target.
+void MarkMissLocked(Context& context, const std::string_view reason) {
+  const std::array arguments{reason};
+  if (wallet_collector::automation_settings::ShouldAdvanceAfterMiss(
+          context.only_advance_after_pickup)) {
+    ++context.skipped;
+    context.automation_state = AutomationState::advance;
+    context.automation_status = context.localizer.Format(
+        "detail.skipped", "{0}; skipped", arguments);
+    return;
+  }
+  // Strict mode never converts an uncollected wallet into a skip or moves the
+  // route cursor. The user can turn the switch off to advance past it.
+  context.automation_state = AutomationState::halted;
+  context.automation_status = context.localizer.Format(
+      "detail.halted_miss",
+      "{0}; wallet not collected, stopped and will not advance", arguments);
+}
+
+void SkipPickup(Context& context, const std::string_view reason_key,
+                const std::string_view reason_fallback) {
+  std::scoped_lock lock(context.mutex);
+  const std::string reason =
+      context.localizer.Text(reason_key, reason_fallback);
+  context.automation_elapsed = 0.0;
+  context.pickup_retries = 0;
+  // An unconfirmed result or timeout may still be resolving in the game. Never
+  // resend it: strict mode halts here, while non-strict mode skips and advances.
+  MarkMissLocked(context, reason);
+}
+
+constexpr std::string_view kNativePickupFaultFallback =
+    "UFunction flag restore failed; native pickup is disabled, restart the game before retrying";
+
+// Caller holds context.mutex. There is deliberately no transition out of
+// native_fault: it is not an ordinary missed wallet and must never advance,
+// become a skipped count, or be resumed by changing the strict switch.
+void SetNativePickupFaultStatusLocked(Context& context) {
+  context.automation_state = AutomationState::native_fault;
+  context.automation_elapsed = 0.0;
+  context.automation_status = context.localizer.Text(
+      "detail.pickup_native_fault", kNativePickupFaultFallback);
+}
+
+void LatchNativePickupFault(Context& context) {
+  bool first_fault{};
+  {
+    std::scoped_lock lock(context.mutex);
+    first_fault = !context.pickup_native_fault_latched;
+    context.pickup_native_fault_latched = true;
+    SetNativePickupFaultStatusLocked(context);
+  }
+  if (first_fault) {
+    LogWarning(context,
+        "Native pickup disabled: UFunction flags could not be restored; "
+        "restart the game before retrying");
+  }
+}
+
+// A counted retry covers failures before a request reaches pickup, an empty
+// healthy pickup report, and a snapshot failure before a request is sent. A
+// FAILED/empty report from a Host that classifies trigger attempts may also
+// retry, but only with zero triggered and unconfirmed attempts. Timeouts,
+// unconfirmed triggers, triggered-but-uncollected reports and unclassified
+// failures are ambiguous and go through SkipPickup, never here.
 void FailPickup(Context& context, const std::string_view reason_key,
                 const std::string_view reason_fallback) {
   std::scoped_lock lock(context.mutex);
   const std::string reason =
       context.localizer.Text(reason_key, reason_fallback);
   context.automation_elapsed = 0.0;
-  context.pickup_verification_pending = false;
-  if (context.pickup_retries < kMaximumPickupRetries) {
+  using wallet_collector::automation_settings::PickupFailureAction;
+  const std::uint32_t retry_limit =
+      wallet_collector::automation_settings::ClampPickupRetries(
+          context.max_pickup_retries);
+  const std::uint32_t resend_limit =
+      wallet_collector::automation_settings::ClampTeleportResends(
+          context.max_teleport_resends);
+  const PickupFailureAction action =
+      wallet_collector::automation_settings::DecidePickupFailure(
+          context.only_advance_after_pickup,
+          context.active_collection_mode == CollectionMode::teleport,
+          context.developer_mode.load(std::memory_order_acquire),
+          context.pickup_retries, retry_limit, context.teleport_resends,
+          resend_limit, context.route_index < context.route.size());
+
+  if (action == PickupFailureAction::retry_pickup) {
     ++context.pickup_retries;
     context.automation_state = AutomationState::retry_delay;
     const std::string retries = std::to_string(context.pickup_retries);
-    const std::string maximum = std::to_string(kMaximumPickupRetries);
+    const std::string maximum = std::to_string(retry_limit);
     const std::array arguments{
         std::string_view(reason), std::string_view(retries),
         std::string_view(maximum)};
@@ -597,20 +757,48 @@ void FailPickup(Context& context, const std::string_view reason_key,
         "detail.retry", "{0}; retry {1}/{2}", arguments);
     return;
   }
-  ++context.skipped;
-  context.automation_state = AutomationState::advance;
-  const std::array arguments{std::string_view(reason)};
-  context.automation_status = context.localizer.Format(
-      "detail.skipped", "{0}; skipped", arguments);
+
+  // These callers have already ruled out a possibly in-flight trigger. Once
+  // the counted pickup retries are spent, a strict developer teleport run may
+  // spend one more finite resend attempt. The actual teleport is delayed by
+  // retry_delay and is issued only by the resend_delay state below; reaching
+  // the end of either budget never creates a background polling loop.
+  if (action == PickupFailureAction::resend_same_point &&
+      context.route_index < context.route.size()) {
+    context.automation_state = AutomationState::resend_delay;
+    const std::string retries = std::to_string(context.pickup_retries);
+    const std::string retry_maximum = std::to_string(retry_limit);
+    const std::string resends = std::to_string(context.teleport_resends + 1U);
+    const std::string resend_maximum = std::to_string(resend_limit);
+    const std::string target = context.route[context.route_index].row_name;
+    const std::array arguments{
+        std::string_view(reason), std::string_view(retries),
+        std::string_view(retry_maximum), std::string_view(target),
+        std::string_view(resends), std::string_view(resend_maximum)};
+    context.automation_status = context.localizer.Format(
+        "detail.resend_pending",
+        "{0}; pickup retries {1}/{2} used, same-point resend {4}/{5} to {3} after the retry delay",
+        arguments);
+    return;
+  }
+
+  // Both configured budgets are exhausted, or a same-point teleport is not
+  // available. Strict mode now halts on the current target; non-strict mode
+  // records the miss as skipped and advances. No automatic checks follow.
+  MarkMissLocked(context, reason);
 }
 
 void BeginTeleport(Context& context, const RoutePoint& target) {
+  {
+    std::scoped_lock lock(context.mutex);
+    if (context.pickup_native_fault_latched) return;
+  }
   const auto skip_target = [&context](const std::string_view key,
                                        const std::string_view fallback) {
     std::scoped_lock lock(context.mutex);
-    ++context.skipped;
-    context.automation_state = AutomationState::advance;
-    context.automation_status = context.localizer.Text(key, fallback);
+    const std::string reason = context.localizer.Text(key, fallback);
+    context.automation_elapsed = 0.0;
+    MarkMissLocked(context, reason);
   };
 
   const auto* session = context.session;
@@ -637,7 +825,31 @@ void BeginTeleport(Context& context, const RoutePoint& target) {
   }
 
   AnomalyNtePlayerSnapshotV1 player{sizeof(player)};
-  if (!SnapshotPlayer(context, player) || !TeleportReady(context.teleport)) {
+  if (!SnapshotPlayer(context, player)) {
+    LogWarning(context,
+               "WalletCollector: teleport skipped because the player snapshot is unavailable");
+    skip_target("detail.teleport_unavailable", "Teleport service unavailable");
+    return;
+  }
+  // Optional host services are published as their game bindings become ready.
+  // A pointer first obtained during Load may therefore be null or superseded;
+  // resolve the current table at the point of use, as other teleport clients do.
+  context.teleport = context.host != nullptr
+                         ? Query<AnomalyNtePlayerTeleportServiceV1>(
+                               context.host, ANOMALY_NTE_PLAYER_TELEPORT_SERVICE_V1_ID,
+                               ANOMALY_NTE_PLAYER_TELEPORT_SERVICE_V1_VERSION)
+                         : nullptr;
+  if (!TeleportReady(context.teleport)) {
+    if (context.teleport == nullptr) {
+      LogWarning(context,
+                 "WalletCollector: teleport skipped because the host did not publish the teleport service");
+    } else {
+      const std::string diagnostic =
+          "WalletCollector: teleport service table is incomplete (struct_size=" +
+          std::to_string(context.teleport->struct_size) + ", service_version=" +
+          std::to_string(context.teleport->service_version) + ")";
+      LogWarning(context, diagnostic);
+    }
     skip_target("detail.teleport_unavailable", "Teleport service unavailable");
     return;
   }
@@ -648,7 +860,6 @@ void BeginTeleport(Context& context, const RoutePoint& target) {
   std::ranges::copy(target.center, request.position);
   const AnomalyStatusV1 status =
       context.teleport->teleport(context.teleport->user, &request);
-
   std::scoped_lock lock(context.mutex);
   context.automation_elapsed = 0.0;
   context.movement_stalled_elapsed = 0.0;
@@ -662,13 +873,12 @@ void BeginTeleport(Context& context, const RoutePoint& target) {
     return;
   }
 
-  ++context.skipped;
-  context.automation_state = AutomationState::advance;
   const std::string status_name = StatusName(status.code);
   const std::array arguments{
       std::string_view(target.row_name), std::string_view(status_name)};
-  context.automation_status = context.localizer.Format(
+  const std::string reason = context.localizer.Format(
       "detail.teleport_rejected", "Teleport rejected at {0} ({1})", arguments);
+  MarkMissLocked(context, reason);
 }
 
 void BeginMove(Context& context) {
@@ -698,19 +908,19 @@ void BeginMove(Context& context) {
   }
   if (!NavigationReady(context.navigation)) {
     std::scoped_lock lock(context.mutex);
-    ++context.skipped;
-    context.automation_state = AutomationState::advance;
-    context.automation_status = context.localizer.Text(
+    context.automation_elapsed = 0.0;
+    const std::string reason = context.localizer.Text(
         "detail.navigation_unavailable", "Navigation service unavailable");
+    MarkMissLocked(context, reason);
     return;
   }
   std::array<double, 3> player_position{};
   if (!SnapshotPlayer(context, player_position)) {
     std::scoped_lock lock(context.mutex);
-    ++context.skipped;
-    context.automation_state = AutomationState::advance;
-    context.automation_status = context.localizer.Text(
-        "detail.player_unavailable", "Player snapshot unavailable; skipped");
+    context.automation_elapsed = 0.0;
+    const std::string reason = context.localizer.Text(
+        "detail.player_unavailable", "Player snapshot unavailable");
+    MarkMissLocked(context, reason);
     return;
   }
   if (TryBeginLandmarkTransfer(context, player_position, target)) return;
@@ -732,22 +942,29 @@ void BeginMove(Context& context) {
         "detail.moving", "Moving near {0}", arguments);
     return;
   }
-  ++context.skipped;
-  context.automation_state = AutomationState::advance;
   const std::string status_name = StatusName(status.code);
   const std::array arguments{
       std::string_view(target.row_name), std::string_view(status_name)};
-  context.automation_status = context.localizer.Format(
+  const std::string reason = context.localizer.Format(
       "detail.navigation_rejected", "Navigation rejected {0} ({1})", arguments);
+  MarkMissLocked(context, reason);
 }
 
 void BeginPickup(Context& context) {
+  {
+    std::scoped_lock lock(context.mutex);
+    if (context.pickup_native_fault_latched) return;
+  }
   AnomalyNtePickupSnapshotV1 baseline{sizeof(baseline)};
   const AnomalyStatusV1 baseline_status =
       context.pickup->snapshot(context.pickup->user, &baseline);
   if (baseline_status.code != ANOMALY_STATUS_V1_OK) {
     FailPickup(context, "detail.pickup_snapshot_unavailable",
                "Pickup snapshot unavailable");
+    return;
+  }
+  if ((baseline.flags & ANOMALY_NTE_PICKUP_V1_NATIVE_RESTORE_FAILED) != 0) {
+    LatchNativePickupFault(context);
     return;
   }
   AnomalyNtePickupRequestV1 request{sizeof(request)};
@@ -767,32 +984,68 @@ void BeginPickup(Context& context) {
   const std::array arguments{
       std::string_view(context.route[context.route_index].row_name)};
   context.automation_status = context.localizer.Format(
-      context.pickup_verification_pending ? "detail.rechecking"
-                                          : "detail.checking",
-      context.pickup_verification_pending ? "Rechecking wallet at {0}"
-                                          : "Checking wallet at {0}",
-      arguments);
+      "detail.checking", "Checking wallet at {0}", arguments);
+}
+
+// Caller holds context.mutex and has already stopped automation movement.
+// Reset every per-run field here so Stop followed by Start cannot leak counters
+// or pending pickup/path state into the next run.
+void ResetAutomationStateLocked(Context& context) noexcept {
+  context.automation_state = AutomationState::idle;
+  context.route.clear();
+  context.landmarks.clear();
+  context.landmarks_sequence = 0;
+  context.route_index = 0;
+  context.scanned_wallet_total = 0;
+  context.pickup_retries = 0;
+  context.teleport_resends = 0;
+  context.navigation_attempt = 0;
+  context.collected = 0;
+  context.skipped = 0;
+  context.active_wallet_target =
+      (std::clamp)(context.wallet_target, 1U, kMaximumWalletTarget);
+  context.active_collection_mode = CollectionMode::navigation;
+  context.pickup_baseline_sequence = 0;
+  context.landmark_transfer_attempted = false;
+  context.automation_elapsed = 0.0;
+  context.movement_stalled_elapsed = 0.0;
+  context.current_target_distance = 0.0;
+  context.movement_probe_position = {};
+  context.move_destination = {};
+  context.landmark_destination = {};
+  context.movement_probe_valid = false;
+  // The latch deliberately survives every per-run reset. Leave the state
+  // terminal here; callers with a status message also restore its detail.
+  if (context.pickup_native_fault_latched)
+    context.automation_state = AutomationState::native_fault;
 }
 
 void ResetAutomationForWorld(Context& context) noexcept {
   StopAutomationMovement(context);
   std::scoped_lock lock(context.mutex);
   const bool was_active = context.automation_state != AutomationState::idle &&
-      context.automation_state != AutomationState::completed;
+      context.automation_state != AutomationState::completed &&
+      context.automation_state != AutomationState::halted &&
+      context.automation_state != AutomationState::native_fault;
   context.route.clear();
   context.landmarks.clear();
   context.landmarks_sequence = 0;
   context.route_index = 0;
+  context.scanned_wallet_total = 0;
   context.pickup_retries = 0;
+  context.teleport_resends = 0;
   context.navigation_attempt = 0;
   context.pickup_baseline_sequence = 0;
-  context.pickup_verification_pending = false;
   context.landmark_transfer_attempted = false;
   context.landmark_destination = {};
   context.automation_elapsed = 0.0;
   context.movement_stalled_elapsed = 0.0;
   context.current_target_distance = 0.0;
   context.movement_probe_valid = false;
+  if (context.pickup_native_fault_latched) {
+    SetNativePickupFaultStatusLocked(context);
+    return;
+  }
   context.automation_state = was_active ? AutomationState::waiting_for_catalog
                                         : AutomationState::idle;
   context.automation_status = context.localizer.Text(
@@ -807,49 +1060,34 @@ void ProcessAutomation(Context& context, double delta_seconds) {
   if (context.stop_requested.exchange(false, std::memory_order_acq_rel)) {
     StopAutomationMovement(context);
     std::scoped_lock lock(context.mutex);
-    context.route.clear();
-    context.route_index = 0;
-    context.pickup_retries = 0;
-    context.navigation_attempt = 0;
-    context.pickup_baseline_sequence = 0;
-    context.pickup_verification_pending = false;
-    context.landmark_transfer_attempted = false;
-    context.landmark_destination = {};
-    context.automation_elapsed = 0.0;
-    context.movement_stalled_elapsed = 0.0;
-    context.current_target_distance = 0.0;
-    context.movement_probe_valid = false;
-    context.automation_state = AutomationState::idle;
-    context.automation_status =
-        context.localizer.Text("detail.stopped", "Stopped");
+    ResetAutomationStateLocked(context);
+    if (context.pickup_native_fault_latched) {
+      SetNativePickupFaultStatusLocked(context);
+    } else {
+      context.automation_status =
+          context.localizer.Text("detail.stopped", "Stopped");
+    }
   }
   if (context.start_requested.exchange(false, std::memory_order_acq_rel)) {
     StopAutomationMovement(context);
     std::scoped_lock lock(context.mutex);
-    context.route.clear();
-    context.route_index = 0;
-    context.pickup_retries = 0;
-    context.navigation_attempt = 0;
-    context.collected = 0;
-    context.skipped = 0;
-    context.active_wallet_target = (std::clamp)(
-        context.wallet_target, 1U, kMaximumWalletTarget);
-    context.active_collection_mode =
-        context.collection_mode == CollectionMode::teleport &&
-            context.developer_mode.load(std::memory_order_acquire)
-        ? CollectionMode::teleport
-        : CollectionMode::navigation;
-    context.pickup_baseline_sequence = 0;
-    context.pickup_verification_pending = false;
-    context.landmark_transfer_attempted = false;
-    context.landmark_destination = {};
-    context.automation_elapsed = 0.0;
-    context.movement_stalled_elapsed = 0.0;
-    context.current_target_distance = 0.0;
-    context.movement_probe_valid = false;
-    context.automation_state = AutomationState::waiting_for_catalog;
-    context.automation_status = context.localizer.Text(
-        "detail.waiting_scan", "Waiting for wallet scan");
+    ResetAutomationStateLocked(context);
+    if (context.pickup_native_fault_latched) {
+      // A new run in this plugin instance cannot clear a native fault. Only
+      // unloading the plugin / restarting the game creates a fresh binding.
+      SetNativePickupFaultStatusLocked(context);
+    } else {
+      context.active_wallet_target = (std::clamp)(
+          context.wallet_target, 1U, kMaximumWalletTarget);
+      context.active_collection_mode =
+          context.collection_mode == CollectionMode::teleport &&
+              context.developer_mode.load(std::memory_order_acquire)
+          ? CollectionMode::teleport
+          : CollectionMode::navigation;
+      context.automation_state = AutomationState::waiting_for_catalog;
+      context.automation_status = context.localizer.Text(
+          "detail.waiting_scan", "Waiting for wallet scan");
+    }
   }
 
   AutomationState state{};
@@ -857,8 +1095,112 @@ void ProcessAutomation(Context& context, double delta_seconds) {
     std::scoped_lock lock(context.mutex);
     state = context.automation_state;
   }
-  if (state == AutomationState::idle || state == AutomationState::completed)
+  if (state == AutomationState::idle || state == AutomationState::completed ||
+      state == AutomationState::native_fault)
     return;
+
+  if (state == AutomationState::halted) {
+    // Turning the strict switch back off is an explicit choice to allow the
+    // skip-to-next behaviour. Advance past the held target; never re-trigger an
+    // unconfirmed pickup just because the switch changed.
+    std::scoped_lock lock(context.mutex);
+    if (context.automation_state == AutomationState::halted &&
+        wallet_collector::automation_settings::ShouldAdvanceAfterMiss(
+            context.only_advance_after_pickup)) {
+      ++context.skipped;
+      context.pickup_retries = 0;
+      context.teleport_resends = 0;
+      context.navigation_attempt = 0;
+      context.current_target_distance = 0.0;
+      context.movement_probe_valid = false;
+      context.automation_elapsed = 0.0;
+      context.automation_state = AutomationState::advance;
+      context.automation_status = context.localizer.Text(
+          "detail.resumed",
+          "Strict pickup switch turned off; advancing past the held target");
+    }
+    return;
+  }
+
+  if (state == AutomationState::resend_delay) {
+    // A finite delay before one already-budgeted same-point teleport. This
+    // state never polls pickup and never teleports again after either budget
+    // is exhausted.
+    bool ready{};
+    {
+      std::scoped_lock lock(context.mutex);
+      if (context.automation_state != AutomationState::resend_delay) return;
+      if (wallet_collector::automation_settings::ShouldAdvanceAfterMiss(
+              context.only_advance_after_pickup)) {
+        // Turning strict mode off while a resend is pending explicitly skips
+        // the held target. The unconsumed resend does not get sent.
+        ++context.skipped;
+        context.pickup_retries = 0;
+        context.teleport_resends = 0;
+        context.navigation_attempt = 0;
+        context.current_target_distance = 0.0;
+        context.movement_probe_valid = false;
+        context.automation_elapsed = 0.0;
+        context.automation_state = AutomationState::advance;
+        context.automation_status = context.localizer.Text(
+            "detail.resumed",
+            "Strict pickup switch turned off; advancing past the held target");
+        return;
+      }
+      context.automation_elapsed += delta_seconds;
+      const double delay = wallet_collector::automation_settings::ClampRetryDelay(
+          context.retry_delay_seconds,
+          wallet_collector::automation_settings::kDefaultRetryDelaySeconds,
+          wallet_collector::automation_settings::kMaximumRetryDelaySeconds);
+      ready = context.automation_elapsed >= delay;
+    }
+    if (!ready) return;
+
+    RoutePoint resend_target;
+    std::uint32_t resend_number{};
+    std::uint32_t resend_limit{};
+    {
+      std::scoped_lock lock(context.mutex);
+      if (context.automation_state != AutomationState::resend_delay) return;
+      resend_limit =
+          wallet_collector::automation_settings::ClampTeleportResends(
+              context.max_teleport_resends);
+      // Re-check at execution time: a lowered budget or lost developer/teleport
+      // capability must not cause an extra teleport.
+      if (!wallet_collector::automation_settings::ShouldResendSamePoint(
+              context.only_advance_after_pickup,
+              context.active_collection_mode == CollectionMode::teleport,
+              context.developer_mode.load(std::memory_order_acquire),
+              context.teleport_resends, resend_limit,
+              context.route_index < context.route.size())) {
+        const std::string reason = context.localizer.Text(
+            "detail.pickup_empty", "No interactable wallet nearby");
+        MarkMissLocked(context, reason);
+        return;
+      }
+      // Only the classified zero-attempt FailPickup path can schedule this
+      // state. This is a bounded resend-attempt budget: launching BeginTeleport
+      // consumes one even if its preflight or native teleport request refuses,
+      // so a failing teleport service cannot be retried indefinitely. The
+      // budget is not replenished until the route advances.
+      ++context.teleport_resends;
+      resend_number = context.teleport_resends;
+      resend_target = context.route[context.route_index];
+    }
+    BeginTeleport(context, resend_target);
+    std::scoped_lock lock(context.mutex);
+    if (context.automation_state == AutomationState::settling) {
+      const std::string number = std::to_string(resend_number);
+      const std::string maximum = std::to_string(resend_limit);
+      const std::array arguments{std::string_view(resend_target.row_name),
+                                 std::string_view(number),
+                                 std::string_view(maximum)};
+      context.automation_status = context.localizer.Format(
+          "detail.teleport_resending", "Resending to the same point: {0} ({1}/{2})",
+          arguments);
+    }
+    return;
+  }
 
   if (state == AutomationState::waiting_for_catalog) {
     std::vector<RoutePoint> points;
@@ -886,6 +1228,8 @@ void ProcessAutomation(Context& context, double delta_seconds) {
       std::scoped_lock lock(context.mutex);
       context.route = std::move(route);
       context.route_index = 0;
+      context.scanned_wallet_total =
+          static_cast<std::uint32_t>(context.route.size());
       context.landmark_transfer_attempted = false;
       context.landmark_destination = {};
       context.automation_elapsed = 0.0;
@@ -953,9 +1297,9 @@ void ProcessAutomation(Context& context, double delta_seconds) {
       std::scoped_lock lock(context.mutex);
       ++context.route_index;
       context.pickup_retries = 0;
+      context.teleport_resends = 0;
       context.navigation_attempt = 0;
       context.pickup_baseline_sequence = 0;
-      context.pickup_verification_pending = false;
       context.landmark_transfer_attempted = false;
       context.landmark_destination = {};
       context.automation_elapsed = 0.0;
@@ -967,7 +1311,31 @@ void ProcessAutomation(Context& context, double delta_seconds) {
         context.automation_state = AutomationState::completed;
         context.automation_status = RouteCompletionDetail(context);
       } else {
+        context.automation_state = AutomationState::next_wallet_delay;
+        context.automation_elapsed = 0.0;
+        context.automation_status = context.localizer.Text(
+            "detail.next_wallet_delay",
+            "Waiting for the query delay before finding the next wallet");
+      }
+    }
+    return;
+  }
+
+  if (state == AutomationState::next_wallet_delay) {
+    bool ready{};
+    {
+      std::scoped_lock lock(context.mutex);
+      context.automation_elapsed += delta_seconds;
+      const double delay = wallet_collector::automation_settings::ClampDelay(
+          context.query_delay_seconds,
+          wallet_collector::automation_settings::kDefaultQueryDelaySeconds,
+          wallet_collector::automation_settings::kMaximumQueryDelaySeconds);
+      ready = context.automation_elapsed >= delay;
+      if (ready) {
         context.automation_state = AutomationState::planning;
+        // The configured query delay also covers the 200 ms navigation restart
+        // guard, so the first eligible navigation tick is the next frame.
+        context.automation_elapsed = kNavigationRestartDelaySeconds;
         context.automation_status = context.localizer.Text(
             "detail.planning", "Planning route");
       }
@@ -1037,12 +1405,10 @@ void ProcessAutomation(Context& context, double delta_seconds) {
               "detail.try_approach", "Trying another approach to {0}",
               arguments);
         } else {
-          ++context.skipped;
-          context.automation_state = AutomationState::advance;
           const std::array arguments{std::string_view(target.row_name)};
-          context.automation_status = context.localizer.Format(
-              "detail.no_approach", "No navigable approach to {0}; skipped",
-              arguments);
+          const std::string reason = context.localizer.Format(
+              "detail.no_approach", "No navigable approach to {0}", arguments);
+          MarkMissLocked(context, reason);
         }
       }
       return;
@@ -1050,13 +1416,11 @@ void ProcessAutomation(Context& context, double delta_seconds) {
     if (elapsed >= kMovementTimeoutSeconds) {
       StopAutomationMovement(context);
       std::scoped_lock lock(context.mutex);
-      ++context.skipped;
       context.automation_elapsed = 0.0;
-      context.automation_state = AutomationState::advance;
       const std::array arguments{std::string_view(target.row_name)};
-      context.automation_status = context.localizer.Format(
-          "detail.navigation_timeout", "Navigation timeout at {0}; skipped",
-          arguments);
+      const std::string reason = context.localizer.Format(
+          "detail.navigation_timeout", "Navigation timeout at {0}", arguments);
+      MarkMissLocked(context, reason);
     }
     return;
   }
@@ -1074,27 +1438,41 @@ void ProcessAutomation(Context& context, double delta_seconds) {
 
   if (state == AutomationState::retry_delay) {
     bool ready{};
+    bool cancelled_over_budget{};
     {
       std::scoped_lock lock(context.mutex);
+      if (context.automation_state != AutomationState::retry_delay) return;
       context.automation_elapsed += delta_seconds;
-      ready = context.automation_elapsed >= kPickupRetryDelaySeconds;
+      const double delay = wallet_collector::automation_settings::ClampRetryDelay(
+          context.retry_delay_seconds,
+          wallet_collector::automation_settings::kDefaultRetryDelaySeconds,
+          wallet_collector::automation_settings::kMaximumRetryDelaySeconds);
+      ready = context.automation_elapsed >= delay;
+      if (ready) {
+        // pickup_retries includes the retry reserved by this delay. If the
+        // user lowers the limit below that reservation before it is issued,
+        // cancel it and refund the unused reservation. Earlier retries remain
+        // counted even if they already exceed the new limit. Non-strict mode
+        // deliberately keeps its finite retry budget before skipping a miss.
+        if (wallet_collector::automation_settings::ShouldCancelPendingRetry(
+                context.pickup_retries, context.max_pickup_retries)) {
+          --context.pickup_retries;
+          context.automation_elapsed = 0.0;
+          cancelled_over_budget = true;
+        }
+      }
     }
-    if (ready) BeginPickup(context);
-    return;
-  }
-
-  if (state == AutomationState::pickup_verify_delay) {
-    bool ready{};
-    {
-      std::scoped_lock lock(context.mutex);
-      context.automation_elapsed += delta_seconds;
-      ready = context.automation_elapsed >= kPickupVerificationDelaySeconds;
+    if (cancelled_over_budget) {
+      FailPickup(context, "detail.retry_budget_reduced",
+                 "Pickup retry limit was lowered; cancelled the pending over-budget retry");
+      return;
     }
     if (ready) BeginPickup(context);
     return;
   }
 
   if (state == AutomationState::pickup_checking) {
+    using wallet_collector::pickup_policy::CompletionDecision;
     std::uint64_t baseline_sequence{};
     double elapsed{};
     {
@@ -1110,19 +1488,25 @@ void ProcessAutomation(Context& context, double delta_seconds) {
         (snapshot.flags & ANOMALY_NTE_PICKUP_V1_VALID) != 0 &&
         snapshot.sequence > baseline_sequence &&
         snapshot.state == ANOMALY_NTE_PICKUP_V1_COMPLETE) {
-      bool verification_pending{};
-      {
-        std::scoped_lock lock(context.mutex);
-        verification_pending = context.pickup_verification_pending;
+      if ((snapshot.flags &
+           ANOMALY_NTE_PICKUP_V1_NATIVE_RESTORE_FAILED) != 0) {
+        // This explicit Host fault outranks ordinary completion accounting.
+        // It is terminal for this plugin instance: never skip, advance, or
+        // reinterpret it as an ordinary unconfirmed pickup.
+        LatchNativePickupFault(context);
+        return;
       }
-      const bool empty_after_confirmation = verification_pending &&
-          snapshot.status == ANOMALY_STATUS_V1_OK && snapshot.nearby == 0 &&
-          snapshot.triggered == 0 && snapshot.confirmed == 0 &&
-          snapshot.unconfirmed == 0;
-      if (empty_after_confirmation) {
+      const bool attempts_classified =
+          (snapshot.flags & ANOMALY_NTE_PICKUP_V1_ATTEMPT_CLASSIFIED) != 0;
+      const CompletionDecision decision =
+          wallet_collector::pickup_policy::DecideCompletion(
+              snapshot.status == ANOMALY_STATUS_V1_OK, snapshot.nearby,
+              snapshot.triggered, snapshot.confirmed, snapshot.unconfirmed,
+              attempts_classified);
+      if (decision == CompletionDecision::accept) {
         std::scoped_lock lock(context.mutex);
         ++context.collected;
-        context.pickup_verification_pending = false;
+        context.pickup_retries = 0;
         context.automation_elapsed = 0.0;
         if (context.collected >= context.active_wallet_target) {
           context.automation_state = AutomationState::completed;
@@ -1132,46 +1516,17 @@ void ProcessAutomation(Context& context, double delta_seconds) {
           context.automation_status = context.localizer.Text(
               "detail.pickup_verified", "Wallet pickup verified");
         }
-      } else if (snapshot.status == ANOMALY_STATUS_V1_OK &&
-                 snapshot.confirmed > 0) {
-        std::scoped_lock lock(context.mutex);
-        context.automation_elapsed = 0.0;
-        if (context.pickup_verification_pending) {
-          if (context.pickup_retries + 1U >= kMaximumPickupRetries) {
-            ++context.skipped;
-            context.pickup_verification_pending = false;
-            context.automation_state = AutomationState::advance;
-            context.automation_status = context.localizer.Text(
-                "detail.pickup_remained",
-                "Wallet remained after 3 retries; skipped");
-          } else {
-            ++context.pickup_retries;
-            context.automation_state = AutomationState::pickup_verify_delay;
-            const std::string retries =
-                std::to_string(context.pickup_retries);
-            const std::string maximum =
-                std::to_string(kMaximumPickupRetries);
-            const std::array arguments{
-                std::string_view(retries), std::string_view(maximum)};
-            context.automation_status = context.localizer.Format(
-                "detail.pickup_still_present",
-                "Wallet still present; retry {0}/{1}", arguments);
-          }
-        } else {
-          context.pickup_verification_pending = true;
-          context.automation_state = AutomationState::pickup_verify_delay;
-          context.automation_status = context.localizer.Text(
-              "detail.pickup_waiting_disappear",
-              "Waiting for wallet disappearance");
-        }
+      } else if (decision == CompletionDecision::retry_later) {
+        FailPickup(context, "detail.pickup_empty",
+                   "No interactable wallet nearby");
       } else {
-        FailPickup(context, "detail.pickup_not_confirmed",
+        SkipPickup(context, "detail.pickup_not_confirmed",
                    "Pickup not confirmed");
       }
       return;
     }
     if (elapsed >= kPickupTimeoutSeconds)
-      FailPickup(context, "detail.pickup_timeout",
+      SkipPickup(context, "detail.pickup_timeout",
                  "Pickup verification timeout");
   }
 }
@@ -1580,8 +1935,9 @@ bool RefreshRecordCatalog(Context& context) {
   std::uint32_t fixed_rows{};
   std::uint32_t dynamic_rows{};
   if (!ReadRecordSelections(context, context.fixed_record, selections, fixed_rows) ||
-      !ReadRecordSelections(context, context.dynamic_record, selections, dynamic_rows))
+      !ReadRecordSelections(context, context.dynamic_record, selections, dynamic_rows)) {
     return false;
+  }
   std::vector<RoutePoint> next_interact;
   std::vector<RoutePoint> next_prop;
   {
@@ -1689,6 +2045,34 @@ AnomalyStatusV1 ANOMALY_CALL Load(const AnomalyHostApiV1* host, void** plugin_co
     return Status(ANOMALY_STATUS_V1_UNAVAILABLE,
                   "automation services are unavailable");
   }
+  wallet_collector::settings_persistence::Settings saved_settings;
+  const auto settings_result =
+      context->settings_store.Load(host, saved_settings);
+  context->settings_load_result = settings_result;
+  context->settings_confirmed_saved.store(
+      settings_result == wallet_collector::settings_persistence::LoadResult::loaded,
+      std::memory_order_release);
+  if (settings_result == wallet_collector::settings_persistence::LoadResult::loaded) {
+    context->wallet_target = saved_settings.wallet_target;
+    context->query_delay_seconds = saved_settings.query_delay_seconds;
+    context->retry_delay_seconds = saved_settings.retry_delay_seconds;
+    context->max_pickup_retries = saved_settings.max_pickup_retries;
+    context->max_teleport_resends = saved_settings.max_teleport_resends;
+    context->only_advance_after_pickup =
+        saved_settings.only_advance_after_pickup;
+    context->collection_mode = saved_settings.teleport_mode
+        ? CollectionMode::teleport : CollectionMode::navigation;
+    context->preferred_collection_mode = context->collection_mode;
+    context->active_collection_mode = context->collection_mode;
+  } else if (settings_result != wallet_collector::settings_persistence::LoadResult::defaults &&
+             HasField<AnomalyCoreServiceV1, decltype(AnomalyCoreServiceV1::log)>(
+                 context->core, offsetof(AnomalyCoreServiceV1, log)) &&
+             context->core->log != nullptr) {
+    constexpr std::string_view warning =
+        "WalletCollector: saved settings could not be loaded; using defaults for this session without overwriting the saved document";
+    context->core->log(context->core->user, ANOMALY_CORE_LOG_LEVEL_V1_WARNING,
+                       anomaly::sdk::StringView(warning));
+  }
   *plugin_context = context;
   return anomaly::sdk::Ok();
 }
@@ -1700,30 +2084,18 @@ AnomalyStatusV1 ANOMALY_CALL Start(void* plugin_context) {
   context->scanning.store(true, std::memory_order_release);
   context->world_id = 0;
   context->world_generation = 0;
+  StopAutomationMovement(*context);
   {
     std::scoped_lock lock(context->mutex);
     context->start_requested.store(false, std::memory_order_release);
     context->stop_requested.store(false, std::memory_order_release);
-    context->automation_state = AutomationState::idle;
-    context->route.clear();
-    context->landmarks.clear();
-    context->landmarks_sequence = 0;
-    context->route_index = 0;
-    context->pickup_retries = 0;
-    context->navigation_attempt = 0;
-    context->collected = 0;
-    context->skipped = 0;
-    context->active_wallet_target = context->wallet_target;
-    context->pickup_baseline_sequence = 0;
-    context->pickup_verification_pending = false;
-    context->landmark_transfer_attempted = false;
-    context->landmark_destination = {};
-    context->automation_elapsed = 0.0;
-    context->movement_stalled_elapsed = 0.0;
-    context->current_target_distance = 0.0;
-    context->movement_probe_valid = false;
-    context->automation_status =
-        context->localizer.Text("detail.idle", "Idle");
+    ResetAutomationStateLocked(*context);
+    if (context->pickup_native_fault_latched) {
+      SetNativePickupFaultStatusLocked(*context);
+    } else {
+      context->automation_status =
+          context->localizer.Text("detail.idle", "Idle");
+    }
   }
   RestartScan(*context);
   return anomaly::sdk::Ok();
@@ -1734,16 +2106,27 @@ AnomalyStatusV1 ANOMALY_CALL Stop(void* plugin_context, std::uint32_t) {
   if (context == nullptr) return Status(ANOMALY_STATUS_V1_INVALID_ARGUMENT);
   context->stopping.store(true, std::memory_order_release);
   context->scanning.store(false, std::memory_order_release);
+  StopAutomationMovement(*context);
   {
     std::scoped_lock lock(context->mutex);
-    context->automation_state = AutomationState::idle;
-    context->route.clear();
-    context->landmark_transfer_attempted = false;
-    context->landmark_destination = {};
-    context->automation_status =
-        context->localizer.Text("detail.stopped", "Stopped");
+    ResetAutomationStateLocked(*context);
+    if (context->pickup_native_fault_latched) {
+      SetNativePickupFaultStatusLocked(*context);
+    } else {
+      context->automation_status =
+          context->localizer.Text("detail.stopped", "Stopped");
+    }
   }
-  StopAutomationMovement(*context);
+  const bool settings_saved = context->settings_store.Flush();
+  context->settings_save_failed.store(!settings_saved, std::memory_order_release);
+  if (!settings_saved) {
+    constexpr std::string_view warning =
+        "WalletCollector: final settings save failed; the latest settings may not be persisted";
+    LogWarning(*context, warning);
+    // Report a failed stop so the host does not treat the last write as durable
+    // or silently discard this generation as if shutdown had completed cleanly.
+    return Status(ANOMALY_STATUS_V1_FAILED, warning);
+  }
   return anomaly::sdk::Ok();
 }
 
@@ -1803,7 +2186,14 @@ void ANOMALY_CALL Draw(void* plugin_context, const AnomalyUiServiceV1* ui) {
       !HasField<AnomalyUiServiceV1,
                 decltype(AnomalyUiServiceV1::input_uint32)>(
           ui, offsetof(AnomalyUiServiceV1, input_uint32)) ||
-      ui->input_uint32 == nullptr)
+      ui->input_uint32 == nullptr ||
+      !HasField<AnomalyUiServiceV1,
+                decltype(AnomalyUiServiceV1::input_double)>(
+          ui, offsetof(AnomalyUiServiceV1, input_double)) ||
+      ui->input_double == nullptr ||
+      !HasField<AnomalyUiServiceV1, decltype(AnomalyUiServiceV1::checkbox)>(
+          ui, offsetof(AnomalyUiServiceV1, checkbox)) ||
+      ui->checkbox == nullptr)
     return;
   int open = 1;
   bool window_started = false;
@@ -1836,72 +2226,193 @@ void ANOMALY_CALL Draw(void* plugin_context, const AnomalyUiServiceV1* ui) {
     std::uint32_t wallet_target{};
     std::uint32_t active_wallet_target{};
     double target_distance{};
+    double query_delay_seconds{};
+    double retry_delay_seconds{};
+    std::uint32_t max_pickup_retries{};
+    std::uint32_t max_teleport_resends{};
+    bool only_advance_after_pickup{};
+    std::uint32_t run_scanned_total{};
+    std::uint32_t live_catalog_total{};
+    std::uint32_t teleport_resends{};
     {
       std::scoped_lock lock(context->mutex);
       state = context->automation_state;
       collection_mode = context->collection_mode;
       active_collection_mode = context->active_collection_mode;
       detail = context->automation_status;
-      scanned = context->interact_boxes.size();
+      run_scanned_total = context->scanned_wallet_total;
+      live_catalog_total =
+          static_cast<std::uint32_t>(context->interact_boxes.size());
       route_size = context->route.size();
       route_index = context->route_index;
       retries = context->pickup_retries;
+      teleport_resends = context->teleport_resends;
       navigation_attempt = context->navigation_attempt;
       collected = context->collected;
       skipped = context->skipped;
       wallet_target = context->wallet_target;
       active_wallet_target = context->active_wallet_target;
       target_distance = context->current_target_distance;
+      query_delay_seconds = wallet_collector::automation_settings::ClampDelay(
+          context->query_delay_seconds,
+          wallet_collector::automation_settings::kDefaultQueryDelaySeconds,
+          wallet_collector::automation_settings::kMaximumQueryDelaySeconds);
+      retry_delay_seconds = wallet_collector::automation_settings::ClampRetryDelay(
+          context->retry_delay_seconds,
+          wallet_collector::automation_settings::kDefaultRetryDelaySeconds,
+          wallet_collector::automation_settings::kMaximumRetryDelaySeconds);
+      max_pickup_retries = wallet_collector::automation_settings::ClampPickupRetries(
+          context->max_pickup_retries);
+      max_teleport_resends =
+          wallet_collector::automation_settings::ClampTeleportResends(
+              context->max_teleport_resends);
+      only_advance_after_pickup = context->only_advance_after_pickup;
       if (!developer_mode) {
         context->collection_mode = CollectionMode::navigation;
         if (context->active_collection_mode == CollectionMode::teleport)
           context->active_collection_mode = CollectionMode::navigation;
         collection_mode = context->collection_mode;
         active_collection_mode = context->active_collection_mode;
+      } else if (state == AutomationState::idle ||
+                 state == AutomationState::completed ||
+                 state == AutomationState::halted) {
+        context->collection_mode = context->preferred_collection_mode;
+        collection_mode = context->collection_mode;
+        // A halted run resumes with active_collection_mode. If developer mode
+        // was temporarily unavailable, that value may have been forced to
+        // navigation; restore it together with the displayed preference so a
+        // resume cannot silently use a different mode from the one shown.
+        if (state == AutomationState::halted) {
+          context->active_collection_mode = context->collection_mode;
+          active_collection_mode = context->active_collection_mode;
+        }
       }
       if (route_index < route_size) target = context->route[route_index].row_name;
     }
 
-    const std::uint32_t available = scanned == 0
-        ? kMaximumWalletTarget
-        : static_cast<std::uint32_t>((std::min)(
-              scanned, static_cast<std::size_t>(kMaximumWalletTarget)));
-    wallet_target = (std::clamp)(wallet_target, 1U, available);
+    scanned = wallet_collector::automation_settings::DisplayedScannedCount(
+        run_scanned_total, live_catalog_total);
+    // Show the configured target even when the current catalog is smaller:
+    // the active run uses that saved value, so clamping only this display copy
+    // would misreport the target until the user edited the field.
     const std::string target_label = context->localizer.Label(
         "setting.wallet_count", "Wallet target", "wallet-target");
-    if (ui->input_uint32(
-            ui->user, anomaly::sdk::StringView(target_label), &wallet_target,
-            1U, 10U) != 0) {
-      wallet_target = (std::clamp)(wallet_target, 1U, available);
+    const bool wallet_target_changed = ui->input_uint32(
+        ui->user, anomaly::sdk::StringView(target_label), &wallet_target,
+        1U, 10U) != 0;
+    if (wallet_target_changed) {
+      // The goal is a persisted user preference, not a count capped by the
+      // current catalog snapshot. Editing must never turn "+" into a decrease
+      // or overwrite the saved value merely because fewer targets are visible.
+      wallet_target = (std::clamp)(wallet_target, 1U, kMaximumWalletTarget);
     }
-    {
+    const std::string query_delay_label = context->localizer.Label(
+        "setting.query_delay", "Delay before finding the next wallet (seconds)",
+        "query-delay");
+    const bool query_delay_changed = ui->input_double(
+        ui->user, anomaly::sdk::StringView(query_delay_label),
+        &query_delay_seconds,
+        wallet_collector::automation_settings::kQueryDelayStepSeconds,
+        wallet_collector::automation_settings::kQueryDelayStepSeconds) != 0;
+    if (query_delay_changed) {
+      query_delay_seconds = wallet_collector::automation_settings::ClampDelay(
+          query_delay_seconds,
+          wallet_collector::automation_settings::kDefaultQueryDelaySeconds,
+          wallet_collector::automation_settings::kMaximumQueryDelaySeconds);
+    }
+    const std::string retry_delay_label = context->localizer.Label(
+        "setting.retry_delay", "Delay before retrying pickup (seconds)",
+        "retry-delay");
+    const bool retry_delay_changed = ui->input_double(
+        ui->user, anomaly::sdk::StringView(retry_delay_label),
+        &retry_delay_seconds,
+        wallet_collector::automation_settings::kRetryDelayStepSeconds,
+        wallet_collector::automation_settings::kRetryDelayStepSeconds) != 0;
+    if (retry_delay_changed) {
+      retry_delay_seconds = wallet_collector::automation_settings::ClampRetryDelay(
+          retry_delay_seconds,
+          wallet_collector::automation_settings::kDefaultRetryDelaySeconds,
+          wallet_collector::automation_settings::kMaximumRetryDelaySeconds);
+    }
+    const std::string pickup_retries_label = context->localizer.Label(
+        "setting.max_pickup_retries", "Maximum pickup retries",
+        "max-pickup-retries");
+    const bool pickup_retries_changed = ui->input_uint32(
+        ui->user, anomaly::sdk::StringView(pickup_retries_label),
+        &max_pickup_retries, 1U, 10U) != 0;
+    if (pickup_retries_changed) {
+      max_pickup_retries =
+          wallet_collector::automation_settings::ClampPickupRetries(
+              max_pickup_retries);
+    }
+    const std::string teleport_resends_label = context->localizer.Label(
+        "setting.max_teleport_resends", "Maximum same-point teleport resends",
+        "max-teleport-resends");
+    const bool teleport_resends_changed = ui->input_uint32(
+        ui->user, anomaly::sdk::StringView(teleport_resends_label),
+        &max_teleport_resends, 1U, 5U) != 0;
+    if (teleport_resends_changed) {
+      max_teleport_resends =
+          wallet_collector::automation_settings::ClampTeleportResends(
+              max_teleport_resends);
+    }
+    int strict_pickup = only_advance_after_pickup ? 1 : 0;
+    const std::string strict_label = context->localizer.Label(
+        "setting.only_advance_after_pickup",
+        "Only move to the next wallet after collecting one", "only-after-pickup");
+    const bool strict_changed = ui->checkbox(
+        ui->user, anomaly::sdk::StringView(strict_label), &strict_pickup) != 0;
+    if (strict_changed) only_advance_after_pickup = strict_pickup != 0;
+    bool settings_changed = wallet_target_changed || query_delay_changed ||
+        retry_delay_changed || pickup_retries_changed ||
+        teleport_resends_changed || strict_changed;
+    if (settings_changed) {
       std::scoped_lock lock(context->mutex);
-      context->wallet_target = wallet_target;
+      if (wallet_target_changed) context->wallet_target = wallet_target;
+      if (query_delay_changed) context->query_delay_seconds = query_delay_seconds;
+      if (retry_delay_changed) context->retry_delay_seconds = retry_delay_seconds;
+      if (pickup_retries_changed)
+        context->max_pickup_retries = max_pickup_retries;
+      if (teleport_resends_changed)
+        context->max_teleport_resends = max_teleport_resends;
+      if (strict_changed)
+        context->only_advance_after_pickup = only_advance_after_pickup;
     }
 
     const bool mode_editable = state == AutomationState::idle ||
-        state == AutomationState::completed;
+        state == AutomationState::completed || state == AutomationState::halted;
     const std::string mode_setting_label = context->localizer.Text(
         "setting.mode", "Collection mode");
     ui->text(ui->user, anomaly::sdk::StringView(mode_setting_label));
     const std::string navigation_mode_label = context->localizer.Label(
         "mode.navigation", "Walk and collect", "mode-navigation");
     if (ui->button(ui->user, anomaly::sdk::StringView(navigation_mode_label),
-                   0.0F, 0.0F) != 0 && mode_editable) {
+                   0.0F, 0.0F) != 0 && mode_editable &&
+        collection_mode != CollectionMode::navigation) {
       collection_mode = CollectionMode::navigation;
       std::scoped_lock lock(context->mutex);
       context->collection_mode = collection_mode;
+      context->preferred_collection_mode = collection_mode;
+      if (context->automation_state == AutomationState::halted)
+        context->active_collection_mode = collection_mode;
+      settings_changed = true;
     }
     if (developer_mode) {
       const std::string teleport_mode_label = context->localizer.Label(
           "mode.teleport", "Teleport and collect", "mode-teleport");
       if (ui->button(ui->user, anomaly::sdk::StringView(teleport_mode_label),
-                     0.0F, 0.0F) != 0 && mode_editable) {
+                     0.0F, 0.0F) != 0 && mode_editable &&
+          collection_mode != CollectionMode::teleport) {
         collection_mode = CollectionMode::teleport;
         std::scoped_lock lock(context->mutex);
         context->collection_mode = collection_mode;
+        context->preferred_collection_mode = collection_mode;
+        if (context->automation_state == AutomationState::halted)
+          context->active_collection_mode = collection_mode;
+        settings_changed = true;
       }
     }
+    if (settings_changed) PersistSettings(*context);
     const CollectionMode shown_mode = mode_editable
         ? collection_mode : active_collection_mode;
     const std::string mode_name = CollectionModeName(*context, shown_mode);
@@ -1909,6 +2420,49 @@ void ANOMALY_CALL Draw(void* plugin_context, const AnomalyUiServiceV1* ui) {
     const std::string mode_line = context->localizer.Format(
         "status.mode", "Mode: {0}", mode_arguments);
     ui->text(ui->user, anomaly::sdk::StringView(mode_line));
+
+    std::string settings_line;
+    if (context->settings_save_failed.load(std::memory_order_acquire) ||
+        context->settings_store.LastWriteFailed()) {
+      settings_line = context->localizer.Text(
+          "config.save_failed",
+          "Automatic save has not succeeded; stopping the plugin will retry the final save");
+    } else {
+      bool has_saved = context->settings_confirmed_saved.load(
+          std::memory_order_acquire);
+      if (!has_saved && context->settings_load_result ==
+              wallet_collector::settings_persistence::LoadResult::defaults &&
+          context->settings_store.HasSavedDocument()) {
+        has_saved = true;
+        context->settings_confirmed_saved.store(true, std::memory_order_release);
+      }
+      switch (context->settings_load_result) {
+        case wallet_collector::settings_persistence::LoadResult::loaded:
+          settings_line = context->localizer.Text(
+              "config.loaded",
+              "Saved settings loaded; changes are saved automatically");
+          break;
+        case wallet_collector::settings_persistence::LoadResult::defaults:
+          // A successful first save proves persistence, not that these values
+          // were loaded from an existing document.
+          settings_line = context->localizer.Text(
+              has_saved ? "config.saved" : "config.defaults",
+              has_saved ? "Settings saved; later changes are saved automatically"
+                        : "Using default settings; changes are saved automatically");
+          break;
+        case wallet_collector::settings_persistence::LoadResult::invalid:
+          settings_line = context->localizer.Text(
+              "config.invalid",
+              "Saved settings could not be read; using defaults for this session without overwriting them");
+          break;
+        default:
+          settings_line = context->localizer.Text(
+              "config.unavailable",
+              "Settings cannot be saved in this session; changes last until the plugin stops");
+          break;
+      }
+    }
+    ui->text(ui->user, anomaly::sdk::StringView(settings_line));
 
     const std::string state_name = AutomationStateName(*context, state);
     const std::string scanned_text = std::to_string(scanned);
@@ -1926,15 +2480,21 @@ void ANOMALY_CALL Draw(void* plugin_context, const AnomalyUiServiceV1* ui) {
     const std::string active_target_text =
         std::to_string(active_wallet_target);
     const std::string skipped_text = std::to_string(skipped);
+    // Report actual consumption. If a running limit is lowered below retries
+    // already made, show e.g. 3/2 rather than hiding the overage by clamping
+    // only the displayed counter to the new maximum.
     const std::string retries_text = std::to_string(retries);
-    const std::string retry_maximum = std::to_string(kMaximumPickupRetries);
+    const std::string retry_maximum = std::to_string(max_pickup_retries);
+    const std::string resends_text = std::to_string(teleport_resends);
+    const std::string resend_maximum = std::to_string(max_teleport_resends);
     const std::array result_arguments{
         std::string_view(collected_text), std::string_view(active_target_text),
         std::string_view(skipped_text), std::string_view(retries_text),
-        std::string_view(retry_maximum)};
+        std::string_view(retry_maximum), std::string_view(resends_text),
+        std::string_view(resend_maximum)};
     const std::string result_line = context->localizer.Format(
         "status.result",
-        "Wallets {0}/{1} | Skipped {2} | Pickup retries {3}/{4}",
+        "Wallets {0}/{1} | Skipped {2} | Pickup retries {3}/{4} | Same-point resends {5}/{6}",
         result_arguments);
     ui->text(ui->user, anomaly::sdk::StringView(result_line));
     if (route_index < route_size &&
@@ -1963,7 +2523,8 @@ void ANOMALY_CALL Draw(void* plugin_context, const AnomalyUiServiceV1* ui) {
     const std::string start_label = context->localizer.Label(
         "action.start", "Start collecting wallets", "start-wallet-collection");
     if (ui->button(ui->user, anomaly::sdk::StringView(start_label),
-                   0.0F, 0.0F) != 0)
+                   0.0F, 0.0F) != 0 &&
+        state != AutomationState::native_fault)
       context->start_requested.store(true, std::memory_order_release);
     const std::string stop_label = context->localizer.Label(
         "action.stop", "Stop", "stop-wallet-collection");
@@ -1985,7 +2546,7 @@ AnomalyPluginEntryV1(AnomalyPluginDescriptorV1* descriptor) {
                  anomaly::sdk::StringView("anomaly.wallet-collector"),
                  anomaly::sdk::StringView("WalletCollector"),
                  anomaly::sdk::StringView("Anomaly"),
-                 anomaly::sdk::StringView("1.0.0"),
+                 anomaly::sdk::StringView("1.3.1"),
                  Load, Start, Stop, Unload, Update, Draw};
   return anomaly::sdk::Ok();
 }

@@ -895,15 +895,28 @@ int ANOMALY_CALL InputUInt32(
     std::uint32_t step, std::uint32_t step_fast) {
     if (value == nullptr) return 0;
     const std::string text = Copy(label);
-    ImU32 input = static_cast<ImU32>(*value);
-    const ImU32 small_step = static_cast<ImU32>(step);
-    const ImU32 fast_step = static_cast<ImU32>(step_fast);
+    // Parse through a wider signed value first. Feeding unsigned data straight
+    // to InputScalar makes sscanf("%u") wrap negative text (for example -1
+    // becomes UINT32_MAX) before an owning plugin can clamp it to its minimum.
+    ImS64 input = static_cast<ImS64>(*value);
+    const ImS64 small_step = static_cast<ImS64>(step);
+    const ImS64 fast_step = static_cast<ImS64>(step_fast);
+#if defined(_MSC_VER)
+    constexpr const char* kInt64Format = "%I64d";
+#else
+    constexpr const char* kInt64Format = "%lld";
+#endif
     const bool changed = ImGui::InputScalar(
-        text.c_str(), ImGuiDataType_U32, &input,
+        text.c_str(), ImGuiDataType_S64, &input,
         step == 0U ? nullptr : &small_step,
         step_fast == 0U ? nullptr : &fast_step,
-        "%u");
-    if (changed) *value = static_cast<std::uint32_t>(input);
+        kInt64Format);
+    if (changed) {
+        *value = input <= 0 ? 0U : input >= static_cast<ImS64>(
+            (std::numeric_limits<std::uint32_t>::max)())
+            ? (std::numeric_limits<std::uint32_t>::max)()
+            : static_cast<std::uint32_t>(input);
+    }
     return changed ? 1 : 0;
 }
 
@@ -915,7 +928,9 @@ int ANOMALY_CALL InputDouble(
     void*, AnomalyStringViewV1 label, double* value, double step, double step_fast) {
     if (value == nullptr) return 0;
     const std::string text = Copy(label);
-    return ImGui::InputDouble(text.c_str(), value, step, step_fast, "%.17g") ? 1 : 0;
+    // Keep the editable double unchanged; 15 significant digits suppress binary
+    // rounding tails such as 0.76000000000000001 in the host-owned field.
+    return ImGui::InputDouble(text.c_str(), value, step, step_fast, "%.15g") ? 1 : 0;
 }
 
 int DigitInputFilter(ImGuiInputTextCallbackData* data) {
