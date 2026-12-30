@@ -2374,6 +2374,42 @@ if(ANOMALY_BUILD_BUILTIN_PLUGINS)
         OUTPUT_DIRECTORY "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/builtin-plugins/VolleyballWin")
     target_link_libraries(anomaly_builtin_volleyball_win PRIVATE nlohmann_json::nlohmann_json)
 
+    anomaly_add_plugin(anomaly_builtin_body_module_lab
+        SOURCES
+            plugins/BodyModuleLab/plugin.cpp
+            plugins/BodyModuleLab/src/i18n.cpp
+            plugins/BodyModuleLab/src/native_panel.cpp
+            plugins/BodyModuleLab/src/pose_hook.cpp
+            plugins/BodyModuleLab/core/body_groups.cpp
+            plugins/BodyModuleLab/core/bone_parts.cpp
+            plugins/BodyModuleLab/core/camera.cpp
+            plugins/BodyModuleLab/core/character_memory.cpp
+            plugins/BodyModuleLab/core/character_names.cpp
+            plugins/BodyModuleLab/core/hand_settings.cpp
+            plugins/BodyModuleLab/core/history.cpp
+            plugins/BodyModuleLab/core/looks.cpp
+            plugins/BodyModuleLab/core/mirror.cpp
+            plugins/BodyModuleLab/core/morph_sort.cpp
+            plugins/BodyModuleLab/core/morphs.cpp
+            plugins/BodyModuleLab/core/presets.cpp
+            plugins/BodyModuleLab/core/proportions.cpp
+            plugins/BodyModuleLab/core/registry.cpp
+            plugins/BodyModuleLab/core/resolver.cpp
+            plugins/BodyModuleLab/core/rig_names.cpp
+            plugins/BodyModuleLab/core/sculpt.cpp
+            plugins/BodyModuleLab/core/share_code.cpp
+            plugins/BodyModuleLab/core/symmetry.cpp
+        MANIFEST plugins/BodyModuleLab/manifest.json
+        PACKAGE_NAME BodyModuleLab
+        OUTPUT_DIRECTORY "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/builtin-plugins/BodyModuleLab")
+    target_include_directories(anomaly_builtin_body_module_lab PRIVATE
+        plugins/BodyModuleLab
+        plugins/BodyModuleLab/src)
+    target_link_libraries(anomaly_builtin_body_module_lab PRIVATE user32 shell32)
+    if(MSVC)
+        target_compile_options(anomaly_builtin_body_module_lab PRIVATE /wd4100 /wd4244 /wd4267)
+    endif()
+
     # Test packages exist only when ANOMALY_BUILD_TEST_PLUGINS is on, so every list that
     # reaches their targets is built from the targets that actually exist.
     set(ANOMALY_BUILTIN_PLUGIN_TARGETS
@@ -2400,7 +2436,8 @@ if(ANOMALY_BUILD_BUILTIN_PLUGINS)
         anomaly_builtin_npc_summon anomaly_builtin_training_dummy
         anomaly_builtin_summon_lab anomaly_builtin_health_display anomaly_builtin_memory_dump anomaly_builtin_nailong
         anomaly_builtin_better_tv anomaly_builtin_nte_combat_tracker anomaly_builtin_godmode anomaly_builtin_time_of_day
-        anomaly_builtin_infinite_stamina anomaly_builtin_object_inspector anomaly_builtin_time_accel)
+        anomaly_builtin_infinite_stamina anomaly_builtin_object_inspector anomaly_builtin_time_accel
+        anomaly_builtin_body_module_lab)
 
     if(ANOMALY_BUILD_TEST_PLUGINS)
         list(APPEND ANOMALY_BUILTIN_PLUGIN_TARGETS
@@ -2485,8 +2522,8 @@ if(ANOMALY_BUILD_BUILTIN_PLUGINS)
             $<$<COMPILE_LANGUAGE:CXX>:<nlohmann/json.hpp>>)
 
         foreach(builtin_target IN LISTS ANOMALY_BUILTIN_PLUGIN_TARGETS)
-            # Skip jelly (uses /Zc:threadSafeInit- and custom compile definitions).
-            if(builtin_target STREQUAL "anomaly_builtin_jelly")
+            # Skip multi-TU plugins with custom compile options from shared single-TU PCH.
+            if(builtin_target STREQUAL "anomaly_builtin_jelly" OR builtin_target STREQUAL "anomaly_builtin_body_module_lab")
                 continue()
             endif()
             get_target_property(builtin_links ${builtin_target} LINK_LIBRARIES)
