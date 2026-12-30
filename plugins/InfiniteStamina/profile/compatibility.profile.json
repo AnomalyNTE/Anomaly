@@ -92,16 +92,6 @@
           }
         }
       ]
-    },
-    {
-      "name": "set-max-walk-speed",
-      "candidates": [
-        {
-          "pattern": "F3 0F 10 81 88 02 00 00 F3 0F 5C C1 0F 54 05 ?? ?? ?? ?? 0F 2F 05 ?? ?? ?? ?? 76 08 F3 0F 11 89 88 02 00 00 C3",
-          "entry": "F3 0F 10 81 88 02 00 00 F3 0F 5C C1 0F 54 05",
-          "values": {}
-        }
-      ]
     }
   ]
 }
