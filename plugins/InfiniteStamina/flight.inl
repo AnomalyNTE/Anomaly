@@ -61,10 +61,12 @@ void LogFormChange(Context& c, const char* source, float current,
     if (now >= f.log_window) { f.reports = 0; f.log_window = now + 2000; }
     if (f.reports >= 6) return;
     ++f.reports;
+    const std::string_view display_title = title.empty() ? std::string_view("(unnamed)") : title;
+    const int title_length = std::min<int>(130, static_cast<int>(display_title.size()));
     char msg[320]{};
     std::snprintf(msg, sizeof(msg),
-        "Infinite Stamina: Heiyu %s strength=%.2f duration=%.2f name=%.130s",
-        source, current, duration, title.empty() ? "(unnamed)" : title.data());
+        "Infinite Stamina: Heiyu %s strength=%.2f duration=%.2f name=%.*s",
+        source, current, duration, title_length, display_title.data());
     LogMessage(c, ANOMALY_CORE_LOG_LEVEL_V1_INFO, msg);
 }
 

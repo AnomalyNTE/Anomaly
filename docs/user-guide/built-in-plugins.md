@@ -296,7 +296,7 @@ FF14 风格的只读实时 DPS 统计工具，开启后会启动随包的独立�
 
 ### 无限耐力
 
-`nekoniko.infinite-stamina`
+`anomaly.infinite-stamina`
 
 无独立窗口，启用后持续自动补满本地角色的移动耐力条，停用即停。
 

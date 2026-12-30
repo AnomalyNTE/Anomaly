@@ -66,6 +66,11 @@ void ANOMALY_CALL OnFullStrengthEvent(void* user, Address object, Address functi
     if (!user) return;
     auto& c = *static_cast<Context*>(user);
     if (!c.running.load(std::memory_order_acquire) || c.stopping.load(std::memory_order_acquire)) return;
+    if (c.full_lock_event_busy.exchange(true, std::memory_order_acq_rel)) return;
+    struct EventBusyScope {
+        std::atomic<bool>& busy;
+        ~EventBusyScope() { busy.store(false, std::memory_order_release); }
+    } busy_scope{c.full_lock_event_busy};
     auto& f = c.full_lock;
     // Constant-time rejection for unrelated events: no names, reflection or logs.
     if (!object || object != f.state.address || !function ||
@@ -78,13 +83,14 @@ void ANOMALY_CALL OnFullStrengthEvent(void* user, Address object, Address functi
         // Do not touch the former role during the gap before the next Update.
         std::uint32_t id{};
         if (!Read(c, f.pawn.address + f.display, id) || id != f.display_index) return;
-        // Resolve possession rather than trusting an old pointer between ticks.
-        Handle controller{};
-        if (!Succeeded(c.player->get_object_handles(c.player->user, nullptr, &controller)) ||
-            !controller.id || !c.get_pawn.id) return;
-        GetPawnParams params{};
-        if (!Succeeded(c.events->invoke(c.events->user, controller, c.get_pawn, &params, sizeof(params))) ||
-            params.result != f.pawn.address) return;
+        // Re-check local-player ownership from the player service rather than invoking
+        // K2_GetPawn from inside this ProcessEvent callback. Nested ProcessEvent calls can
+        // be fragile while the game is changing control state.
+        Handle current_pawn{};
+        if (!c.player || !c.player->get_object_handles ||
+            !Succeeded(c.player->get_object_handles(c.player->user, &current_pawn, nullptr)) ||
+            current_pawn.id != f.pawn.handle.id ||
+            current_pawn.generation != f.pawn.handle.generation) return;
         if (Pointer(c, f.pawn.address + c.pawn_bindings.player_state) != f.state.address) return;
         float current{}, maximum{}, readback{};
         if (!Read(c, object + f.current, current) || !Read(c, object + f.maximum, maximum) ||

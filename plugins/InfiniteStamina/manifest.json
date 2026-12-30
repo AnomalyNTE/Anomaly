@@ -1,8 +1,8 @@
 {
   "schemaVersion": 2,
-  "id": "nekoniko.infinite-stamina",
+  "id": "anomaly.infinite-stamina",
   "name": "Infinite Stamina",
-  "description": "Keeps local movement stamina full for every controlled character, tracks Heiyu's late movement attributes, and preserves Shinku sprint behavior.",
+  "description": "Keeps local movement stamina full for every controlled character, tracks Heiyu's late movement attributes, and preserves Shinku sprint behavior. Based on Anomaly's original Infinite Stamina plugin; maintained by NEKONIKO.",
   "author": "NEKONIKO",
   "license": "AGPL-3.0-only",
   "version": "1.7.0",
@@ -84,7 +84,6 @@
     }
   ],
   "capabilities": [
-    "ui",
     "input",
     "json",
     "memory-read",

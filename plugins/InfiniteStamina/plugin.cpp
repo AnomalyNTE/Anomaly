@@ -4,6 +4,7 @@
 #include <anomaly/sdk/localization.hpp>
 #include <anomaly/sdk/profile.hpp>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -30,12 +31,15 @@ using namespace anomaly::sdk;
 using Address = std::uintptr_t;
 using Handle = AnomalyGenerationHandleV1;
 
-constexpr std::string_view kPluginId = "nekoniko.infinite-stamina";
+constexpr std::string_view kPluginId = "anomaly.infinite-stamina";
 constexpr std::string_view kPluginName = "Infinite Stamina";
 constexpr std::string_view kPluginAuthor = "NEKONIKO";
 constexpr std::string_view kPluginVersion = "1.7.0";
 constexpr std::string_view kProfileFile = "compatibility.profile.json";
 constexpr std::string_view kProfileContract = "infinite-stamina-v2";
+constexpr std::uint8_t kSprintGait = 3;
+constexpr float kShinkuSpeedCleanupThreshold = 900.0f;
+constexpr float kShinkuSpeedCleanupTarget = 700.0f;
 
 // Only engine reflection and unreflected container offsets are versioned in the profile.
 // Gameplay properties are resolved by UE reflection name and type.
@@ -108,7 +112,7 @@ struct NativeTargets {
 
 struct ManagedHook {
     Handle handle{};
-    Address original{};
+    std::atomic<Address> original{0};
 };
 
 class HookLease final {
@@ -250,6 +254,7 @@ struct RageObjectRef {
     Address address{};
     std::int32_t internal_index{-1};
     std::uint32_t name_id{};
+    Handle handle{};
 };
 
 struct Context {
@@ -320,6 +325,7 @@ struct Context {
     StaminaObservation meter{};
     FullStrengthLock full_lock{};
     Handle full_lock_subscription{};
+    std::atomic<bool> full_lock_event_busy{false};
     bool full_reported{};
     int eff_count{};
     bool eff_missing_logged{};
@@ -398,6 +404,21 @@ std::string Name(const Context& c, Address address) {
     return {text.data(), size - 1};
 }
 
+// Allocation-free name check for native detours, with the name read into a stack buffer.
+bool NameContains(const Context& c, Address object, std::string_view needle) noexcept {
+    if (!object || !c.names || !c.names->resolve_utf8) return false;
+    std::uint32_t id{};
+    std::array<char, 256> text{};
+    std::size_t size = text.size();
+    if (!Read(c, object + c.layout.object_name, id) ||
+        !Succeeded(c.names->resolve_utf8(c.names->user, id, text.data(), &size)) ||
+        size < 2 || size > text.size()) {
+        return false;
+    }
+    const std::string_view name(text.data(), size - 1);
+    return name.find(needle) != std::string_view::npos;
+}
+
 Address FindClass(const Context& c, Address type, std::string_view name) {
     for (unsigned depth = 0; type && depth < 64; ++depth) {
         if (Name(c, type + c.layout.object_name) == name) return type;
@@ -453,7 +474,8 @@ bool IsLiveObject(const Context& c, const LiveObject& obj) noexcept {
 }
 
 bool ValidateRageRef(const Context& c, const RageObjectRef& ref) noexcept {
-    if (!ref.address || ref.internal_index < 0 || !c.objects || !c.objects->snapshot_at) return false;
+    if (!ref.address || ref.internal_index < 0 || !ref.handle.id ||
+        !c.objects || !c.objects->snapshot_at) return false;
     std::int32_t index{};
     std::uint32_t name{};
     if (!Read(c, ref.address + c.layout.object_index, index) || index != ref.internal_index ||
@@ -461,8 +483,10 @@ bool ValidateRageRef(const Context& c, const RageObjectRef& ref) noexcept {
         return false;
     }
     AnomalyUe5ObjectSnapshotV1 snap{sizeof(snap)};
-    return Succeeded(c.objects->snapshot_at(c.objects->user, static_cast<std::uint32_t>(index), &snap)) &&
-           snap.name_id == ref.name_id && snap.handle.id != 0;
+    return Succeeded(c.objects->snapshot_at(
+               c.objects->user, static_cast<std::uint32_t>(index), &snap)) &&
+           snap.name_id == ref.name_id && snap.handle.id == ref.handle.id &&
+           snap.handle.generation == ref.handle.generation;
 }
 
 // Validate declared owner, scalar dimension, field class, alignment and owner size.
@@ -662,7 +686,7 @@ NativeTargets ParseNativeTargets(const ProfileSnapshot& snapshot, const AnomalyC
 void ANOMALY_CALL HookShowStrengthBar(void* widget) noexcept {
     auto* c = g_active_context.load(std::memory_order_acquire);
     if (!c) return;
-    const Address orig = c->show_bar_hook.original;
+    const Address orig = c->show_bar_hook.original.load(std::memory_order_acquire);
     HookLease lease(c->hooks, c->show_bar_hook.handle);
     if (lease && !c->stopping.load(std::memory_order_acquire)) {
         try {
@@ -682,7 +706,7 @@ void ANOMALY_CALL HookShowStrengthBar(void* widget) noexcept {
 void ANOMALY_CALL HookShinkuSetter(void* self, void* a2, int arg) noexcept {
     auto* c = g_active_context.load(std::memory_order_acquire);
     if (!c) return;
-    const Address orig = c->shinku_setter_hook.original;
+    const Address orig = c->shinku_setter_hook.original.load(std::memory_order_acquire);
     HookLease lease(c->hooks, c->shinku_setter_hook.handle);
     if (lease && !c->stopping.load(std::memory_order_acquire)) {
         try {
@@ -703,7 +727,7 @@ void ANOMALY_CALL HookShinkuSetter(void* self, void* a2, int arg) noexcept {
 void ANOMALY_CALL HookBuffRemove(void* elem, void* ctx) noexcept {
     auto* c = g_active_context.load(std::memory_order_acquire);
     if (!c) return;
-    const Address orig = c->buff_remove_hook.original;
+    const Address orig = c->buff_remove_hook.original.load(std::memory_order_acquire);
     HookLease lease(c->hooks, c->buff_remove_hook.handle);
     if (lease && !c->stopping.load(std::memory_order_acquire)) {
         try {
@@ -711,19 +735,21 @@ void ANOMALY_CALL HookBuffRemove(void* elem, void* ctx) noexcept {
             const Address ctx_addr = reinterpret_cast<Address>(ctx);
             Address def_addr{};
             if (elem_addr && Read(*c, elem_addr + c->targets.buff_elem_def_offset, def_addr) && def_addr) {
-                // Game GameplayEffect data identifier (not user-facing UI text).
-                const std::string def_name = Name(*c, def_addr + c->layout.object_name);
-                if (def_name.find("Buff_Shinku_RageMove") != std::string::npos) {
+                // Game GameplayEffect data identifier (not user-facing UI text). Keep this
+                // native detour allocation-free by checking a stack-resolved FName.
+                if (NameContains(*c, def_addr, "Buff_Shinku_RageMove")) {
                     RageObjectRef def_ref{};
                     RageObjectRef asc_ref{};
                     def_ref.address = def_addr;
                     static_cast<void>(Read(*c, def_addr + c->layout.object_index, def_ref.internal_index));
                     static_cast<void>(Read(*c, def_addr + c->layout.object_name, def_ref.name_id));
+                    def_ref.handle = ObjectHandle(*c, def_addr);
                     Address asc_addr{};
                     if (ctx_addr && Read(*c, ctx_addr + c->targets.buff_container_owner_offset, asc_addr) && asc_addr) {
                         asc_ref.address = asc_addr;
                         static_cast<void>(Read(*c, asc_addr + c->layout.object_index, asc_ref.internal_index));
                         static_cast<void>(Read(*c, asc_addr + c->layout.object_name, asc_ref.name_id));
+                        asc_ref.handle = ObjectHandle(*c, asc_addr);
                     }
                     {
                         std::scoped_lock lock(c->rage_ref_mutex);
@@ -915,7 +941,7 @@ bool CallUpdateTagMap(Address fn, Address asc, Address tag_array) noexcept {
 }
 
 bool ForceShinkuState0(Context& c, Address logic) noexcept {
-    const Address orig = c.shinku_setter_hook.original;
+    const Address orig = c.shinku_setter_hook.original.load(std::memory_order_acquire);
     if (!logic || !orig) return false;
     using SetterFn = void (*)(void*, void*, int);
     reinterpret_cast<SetterFn>(orig)(reinterpret_cast<void*>(logic), nullptr, 0);
@@ -1045,7 +1071,8 @@ void UpdateShinku(Context& c, Address pawn) {
     std::uint8_t anim_gait{};
     const bool has_pawn_gait = c.pawn_bindings.gait && Read(c, pawn + c.pawn_bindings.gait, pawn_gait);
     const bool has_anim_gait = anim && c.anim_bindings.gait && Read(c, anim + c.anim_bindings.gait, anim_gait);
-    const bool gait_sprinting = (has_pawn_gait && pawn_gait == 3) || (has_anim_gait && anim_gait == 3);
+    const bool gait_sprinting =
+        (has_pawn_gait && pawn_gait == kSprintGait) || (has_anim_gait && anim_gait == kSprintGait);
 
     bool shift_down{}, q_down{};
     static_cast<void>(PollInput(c, now_ms, shift_down, q_down));
@@ -1078,8 +1105,10 @@ void UpdateShinku(Context& c, Address pawn) {
 
     if (!in_form && cm && c.movement_bindings.max_walk_speed && now_ms < c.off_clean_until_ms) {
         float mw{};
-        if (Read(c, cm + c.movement_bindings.max_walk_speed, mw) && mw > 900.0f) {
-            static_cast<void>(Write(c, cm + c.movement_bindings.max_walk_speed, 700.0f));
+        if (Read(c, cm + c.movement_bindings.max_walk_speed, mw) &&
+            mw > kShinkuSpeedCleanupThreshold) {
+            static_cast<void>(Write(c, cm + c.movement_bindings.max_walk_speed,
+                kShinkuSpeedCleanupTarget));
         }
     }
 }
@@ -1267,11 +1296,14 @@ bool InstallHook(Context& c, ManagedHook& slot, Address target, void* detour, st
         return false;
     }
     AnomalyHookRequestV1 req{sizeof(req), ANOMALY_HOOK_V1_FUNCTION, target, detour, StringView(label)};
-    if (!Succeeded(c.hooks->create(c.hooks->user, &req, &slot.original, &slot.handle)) ||
-        !slot.handle.id || !slot.original) {
-        slot = {};
+    Address original{};
+    if (!Succeeded(c.hooks->create(c.hooks->user, &req, &original, &slot.handle)) ||
+        !slot.handle.id || !original) {
+        slot.handle = {};
+        slot.original.store(0, std::memory_order_release);
         return false;
     }
+    slot.original.store(original, std::memory_order_release);
     return true;
 }
 
@@ -1283,7 +1315,8 @@ AnomalyStatusV1 ReleaseHook(Context& c, ManagedHook& slot) noexcept {
         if (status.code == ANOMALY_STATUS_V1_NOT_FOUND) status = Ok();
     }
     if (Succeeded(status)) {
-        slot = {};
+        slot.handle = {};
+        slot.original.store(0, std::memory_order_release);
     }
     return status;
 }
@@ -1469,7 +1502,20 @@ AnomalyStatusV1 ANOMALY_CALL Start(void* raw) noexcept {
     auto& c = *static_cast<Context*>(raw);
     AnomalyStatusV1 status{ANOMALY_STATUS_V1_FAILED};
     try {
-        if (c.eff_count || c.full_lock_subscription.id) return {ANOMALY_STATUS_V1_FAILED};
+        if (c.eff_count) {
+            SweepInactive(c);
+            if (c.eff_count) {
+                char line[192]{};
+                std::snprintf(line, sizeof(line),
+                    "Infinite Stamina: cannot enable; %d efficiency entries are still pending",
+                    c.eff_count);
+                LogMessage(c, ANOMALY_CORE_LOG_LEVEL_V1_WARNING, line);
+                return {ANOMALY_STATUS_V1_FAILED};
+            }
+            LogMessage(c, ANOMALY_CORE_LOG_LEVEL_V1_INFO,
+                "Infinite Stamina: cleared stale efficiency entries before enabling");
+        }
+        if (c.full_lock_subscription.id) return {ANOMALY_STATUS_V1_FAILED};
         ResetRunState(c);
         c.stopping.store(false, std::memory_order_release);
 
