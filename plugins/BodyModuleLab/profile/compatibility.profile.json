@@ -1,0 +1,64 @@
+{
+  "schemaVersion": 1,
+  "game": "nte",
+  "module": "HTGame.exe",
+  "section": ".text",
+  "contract": "body-module-lab-v1",
+  "layout": {
+    "gobjectsNegativeAddend": 16,
+    "objectItemsOffset": 16,
+    "objectMaxCountOffset": 32,
+    "objectCountOffset": 36,
+    "objectMaxChunksOffset": 40,
+    "objectNumChunksOffset": 44,
+    "objectChunkSize": 65536,
+    "objectItemStride": 24,
+    "objectClassOffset": 16,
+    "objectNameOffset": 24,
+    "objectOuterOffset": 32,
+    "processEventVtableSlot": 76,
+    "worldGameInstanceOffset": 560,
+    "gameInstanceLocalPlayersOffset": 56,
+    "localPlayerControllerOffset": 48,
+    "controllerPawnOffset": 776,
+    "characterMeshOffset": 840,
+    "meshAttachParentOffset": 216,
+    "meshSkeletalMeshOffset": 1456,
+    "meshComponentSpaceBuffer0Offset": 1576,
+    "meshComponentSpaceBuffer1Offset": 1592,
+    "meshForceUpdateOffset": 2042,
+    "meshForceUpdateBit": 6,
+    "meshMorphTargetsOffset": 824,
+    "transformSize": 96
+  },
+  "symbols": [
+    {
+      "name": "gworld-ref",
+      "candidates": [
+        {
+          "pattern": "48 8B 1D ?? ?? ?? ?? 48 85 DB 74 ?? 41 B0 01",
+          "entry": "48 8B 1D",
+          "values": {
+            "dispOffset": 3,
+            "insnSize": 7
+          },
+          "comment": "NTE GWorld RIP-relative load"
+        }
+      ]
+    },
+    {
+      "name": "gobjects-ref",
+      "candidates": [
+        {
+          "pattern": "48 8B 05 ?? ?? ?? ?? 48 8B 0C C8 48 8B 04 D1 C3 33 C0 48 8B 00 C3",
+          "entry": "48 8B 05",
+          "values": {
+            "dispOffset": 3,
+            "insnSize": 7
+          },
+          "comment": "NTE GUObjectArray RIP-relative load"
+        }
+      ]
+    }
+  ]
+}
