@@ -1,3 +1,4 @@
+#include <abc/menu_keys.hpp>
 #include "anomaly/liquid_glass.hpp"
 #include "anomaly/launcher/manual_map.hpp"
 #include "anomaly/launcher/mod_archive.hpp"
@@ -522,21 +523,10 @@ std::string PathUtf8(const std::filesystem::path& path) {
 }
 
 std::string VirtualKeyName(const std::uint32_t key) {
-    const std::string fallback = "Key " + std::to_string(key);
-    const UINT scan_code = MapVirtualKeyW(key, MAPVK_VK_TO_VSC);
-    wchar_t buffer[64]{};
-    const LONG parameter = static_cast<LONG>(scan_code << 16U);
-    if (GetKeyNameTextW(parameter, buffer, static_cast<int>(std::size(buffer))) <= 0) {
-        return fallback;
+    if (auto resolved = abc::ResolveVirtualKeyNameUtf8(key)) {
+        return std::move(*resolved);
     }
-    const int size = WideCharToMultiByte(
-        CP_UTF8, 0, buffer, -1, nullptr, 0, nullptr, nullptr);
-    if (size <= 1) return fallback;
-    std::string result(static_cast<std::size_t>(size), '\0');
-    static_cast<void>(WideCharToMultiByte(
-        CP_UTF8, 0, buffer, -1, result.data(), size, nullptr, nullptr));
-    result.pop_back();
-    return result;
+    return "Key " + std::to_string(key);
 }
 
 bool PathsEqual(

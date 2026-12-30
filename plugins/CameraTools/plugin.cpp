@@ -11,6 +11,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstddef>
+#include <cstdio>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -133,6 +134,9 @@ struct Context final {
   std::uintptr_t g_world_address{};
   std::uintptr_t f_name_pool_address{};
   std::uintptr_t view_point_target{};
+  // Logged once per failed target so a tick-loop retry does not spam the log.
+  std::uintptr_t view_point_failure_target{};
+  bool view_point_failure_reported{};
   std::uintptr_t input_key_target{};
   std::atomic<std::uintptr_t> camera_manager{};
   std::atomic<std::uintptr_t> camera_pov{};
@@ -1643,15 +1647,45 @@ void SyncCameraControl(Context &context) noexcept {
     request.target = context.view_point_target;
     request.detour = reinterpret_cast<void *>(&CameraViewPointDetour);
     request.label = anomaly::sdk::StringView("camera-tools-get-camera-view-point");
-    if (!compatibility.MatchesEntry(context.core, kCameraViewPointPattern, request.target) ||
-        !anomaly::sdk::Succeeded(context.hook->create(context.hook->user, &request,
-            &context.view_point_original, &context.view_point_hook)) ||
+    const bool entry_matched =
+        compatibility.MatchesEntry(context.core, kCameraViewPointPattern, request.target);
+    AnomalyStatusV1 create_status{ANOMALY_STATUS_V1_UNAVAILABLE, 0, {}};
+    if (entry_matched) {
+      create_status = context.hook->create(context.hook->user, &request,
+          &context.view_point_original, &context.view_point_hook);
+    }
+    if (!entry_matched || create_status.code != ANOMALY_STATUS_V1_OK ||
         !context.view_point_hook.id || !context.view_point_original) {
+      if (!context.view_point_failure_reported ||
+          context.view_point_failure_target != context.view_point_target) {
+        context.view_point_failure_reported = true;
+        context.view_point_failure_target = context.view_point_target;
+        char target_text[32]{};
+        char status_text[32]{};
+        std::snprintf(target_text, sizeof(target_text), "0x%llX",
+            static_cast<unsigned long long>(context.view_point_target));
+        std::snprintf(status_text, sizeof(status_text), "%u",
+            static_cast<unsigned>(create_status.code));
+        std::string message =
+            "camera tools GetCameraViewPoint hook unavailable: target=";
+        message += target_text;
+        message += " entryMatched=";
+        message += entry_matched ? "1" : "0";
+        message += " status=";
+        message += status_text;
+        if (create_status.message.data != nullptr && create_status.message.size != 0) {
+          message += " error=";
+          message.append(create_status.message.data, create_status.message.size);
+        }
+        Log(context, ANOMALY_CORE_LOG_LEVEL_V1_WARNING, message);
+      }
       context.view_point_hook = {};
       context.view_point_original = 0;
       context.camera_control.Release();
       return;
     }
+    context.view_point_failure_reported = false;
+    context.view_point_failure_target = 0;
   }
   context.controls_view.store(true, std::memory_order_release);
 }

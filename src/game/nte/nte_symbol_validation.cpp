@@ -222,6 +222,7 @@ FeatureValidationResult ValidateNteEntitiesLayout(const BuildProfile &profile,
     }
 
     const auto probe_count = (std::min)(actor_count, kMaximumSemanticActorProbe);
+    bool saw_implausible_bounds{};
     for (std::int32_t index{}; index < probe_count; ++index) {
         const std::uint64_t slot = static_cast<std::uint64_t>(index) * sizeof(std::uintptr_t);
         std::uintptr_t actor{};
@@ -275,7 +276,10 @@ FeatureValidationResult ValidateNteEntitiesLayout(const BuildProfile &profile,
         if (!FiniteVector(bounds_origin) || !FiniteVector(bounds_extent) ||
             std::ranges::any_of(
                 bounds_extent, [](double value) { return value <= 0.0 || value > 1000000000.0; })) {
-            return FeatureFailure("actor bounds shape is implausible");
+            // A single unbounded or not-yet-initialized actor must not reject
+            // the layout while other actors in the same array are usable.
+            saw_implausible_bounds = true;
+            continue;
         }
         static_cast<void>(mobility);
         static_cast<void>(internal_index);
@@ -283,6 +287,9 @@ FeatureValidationResult ValidateNteEntitiesLayout(const BuildProfile &profile,
         static_cast<void>(class_index);
         static_cast<void>(class_name);
         return {true, {}};
+    }
+    if (saw_implausible_bounds) {
+        return FeatureFailure("actor bounds shape is implausible");
     }
     return {true, {}};
 }
