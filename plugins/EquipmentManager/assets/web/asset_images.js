@@ -30,8 +30,10 @@ function shapeFallback(item, node) {
   const fallback = node("span", "shape asset-fallback");
   if (item?.kind === "core") { fallback.classList.add("core-symbol"); fallback.textContent = "◫"; }
   else if (Array.isArray(item?.cells) && item.cells.length) {
-    const minimumRow = Math.min(...item.cells.map(([row]) => row));
-    const minimumColumn = Math.min(...item.cells.map(([, column]) => column));
+    const rows = item.cells.map(([row]) => row), columns = item.cells.map(([, column]) => column);
+    const minimumRow = Math.min(...rows), minimumColumn = Math.min(...columns);
+    fallback.style.setProperty("--shape-rows", String(Math.max(...rows) - minimumRow + 1));
+    fallback.style.setProperty("--shape-cols", String(Math.max(...columns) - minimumColumn + 1));
     // Only this thumbnail is normalized. RPC anchors keep their signed offsets.
     for (const [row, column] of item.cells) {
       const cell = node("i"); cell.style.gridRow = String(row - minimumRow + 1); cell.style.gridColumn = String(column - minimumColumn + 1); fallback.append(cell);
