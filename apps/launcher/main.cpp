@@ -1,3 +1,5 @@
+#include <abc/launcher_ui/desktop_surface.hpp>
+#include <abc/launcher_ui/launcher_app.hpp>
 #include <abc/menu_keys.hpp>
 #include "anomaly/liquid_glass.hpp"
 #include "anomaly/launcher/manual_map.hpp"
@@ -674,8 +676,6 @@ std::string LauncherEndpointOfUrl(const std::string& url) {
     }
     return {};
 }
-
-
 
 // Mod installs and launcher updates run on different workers and may overlap.
 LauncherDownloadProgress g_mod_download;
@@ -1898,9 +1898,7 @@ struct Graphics final {
     // window's content. The indirection is what lets the back buffer's alpha reach
     // the desktop, which is what its rounded corners are cut out of.
     ComPtr<IDXGISwapChain1> swap_chain;
-    ComPtr<IDCompositionDevice> composition_device;
-    ComPtr<IDCompositionTarget> composition_target;
-    ComPtr<IDCompositionVisual> composition_visual;
+    abc::launcher_ui::DesktopSurface surface;
     ComPtr<ID3D11RenderTargetView> render_target;
     ComPtr<ID3D11ShaderResourceView> logo;
     ComPtr<ID3D11ShaderResourceView> mod_placeholder;
@@ -1922,119 +1920,7 @@ struct Graphics final {
 };
 
 Graphics* g_graphics{};
-
-// List order is paint order. A changing page can reuse everything underneath its first
-// changed list, including the precise backdrop that its glass controls will sample.
-struct LauncherDrawing final {
-    std::vector<std::vector<std::byte>> lists;
-    std::vector<std::byte> scratch;
-    int saved_lists{};
-    ImRect previous_overlay{};
-
-    int Compare(const ImDrawData& data, const bool force) {
-        const int count = data.CmdListsCount;
-        const int previous = static_cast<int>(lists.size());
-        int first_change = force ? 0 : (std::min)(previous, count);
-        lists.resize(count);
-        for (int i = 0; i < count; ++i) {
-            scratch.clear();
-            const bool reusable = anomaly::glass::AppendDrawListSnapshot(*data.CmdLists[i], scratch);
-            if (!reusable || scratch != lists[i]) {
-                first_change = (std::min)(first_change, i);
-                if (!reusable) scratch.clear();
-                lists[i].swap(scratch);
-            }
-        }
-        if (first_change < saved_lists) saved_lists = 0;
-        if (!force && previous == count && first_change == count) return -1;
-        return first_change;
-    }
-
-    static void BuildRange(ImDrawData& batch, const ImDrawData& data, const int first, const int end) {
-        batch.Valid = true;
-        batch.DisplayPos = data.DisplayPos;
-        batch.DisplaySize = data.DisplaySize;
-        batch.FramebufferScale = data.FramebufferScale;
-        batch.OwnerViewport = data.OwnerViewport;
-        for (int i = first; i < end; ++i) batch.AddDrawList(data.CmdLists[i]);
-    }
-
-    std::optional<RECT> Render(Graphics& graphics, const ImDrawData& data, const int first_change) {
-        graphics.context->OMSetRenderTargets(1, graphics.render_target.GetAddressOf(), nullptr);
-        const bool restore = saved_lists > 0 &&
-            (saved_lists == first_change || first_change == data.CmdListsCount);
-        if (!restore) {
-            // The composition swap chain uses premultiplied alpha, including the rounded corners.
-            const float transparent_clear[4]{};
-            graphics.context->ClearRenderTargetView(graphics.render_target.Get(), transparent_clear);
-            if (first_change > 0) {
-                ImDrawData underlay;
-                BuildRange(underlay, data, 0, first_change);
-                ImGui_ImplDX11_RenderDrawData(&underlay);
-                saved_lists = anomaly::glass::SaveDesktopLayer(graphics.render_target.Get()) ? first_change : 0;
-            }
-        }
-        ImDrawData overlay;
-        BuildRange(overlay, data, restore ? saved_lists : first_change, data.CmdListsCount);
-        const ImRect bounds = anomaly::glass::BoundDesktopCaptures(overlay);
-        std::optional<RECT> damage;
-        if (restore) {
-            ImRect changed = previous_overlay;
-            changed.Add(bounds);
-            if (changed.IsInverted()) changed = ImRect(0, 0, data.DisplaySize.x, data.DisplaySize.y);
-            damage = RECT{static_cast<LONG>(std::floor(changed.Min.x)), static_cast<LONG>(std::floor(changed.Min.y)),
-                static_cast<LONG>(std::ceil(changed.Max.x)), static_cast<LONG>(std::ceil(changed.Max.y))};
-            anomaly::glass::RestoreDesktopLayer(graphics.render_target.Get(), *damage);
-        }
-        previous_overlay = bounds;
-        if (overlay.CmdListsCount > 0) ImGui_ImplDX11_RenderDrawData(&overlay);
-        return damage;
-    }
-};
-
-float g_launcher_dpi_scale{1.0f};
-bool g_launcher_dpi_changed{};
-bool g_launcher_hotkey_capture{};
-LauncherHotkey g_launcher_hotkey_action{LauncherHotkey::Menu};
-std::array<bool, 256> g_launcher_hotkey_down{};
-
-bool IsLauncherHotkeyModifier(const std::uint32_t key) noexcept {
-    return key == VK_SHIFT || key == VK_CONTROL || key == VK_MENU ||
-        key == VK_LCONTROL ||
-        key == VK_RCONTROL || key == VK_LMENU || key == VK_RMENU;
-}
-
-void BeginLauncherHotkeyCapture(LauncherHotkey hotkey) {
-    g_launcher_hotkey_action = hotkey;
-    g_launcher_hotkey_capture = true;
-    for (std::uint32_t key = 0; key <= 0xff; ++key) {
-        g_launcher_hotkey_down[key] =
-            (GetAsyncKeyState(static_cast<int>(key)) & 0x8000) != 0;
-    }
-}
-
-std::optional<std::uint32_t> CaptureLauncherHotkey() {
-    if (!g_launcher_hotkey_capture) return std::nullopt;
-    for (std::uint32_t key = 8; key <= 0xff; ++key) {
-        if (key >= VK_LBUTTON && key <= VK_XBUTTON2) continue;
-        // The generic aliases report both physical Shift keys. Skip them so
-        // the left/right virtual key, especially VK_RSHIFT, can be captured.
-        if (key == VK_SHIFT || key == VK_CONTROL || key == VK_MENU) continue;
-        const bool down =
-            (GetAsyncKeyState(static_cast<int>(key)) & 0x8000) != 0;
-        const bool pressed = down && !g_launcher_hotkey_down[key];
-        g_launcher_hotkey_down[key] = down;
-        if (!pressed) continue;
-        if (key == VK_ESCAPE) {
-            g_launcher_hotkey_capture = false;
-            return std::nullopt;
-        }
-        if (IsLauncherHotkeyModifier(key)) continue;
-        g_launcher_hotkey_capture = false;
-        return key;
-    }
-    return std::nullopt;
-}
+float g_launcher_dpi_scale = 1.0f;
 
 float DpiScale(UINT dpi) noexcept {
     return dpi == 0 ? 1.0f : static_cast<float>(dpi) / kDefaultDpi;
@@ -2048,19 +1934,6 @@ ImVec2 Scale(float x, float y) noexcept {
     return ImVec2(Scale(x), Scale(y));
 }
 
-void AdjustLauncherStartupPosition(
-    HWND window, const anomaly::PlatformUiPalette palette) noexcept {
-    // Naiwa uses the transparent band for its sticker. Other palettes centre the
-    // visible canvas, while keeping the same window size and drawing coordinates.
-    if (palette == anomaly::PlatformUiPalette::Naiwa) return;
-    RECT bounds{};
-    if (!GetWindowRect(window, &bounds)) return;
-    const int band_top = static_cast<int>(Scale(kLauncherBandTop));
-    const int canvas_height = bounds.bottom - bounds.top - band_top;
-    const int window_y = (GetSystemMetrics(SM_CYSCREEN) - canvas_height) / 2 - band_top;
-    static_cast<void>(SetWindowPos(window, nullptr, bounds.left, window_y, 0, 0,
-        SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER));
-}
 
 float ButtonHeight(float logical_height) noexcept {
     return (std::max)(Scale(logical_height), ImGui::GetFrameHeight());
@@ -2077,98 +1950,6 @@ anomaly::glass::SurfaceOptions LauncherCardSurface(const float rounding) {
     surface.scale = g_launcher_dpi_scale;
     surface.shadow = false;
     return surface;
-}
-
-void ApplyLauncherDpiScale() noexcept {
-    ImGuiIO& io = ImGui::GetIO();
-    // The launcher uses one baked font at every DPI. Keep its nominal size
-    // independent of the global scale applied below.
-    if (io.FontDefault != nullptr && io.FontDefault->FontSize > 0.0f) {
-        io.FontDefault->Scale = ue5mem::PlatformUiBaseFontSize() / io.FontDefault->FontSize;
-    }
-    io.FontGlobalScale = g_launcher_dpi_scale * kLauncherFontScale;
-    // The shared style already scales its metrics by FontGlobalScale.
-    ue5mem::ApplyPlatformUiStyle();
-    // The launcher writes with its own two ink tones rather than the palette's: it
-    // paints the body itself under the wallpaper and its veil, and both are chosen for
-    // the surface the palette actually has -- see LauncherInk.
-    ImGui::GetStyle().Colors[ImGuiCol_Text] = LauncherInk();
-    ImGui::GetStyle().Colors[ImGuiCol_TextDisabled] = LauncherMutedInk();
-    // No popup in this launcher dims what is behind it. The launcher is a themed surface with a
-    // wallpaper and stickers, and a dim veil over all of it reads as the window switching off
-    // rather than as a question being asked; the popup itself is frosted glass and already
-    // separates from the page. Set here rather than per popup, so a popup added later cannot
-    // reintroduce the veil by accident.
-    ImGui::GetStyle().Colors[ImGuiCol_ModalWindowDimBg] = ImVec4(0.0f, 0.0f, 0.0f, 0.0f);
-    g_launcher_dpi_changed = false;
-}
-
-bool CreateRenderTarget(Graphics& graphics) {
-    graphics.redraw_required = true;
-    ComPtr<ID3D11Texture2D> back_buffer;
-    if (FAILED(graphics.swap_chain->GetBuffer(0, IID_PPV_ARGS(&back_buffer)))) return false;
-    return SUCCEEDED(graphics.device->CreateRenderTargetView(
-        back_buffer.Get(), nullptr, &graphics.render_target));
-}
-
-bool CreateGraphics(HWND window, Graphics& graphics) {
-    constexpr D3D_FEATURE_LEVEL levels[]{D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_0};
-    D3D_FEATURE_LEVEL selected{};
-    // The device is created on its own rather than through
-    // D3D11CreateDeviceAndSwapChain: DXGI_SWAP_CHAIN_DESC carries no AlphaMode field,
-    // and an alpha channel is what keeps the window's rounded corners transparent.
-    if (FAILED(D3D11CreateDevice(
-            nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, levels,
-            static_cast<UINT>(std::size(levels)), D3D11_SDK_VERSION,
-            &graphics.device, &selected, &graphics.context))) {
-        return false;
-    }
-    ComPtr<IDXGIDevice> dxgi_device;
-    if (FAILED(graphics.device.As(&dxgi_device))) return false;
-    ComPtr<IDXGIAdapter> adapter;
-    if (FAILED(dxgi_device->GetAdapter(&adapter))) return false;
-    ComPtr<IDXGIFactory2> factory;
-    if (FAILED(adapter->GetParent(IID_PPV_ARGS(&factory)))) return false;
-    // A composition swap chain has no output window to inherit a size from, so that
-    // pair cannot be left at zero the way a window-bound one allows: DXGI rejects it
-    // with DXGI_ERROR_INVALID_CALL and the launcher never reaches a first frame. The
-    // size is taken here, and the resize handler keeps it in step from then on.
-    RECT client{};
-    if (GetClientRect(window, &client) == FALSE) return false;
-    DXGI_SWAP_CHAIN_DESC1 description{};
-    description.Width = static_cast<UINT>(client.right - client.left);
-    description.Height = static_cast<UINT>(client.bottom - client.top);
-    description.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-    description.SampleDesc.Count = 1;
-    description.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-    description.BufferCount = 2;
-    // Composition takes sequential rather than discard, and premultiplied is the only
-    // alpha mode it accepts.
-    description.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
-    description.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
-    ComPtr<IDXGISwapChain1> swap_chain;
-    if (FAILED(factory->CreateSwapChainForComposition(
-            graphics.device.Get(), &description, nullptr, &swap_chain))) {
-        return false;
-    }
-    if (FAILED(DCompositionCreateDevice(
-            dxgi_device.Get(), IID_PPV_ARGS(&graphics.composition_device)))) {
-        return false;
-    }
-    if (FAILED(graphics.composition_device->CreateTargetForHwnd(
-            window, TRUE, &graphics.composition_target))) {
-        return false;
-    }
-    if (FAILED(graphics.composition_device->CreateVisual(&graphics.composition_visual))) {
-        return false;
-    }
-    if (FAILED(graphics.composition_visual->SetContent(swap_chain.Get()))) return false;
-    if (FAILED(graphics.composition_target->SetRoot(graphics.composition_visual.Get()))) {
-        return false;
-    }
-    if (FAILED(graphics.composition_device->Commit())) return false;
-    graphics.swap_chain = std::move(swap_chain);
-    return CreateRenderTarget(graphics);
 }
 
 // Uploads decoded RGBA8 pixels. The launcher owns its device directly, so there
@@ -2206,41 +1987,6 @@ ComPtr<ID3D11ShaderResourceView> CreateTextureFromPixels(
 // 1956 x 2722 and is drawn into roughly 795 x 1106, so it is always *minified*. A single-mip texture
 // would be sampled with bilinear minification and sparkle as the window moves, wasting the extra
 // resolution, so the full mip chain is generated once here and the renderer picks the level.
-ComPtr<ID3D11ShaderResourceView> CreateTextureFromThemeImage(
-    Graphics& graphics, const LauncherThemeImage& image, std::uint32_t& width,
-    std::uint32_t& height) {
-    width = 0;
-    height = 0;
-    if (graphics.device == nullptr || graphics.context == nullptr || image.width == 0 ||
-        image.height == 0 ||
-        image.pixels.size() < static_cast<std::size_t>(image.width) * image.height * 4U) {
-        return {};
-    }
-    D3D11_TEXTURE2D_DESC description{};
-    description.Width = image.width;
-    description.Height = image.height;
-    description.MipLevels = 0;  // the whole chain
-    description.ArraySize = 1;
-    description.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-    description.SampleDesc.Count = 1;
-    description.Usage = D3D11_USAGE_DEFAULT;
-    description.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
-    description.MiscFlags = D3D11_RESOURCE_MISC_GENERATE_MIPS;
-    ComPtr<ID3D11Texture2D> texture;
-    if (FAILED(graphics.device->CreateTexture2D(&description, nullptr, &texture))) return {};
-    graphics.context->UpdateSubresource(texture.Get(), 0, nullptr, image.pixels.data(),
-        image.width * 4U, 0);
-    ComPtr<ID3D11ShaderResourceView> view;
-    if (FAILED(graphics.device->CreateShaderResourceView(texture.Get(), nullptr, &view))) {
-        return {};
-    }
-    graphics.context->GenerateMips(view.Get());
-    width = image.width;
-    height = image.height;
-    return view;
-}
-
-// Decodes one embedded picture and uploads it. The decoded size is reported through the
 // optional out parameters: a caller that draws the picture into a slot it did not author
 // needs the pixel size to crop rather than stretch it.
 ComPtr<ID3D11ShaderResourceView> LoadEmbeddedTexture(
@@ -2269,226 +2015,6 @@ ComPtr<ID3D11ShaderResourceView> LoadEmbeddedTexture(
 
 // Uploads a newly published theme payload. Decoding already happened on the
 // worker, so the render thread only copies pixels into a device texture.
-void UploadLauncherTheme(
-    Graphics& graphics, const std::shared_ptr<const LauncherTheme>& theme) {
-    if (theme == nullptr || theme->version == graphics.theme_version) return;
-    graphics.theme_version = theme->version;
-    graphics.redraw_required = true;
-    graphics.theme_background.Reset();
-    graphics.theme_background_width = 0;
-    graphics.theme_background_height = 0;
-    graphics.theme_stickers.clear();
-    graphics.theme_sticker_sizes.clear();
-    if (theme->HasBackground()) {
-        graphics.theme_background = CreateTextureFromThemeImage(
-            graphics, theme->background, graphics.theme_background_width,
-            graphics.theme_background_height);
-    }
-    graphics.theme_stickers.reserve(theme->stickers.size());
-    graphics.theme_sticker_sizes.reserve(theme->stickers.size());
-    for (const LauncherThemeImage& image : theme->stickers) {
-        std::uint32_t width{};
-        std::uint32_t height{};
-        graphics.theme_stickers.push_back(
-            CreateTextureFromThemeImage(graphics, image, width, height));
-        graphics.theme_sticker_sizes.emplace_back(
-            static_cast<float>(width), static_cast<float>(height));
-    }
-    // The textures are the picture now. Keeping the decoded RGBA8 copies would hold
-    // the wallpaper and both stickers resident -- 15 MB -- for a frame that draws
-    // from the textures, so nothing reads them again.
-    const auto release_pixels = [](const LauncherThemeImage& image) {
-        std::vector<std::uint8_t>().swap(image.pixels);
-    };
-    release_pixels(theme->background);
-    for (const LauncherThemeImage& image : theme->stickers) release_pixels(image);
-}
-
-// The launcher shares the palette and layout the in-game shell uses, so a theme
-// only has to be authored once. The palette is the one the settings page stored, so
-// switching it there repaints the window on the next frame rather than on the next
-// launch. A palette of "custom" is built from the colours the launcher stores, which are applied
-// here every frame: a colour being dragged updates the window without reloading its artwork.
-void ApplyLauncherTheme(const std::shared_ptr<const LauncherTheme>& theme,
-    const anomaly::PlatformUiCustomColors& custom_colors) {
-    if (theme == nullptr) return;
-    if (theme->palette == anomaly::PlatformUiPalette::Custom)
-        ue5mem::SetPlatformUiCustomColors(custom_colors);
-    ue5mem::SetPlatformUiPalette(theme->palette);
-    ue5mem::SetPlatformUiSurfaceAlpha(
-        theme->HasBackground() ? theme->layout.surface_opacity : 1.0f);
-    // Rebuilds the style from the palette just stored, so every control follows the
-    // theme rather than the one the previous frame drew with.
-    ApplyLauncherDpiScale();
-    // These two tones are the launcher's own: it paints the body itself instead of
-    // using the shell's panels, so its ink follows the surface lightness.
-    ImGui::GetStyle().Colors[ImGuiCol_Text] = LauncherInk();
-    ImGui::GetStyle().Colors[ImGuiCol_TextDisabled] = LauncherMutedInk();
-}
-
-void DrawLauncherThemeImages(
-    Graphics& graphics, const std::shared_ptr<const LauncherTheme>& theme,
-    const ImVec2 origin, const ImVec2 size, const bool front) {
-    if (theme == nullptr) return;
-    const auto& layout = theme->layout;
-    const auto tint = [](const anomaly::PlatformUiColor& color, const float alpha) {
-        return ImGui::ColorConvertFloat4ToU32(
-            ImVec4(color.red, color.green, color.blue, color.alpha * alpha));
-    };
-    ImDrawList* const list = front ? ImGui::GetForegroundDrawList()
-                                   : ImGui::GetWindowDrawList();
-    if (list == nullptr) return;
-    // The wallpaper and the veil are the shell's own body and stop at its edges, so nothing paints
-    // past the canvas and the window's corners stay transparent.
-    list->PushClipRect(origin, ImVec2(origin.x + size.x, origin.y + size.y), true);
-    const float body_rounding = ImGui::GetStyle().WindowRounding;
-    if (!front) {
-        // The window contributes no body of its own: it has no redirection bitmap, and
-        // every panel fill is empty while a theme is active. The shell therefore paints
-        // its own opaque base first -- the layer the in-game shell gets for free from
-        // its opaque window. Without it the veil would composite against the desktop
-        // instead of against the surface colour, and whatever sits behind the launcher
-        // would show through the window.
-        list->AddRectFilled(origin, ImVec2(origin.x + size.x, origin.y + size.y),
-            tint(ue5mem::PlatformUiSurfaceColor(), 1.0f), body_rounding);
-    }
-    if (!front && graphics.theme_background != nullptr &&
-        graphics.theme_background_width != 0 && graphics.theme_background_height != 0) {
-        const auto placement = anomaly::ComputePlatformUiBackgroundPlacement(
-            layout.background.mode,
-            static_cast<float>(graphics.theme_background_width),
-            static_cast<float>(graphics.theme_background_height),
-            origin.x, origin.y, size.x, size.y);
-        if (placement.Visible()) {
-            const bool covers_body = placement.x <= origin.x + 0.5f &&
-                placement.y <= origin.y + 0.5f &&
-                placement.x + placement.width >= origin.x + size.x - 0.5f &&
-                placement.y + placement.height >= origin.y + size.y - 0.5f;
-            list->AddImageRounded(
-                static_cast<ImTextureID>(
-                    reinterpret_cast<std::uintptr_t>(graphics.theme_background.Get())),
-                ImVec2(placement.x, placement.y),
-                ImVec2(placement.x + placement.width, placement.y + placement.height),
-                ImVec2(placement.uv0_x, placement.uv0_y),
-                ImVec2(placement.uv1_x, placement.uv1_y),
-                tint(layout.background.tint, layout.background.opacity),
-                covers_body ? body_rounding : 0.0f);
-        }
-    }
-    // The shell paints one translucent veil between its wallpaper and its
-    // stickers and leaves every panel fill empty while a theme is active, so the
-    // launcher has to paint that same veil: without it nothing stands in for the
-    // panels and the window loses its palette instead of showing the theme.
-    if (!front) {
-        const bool wallpaper = graphics.theme_background != nullptr &&
-            layout.background.mode != anomaly::PlatformUiBackgroundMode::Disabled;
-        const float veil_alpha =
-            wallpaper ? ue5mem::GetPlatformUiSurfaceAlpha() : 1.0f;
-        if (veil_alpha > 0.0f) {
-            list->AddRectFilled(origin, ImVec2(origin.x + size.x, origin.y + size.y),
-                tint(ue5mem::PlatformUiSurfaceColor(), veil_alpha), body_rounding);
-        }
-    }
-    list->PopClipRect();
-    // Stickers, unlike the body, are meant to spill: the root window's own clip rect is inset by its
-    // padding, which would slice off whatever lies past the canvas and leave the plain surface
-    // showing instead. This is what lets a sticker reach the canvas edge.
-    list->PushClipRect(
-        ImVec2(-8192.0f, -8192.0f), ImVec2(8192.0f, 8192.0f), false);
-    if (front) {
-        list->PushClipRect(
-            origin, ImVec2(origin.x + size.x, origin.y + size.y), true);
-    }
-    for (std::size_t index = 0;
-         index < layout.stickers.size() && index < graphics.theme_stickers.size();
-         ++index) {
-        const auto& sticker = layout.stickers[index];
-        if ((sticker.layer == anomaly::PlatformUiStickerLayer::Front) != front) continue;
-        if (graphics.theme_stickers[index] == nullptr) continue;
-        const ImVec2 image_size = graphics.theme_sticker_sizes[index];
-        // The layout stores a width and a height for every sticker, both
-        // normalised to a viewport the launcher does not share. Using both scales
-        // the two axes independently, which stretches the artwork. Keeping only
-        // the width lets the placement derive the height from the image's own
-        // aspect, so a sticker keeps the proportions it has in the shell.
-        anomaly::PlatformUiSticker fitted = sticker;
-        if (fitted.width > 0.0f && fitted.height > 0.0f) fitted.height = 0.0f;
-        const auto placement = anomaly::ComputePlatformUiStickerPlacement(
-            fitted, image_size.x, image_size.y, size.x, size.y);
-        if (!placement.Visible()) continue;
-        const ImTextureID texture = static_cast<ImTextureID>(
-            reinterpret_cast<std::uintptr_t>(graphics.theme_stickers[index].Get()));
-        const ImU32 color = tint(sticker.tint, sticker.opacity);
-        const ImVec2 position(origin.x + placement.x, origin.y + placement.y);
-        if (placement.rotation == 0.0f) {
-            list->AddImage(texture, position,
-                ImVec2(position.x + placement.width, position.y + placement.height),
-                ImVec2(placement.uv0_x, placement.uv0_y),
-                ImVec2(placement.uv1_x, placement.uv1_y), color);
-            continue;
-        }
-        const auto quad = anomaly::ComputePlatformUiImageQuad(placement);
-        list->AddImageQuad(texture,
-            ImVec2(origin.x + quad.x[0], origin.y + quad.y[0]),
-            ImVec2(origin.x + quad.x[1], origin.y + quad.y[1]),
-            ImVec2(origin.x + quad.x[2], origin.y + quad.y[2]),
-            ImVec2(origin.x + quad.x[3], origin.y + quad.y[3]),
-            ImVec2(quad.u[0], quad.v[0]), ImVec2(quad.u[1], quad.v[1]),
-            ImVec2(quad.u[2], quad.v[2]), ImVec2(quad.u[3], quad.v[3]), color);
-    }
-    if (front) list->PopClipRect();
-    list->PopClipRect();
-}
-
-LRESULT WINAPI WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
-    if (ImGui_ImplWin32_WndProcHandler(window, message, wparam, lparam)) return TRUE;
-    switch (message) {
-    case WM_NCCALCSIZE:
-        // The window is frameless and the launcher draws its own title bar, so
-        // the client area has to cover the whole window. Leaving the frame in
-        // place would show a strip of window background above the caption.
-        if (wparam != 0) return 0;
-        break;
-    case WM_SIZE:
-        if (g_graphics != nullptr && g_graphics->swap_chain != nullptr &&
-            wparam != SIZE_MINIMIZED) {
-            g_graphics->render_target.Reset();
-            if (SUCCEEDED(g_graphics->swap_chain->ResizeBuffers(
-                    0, LOWORD(lparam), HIWORD(lparam), DXGI_FORMAT_UNKNOWN, 0))) {
-                static_cast<void>(CreateRenderTarget(*g_graphics));
-            }
-        }
-        return 0;
-    case WM_DPICHANGED: {
-        g_launcher_dpi_scale = DpiScale(HIWORD(wparam));
-        g_launcher_dpi_changed = true;
-        const auto* suggested = reinterpret_cast<const RECT*>(lparam);
-        if (suggested != nullptr) {
-            static_cast<void>(SetWindowPos(
-                window, nullptr, suggested->left, suggested->top,
-                suggested->right - suggested->left,
-                suggested->bottom - suggested->top,
-                SWP_NOACTIVATE | SWP_NOZORDER));
-        }
-        return 0;
-    }
-    case WM_GETMINMAXINFO: {
-        auto* limits = reinterpret_cast<MINMAXINFO*>(lparam);
-        limits->ptMinTrackSize = {
-            static_cast<LONG>(Scale(720.0f)), static_cast<LONG>(Scale(500.0f))};
-        return 0;
-    }
-    case WM_SYSCOMMAND:
-        if ((wparam & 0xfff0U) == SC_KEYMENU) return 0;
-        break;
-    case WM_DESTROY:
-        PostQuitMessage(0);
-        return 0;
-    default:
-        break;
-    }
-    return DefWindowProcW(window, message, wparam, lparam);
-}
 
 std::optional<std::filesystem::path> ChooseGameDirectory(
     HWND owner, const std::filesystem::path& current,
@@ -2810,68 +2336,6 @@ ImVec4 ProxyStateColor(anomaly::launcher::ProxyInstallationState state) {
     return LauncherMutedInk();
 }
 
-void DrawModes(
-    LauncherController& controller, const LauncherSnapshot& snapshot,
-    LauncherMode& mode, const anomaly::Translator& translator) {
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, Scale(16.0f, 9.0f));
-    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
-    ImGui::BeginChild(
-        "LauncherModes", ImVec2(0.0f, Scale(kModeHeight)),
-        ImGuiChildFlags_AlwaysUseWindowPadding, ImGuiWindowFlags_NoScrollbar);
-    const std::array<const char*, 3> labels{
-        Text(translator, anomaly::MessageId::LauncherModeLaunch),
-        Text(translator, anomaly::MessageId::LauncherModeMods),
-        Text(translator, anomaly::MessageId::LauncherModeSettings)};
-    anomaly::glass::SegmentedOptions options;
-    options.height = 54.0f;
-    options.padding_x = 32.0f;
-    options.scale = g_launcher_dpi_scale;
-    int selected = static_cast<int>(mode);
-    if (anomaly::glass::SegmentedControl("launcher-modes", labels, selected, options)) {
-        mode = static_cast<LauncherMode>(selected);
-    }
-    // The client sits right beside the mode, on the same band: it decides which game directory the process
-    // list, the proxy install and the launch all read from, and the two installs live in different
-    // directories -- a game under the client that is not selected is not in the list at all. The labels are
-    // the clients' own names in both locales, so they are not translated.
-    ImGui::SameLine(0.0f, Scale(12.0f));
-    const std::array<const char*, 2> clients{"CN", "Global"};
-    anomaly::glass::SegmentedOptions client_options;
-    client_options.height = 54.0f;
-    client_options.padding_x = 26.0f;
-    client_options.scale = g_launcher_dpi_scale;
-    client_options.disabled_mask = snapshot.busy ? 0b11U : 0U;
-    int client = snapshot.selected_client == anomaly::launcher::NteClient::Global ? 1 : 0;
-    if (anomaly::glass::SegmentedControl("launcher-client", clients, client, client_options)) {
-        controller.SelectClient(client == 1
-            ? anomaly::launcher::NteClient::Global
-            : anomaly::launcher::NteClient::MainlandChina);
-    }
-    // A release this launcher can install is worth saying on the band, which is the one row that is
-    // on screen in every mode. Clicking it asks the same question the automatic check asks -- the
-    // dialog with the notes and the two answers -- rather than sending the user off to another page.
-    if (snapshot.update.phase == LauncherUpdatePhase::Available &&
-        !snapshot.update.remote_version.empty()) {
-        ImGui::SameLine(0.0f, Scale(12.0f));
-        ImGui::SetCursorPosY(ImGui::GetCursorPosY() +
-            (options.height * g_launcher_dpi_scale - ButtonHeight(38.0f)) * 0.5f);
-        LauncherChipStyle style;
-        // #ffa31a, filled rather than tinted: the badge is the one place in this row that is a colour
-        // rather than a material, and the palette's inverse ink keeps the label readable on it.
-        style.tint = ImVec4(1.0f, 0.639f, 0.102f, 1.0f);
-        style.tint.w = 1.0f;
-        style.tint_strength = 0.86f;
-        style.ink = ThemeColor(ue5mem::PlatformUiTheme().inverse_text);
-        if (LauncherChip(Format(translator, anomaly::MessageId::LauncherUpdateAvailable,
-                {snapshot.update.remote_version}).c_str(),
-                ImVec2(0.0f, ButtonHeight(38.0f)), true, style)) {
-            g_update_prompt_requested = true;
-        }
-    }
-    ImGui::EndChild();
-    ImGui::PopStyleColor();
-    ImGui::PopStyleVar();
-}
 
 void DrawReadOnlyPath(
     const char* id, const std::filesystem::path& path, float trailing_width,
@@ -2884,38 +2348,6 @@ void DrawReadOnlyPath(
     ImGui::InputText(
         id, value.data(), value.size() + 1,
         ImGuiInputTextFlags_ReadOnly);
-}
-
-void DrawStartupSettings(
-    LauncherController& controller, const LauncherSnapshot& snapshot,
-    const anomaly::Translator& translator) {
-    ImGui::Spacing();
-    ImGui::Separator();
-    ImGui::Spacing();
-    ImGui::TextDisabled("%s", Text(translator, anomaly::MessageId::LauncherSectionSettings));
-    const auto captured = CaptureLauncherHotkey();
-    if (captured) controller.SetHotkey(g_launcher_hotkey_action, *captured);
-    const auto hotkey_row = [&](LauncherHotkey hotkey, anomaly::MessageId title, std::uint32_t key) {
-        ImGui::PushID(static_cast<int>(hotkey));
-        ImGui::AlignTextToFramePadding();
-        ImGui::TextUnformatted(Text(translator, title));
-        ImGui::SameLine(ImGui::GetContentRegionMax().x - Scale(190.0f));
-        const bool recording = g_launcher_hotkey_capture && g_launcher_hotkey_action == hotkey;
-        const std::string label = recording
-            ? std::string(Text(translator, anomaly::MessageId::LauncherSettingPressKey))
-            : VirtualKeyName(key);
-        ImGui::BeginDisabled(snapshot.busy);
-        if (LauncherChip(label.c_str(), ImVec2(Scale(180.0f), ButtonHeight(38.0f)))) {
-            BeginLauncherHotkeyCapture(hotkey);
-        }
-        ImGui::EndDisabled();
-        ImGui::PopID();
-    };
-    hotkey_row(LauncherHotkey::Menu, anomaly::MessageId::LauncherSettingMenuToggle, snapshot.toggle_key);
-    hotkey_row(LauncherHotkey::HideAll, anomaly::MessageId::LauncherSettingHideAll, snapshot.hide_all_key);
-    if (g_launcher_hotkey_capture) {
-        ImGui::TextDisabled("%s", Text(translator, anomaly::MessageId::LauncherSettingEscapeHint));
-    }
 }
 
 // The width a status line has to leave free for the refresh at its right edge, so
@@ -3265,9 +2697,6 @@ bool LauncherModCoverCard(const LauncherModEntry& entry, const ImVec2 size) {
     if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
     return clicked;
 }
-
-
-
 
 std::wstring LauncherWiden(const std::string& utf8);
 
@@ -4807,8 +4236,6 @@ bool LauncherSaveModSettings(const LauncherSnapshot& snapshot, LauncherModEntry&
     } catch (...) { return false; }
 }
 
-
-
 // Compare the newest file id because the page's version string is often empty.
 std::string LauncherGameBananaFileId(const std::string& profile_body) {
     const auto files = profile_body.find("\"_aFiles\"");
@@ -4825,8 +4252,6 @@ std::string LauncherGameBananaFileId(const std::string& profile_body) {
     }
     return digits;
 }
-
-
 
 std::string LauncherMd5OfFile(const std::filesystem::path& path) {
     std::ifstream stream(path, std::ios::binary);
@@ -5216,8 +4641,6 @@ std::string LauncherUpdateMod(
     } catch (...) { return Tr(anomaly::MessageId::LauncherModsFileChangeFailed); }
 }
 
-
-
 // --- online browse ---------------------------------------------------------
 struct LauncherGbItem final {
     std::string id;
@@ -5345,8 +4768,6 @@ std::string LauncherThumbKey(const std::string& url) {
     std::snprintf(text, sizeof(text), "%016llx", static_cast<unsigned long long>(hash));
     return std::string(text) + ".img";
 }
-
-
 
 // The local proxy is dramatically faster for GameBanana on this network (measured: ~5 MB/s via
 // proxy vs ~14 KB/s direct), so it is tried first and direct is the fallback.
@@ -5696,9 +5117,6 @@ std::wstring LauncherWiden(const std::string& utf8) {
 }
 
 // Folder names cannot carry the Windows-reserved characters.
-
-
-
 
 // WinHTTP stalls on some GameBanana responses; curl is present on Windows 10+ and handles the
 // redirect chain reliably, so it is the fallback when the built-in path fails.
@@ -7623,86 +7041,6 @@ void DrawModsMode(
     }
 }
 
-void DrawAttachMode(
-    LauncherController& controller, const LauncherSnapshot& snapshot,
-    const anomaly::Translator& translator) {
-    const auto& theme = ue5mem::PlatformUiTheme();
-    ImGui::TextUnformatted(Text(translator, anomaly::MessageId::LauncherSectionProcesses));
-    const float process_status_top =
-        ImGui::GetItemRectMin().y - ImGui::GetWindowPos().y;
-    // Keep attach progress and errors visible. A settings confirmation belongs on
-    // the settings page; here the process snapshot supplies the status instead.
-    const bool show_message = snapshot.message_scope != MessageScope::Proxy &&
-        snapshot.message.id != anomaly::MessageId::LauncherStatusSettingsSaved;
-    const ImVec4 status_ink = show_message && snapshot.message_kind == MessageKind::Error
-        ? ThemeColor(theme.danger)
-        : show_message && snapshot.message_kind == MessageKind::Success
-            ? ThemeColor(theme.success)
-            : LauncherMutedInk();
-    const std::string process_id = std::to_string(snapshot.attached_process != 0
-        ? snapshot.attached_process
-        : snapshot.processes.empty() ? 0 : snapshot.processes.front().process_id);
-    const std::string status = show_message ? RenderMessage(translator, snapshot.message)
-        : !snapshot.core_available ? std::string(Text(translator, anomaly::MessageId::LauncherStatusCoreUnavailable))
-        : snapshot.processes.empty() ? std::string(Text(translator, anomaly::MessageId::LauncherStatusNoProcesses))
-        : Format(translator, snapshot.attached_process != 0
-            ? anomaly::MessageId::LauncherStatusLaunchAttached
-            : anomaly::MessageId::LauncherStatusProcessFound, {process_id});
-    ImGui::PushTextWrapPos(ImGui::GetWindowWidth() - StatusRefreshReserve());
-    ImGui::TextColored(status_ink, "%s", status.c_str());
-    ImGui::PopTextWrapPos();
-    // The process summary needs a refresh of its own. Without one the launcher keeps
-    // reporting the process it attached to after that process has exited, and the
-    // stale list leaves the attach action disabled until the launcher is restarted.
-    const float process_status_bottom =
-        ImGui::GetItemRectMax().y - ImGui::GetWindowPos().y;
-    if (StatusRefreshButton(
-            "refresh-processes",
-            Text(translator, anomaly::MessageId::LauncherProcessRefresh),
-            !snapshot.busy, process_status_top, process_status_bottom)) {
-        controller.RefreshProcesses();
-    }
-
-    if (snapshot.proxy.proxy_enabled) {
-        ImGui::Spacing();
-        ImGui::TextWrapped("%s", Text(translator, anomaly::MessageId::LauncherInjectProxyEnabled));
-    }
-    const bool can_launch = !snapshot.busy && !snapshot.proxy.proxy_enabled && snapshot.core_available &&
-        !snapshot.launcher_executable.empty() && snapshot.processes.empty();
-    // A game that is already running is the other half of the same choice: the launch action needs an
-    // empty process list, this one needs a target in it.
-    DWORD inject_target{};
-    for (const auto& process : snapshot.processes) {
-        if (process.Compatible()) {
-            inject_target = process.process_id;
-            break;
-        }
-    }
-    const bool can_inject = !snapshot.busy && !snapshot.proxy.proxy_enabled && snapshot.core_available && inject_target != 0;
-    // The same bottom-right placement and size as the proxy mode's primary action, so switching modes does not
-    // move the button under the cursor -- but the widths are measured from the labels, because a fixed width
-    // ellipsized the English "Inject into running process" down to "Inject into running ...".
-    const char* inject_label = Text(translator, anomaly::MessageId::LauncherActionInjectRunning);
-    const char* launch_label = Text(translator, anomaly::MessageId::LauncherLaunchAttach);
-    const float inject_width = (std::max)(200.0f, CommandButtonWidth(0xe8e5, inject_label));
-    const float launch_width = (std::max)(240.0f, CommandButtonWidth(0xe768, launch_label));
-    ImGui::SetCursorPosY((std::max)(ImGui::GetCursorPosY() + Scale(20.0f),
-        ImGui::GetWindowHeight() - Scale(kLaunchActionRowBottom)));
-    ImGui::SetCursorPosX((std::max)(ImGui::GetCursorPosX(),
-        ImGui::GetWindowWidth() - Scale(inject_width + 12.0f + launch_width) - Scale(16.0f)));
-    if (CommandButton(
-            "inject-running-process", 0xe8e5, inject_label, false,
-            can_inject, ImVec2(inject_width, 62.0f))) {
-        controller.InjectIntoRunningProcess(inject_target);
-    }
-    ImGui::SameLine(0.0f, Scale(12.0f));
-    if (CommandButton(
-            "launch-attach-core", 0xe768, launch_label, true, can_launch,
-            ImVec2(launch_width, 62.0f))) {
-        controller.LaunchAndAttach();
-    }
-}
-
 // The two controls in this window that leave the machine: they hand the address to the shell, which
 // opens it in the user's browser, rather than reimplementing a payment flow in a game launcher.
 // A support button is the platform's own artwork, re-cut onto the capsule the two of them share: one
@@ -7745,50 +7083,6 @@ bool SupportButton(const ComPtr<ID3D11ShaderResourceView>& texture, const char* 
     return pressed;
 }
 
-void DrawLaunchMode(
-    HWND window, LauncherController& controller,
-    const LauncherSnapshot& snapshot, const anomaly::Translator& translator) {
-    static int launch_mode = 0;
-
-    ImGui::TextUnformatted(Text(translator, anomaly::MessageId::LauncherSectionNteLauncher));
-    DrawReadOnlyPath("##NteLauncherDirectory", snapshot.launcher_executable.parent_path(), 38.0f, translator);
-    ImGui::SameLine();
-    const std::string choose_label = Format(translator, anomaly::MessageId::LauncherChooseNteLauncher,
-        {ClientLauncherFileName(snapshot.selected_client)});
-    if (IconButton("choose-nte-launcher", 0xe838, choose_label.c_str(), !snapshot.busy)) {
-        if (const auto selected = ChooseLauncherExecutable(
-                window, snapshot.launcher_executable, snapshot.selected_client, translator)) {
-            controller.SelectLauncherExecutable(*selected);
-        }
-    }
-    ImGui::Spacing();
-    ImGui::TextUnformatted(Text(translator, anomaly::MessageId::LauncherSectionGameDirectory));
-    DrawReadOnlyPath("##GameDirectory", snapshot.game_directory, 38.0f, translator);
-    ImGui::SameLine();
-    if (IconButton("choose-game-directory", 0xe838,
-            Text(translator, anomaly::MessageId::LauncherChooseGameDirectory), !snapshot.busy)) {
-        if (const auto selected = ChooseGameDirectory(window, snapshot.game_directory, translator)) {
-            controller.SelectGameDirectory(*selected);
-        }
-    }
-    ImGui::Spacing();
-    ImGui::Separator();
-    ImGui::Spacing();
-    const std::array<const char*, 2> labels{
-        Text(translator, anomaly::MessageId::LauncherModeLiveAttach),
-        Text(translator, anomaly::MessageId::LauncherModeProxyInstall)};
-    anomaly::glass::SegmentedOptions options;
-    options.height = 54.0f;
-    options.padding_x = 38.0f;
-    options.scale = g_launcher_dpi_scale;
-    anomaly::glass::SegmentedControl("launch-mode", labels, launch_mode, options);
-    ImGui::Spacing();
-    if (ImGui::BeginChild("LaunchModeContent", ImVec2(0.0f, 0.0f))) {
-        if (launch_mode == 0) DrawAttachMode(controller, snapshot, translator);
-        else DrawProxyMode(controller, snapshot, translator);
-    }
-    ImGui::EndChild();
-}
 
 void DrawModMode(
     HWND window, LauncherController& controller, const LauncherSnapshot& snapshot,
@@ -7888,1395 +7182,243 @@ void DrawModMode(
 // One picture for the launcher's own theme. It is copied next to the runtime's own artwork and
 // stored as a path relative to that root, so the theme resolver reads it exactly like the pictures
 // the theme files name and the configuration survives the launcher folder being moved.
-std::optional<std::string> ChooseLauncherThemeImage(
-    HWND owner, const anomaly::Translator& translator) {
-    ComPtr<IFileOpenDialog> dialog;
-    if (FAILED(CoCreateInstance(
-            CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER,
-            IID_PPV_ARGS(&dialog)))) {
-        return std::nullopt;
-    }
-    DWORD options{};
-    if (SUCCEEDED(dialog->GetOptions(&options))) {
-        dialog->SetOptions(options | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST);
-    }
-    const COMDLG_FILTERSPEC filters[]{{L"Images", L"*.png;*.jpg;*.jpeg;*.webp;*.bmp"}};
-    dialog->SetFileTypes(1, filters);
-    const std::wstring title = Utf8Wide(
-        translator.Text(anomaly::MessageId::SettingsBackgroundOpen));
-    dialog->SetTitle(title.c_str());
-    if (FAILED(dialog->Show(owner))) return std::nullopt;
-    ComPtr<IShellItem> selected;
-    if (FAILED(dialog->GetResult(&selected))) return std::nullopt;
-    PWSTR raw{};
-    if (FAILED(selected->GetDisplayName(SIGDN_FILESYSPATH, &raw)) || raw == nullptr) {
-        return std::nullopt;
-    }
-    const std::filesystem::path source(raw);
-    CoTaskMemFree(raw);
-    const auto directory = ExecutableDirectory() / L"Anomaly" / L"assets" / L"theme";
-    std::error_code error;
-    std::filesystem::create_directories(directory, error);
-    if (error) return std::nullopt;
-    const auto target = directory / source.filename();
-    bool same{};
-    if (std::filesystem::exists(target, error))
-        same = std::filesystem::equivalent(source, target, error) && !error;
-    if (!same) {
-        std::filesystem::copy_file(source, target,
-            std::filesystem::copy_options::overwrite_existing, error);
-        if (error) return std::nullopt;
-    }
-    return LauncherNarrow(std::filesystem::path(L"assets") / L"theme" / source.filename());
-}
 
-// The release page in the user's browser: the one place that explains a version in full, and where
-// the dialog sends anyone the lookup itself could not help.
-void LauncherOpenReleasePage(const LauncherUpdateStatus& update) {
-    const std::wstring url = Utf8Wide(update.page_url.empty()
-        ? std::string(anomaly::launcher::kReleasePageUrl) : update.page_url);
-    ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-}
-
-// The failure a check or an install reported, worded by the launcher where it can be. A rate-limited
-// API, an unreachable host and an answer that is not a release are different problems with
-// different answers, and the installer's own diagnostics are passed through as they were produced.
-std::string UpdateFailureText(
-    const anomaly::Translator& translator, const LauncherUpdateStatus& update) {
-    const std::string status = std::to_string(update.http_status);
-    switch (update.failure) {
-    case LauncherUpdateFailure::Network:
-        return Text(translator, anomaly::MessageId::LauncherUpdateNetworkFailed);
-    case LauncherUpdateFailure::RateLimited:
-        return Format(translator, anomaly::MessageId::LauncherUpdateRateLimited, {status});
-    case LauncherUpdateFailure::Http:
-        return Format(translator, anomaly::MessageId::LauncherUpdateHttpFailed, {status});
-    case LauncherUpdateFailure::NotRelease:
-        return Format(translator, anomaly::MessageId::LauncherUpdateNotRelease, {status});
-    case LauncherUpdateFailure::Check:
-        return Format(translator, anomaly::MessageId::LauncherUpdateCheckFailed, {update.detail});
-    case LauncherUpdateFailure::Install:
-        return Format(translator, anomaly::MessageId::LauncherUpdateFailed, {update.detail});
-    case LauncherUpdateFailure::None:
-        break;
+// Product-only extension host bridging Anomaly's Mods Manager, Online Browser, Proxy Mode,
+// and Support Buttons into abc_launcher_ui::RunLauncherApp.
+void EnsureAnomalyExtensionTextures(Graphics& graphics, ID3D11Device* device, ID3D11DeviceContext* context) {
+    if (device == nullptr) return;
+    if (graphics.device.Get() != device) {
+        graphics.device = device;
+        graphics.context = context;
+        graphics.mod_placeholder.Reset();
+        graphics.sponsor.Reset();
+        graphics.kofi.Reset();
     }
-    return Format(translator, anomaly::MessageId::LauncherUpdateCheckFailed, {update.detail});
-}
-
-// The update's own byte counters and cancellation control, independent of a mod download.
-// A transfer without a reported length shows received bytes instead of a percentage.
-void LauncherDrawDownloadProgress(const anomaly::Translator& translator) {
-    const double done = static_cast<double>(g_update_download.bytes.load());
-    const double total = static_cast<double>(g_update_download.total.load());
-    // Seconds since this download started: the bar only appears while one runs, so a static clock
-    // reset when the transfer begins is all the elapsed time it needs.
-    static double started{};
-    static long long last_seen{};
-    static bool running{};
-    if (!running || done < last_seen) {
-        started = ImGui::GetTime();
-        running = true;
+    if (graphics.mod_placeholder == nullptr) {
+        graphics.mod_placeholder = LoadEmbeddedTexture(graphics, kModPlaceholderResourceId,
+            &graphics.mod_placeholder_width, &graphics.mod_placeholder_height);
     }
-    last_seen = static_cast<long long>(done);
-    const double seconds = ImGui::GetTime() - started;
-    const double megabytes = done / (1024.0 * 1024.0);
-    if (total > 0.0) {
-        const std::string overlay = Format(translator,
-            anomaly::MessageId::LauncherBrowseProgressPercent,
-            {Num(megabytes, 1), Num(total / (1024.0 * 1024.0), 1),
-                Num(done * 100.0 / total, 0), Num(seconds, 0)});
-        ImGui::ProgressBar(static_cast<float>(done / total), ImVec2(Scale(260.0f), 0.0f),
-            overlay.c_str());
-    } else {
-        ImGui::AlignTextToFramePadding();
-        ImGui::TextDisabled("%s", Format(translator,
-            anomaly::MessageId::LauncherBrowseProgressBytes,
-            {Num(megabytes, 1), Num(seconds, 0)}).c_str());
+    if (graphics.sponsor == nullptr) {
+        graphics.sponsor = LoadEmbeddedTexture(graphics, kSponsorResourceId);
     }
-    ImGui::SameLine();
-    // The one command that makes sense beside a running transfer.
-    if (LauncherChip((Tr(anomaly::MessageId::LauncherModsCancel) +
-            "##cancel-update-download").c_str())) {
-        g_update_download.cancel.store(true);
+    if (graphics.kofi == nullptr) {
+        graphics.kofi = LoadEmbeddedTexture(graphics, kKofiResourceId);
     }
 }
 
-// The state of the running update, as both the page and the dialog report it.
-std::string UpdatePhaseText(
-    const anomaly::Translator& translator, const LauncherUpdateStatus& update) {
-    switch (update.phase) {
-    case LauncherUpdatePhase::Idle:
-        return {};
-    case LauncherUpdatePhase::Checking:
-        return Text(translator, anomaly::MessageId::LauncherUpdateChecking);
-    case LauncherUpdatePhase::UpToDate:
-        return Format(translator, anomaly::MessageId::LauncherUpdateUpToDate,
-            {update.remote_version});
-    case LauncherUpdatePhase::Available:
-        return Format(translator, anomaly::MessageId::LauncherUpdateAvailable,
-            {update.remote_version});
-    case LauncherUpdatePhase::Downloading:
-        return Text(translator, anomaly::MessageId::LauncherUpdateDownloading);
-    case LauncherUpdatePhase::Installing:
-        return Text(translator, anomaly::MessageId::LauncherUpdateInstalling);
-    case LauncherUpdatePhase::Installed:
-        return Text(translator, anomaly::MessageId::LauncherUpdateInstalled);
-    case LauncherUpdatePhase::Failed:
-        return UpdateFailureText(translator, update);
-    }
-    return {};
-}
-
-ImVec4 UpdatePhaseInk(const LauncherUpdatePhase phase) {
-    const auto& theme = ue5mem::PlatformUiTheme();
-    switch (phase) {
-    case LauncherUpdatePhase::Available: return ThemeColor(theme.warning);
-    case LauncherUpdatePhase::Installed: return ThemeColor(theme.success);
-    case LauncherUpdatePhase::Failed: return ThemeColor(theme.danger);
-    default: return LauncherMutedInk();
+void SyncAnomalyExtensionClient(
+    LauncherController& controller, const abc::launcher_ui::LauncherTabContext& ctx) {
+    const auto wanted = ctx.selected_client == "global"
+        ? anomaly::launcher::NteClient::Global
+        : anomaly::launcher::NteClient::MainlandChina;
+    const auto snap = controller.Snapshot();
+    if (snap.busy) return;
+    if (snap.selected_client != wanted) {
+        controller.SelectClient(wanted);
+    } else if (!ctx.game_directory.empty() && !PathsEqual(snap.game_directory, ctx.game_directory)) {
+        controller.SelectGameDirectory(ctx.game_directory);
+    } else if (!ctx.launcher_executable.empty() && !PathsEqual(snap.launcher_executable, ctx.launcher_executable)) {
+        controller.SelectLauncherExecutable(ctx.launcher_executable);
     }
 }
 
-// The launcher's own updates: the version this build is, the newest release it found, and the two
-// commands that follow from them. The update replaces the files of this folder and restarts the
-// window, so the button that starts it names the version it installs.
-void DrawUpdateSettings(
-    LauncherController& controller, const LauncherSnapshot& snapshot,
-    const anomaly::Translator& translator) {
-    const LauncherUpdateStatus& update = snapshot.update;
-    ImGui::Spacing();
-    ImGui::Separator();
-    ImGui::Spacing();
-    ImGui::TextDisabled("%s", Text(translator, anomaly::MessageId::LauncherSectionUpdates));
-    ImGui::AlignTextToFramePadding();
-    ImGui::TextUnformatted(Text(translator, anomaly::MessageId::LauncherSettingAutoUpdate));
-    ImGui::SameLine(ImGui::GetContentRegionMax().x - Scale(70.0f) - Scale(10.0f));
-    bool auto_check = update.auto_check;
-    if (anomaly::glass::Switch("##launcher-auto-update", &auto_check)) {
-        controller.SetAutoCheckUpdates(auto_check);
+abc::launcher_ui::LauncherConfigLoadResult LoadAnomalyAbcConfig(
+    const std::filesystem::path& payload_root) {
+    const auto path = anomaly::launcher::LauncherConfigurationPath(payload_root);
+    const auto loaded = anomaly::launcher::LoadLauncherConfiguration(path);
+    const auto& src = loaded.configuration;
+    abc::launcher_ui::LauncherConfigLoadResult out;
+    out.loaded = loaded.loaded;
+    out.win32_error = loaded.win32_error;
+    out.message = loaded.message;
+    out.config.selected_client = src.selected_client == anomaly::launcher::NteClient::Global ? "global" : "cn";
+    out.config.theme = src.theme;
+    out.config.language = src.language;
+    out.config.artwork = {src.artwork.background, src.artwork.background_mode, src.artwork.surface_opacity};
+    out.config.custom_colors = src.custom_colors;
+    out.config.frame_rate_limit = src.view.frame_rate_limit;
+    out.config.update = {src.update.auto_check, src.update.endpoint, src.update.skipped_version};
+    out.config.clients["cn"] = {src.mainland_china.game_directory, src.mainland_china.launcher_executable, false};
+    out.config.clients["global"] = {src.global.game_directory, src.global.launcher_executable, false};
+    return out;
+}
+
+abc::launcher_ui::LauncherConfigSaveResult SaveAnomalyAbcConfig(
+    const std::filesystem::path& payload_root,
+    const abc::launcher_ui::LauncherConfig& src) {
+    const auto path = anomaly::launcher::LauncherConfigurationPath(payload_root);
+    auto merged = anomaly::launcher::LoadLauncherConfiguration(path).configuration;
+    merged.selected_client = src.selected_client == "global"
+        ? anomaly::launcher::NteClient::Global
+        : anomaly::launcher::NteClient::MainlandChina;
+    merged.theme = src.theme;
+    merged.language = src.language;
+    merged.artwork = {src.artwork.background, src.artwork.background_mode, src.artwork.surface_opacity};
+    merged.custom_colors = src.custom_colors;
+    merged.view.frame_rate_limit = src.frame_rate_limit;
+    merged.update = {src.update.auto_check, src.update.endpoint, src.update.skipped_version};
+    if (const auto* cn = src.FindClient("cn")) {
+        merged.mainland_china.game_directory = cn->game_directory;
+        merged.mainland_china.launcher_executable = cn->launcher_executable;
     }
-    ImGui::TextDisabled("%s", Format(translator, anomaly::MessageId::LauncherUpdateCurrent,
-        {ANOMALY_SDK_VERSION_STRING}).c_str());
-    const bool busy = snapshot.busy || update.Busy();
-    if (LauncherChip(Text(translator, update.phase == LauncherUpdatePhase::Checking
-            ? anomaly::MessageId::LauncherUpdateChecking
-            : anomaly::MessageId::LauncherUpdateCheck), {}, !busy)) {
-        controller.CheckForUpdates();
+    if (const auto* gl = src.FindClient("global")) {
+        merged.global.game_directory = gl->game_directory;
+        merged.global.launcher_executable = gl->launcher_executable;
     }
-    // The update command exists only while there is a release to install, so the row never offers
-    // something the launcher has no version for.
-    if (update.CanInstall()) {
-        ImGui::SameLine();
-        if (LauncherChip(Format(translator, anomaly::MessageId::LauncherUpdateInstall,
-                {update.remote_version}).c_str(), {}, !busy)) {
-            controller.InstallUpdate();
+    const auto saved = anomaly::launcher::SaveLauncherConfiguration(path, merged);
+    return {saved.win32_error, saved.message};
+}
+
+abc::launcher_ui::LauncherClientSpec MakeAnomalyClientSpec(
+    anomaly::launcher::NteClient client, std::string key, std::string label,
+    const std::filesystem::path& payload_root) {
+    abc::launcher_ui::LauncherClientSpec spec;
+    spec.key = std::move(key);
+    spec.label = std::move(label);
+    spec.game_executable = L"HT-Win64-Shipping.exe";
+    spec.launcher_executable = client == anomaly::launcher::NteClient::Global
+        ? L"NTEGlobalLauncher.exe" : L"NTELauncher.exe";
+    spec.discover_paths = [client, payload_root, launcher_exe = spec.launcher_executable](
+        const abc::launcher_ui::LauncherClientPaths& preferred) {
+        anomaly::launcher::LauncherDiscoveryOptions options;
+        options.client = client;
+        options.payload_root = payload_root;
+        const auto launcher_procs = anomaly::launcher::EnumerateAttachableProcesses(launcher_exe);
+        for (const auto& p : launcher_procs) {
+            if (!p.executable_path.empty()) options.running_launcher_executables.push_back(p.executable_path);
         }
-    }
-    ImGui::SameLine();
-    // The release page is the only place that says what a new version changes, and it is where a
-    // user goes when they would rather read about it before installing.
-    if (LauncherChip(Text(translator, anomaly::MessageId::LauncherUpdateOpenPage))) {
-        LauncherOpenReleasePage(update);
-    }
-    const std::string status = UpdatePhaseText(translator, update);
-    if (update.phase == LauncherUpdatePhase::Downloading) {
-        LauncherDrawDownloadProgress(translator);
-    } else if (!status.empty()) {
-        ImGui::PushTextWrapPos();
-        ImGui::TextColored(UpdatePhaseInk(update.phase), "%s", status.c_str());
-        ImGui::PopTextWrapPos();
-    }
-}
-
-// The release notes are markdown, and the shell already owns the parser for the markdown it draws
-// (the first-run notice is authored in it). The launcher reuses that parser and draws the blocks
-// itself, in its own ink: the same document, rendered the way the rest of this window is.
-//
-// Emphasis is faux bold -- the run drawn twice -- because the launcher bakes one font weight, and a
-// run that wrapped is not doubled: the second draw would land on the line above it.
-void LauncherDrawEmphasis(const std::string& text) {
-    ImGui::TextUnformatted(text.c_str());
-    if (ImGui::GetItemRectSize().y > ImGui::GetTextLineHeight() * 1.6f) return;
-    const ImVec2 origin = ImGui::GetItemRectMin();
-    ImGui::GetWindowDrawList()->AddText(ImGui::GetFont(), ImGui::GetFontSize(),
-        ImVec2(origin.x + (std::max)(0.5f, Scale(0.5f)), origin.y),
-        ImGui::GetColorU32(ImGuiCol_Text), text.c_str());
-}
-
-// One line of a block: the runs stay in a single sentence, so emphasis and links keep their place.
-void LauncherDrawNoticeRuns(const std::vector<anomaly::NoticeRun>& runs) {
-    const auto& theme = ue5mem::PlatformUiTheme();
-    ImGui::PushTextWrapPos();
-    for (std::size_t index = 0; index < runs.size(); ++index) {
-        if (index > 0) ImGui::SameLine(0.0f, 0.0f);
-        const anomaly::NoticeRun& run = runs[index];
-        switch (run.style) {
-        case anomaly::NoticeRunStyle::Text:
-            ImGui::TextUnformatted(run.text.c_str());
-            break;
-        case anomaly::NoticeRunStyle::Emphasis:
-            LauncherDrawEmphasis(run.text);
-            break;
-        case anomaly::NoticeRunStyle::Code:
-            ImGui::TextColored(LauncherMutedInk(), "%s", run.text.c_str());
-            break;
-        case anomaly::NoticeRunStyle::Link:
-            ImGui::TextColored(ThemeColor(theme.accent), "%s", run.text.c_str());
-            if (ImGui::IsItemHovered()) {
-                ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-                ImGui::SetTooltip("%s", run.url.c_str());
-            }
-            // A link in a release note is the one thing here that leaves the machine: it goes to the
-            // shell like every other address this window opens.
-            if (ImGui::IsItemClicked(ImGuiMouseButton_Left) && !run.url.empty()) {
-                const std::wstring url = Utf8Wide(run.url);
-                ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-            }
-            break;
-        }
-    }
-    ImGui::PopTextWrapPos();
-}
-
-// A heading: the same text a little larger and painted twice a hair apart, which is the whole of the
-// emphasis this window has -- it bakes one font weight, so "bold" is the glyphs drawn again and
-// "larger" is the atlas drawn at a bigger size. A heading that would not fit the pane keeps the body
-// size and wraps like any other line, because a clipped heading is worse than a plain one.
-void LauncherDrawHeading(const std::vector<anomaly::NoticeRun>& runs, const bool muted) {
-    std::string text;
-    for (const anomaly::NoticeRun& run : runs) text += run.text;
-    if (text.empty()) return;
-    ImFont* const font = ImGui::GetFont();
-    const float size = ImGui::GetFontSize() * 1.18f;
-    const ImVec2 measured = font->CalcTextSizeA(size, FLT_MAX, 0.0f, text.c_str());
-    const ImVec4 ink = muted ? LauncherMutedInk() : LauncherInk();
-    if (measured.x > ImGui::GetContentRegionAvail().x) {
-        ImGui::TextWrapped("%s", text.c_str());
-        return;
-    }
-    const ImVec2 origin = ImGui::GetCursorScreenPos();
-    ImDrawList* const draw = ImGui::GetWindowDrawList();
-    const ImU32 color = ImGui::GetColorU32(ink);
-    const float bold = (std::max)(0.6f, Scale(0.6f));
-    draw->AddText(font, size, origin, color, text.c_str());
-    draw->AddText(font, size, ImVec2(origin.x + bold, origin.y), color, text.c_str());
-    ImGui::Dummy(measured);
-}
-
-void LauncherDrawReleaseNotes(const anomaly::NoticeDocument& document) {
-    for (std::size_t index = 0; index < document.blocks.size(); ++index) {
-        const anomaly::NoticeBlock& block = document.blocks[index];
-        switch (block.kind) {
-        case anomaly::NoticeBlockKind::Heading:
-        case anomaly::NoticeBlockKind::Subheading: {
-            // The release opens with its own name and date, which is context rather than a section;
-            // every heading is the same emphasis, only the first is quieter.
-            LauncherDrawHeading(block.runs, index == 0);
-            ImGui::Spacing();
-            break;
-        }
-        case anomaly::NoticeBlockKind::Paragraph:
-            LauncherDrawNoticeRuns(block.runs);
-            ImGui::Spacing();
-            break;
-        case anomaly::NoticeBlockKind::Bullet:
-            ImGui::Bullet();
-            ImGui::SameLine();
-            LauncherDrawNoticeRuns(block.runs);
-            ImGui::Spacing();
-            break;
-        case anomaly::NoticeBlockKind::Numbered:
-            ImGui::TextUnformatted(block.marker.c_str());
-            ImGui::SameLine();
-            LauncherDrawNoticeRuns(block.runs);
-            ImGui::Spacing();
-            break;
-        case anomaly::NoticeBlockKind::Separator:
-            ImGui::Separator();
-            break;
-        }
-    }
-}
-
-// The parsed notes, kept across frames: the document only changes when the release does, and parsing
-// a few kilobytes of markdown every frame for a dialog that is usually closed is wasted work.
-// git-cliff marks a change's scope with single asterisks -- "*(autotaxi)* Add ..." -- which is not
-// emphasis in the shell's markdown subset, so the markers would reach the screen. Keeping "**" (real
-// bold) and the asterisk a bullet starts with, and dropping every other one, leaves the scope text
-// readable and the bold intact.
-std::string LauncherNotesMarkdown(const std::string& notes) {
-    std::string cleaned;
-    cleaned.reserve(notes.size());
-    for (std::size_t index = 0; index < notes.size(); ++index) {
-        const char character = notes[index];
-        if (character != '*') {
-            cleaned.push_back(character);
-            continue;
-        }
-        const bool line_start = index == 0 || notes[index - 1] == '\n' ||
-            (notes[index - 1] == ' ' && index > 1 && notes[index - 2] == '\n');
-        if (line_start) {
-            cleaned.push_back(character);
-            continue;
-        }
-        if (index + 1 < notes.size() && notes[index + 1] == '*') {
-            cleaned.append("**");
-            ++index;
-        }
-    }
-    return cleaned;
-}
-
-const anomaly::NoticeDocument* LauncherReleaseNotes(const std::string& version,
-    const std::string& notes) {
-    static std::string parsed_for;
-    static anomaly::NoticeDocument document;
-    const std::string key = version + ':' + std::to_string(notes.size());
-    if (key != parsed_for) {
-        document = anomaly::ParseNoticeMarkdown(LauncherNotesMarkdown(notes), 0);
-        parsed_for = key;
-    }
-    return &document;
-}
-
-// The prompt an update check ends in: the release's own notes in a pane, and two answers below --
-// skipping that version on the left, updating on the right. Nothing is installed until the right one
-// is pressed, which is the difference between an update and a silent one.
-void DrawUpdatePrompt(
-    LauncherController& controller, const LauncherSnapshot& snapshot,
-    const anomaly::Translator& translator) {
-    const LauncherUpdateStatus& update = snapshot.update;
-    // The dialog's name is its id, and nothing else: its title is drawn below, four pixels lower than
-    // the title bar would have put it, so the line under it keeps the place it has always had. The two
-    // strings still have to be the same one -- OpenPopup and BeginPopupModal pair on this id.
-    const std::string title = Format(translator, anomaly::MessageId::LauncherUpdateAvailable,
-        {update.remote_version});
-    const std::string name = "##update-available";
-    // One question per release, and none for a release the user already skipped: a version answered
-    // once is not asked about again, this session or a later one. The band's chip asks for the same
-    // dialog explicitly, which is why that path opens it even when this session already saw the
-    // automatic one.
-    static std::string prompted_version;
-    const bool asked = std::exchange(g_update_prompt_requested, false);
-    if (update.phase == LauncherUpdatePhase::Available && !update.remote_version.empty() &&
-        (asked || (update.skipped_version != update.remote_version &&
-            prompted_version != update.remote_version))) {
-        prompted_version = update.remote_version;
-        ImGui::OpenPopup(name.c_str());
-    }
-    // The popup's padding: its left edge is the inset the title bar uses (FramePadding.x), so the
-    // first line of content sits exactly under the title instead of a few pixels left of it, and
-    // the bottom of it gives the last row the same room the top gives the first.
-    const ImGuiStyle& dialog_style = ImGui::GetStyle();
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,
-        ImVec2(dialog_style.FramePadding.x, Scale(2.0f)));
-    // Centred on the launcher's canvas -- not on the OS window, which reaches up into the transparent
-    // band above it -- and held there: a question is not a window the user should have to put back.
-    const ImVec2 canvas_min = ImGui::GetWindowPos();
-    const ImVec2 canvas_size = ImGui::GetWindowSize();
-    ImGui::SetNextWindowPos(
-        ImVec2(canvas_min.x + canvas_size.x * 0.5f, canvas_min.y + canvas_size.y * 0.5f),
-        ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-    // Sized by its contents, like the mod settings dialog, so it grows with the language it is drawn
-    // in rather than clipping a localized label.
-    if (!ImGui::BeginPopupModal(name.c_str(), nullptr,
-            ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoMove |
-                ImGuiWindowFlags_NoResize)) {
-        ImGui::PopStyleVar();
-        return;
-    }
-    // The title bar itself draws nothing: its text is put here instead, a few pixels lower than the
-    // bar would have placed it, so the line below keeps the position it has always had. The clip is
-    // widened for it -- a window clips its items to the content area, and the title bar is above that
-    // -- or the text would be drawn and never seen.
-    {
-        const ImVec2 origin = ImGui::GetWindowPos();
-        const ImVec2 corner(origin.x + ImGui::GetWindowSize().x,
-            origin.y + ImGui::GetFontSize() + dialog_style.FramePadding.y * 2.0f);
-        ImDrawList* const draw = ImGui::GetWindowDrawList();
-        draw->PushClipRect(origin, corner, false);
-        draw->AddText(ImGui::GetFont(), ImGui::GetFontSize(),
-            ImVec2(origin.x + dialog_style.FramePadding.x,
-                origin.y + dialog_style.FramePadding.y + Scale(4.0f)),
-            ImGui::GetColorU32(LauncherInk()), title.c_str());
-        draw->PopClipRect();
-    }
-    // The version being left behind, under the title that names the one being installed.
-    ImGui::TextDisabled("%s", Format(translator, anomaly::MessageId::LauncherUpdateCurrent,
-        {ANOMALY_SDK_VERSION_STRING}).c_str());
-    ImGui::Spacing();
-
-    // The notes sit in a pane of their own, on the same material as the page's cards but quieter: it
-    // is a recess inside the dialog, not another object floating over it.
-    const float pane_width = Scale(760.0f);
-    const bool has_notes = !update.notes.empty();
-    if (has_notes) {
-        const float pane_height = Scale(380.0f);
-        const ImVec2 pane_min = ImGui::GetCursorScreenPos();
-        const ImVec2 pane_max(pane_min.x + pane_width, pane_min.y + pane_height);
-        // A plain recess, not a second pane of glass: the material belongs to the surface a window is
-        // cut from, and another layer of it inside the first only muddies both. A tinted fill with a
-        // hairline is what a panel inside a dialog reads as, and it keeps the notes legible.
-        const auto& theme = ue5mem::PlatformUiTheme();
-        ImDrawList* const draw = ImGui::GetWindowDrawList();
-        draw->AddRectFilled(pane_min, pane_max,
-            ImGui::GetColorU32(ThemeColorWithAlpha(theme.child_background, 0.72f)),
-            Scale(12.0f));
-        draw->AddRect(pane_min, pane_max,
-            ImGui::GetColorU32(ThemeColorWithAlpha(theme.border, 0.55f)),
-            Scale(12.0f), ImDrawFlags_None, Scale(1.0f));
-        ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
-        // A child without a border ignores style.WindowPadding unless it is asked to use it, which is
-        // how the notes ended up written against the pane's edges. AlwaysUseWindowPadding gives the
-        // text the inset it needs, and the wrap position follows that inset instead of the window edge.
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, Scale(18.0f, 14.0f));
-        ImGui::BeginChild("##update-notes", ImVec2(pane_width, pane_height),
-            ImGuiChildFlags_AlwaysUseWindowPadding, ImGuiWindowFlags_None);
-        // The release publishes markdown; the shell's own parser turns it into blocks, and the blocks
-        // are drawn here in this window's ink rather than dumped as a wall of hashes and asterisks.
-        LauncherDrawReleaseNotes(*LauncherReleaseNotes(update.remote_version, update.notes));
-        ImGui::EndChild();
-        ImGui::PopStyleVar();
-        ImGui::PopStyleColor();
-        ImGui::Spacing();
-    }
-
-    const bool busy = snapshot.busy || update.Busy();
-    const std::string status = UpdatePhaseText(translator, update);
-    if (update.phase == LauncherUpdatePhase::Downloading) {
-        LauncherDrawDownloadProgress(translator);
-    } else if (!status.empty() && update.phase != LauncherUpdatePhase::Available) {
-        ImGui::PushTextWrapPos();
-        ImGui::TextColored(UpdatePhaseInk(update.phase), "%s", status.c_str());
-        ImGui::PopTextWrapPos();
-    }
-    // The two answers are centred as one pair with a gap between them: a dialog asks a question, and
-    // its answers read as the pair that answers it rather than as two corners of the window. The update
-    // is the launcher's primary command -- accent inside the glass, with the download mark -- so the
-    // pair also carries the hierarchy.
-    const float row_height = ButtonHeight(44.0f);
-    const char* const skip_label = Text(translator, anomaly::MessageId::LauncherUpdateSkip);
-    const std::string update_label = Format(translator, anomaly::MessageId::LauncherUpdateInstall,
-        {update.remote_version});
-    // Both widths are measured the way the two controls size themselves -- the chip from its caption,
-    // the command from its mark and label -- so the pair stays centred in every language.
-    const float skip_width = ImGui::CalcTextSize(skip_label).x + Scale(30.0f);
-    const float update_width = ImGui::CalcTextSize(Glyph(0xe8b7)).x +
-        ImGui::CalcTextSize(update_label.c_str()).x + Scale(46.0f);
-    float pair_width = skip_width + update_width + Scale(16.0f);
-    if (!has_notes) {
-        // A release without notes has nothing to read here, so the page that does have something to
-        // read joins the pair instead of leaving an empty pane on screen.
-        pair_width += ImGui::CalcTextSize(
-            Text(translator, anomaly::MessageId::LauncherUpdateOpenPage)).x + Scale(46.0f);
-    }
-    const float pair_left = ImGui::GetCursorPosX() +
-        (std::max)(0.0f, (ImGui::GetContentRegionAvail().x - pair_width) * 0.5f);
-    ImGui::SetCursorPosX(pair_left);
-    ImGui::BeginDisabled(busy);
-    if (LauncherChip(skip_label, ImVec2(skip_width, row_height))) {
-        controller.SkipUpdateVersion(update.remote_version);
-        ImGui::CloseCurrentPopup();
-    }
-    ImGui::EndDisabled();
-    if (!has_notes) {
-        ImGui::SameLine(0.0f, Scale(8.0f));
-        if (LauncherChip(Text(translator, anomaly::MessageId::LauncherUpdateOpenPage),
-                ImVec2(0.0f, row_height))) {
-            LauncherOpenReleasePage(update);
-        }
-    }
-    ImGui::SameLine(0.0f, Scale(16.0f));
-    ImGui::BeginDisabled(busy);
-    if (CommandButton("update-install", 0xe8b7, update_label.c_str(), true, true,
-            ImVec2(update_width / g_launcher_dpi_scale, 44.0f))) {
-        controller.InstallUpdate();
-    }
-    ImGui::EndDisabled();
-    // The package is downloaded from github.com, which a network behind the wrong wall may not reach
-    // at all. These are the same release published where it can be fetched, offered next to the
-    // launcher's own download instead of in place of it. No extra spacing above them: the line after
-    // the answers already carries the row spacing, and a Spacing here doubled it.
-    {
-        const float quark_width = ImGui::CalcTextSize(
-            Text(translator, anomaly::MessageId::LauncherUpdateQuark)).x + Scale(30.0f);
-        const float baidu_width = ImGui::CalcTextSize(
-            Text(translator, anomaly::MessageId::LauncherUpdateBaidu)).x + Scale(30.0f);
-        const float links_width = quark_width + baidu_width + Scale(8.0f);
-        const float links_left = ImGui::GetCursorPosX() +
-            (std::max)(0.0f, (ImGui::GetContentRegionAvail().x - links_width) * 0.5f);
-        ImGui::SetCursorPosX(links_left);
-        if (LauncherChip(Text(translator, anomaly::MessageId::LauncherUpdateQuark),
-                ImVec2(quark_width, row_height))) {
-            const std::wstring url(anomaly::launcher::kReleaseQuarkUrl);
-            ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-        }
-        ImGui::SameLine(0.0f, Scale(8.0f));
-        if (LauncherChip(Text(translator, anomaly::MessageId::LauncherUpdateBaidu),
-                ImVec2(baidu_width, row_height))) {
-            const std::wstring url(anomaly::launcher::kReleaseBaiduUrl);
-            ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-        }
-    }
-    // The padding no longer gives the bottom the room the top does not need, so the last row keeps a
-    // reserve of its own instead of sitting on the window's edge.
-    ImGui::Dummy(ImVec2(0.0f, Scale(10.0f)));
-    ImGui::EndPopup();
-    ImGui::PopStyleVar();
-}
-
-// The support buttons: the platforms' own artwork, side by side under one heading. Both open in the
-// browser; neither is a payment flow this window implements.
-void DrawSupportSettings(const anomaly::Translator& translator) {
-    if (g_graphics == nullptr) return;
-    const Graphics& graphics = *g_graphics;
-    ImGui::Spacing();
-    ImGui::Separator();
-    ImGui::Spacing();
-    ImGui::TextDisabled("%s", Text(translator, anomaly::MessageId::LauncherSectionSupport));
-    // The pair sits on one line at the section's own left edge, so it starts where the heading and
-    // every row above it start. Both draw in the same capsule, so the row needs no centring of its own.
-    SupportButton(graphics.sponsor, "##support-afdian",
-        Text(translator, anomaly::MessageId::LauncherSupportAfdian), kSponsorUrl);
-    ImGui::SameLine(0.0f, Scale(12.0f));
-    SupportButton(graphics.kofi, "##support-kofi",
-        Text(translator, anomaly::MessageId::LauncherSupportKofi), kKofiUrl);
-}
-
-// The about section closes the page: the project's own two addresses -- where its source lives, and
-// where the people using it gather -- side by side under one heading. Neither is a page this window
-// draws; both are handed to the shell, the way every other link here leaves the machine.
-void DrawAboutSettings(const anomaly::Translator& translator) {
-    ImGui::Spacing();
-    ImGui::Separator();
-    ImGui::Spacing();
-    ImGui::TextDisabled("%s", Text(translator, anomaly::MessageId::LauncherSectionAbout));
-    struct Address final {
-        anomaly::MessageId label;
-        const char* id;         // names the chip; the drawn caption is the label
-        std::string_view url;   // data, not copy -- a translated address leads nowhere
+        const auto discovered = anomaly::launcher::DiscoverLauncherConfiguration(
+            {preferred.game_directory, preferred.launcher_executable}, options);
+        return abc::launcher_ui::LauncherClientPaths{
+            discovered.game_directory, discovered.launcher_executable, false};
     };
-    constexpr std::array<Address, 2> addresses{{
-        {anomaly::MessageId::LauncherAboutGithub, "##about-github", kRepositoryUrl},
-        {anomaly::MessageId::LauncherAboutDiscord, "##about-discord", kDiscordUrl},
-    }};
-    const float row_height = ButtonHeight(40.0f);
-    for (std::size_t index = 0; index < addresses.size(); ++index) {
-        const Address& address = addresses[index];
-        const char* const label = Text(translator, address.label);
-        // The capsule is measured from its own caption rather than from a constant: the two names are
-        // the platforms' and are spelled the same way in both locales, but the padding around them
-        // belongs to this window and follows its scale.
-        const float width = ImGui::CalcTextSize(label).x + Scale(40.0f);
-        if (index > 0) ImGui::SameLine(0.0f, Scale(12.0f));
-        const std::string chip = std::string(label) + address.id;
-        if (LauncherChip(chip.c_str(), ImVec2(width, row_height))) {
-            const std::wstring url = Utf8Wide(address.url);
-            ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-        }
-        // The address itself, for the user who would rather copy it than follow it.
-        if (ImGui::IsItemHovered()) {
-            ImGui::SetTooltip("%.*s", static_cast<int>(address.url.size()), address.url.data());
-        }
-    }
-}
-
-void DrawSettingsMode(
-    HWND window, LauncherController& controller, const LauncherSnapshot& snapshot,
-    const anomaly::Translator& translator) {
-    const auto& theme = ue5mem::PlatformUiTheme();
-    // The page may outgrow the body -- theme, language, the mods page options and the startup
-    // settings together are taller than the canvas on a narrow window -- so it scrolls on its
-    // own, and its scrollbar appears only when it actually needs one.
-    ImGui::BeginChild("SettingsPage", ImVec2(0.0f, 0.0f), ImGuiChildFlags_None,
-        ImGuiWindowFlags_None);
-    ImGui::TextDisabled("%s",
-        Text(translator, anomaly::MessageId::LauncherSectionAppearance));
-    ImGui::AlignTextToFramePadding();
-    ImGui::TextUnformatted(Text(translator, anomaly::MessageId::LauncherSettingTheme));
-    // Naiwa leads the row because it is the shipped default and the only preset with a
-    // wallpaper of its own, so the segment a fresh launcher opens on is the first one.
-    // AnomalyHub is the shell's own dark palette and closes the row, the same order the
-    // in-game settings lists them in.
-    constexpr std::array<anomaly::PlatformUiPalette, 7> palettes{
-        anomaly::PlatformUiPalette::Naiwa,
-        anomaly::PlatformUiPalette::Moss,
-        anomaly::PlatformUiPalette::Aurora,
-        anomaly::PlatformUiPalette::Ember,
-        anomaly::PlatformUiPalette::Paper,
-        anomaly::PlatformUiPalette::AnomalyHub,
-        anomaly::PlatformUiPalette::Custom,
-    };
-    // The palette names are the in-game settings' own labels, already localized. The hub
-    // palette is a product name in both locales there, and is spelled the same way here.
-    const std::array<const char*, palettes.size()> theme_labels{
-        Text(translator, anomaly::MessageId::SettingsPaletteNaiwa),
-        Text(translator, anomaly::MessageId::SettingsPaletteMoss),
-        Text(translator, anomaly::MessageId::SettingsPaletteAurora),
-        Text(translator, anomaly::MessageId::SettingsPaletteEmber),
-        Text(translator, anomaly::MessageId::SettingsPalettePaper),
-        "AnomalyHub",
-        Text(translator, anomaly::MessageId::SettingsPaletteCustom)};
-    const anomaly::PlatformUiPalette current = snapshot.theme != nullptr
-        ? snapshot.theme->palette : anomaly::PlatformUiPalette::Naiwa;
-    int selected{};
-    for (std::size_t index = 0; index < palettes.size(); ++index) {
-        if (palettes[index] == current) {
-            selected = static_cast<int>(index);
-            break;
-        }
-    }
-    anomaly::glass::SegmentedOptions theme_options;
-    theme_options.height = 46.0f;
-    theme_options.padding_x = 26.0f;
-    theme_options.scale = g_launcher_dpi_scale;
-    theme_options.disabled_mask = snapshot.busy ? 0x7fU : 0U;
-    if (anomaly::glass::SegmentedControl(
-            "launcher-theme", theme_labels, selected, theme_options)) {
-        controller.SetLauncherTheme(palettes[static_cast<std::size_t>(selected)]);
-    }
-
-    // A palette of this window's own: the same five colours the in-game settings collect, stored with
-    // the launcher configuration and applied on the frame they change, so dragging one repaints the
-    // window instead of waiting for a reload.
-    if (current == anomaly::PlatformUiPalette::Custom) {
-        anomaly::PlatformUiCustomColors colors = snapshot.custom_colors;
-        bool changed{};
-        const auto color_row = [&](const char* id, const anomaly::MessageId label,
-                                   anomaly::PlatformUiColor& color) {
-            ImGui::AlignTextToFramePadding();
-            ImGui::TextUnformatted(Text(translator, label));
-            ImGui::SameLine(Scale(240.0f));
-            ImGui::SetNextItemWidth(Scale(180.0f));
-            std::array channels{color.red, color.green, color.blue};
-            if (ImGui::ColorEdit3(id, channels.data())) {
-                color = {channels[0], channels[1], channels[2], 1.0f};
-                changed = true;
-            }
-        };
-        color_row("##custom-accent", anomaly::MessageId::SettingsCustomAccent, colors.accent);
-        color_row("##custom-text", anomaly::MessageId::SettingsCustomText, colors.text);
-        color_row("##custom-surface", anomaly::MessageId::SettingsCustomWindowBackground,
-            colors.window_background);
-        color_row("##custom-child", anomaly::MessageId::SettingsCustomChildBackground,
-            colors.child_background);
-        color_row("##custom-border", anomaly::MessageId::SettingsCustomBorder, colors.border);
-        if (changed) controller.SetLauncherCustomColors(colors);
-    }
-
-    // The custom background, laid out the way the in-game settings lay theirs out: the label in the
-    // section's label column, then the enable switch, the picture picker and the fill mode on that
-    // row, and the veil over it on the next. Stickers are not part of this -- the theme layout
-    // editor authors those for both windows.
-    constexpr int background_disabled =
-        static_cast<int>(anomaly::PlatformUiBackgroundMode::Disabled);
-    constexpr int background_crop = static_cast<int>(anomaly::PlatformUiBackgroundMode::Crop);
-    const int background_mode = snapshot.theme != nullptr
-        ? static_cast<int>(snapshot.theme->layout.background.mode) : background_disabled;
-    ImGui::Spacing();
-    ImGui::AlignTextToFramePadding();
-    ImGui::TextUnformatted(Text(translator, anomaly::MessageId::SettingsBackgroundImage));
-    // The switch, the picker and the fill mode are one group, right-aligned on the section's edge, and
-    // every slider below spans exactly its width. The group's extent is measured rather than guessed
-    // -- the picker's label is localized, so its width is not a constant -- and the measurement is
-    // reused next frame, which keeps the rows stable instead of reflowing on every label change.
-    static float controls_width = Scale(380.0f);
-    const float right_edge = ImGui::GetContentRegionMax().x;
-    ImGui::SameLine(right_edge - controls_width - Scale(10.0f));
-    const float controls_left = ImGui::GetCursorScreenPos().x;
-    bool background_enabled = background_mode != background_disabled;
-    if (anomaly::glass::Switch("##launcher-background-enabled", &background_enabled)) {
-        controller.SetLauncherBackground(snapshot.artwork.background,
-            background_enabled ? (background_mode == background_disabled
-                ? background_crop : background_mode) : background_disabled);
-    }
-    ImGui::SameLine();
-    if (LauncherChip((std::string(Text(translator, anomaly::MessageId::SettingsBackgroundOpen)) +
-            "##launcher-background-open").c_str())) {
-        if (const auto picked = ChooseLauncherThemeImage(window, translator)) {
-            controller.SetLauncherBackground(*picked,
-                background_mode == background_disabled ? background_crop : background_mode);
-        }
-    }
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(Scale(200.0f));
-    const std::array<const char*, 3> background_modes{
-        Text(translator, anomaly::MessageId::SettingsBackgroundModeCenter),
-        Text(translator, anomaly::MessageId::SettingsBackgroundModeCrop),
-        Text(translator, anomaly::MessageId::SettingsBackgroundModeStretch)};
-    int background_mode_index = std::clamp(background_mode, 1, 3) - 1;
-    if (ImGui::Combo("##launcher-background-mode", &background_mode_index,
-            background_modes.data(), static_cast<int>(background_modes.size()))) {
-        controller.SetLauncherBackground(
-            snapshot.artwork.background, background_mode_index + 1);
-    }
-    controls_width = ImGui::GetItemRectMax().x - controls_left;
-    // The veil over that picture. The slider is the picture's transparency, not the veil's opacity:
-    // 100% is a wallpaper you can see, 0% is the plain surface with nothing behind it. The layout
-    // stores it the other way round (surfaceOpacity), so the value is flipped here.
-    ImGui::AlignTextToFramePadding();
-    ImGui::TextUnformatted(Text(translator, anomaly::MessageId::SettingsBackgroundVisibility));
-    ImGui::SameLine(right_edge - controls_width - Scale(10.0f));
-    // The veil's slider works the way the in-game one does: it shows a value the page holds, and the
-    // snapshot only becomes the truth again once the reload it asked for has landed. Committing per
-    // frame reloaded the theme (and decoded the wallpaper) under the pointer, and dropping the held
-    // value on release showed the old value for a frame -- the bounce.
-    static std::optional<float> held_opacity;
-    static bool held_committed{true};
-    static std::uint64_t held_version{};
-    const float applied_opacity = snapshot.theme != nullptr
-        ? snapshot.theme->layout.surface_opacity : 1.0f;
-    const std::uint64_t theme_version = snapshot.theme != nullptr ? snapshot.theme->version : 0;
-    if (held_opacity.has_value() && held_committed && theme_version != held_version) {
-        held_opacity.reset();  // the reload reported the value; follow the snapshot again
-    }
-    int transparency = static_cast<int>(std::lround((1.0f - std::clamp(
-        held_opacity.value_or(applied_opacity),
-        anomaly::kPlatformUiLayoutSurfaceOpacityMinimum, 1.0f)) * 100.0f));
-    // The thumb and percentage can change on every input tick. Give this row its own
-    // draw list so dragging it reuses the settings behind it, including their glass.
-    ImGui::BeginChild("BackgroundVisibilityControl", ImVec2(controls_width, ImGui::GetFrameHeight()),
-        ImGuiChildFlags_NavFlattened, ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollbar);
-    ImGui::SetNextItemWidth(controls_width);
-    if (anomaly::glass::SliderInt("##launcher-background-visible", &transparency, 0, 100, "%d%%")) {
-        held_opacity = 1.0f - static_cast<float>(transparency) / 100.0f;
-        held_committed = false;
-    }
-    // The release test the in-game settings use: the pointer has let go and the slider is no longer
-    // active, which is also true when the drag ends outside the track.
-    if (!held_committed && held_opacity.has_value() && !ImGui::IsItemActive() &&
-        !ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
-        held_committed = true;
-        held_version = theme_version;
-        controller.SetLauncherSurfaceOpacity(*held_opacity);
-    }
-    ImGui::EndChild();
-
-    // Language: the same three choices the in-game settings offer, but this one dresses the
-    // launcher alone and applies on the next frame.
-    ImGui::Spacing();
-    ImGui::Separator();
-    ImGui::Spacing();
-    ImGui::TextDisabled("%s", Text(translator, anomaly::MessageId::LauncherSectionLanguage));
-    ImGui::AlignTextToFramePadding();
-    ImGui::TextUnformatted(Text(translator, anomaly::MessageId::LauncherSettingLanguage));
-    constexpr std::array<anomaly::LanguagePreference, 3> languages{
-        anomaly::LanguagePreference::Auto,
-        anomaly::LanguagePreference::ZhCn,
-        anomaly::LanguagePreference::EnUs,
-    };
-    const std::array<const char*, languages.size()> language_labels{
-        Text(translator, anomaly::MessageId::SettingsAutomatic),
-        Text(translator, anomaly::MessageId::SettingsSimplifiedChinese),
-        Text(translator, anomaly::MessageId::SettingsEnglish)};
-    const auto current_language =
-        anomaly::ParseLanguagePreference(snapshot.language).preference;
-    int language_index{};
-    for (std::size_t index = 0; index < languages.size(); ++index) {
-        if (languages[index] == current_language) {
-            language_index = static_cast<int>(index);
-            break;
-        }
-    }
-    anomaly::glass::SegmentedOptions language_options;
-    language_options.height = 46.0f;
-    language_options.padding_x = 26.0f;
-    language_options.scale = g_launcher_dpi_scale;
-    if (anomaly::glass::SegmentedControl(
-            "launcher-language", language_labels, language_index, language_options)) {
-        controller.SetLanguage(languages[static_cast<std::size_t>(language_index)]);
-    }
-
-    ImGui::Spacing();
-    ImGui::Separator();
-    ImGui::Spacing();
-    ImGui::TextDisabled("%s", Text(translator, anomaly::MessageId::LauncherSectionPerformance));
-    ImGui::AlignTextToFramePadding();
-    ImGui::TextUnformatted(Text(translator, anomaly::MessageId::LauncherSettingFrameRateLimit));
-    const float rate_width = Scale(200.0f);
-    ImGui::SameLine(right_edge - rate_width - Scale(10.0f));
-    ImGui::SetNextItemWidth(rate_width);
-    const std::string rate_preview = std::to_string(snapshot.view.frame_rate_limit) + " FPS";
-    if (anomaly::glass::BeginCombo("##launcher-frame-rate", rate_preview.c_str())) {
-        for (const int rate : anomaly::launcher::kLauncherFrameRates) {
-            const bool selected_rate = rate == snapshot.view.frame_rate_limit;
-            const std::string label = std::to_string(rate) + " FPS";
-            if (ImGui::Selectable(label.c_str(), selected_rate)) controller.SetFrameRateLimit(rate);
-            if (selected_rate) ImGui::SetItemDefaultFocus();
-        }
-        ImGui::EndCombo();
-    }
-
-    // The mods page options. The grid is the view it opens with, and pagination is off until
-    // it is asked for, so the pager below only exists when this switch is on.
-    ImGui::Spacing();
-    ImGui::Separator();
-    ImGui::Spacing();
-    ImGui::TextDisabled("%s", Text(translator, anomaly::MessageId::LauncherSectionModsPage));
-    // One row: the switch and the page-size choice are the same setting, and the pair sits on the
-    // section's right edge like the controls above. The combo's width is fixed; the switch is measured
-    // after its first draw so the group's right edge lands exactly on that line.
-    ImGui::AlignTextToFramePadding();
-    ImGui::TextUnformatted(Text(translator, anomaly::MessageId::LauncherSettingPagination));
-    static float pagination_switch_width = Scale(52.0f);
-    const float page_size_width = Scale(200.0f);
-    ImGui::SameLine(right_edge - (pagination_switch_width +
-        ImGui::GetStyle().ItemSpacing.x + page_size_width) - Scale(10.0f));
-    bool pagination = snapshot.view.mods_pagination;
-    if (anomaly::glass::Switch("##launcher-pagination", &pagination)) {
-        controller.SetModsView(
-            snapshot.view.mods_grid, pagination, snapshot.view.mods_page_size);
-    }
-    pagination_switch_width = ImGui::GetItemRectSize().x;
-    ImGui::SameLine();
-    // A page size is a handful of choices rather than a range, so it is a combo: a slider with two
-    // hundred stops implied a precision nobody wants, and every stop between them was noise. The
-    // control stays live whether or not pagination is on -- using it stores the size and leaves the
-    // switch alone.
-    const auto& page_sizes = anomaly::launcher::kLauncherPageSizes;
-    std::array<std::string, anomaly::launcher::kLauncherPageSizes.size()> page_size_labels;
-    std::array<const char*, anomaly::launcher::kLauncherPageSizes.size()> page_size_items{};
-    int page_size_selected{};
-    for (std::size_t index = 0; index < page_sizes.size(); ++index) {
-        page_size_labels[index] = std::to_string(page_sizes[index]);
-        page_size_items[index] = page_size_labels[index].c_str();
-        if (page_sizes[index] == snapshot.view.mods_page_size)
-            page_size_selected = static_cast<int>(index);
-    }
-    ImGui::SetNextItemWidth(page_size_width);
-    if (ImGui::Combo("##mods-page-size", &page_size_selected, page_size_items.data(),
-            static_cast<int>(page_size_items.size()))) {
-        controller.SetModsView(snapshot.view.mods_grid, snapshot.view.mods_pagination,
-            page_sizes[static_cast<std::size_t>(page_size_selected)]);
-    }
-
-    DrawStartupSettings(controller, snapshot, translator);
-    DrawUpdateSettings(controller, snapshot, translator);
-    DrawSupportSettings(translator);
-    DrawAboutSettings(translator);
-
-    // The page reports the outcome of its own writes. Everything it can change is saved
-    // with the shared scope, so a failure is the only thing that has to be said out
-    // loud here; the success line is what tells the user the theme was stored rather
-    // than previewed.
-    if (snapshot.message_kind != MessageKind::Neutral &&
-        snapshot.message_scope == MessageScope::Both) {
-        const ImVec4 settings_ink = snapshot.message_kind == MessageKind::Error
-            ? ThemeColor(theme.danger)
-            : ThemeColor(theme.success);
-        const std::string settings_status = RenderMessage(translator, snapshot.message);
-        ImGui::PushTextWrapPos();
-        ImGui::TextColored(settings_ink, "%s", settings_status.c_str());
-        ImGui::PopTextWrapPos();
-    }
-    ImGui::EndChild();
-}
-
-// The native caption is gone, so the launcher draws its own: a drag band holding
-// the window title, then the minimise and close controls the frame used to own.
-// Nothing here paints a background, so the wallpaper and the stickers show
-// through the caption exactly as they do behind the rest of the window.
-void DrawLauncherTitleBar(Graphics& graphics) {
-    const auto& theme = ue5mem::PlatformUiTheme();
-    const float height = Scale(64.0f);
-    // The marks are narrower than the caption is tall. At the full height the two of
-    // them sat a whole caption apart, which read as two unrelated buttons rather than
-    // as one pair.
-    const float button_width = Scale(44.0f);
-    // Everything in the caption sits a couple of pixels below true centre: with a
-    // mark this large, an exactly centred band reads as if it is crowding the top
-    // edge.
-    const float nudge = Scale(3.0f);
-    const float width = ImGui::GetContentRegionAvail().x;
-    // The app mark and its name belong to the caption now. They are drawn straight
-    // onto the window list rather than laid out, so they occupy no space and the
-    // drag band still runs the full width behind them.
-    {
-        ImDrawList* const caption = ImGui::GetWindowDrawList();
-        const ImVec2 origin = ImGui::GetCursorScreenPos();
-        float label_x = origin.x + Scale(12.0f);
-        if (graphics.logo != nullptr) {
-            const float mark = Scale(48.0f);
-            caption->AddImage(
-                static_cast<ImTextureID>(
-                    reinterpret_cast<std::uintptr_t>(graphics.logo.Get())),
-                ImVec2(label_x, origin.y + (height - mark) * 0.5f + nudge),
-                ImVec2(label_x + mark, origin.y + (height + mark) * 0.5f + nudge));
-            label_x += mark + Scale(12.0f);
-        }
-        // The caption draws its own size rather than the atlas default, which is
-        // baked for body text and reads as too small next to a mark this size.
-        const float title_size = Scale(28.0f);
-        caption->AddText(ImGui::GetFont(), title_size,
-            ImVec2(label_x, origin.y + (height - title_size) * 0.5f + nudge),
-            ImGui::ColorConvertFloat4ToU32(ThemeColor(theme.text)),
-            "AnomalyLauncher");
-    }
-
-    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0.0f, 0.0f));
-    // No frame at all: the caption floats over the wallpaper, and a box around a
-    // button that only shows a glyph is visual noise.
-    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);
-    ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
-    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
-    ImGui::PushStyleColor(ImGuiCol_Text, ThemeColor(theme.text));
-    // The two caption marks are invisible items, so they draw their own feedback. It is
-    // the mark itself that changes -- it turns white under the pointer -- because a
-    // filled rectangle behind it reads as a button in a bar that has no other buttons.
-    const auto caption_ink = [&theme]() {
-        return ImGui::ColorConvertFloat4ToU32(ImGui::IsItemHovered()
-            ? ImVec4(1.0f, 1.0f, 1.0f, 1.0f)
-            : ThemeColor(theme.text));
-    };
-    // The pair sits a little in from the right edge instead of flush against it.
-    const float caption_margin = Scale(10.0f);
-    ImGui::InvisibleButton("##launcher-drag",
-        ImVec2((std::max)(1.0f, width - button_width * 2.0f - caption_margin), height));
-    // The window is moved by hand instead of handing the press to the system drag
-    // loop. WM_NCLBUTTONDOWN runs a modal loop that swallows the matching release,
-    // which leaves ImGui holding a pressed item forever and silently kills every
-    // button in the window from then on.
-    //
-    // The maths is deliberately absolute rather than per-frame: accumulating
-    // MouseDelta feeds the window's own movement back into the next delta, since
-    // moving the window moves the cursor relative to it, and the result jitters.
-    // The screen cursor and the window origin captured at drag start have no such
-    // feedback.
-    // Drag state kept between frames: the screen cursor and the window origin
-    // captured when the drag started, so the position is absolute rather than
-    // accumulated frame by frame.
-    static bool drag_active = false;
-    static POINT drag_cursor{};
-    static POINT drag_window{};
-    if (ImGui::IsItemActivated()) {
-        drag_cursor = POINT{};
-        drag_window = POINT{};
-        if (ImGuiViewport* const viewport = ImGui::GetMainViewport()) {
-            if (const HWND handle = static_cast<HWND>(viewport->PlatformHandleRaw)) {
-                RECT rect{};
-                drag_active = GetCursorPos(&drag_cursor) != FALSE
-                    && GetWindowRect(handle, &rect) != FALSE;
-                if (drag_active) {
-                    drag_window.x = rect.left;
-                    drag_window.y = rect.top;
-                }
-            }
-        }
-    }
-    if (drag_active && ImGui::IsItemActive()) {
-        POINT cursor{};
-        if (GetCursorPos(&cursor) != FALSE) {
-            if (ImGuiViewport* const viewport = ImGui::GetMainViewport()) {
-                if (const HWND handle = static_cast<HWND>(viewport->PlatformHandleRaw)) {
-                    static_cast<void>(SetWindowPos(handle, nullptr,
-                        drag_window.x + (cursor.x - drag_cursor.x),
-                        drag_window.y + (cursor.y - drag_cursor.y),
-                        0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE));
-                }
-            }
-        }
-    }
-    if (!ImGui::IsItemActive()) drag_active = false;
-    ImGui::SameLine();
-    ImGui::InvisibleButton("##launcher-minimize", ImVec2(button_width, height));
-    const ImVec2 minimize_min = ImGui::GetItemRectMin();
-    const ImVec2 minimize_max = ImGui::GetItemRectMax();
-    const ImVec2 minimize_center((minimize_min.x + minimize_max.x) * 0.5f,
-        (minimize_min.y + minimize_max.y) * 0.5f);
-    ImGui::GetWindowDrawList()->AddLine(
-        ImVec2(minimize_center.x - Scale(9.0f), minimize_center.y),
-        ImVec2(minimize_center.x + Scale(9.0f), minimize_center.y),
-        caption_ink(), Scale(2.4f));
-    if (ImGui::IsItemDeactivated() && ImGui::IsItemHovered()) {
-        if (ImGuiViewport* const viewport = ImGui::GetMainViewport()) {
-            if (const HWND handle = static_cast<HWND>(viewport->PlatformHandleRaw)) {
-                static_cast<void>(ShowWindow(handle, SW_MINIMIZE));
-            }
-        }
-    }
-    ImGui::SameLine();
-    ImGui::InvisibleButton("##launcher-close", ImVec2(button_width, height));
-    const ImVec2 close_min = ImGui::GetItemRectMin();
-    const ImVec2 close_max = ImGui::GetItemRectMax();
-    const ImVec2 close_center((close_min.x + close_max.x) * 0.5f,
-        (close_min.y + close_max.y) * 0.5f);
-    const ImU32 close_ink = caption_ink();
-    ImGui::GetWindowDrawList()->AddLine(
-        ImVec2(close_center.x - Scale(9.0f), close_center.y - Scale(9.0f)),
-        ImVec2(close_center.x + Scale(9.0f), close_center.y + Scale(9.0f)),
-        close_ink, Scale(2.4f));
-    ImGui::GetWindowDrawList()->AddLine(
-        ImVec2(close_center.x - Scale(9.0f), close_center.y + Scale(9.0f)),
-        ImVec2(close_center.x + Scale(9.0f), close_center.y - Scale(9.0f)),
-        close_ink, Scale(2.4f));
-    if (ImGui::IsItemDeactivated() && ImGui::IsItemHovered()) {
-        if (ImGuiViewport* const viewport = ImGui::GetMainViewport()) {
-            if (const HWND handle = static_cast<HWND>(viewport->PlatformHandleRaw)) {
-                static_cast<void>(PostMessageW(handle, WM_CLOSE, 0, 0));
-            }
-        }
-    }
-    ImGui::PopStyleColor(3);
-    ImGui::PopStyleVar(2);
-}
-
-int DrawLauncher(
-    HWND window, Graphics& graphics, LauncherController& controller, LauncherMode& mode) {
-    // Runs every frame whatever page is showing: a game that starts after this window is up has to appear
-    // in the list without the user pressing anything, and the poll throttles itself to one scan every couple
-    // of seconds on the worker thread.
-    controller.PollProcesses();
-    // A preference the user changed is written once the worker is free, so the settings page
-    // needs no save button and a slider drag costs one write.
-    controller.FlushSettings();
-    // The update check this launch owes, if it owes one: it runs on the worker and reports into
-    // the settings page, so nothing pops up over the page the user is reading.
-    controller.AutoCheckUpdates();
-    const LauncherSnapshot snapshot = controller.Snapshot();
-    // The update has replaced the image this window was drawn by and started the new one. This
-    // window closes rather than outliving the file it was loaded from, and so that the two
-    // launchers never write the same configuration at the same time.
-    if (snapshot.restart_pending) {
-        static bool close_posted{};
-        if (!close_posted) {
-            close_posted = true;
-            PostMessageW(window, WM_CLOSE, 0, 0);
-        }
-    }
-    // The language is applied here rather than at start-up only: switching it on the settings page
-    // repaints this frame, and the window title follows. The reference below is taken after the
-    // swap, so every page draws with the catalog that is in hand.
-    {
-        const auto wanted = anomaly::ParseLanguagePreference(snapshot.language).preference;
-        if (wanted != g_translator_language &&
-            LoadLauncherCatalog(wanted, ExecutableDirectory() / L"Anomaly" / L"locales" / L"host")) {
-            SetWindowTextW(window,
-                Utf8Wide(g_translator.load()->Text(anomaly::MessageId::LauncherWindowTitle)).c_str());
-        }
-    }
-    const auto frame_translator = g_translator.load();
-    const anomaly::Translator& translator = *frame_translator;
-    ApplyLauncherTheme(snapshot.theme, snapshot.custom_colors);
-    // Reuse the first asynchronously loaded theme before presenting it. Later
-    // theme changes must not move a window the user may already have positioned.
-    if (graphics.theme_version == 0 && snapshot.theme != nullptr) {
-        AdjustLauncherStartupPosition(window, snapshot.theme->palette);
-    }
-    UploadLauncherTheme(graphics, snapshot.theme);
-    const ImGuiIO& io = ImGui::GetIO();
-    // The root window is the shell canvas, pushed down by the transparent band above it: the band is
-    // window, not canvas, so a sticker drawn past the top edge lands there instead of being cut.
-    const float band_top = Scale(kLauncherBandTop);
-    ImGui::SetNextWindowPos(ImVec2(0.0f, band_top));
-    ImGui::SetNextWindowSize(ImVec2(io.DisplaySize.x, io.DisplaySize.y - band_top));
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
-    ImGui::Begin(
-        "AnomalyLauncherRoot", nullptr,
-        ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
-            ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoSavedSettings |
-            ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse |
-            ImGuiWindowFlags_NoBringToFrontOnFocus);
-    const ImVec2 root_origin = ImGui::GetWindowPos();
-    const ImVec2 root_size = ImGui::GetWindowSize();
-    DrawLauncherThemeImages(graphics, snapshot.theme, root_origin, root_size, false);
-    anomaly::glass::CaptureBackdrop(ImGui::GetWindowDrawList());
-    DrawLauncherTitleBar(graphics);
-    DrawModes(controller, snapshot, mode, translator);
-    // The body is one frosted card inset from the canvas edge, so the wallpaper
-    // and the stickers stay visible around it and refract through it.
-    {
-        const ImVec2 card_min(root_origin.x + Scale(14.0f), ImGui::GetCursorScreenPos().y);
-        const ImVec2 card_max(root_origin.x + root_size.x - Scale(14.0f),
-            root_origin.y + root_size.y - Scale(14.0f));
-        anomaly::glass::SurfaceOptions card;
-        card.variant = anomaly::glass::Variant::Regular;
-        card.rounding = Scale(20.0f);
-        card.scale = g_launcher_dpi_scale;
-        // The pane is the one surface that refracts the wallpaper, so it keeps the lens; its glow is
-        // switched off, because a glow around a shape this large only reads as a box in the corner.
-        card.shadow = false;
-        anomaly::glass::DrawSurface(ImGui::GetWindowDrawList(), card_min, card_max, card);
-        ImGui::SetCursorScreenPos(card_min);
-    }
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, Scale(20.0f, 18.0f));
-    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
-    ImGui::BeginChild(
-        "LauncherBody", ImVec2(root_size.x - Scale(28.0f), -Scale(14.0f)),
-        ImGuiChildFlags_AlwaysUseWindowPadding, ImGuiWindowFlags_NoScrollbar);
-    if (mode == LauncherMode::Launch) {
-        DrawLaunchMode(window, controller, snapshot, translator);
-    } else if (mode == LauncherMode::Mods) {
-        DrawModMode(window, controller, snapshot, translator, root_origin, root_size);
-    } else {
-        DrawSettingsMode(window, controller, snapshot, translator);
-    }
-    ImGui::EndChild();
-    ImGui::PopStyleColor();
-    ImGui::PopStyleVar();
-    DrawLauncherThemeImages(graphics, snapshot.theme, root_origin, root_size, true);
-    // The update prompt is drawn last, on the root window: an update check runs in the background, so
-    // the question it ends in has to reach the user on whatever page they are reading -- and drawing it
-    // after the page keeps the dialog the last window created in the frame, which is what puts it in
-    // front of the page's own child windows instead of behind them.
-    DrawUpdatePrompt(controller, snapshot, translator);
-    ImGui::End();
-    ImGui::PopStyleVar();
-    return snapshot.view.frame_rate_limit;
-}
-
-bool IsLauncherInteraction(const UINT message) noexcept {
-    return (message >= WM_MOUSEFIRST && message <= WM_MOUSELAST) ||
-        (message >= WM_KEYFIRST && message <= WM_KEYLAST) ||
-        message == WM_MOUSELEAVE || message == WM_SETFOCUS || message == WM_KILLFOCUS ||
-        message == WM_SIZE || message == WM_DPICHANGED || message == WM_PAINT;
-}
-
-// Both a frame deadline and new window messages can wake the UI thread. Process input
-// immediately even at the idle cadence, then recheck the active limit before drawing.
-void WaitForLauncherFrame(HANDLE timer, const std::chrono::steady_clock::duration remaining) {
-    using namespace std::chrono;
-    if (timer != nullptr) {
-        LARGE_INTEGER due{};
-        due.QuadPart = -ceil<duration<long long, std::ratio<1, 10000000>>>(remaining).count();
-        if (SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) {
-            MsgWaitForMultipleObjectsEx(1, &timer, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
-            return;
-        }
-    }
-    MsgWaitForMultipleObjectsEx(0, nullptr, static_cast<DWORD>(ceil<milliseconds>(remaining).count()),
-        QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+    return spec;
 }
 
 }  // namespace
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR command_line, int) {
-    static_cast<void>(SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2));
-    const auto administrator = EnsureAdministrator(command_line);
-    if (!administrator.run_current_process) return administrator.exit_code;
-
-    int argument_count{};
-    LPWSTR* arguments = CommandLineToArgvW(GetCommandLineW(), &argument_count);
-    DWORD parent_process{};
-    if (arguments != nullptr) {
-        if (argument_count == 3 && std::wstring_view(arguments[1]) == L"--wait-for-update") {
-            wchar_t* end{};
-            parent_process = wcstoul(arguments[2], &end, 10);
-            if (end == arguments[2] || *end != L'\0' || parent_process == GetCurrentProcessId()) {
-                LocalFree(arguments);
-                return ERROR_INVALID_PARAMETER;
-            }
-        }
-        LocalFree(arguments);
-    }
-    if (parent_process != 0) {
-        const HANDLE parent = OpenProcess(SYNCHRONIZE, FALSE, parent_process);
-        if (parent != nullptr) {
-            const DWORD waited = WaitForSingleObject(parent, 60000);
-            CloseHandle(parent);
-            if (waited != WAIT_OBJECT_0) return ERROR_TIMEOUT;
-        } else if (GetLastError() != ERROR_INVALID_PARAMETER) {
-            return static_cast<int>(GetLastError());
-        }
-    }
-
-    // The release directory also contains the proxy payload named dwmapi.dll.
-    // Pin the system module before ImGui's delay imports are resolved.
-    const HMODULE system_dwmapi = LoadSystemDwmapi();
-    if (system_dwmapi == nullptr) return static_cast<int>(GetLastError());
-
-    const std::filesystem::path runtime_root = ExecutableDirectory() / L"Anomaly";
-    // The launcher's own settings live in this ini: it is the file this process reads at start-up,
-    // so a language or hotkey change written here is what the next launch sees.
-    const std::filesystem::path settings_path = runtime_root / L"anomaly.ini";
-    const std::filesystem::path locale_directory = runtime_root / L"locales" / L"host";
-    const ue5mem::AnalyzerConfig config = ue5mem::AnalyzerConfig::Load(settings_path);
-    if (!LoadLauncherCatalog(config.platform_language, locale_directory)) {
+    const std::filesystem::path payload_root = ExecutableDirectory();
+    const std::filesystem::path runtime_root = payload_root / L"Anomaly";
+    const ue5mem::AnalyzerConfig config = ue5mem::AnalyzerConfig::Load(runtime_root / L"anomaly.ini");
+    if (!LoadLauncherCatalog(config.platform_language, runtime_root / L"locales" / L"host")) {
         return ERROR_RESOURCE_DATA_NOT_FOUND;
     }
-    // The category names are data, not translated text, so they are read once and do not change with
-    // the language: the table holds every language and the page picks one at draw time.
     LoadLauncherModGroupNames();
 
-    const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-    WNDCLASSEXW window_class{
-        .cbSize = sizeof(window_class),
-        .style = CS_CLASSDC,
-        .lpfnWndProc = WindowProc,
-        .hInstance = instance,
-        .hIcon = LoadIconW(instance, MAKEINTRESOURCEW(kIconResourceId)),
-        .hCursor = LoadCursorW(nullptr, IDC_ARROW),
-        .lpszClassName = L"AnomalyLauncherWindow",
-        .hIconSm = LoadIconW(instance, MAKEINTRESOURCEW(kIconResourceId)),
+    auto ext_controller = std::make_shared<LauncherController>(payload_root);
+    auto ext_graphics = std::make_shared<Graphics>();
+    g_graphics = ext_graphics.get();
+
+    const auto initial_translator = g_translator.load();
+    abc::launcher_ui::LauncherAppSpec spec;
+    spec.window_title = L"AnomalyLauncher";
+    spec.runtime_directory_name = L"Anomaly";
+    spec.ini_relative_path = L"anomaly.ini";
+    spec.default_theme = "naiwa";
+    spec.default_close_after_attach = false;
+    spec.default_skip_official_launcher = true;
+    spec.default_frame_rate = anomaly::launcher::kLauncherDefaultFrameRate;
+    spec.frame_rate_presets = {
+        anomaly::launcher::kLauncherFrameRates.begin(),
+        anomaly::launcher::kLauncherFrameRates.end()};
+    spec.repository_url = std::string(kRepositoryUrl);
+    spec.discord_url = std::string(kDiscordUrl);
+    spec.require_administrator = true;
+    spec.show_official_launcher_path = true;
+    spec.show_inject_running_button = true;
+    spec.show_close_after_attach_toggle = false;
+    spec.direct_launch_wait_and_attach = false;
+    spec.enable_release_updates = true;
+    spec.enable_telemetry = true;
+    spec.extra_icons = {0xeb9f};
+    spec.load_config = &LoadAnomalyAbcConfig;
+    spec.save_config = &SaveAnomalyAbcConfig;
+    spec.extract_update_links = [](
+        const std::string&,
+        const anomaly::Translator& translator) -> std::vector<abc::launcher_ui::LauncherExternalLink> {
+        return {
+            {std::string(Text(translator, anomaly::MessageId::LauncherUpdateQuark)),
+             WideUtf8(std::wstring(anomaly::launcher::kReleaseQuarkUrl))},
+            {std::string(Text(translator, anomaly::MessageId::LauncherUpdateBaidu)),
+             WideUtf8(std::wstring(anomaly::launcher::kReleaseBaiduUrl))},
+        };
     };
-    if (RegisterClassExW(&window_class) == 0) return 1;
-    const std::wstring window_title = Utf8Wide(
-        g_translator.load()->Text(anomaly::MessageId::LauncherWindowTitle));
-    g_launcher_dpi_scale = DpiScale(GetDpiForSystem());
-    // WS_OVERLAPPEDWINDOW cannot be used here: it carries a caption, and removing
-    // the frame from the client area with WM_NCCALCSIZE does not stop the window
-    // from owning one, so the native title bar comes straight back. A popup has no
-    // caption to begin with; WS_EX_APPWINDOW keeps the taskbar entry that a plain
-    // popup would lose, and the placement is computed because a popup ignores
-    // CW_USEDEFAULT.
-    // The window is the shell canvas plus the transparent band above it, where the launcher's own
-    // sticker overhangs; the bands beside it are gone, so the width is the canvas width.
-    const int window_width = static_cast<int>(Scale(kLauncherCanvasWidth));
-    const int window_height = static_cast<int>(Scale(kLauncherCanvasHeight) +
-        Scale(kLauncherBandTop));
-    const int window_x = (GetSystemMetrics(SM_CXSCREEN) - window_width) / 2;
-    const int window_y = (GetSystemMetrics(SM_CYSCREEN) - window_height) / 2;
-    // WS_EX_NOREDIRECTIONBITMAP stops the window from painting a background of its
-    // own, so the composition visual is the only thing that reaches the screen and
-    // whatever the shell leaves untouched stays transparent, which is how the window's
-    // rounded corners are made.
-    const HWND window = CreateWindowExW(
-        WS_EX_APPWINDOW | WS_EX_NOREDIRECTIONBITMAP,
-        window_class.lpszClassName, window_title.c_str(),
-        WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX,
-        window_x, window_y, window_width, window_height,
-        nullptr, nullptr, instance, nullptr);
-    if (window == nullptr) {
-        UnregisterClassW(window_class.lpszClassName, instance);
-        return 2;
-    }
+    spec.primary_launch_mode_label = std::string(
+        Text(*initial_translator, anomaly::MessageId::LauncherModeLiveAttach));
 
-    Graphics graphics;
-    g_graphics = &graphics;
-    if (!CreateGraphics(window, graphics)) {
-        DestroyWindow(window);
-        UnregisterClassW(window_class.lpszClassName, instance);
-        g_graphics = nullptr;
-        return 3;
-    }
-    IMGUI_CHECKVERSION();
-    ImGui::CreateContext();
-    // The launcher owns its whole surface, so it bakes only what it draws: one type
-    // scale, its eight icons, an atlas no taller than the glyphs need, and none of the
-    // symbol blocks plugin copy draws from. The host keeps its own ladder of sizes, the
-    // whole icon range and those blocks for the in-game windows.
-    static_cast<void>(ue5mem::ConfigurePlatformUiFontAtlas(runtime_root,
-        ue5mem::PlatformUiFontBake{
-            .scales = kLauncherFontScales, .icons = kLauncherIcons, .tight_atlas = true,
-            .symbol_blocks = false}));
-    g_launcher_dpi_scale = DpiScale(GetDpiForWindow(window));
-    ApplyLauncherDpiScale();
-    ImGuiIO& io = ImGui::GetIO();
-    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
-    io.ConfigNavCursorVisibleAuto = false;
-    io.ConfigNavEscapeClearFocusWindow = true;
-    io.IniFilename = nullptr;
-    if (!ImGui_ImplWin32_Init(window) ||
-        !ImGui_ImplDX11_Init(graphics.device.Get(), graphics.context.Get())) {
-        ImGui::DestroyContext();
-        graphics = {};
-        DestroyWindow(window);
-        UnregisterClassW(window_class.lpszClassName, instance);
-        g_graphics = nullptr;
-        return 4;
-    }
-    // Losing the glass renderer only costs the effect; every surface keeps a
-    // solid fallback.
-    // The launcher is a desktop window, not an overlay: its composition carries
-    // real alpha, and its material stays neutral rather than palette-tinted.
-    static_cast<void>(anomaly::glass::InitializeRenderer(
-        graphics.device.Get(), graphics.context.Get(), false));
-    // Upload the font atlas now rather than on the first frame, so what it costs
-    // besides its texture can be released before the window is shown. The launcher
-    // owns its device for its lifetime and never adds another font, so it keeps
-    // neither the texture pixels nor the font files.
-    static_cast<void>(ImGui_ImplDX11_CreateDeviceObjects());
-    ue5mem::ReleasePlatformUiFontAtlas(ue5mem::PlatformUiFontRetention::Minimal);
-    ApplyLauncherDpiScale();
-    graphics.logo = LoadEmbeddedTexture(graphics, kLogoResourceId);
-    graphics.mod_placeholder = LoadEmbeddedTexture(graphics, kModPlaceholderResourceId,
-        &graphics.mod_placeholder_width, &graphics.mod_placeholder_height);
-    graphics.sponsor = LoadEmbeddedTexture(graphics, kSponsorResourceId);
-    graphics.kofi = LoadEmbeddedTexture(graphics, kKofiResourceId);
-    LauncherController controller(ExecutableDirectory());
-    LauncherMode mode = LauncherMode::Launch;
+    spec.clients.push_back(MakeAnomalyClientSpec(
+        anomaly::launcher::NteClient::MainlandChina, "cn", "CN", payload_root));
+    spec.clients.push_back(MakeAnomalyClientSpec(
+        anomaly::launcher::NteClient::Global, "global", "Global", payload_root));
 
-    bool running = true;
-    bool window_shown = false;
-    using Clock = std::chrono::steady_clock;
-    const HANDLE frame_timer = CreateWaitableTimerExW(nullptr, nullptr,
-        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_MODIFY_STATE | SYNCHRONIZE);
-    auto previous_frame = Clock::now();
-    constexpr auto interaction_tail = std::chrono::milliseconds(500);
-    auto active_until = previous_frame + interaction_tail;
-    int frame_rate_limit = anomaly::launcher::kLauncherDefaultFrameRate;
-    LauncherDrawing drawing;
-    while (running) {
-        MSG message{};
-        while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
-            if (IsLauncherInteraction(message.message)) active_until = Clock::now() + interaction_tail;
-            TranslateMessage(&message);
-            DispatchMessageW(&message);
-            if (message.message == WM_QUIT) running = false;
-        }
-        if (!running) break;
-        if (g_launcher_dpi_changed) ApplyLauncherDpiScale();
-        if (IsIconic(window)) {
-            MsgWaitForMultipleObjectsEx(0, nullptr, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
-            continue;
-        }
-        const auto now = Clock::now();
-        const auto period = now < active_until
-            ? std::chrono::nanoseconds(1'000'000'000 / frame_rate_limit)
-            : std::chrono::milliseconds(125);
-        const auto due = previous_frame + period;
-        if (window_shown && now < due) {
-            WaitForLauncherFrame(frame_timer, due - now);
-            continue;
-        }
-        // Anchor successive frames to the deadline so timer jitter does not
-        // accumulate. Start a fresh cadence after a missed frame or restore.
-        previous_frame = window_shown && now - due < period ? due : now;
-        ImGui_ImplDX11_NewFrame();
-        ImGui_ImplWin32_NewFrame();
-        ImGui::NewFrame();
-        frame_rate_limit = DrawLauncher(window, graphics, controller, mode);
-        if (ImGui::IsAnyMouseDown()) active_until = now + interaction_tail;
-        ImGui::Render();
-        ImDrawData* const data = ImGui::GetDrawData();
-        anomaly::glass::PrepareDrawData(data, /*retain_desktop_layer=*/true);
-        // DirectComposition retains the last present. Keep ticking input, animations and worker
-        // results at the configured cadence, and submit only when their visible output changes.
-        const int first_change = drawing.Compare(*data, graphics.redraw_required);
-        if (first_change >= 0) {
-            auto damage = drawing.Render(graphics, *data, first_change);
-            DXGI_PRESENT_PARAMETERS update{};
-            if (damage) {
-                update.DirtyRectsCount = 1;
-                update.pDirtyRects = &*damage;
-            }
-            const HRESULT presented = graphics.swap_chain->Present1(0, 0, &update);
-            graphics.redraw_required = presented != S_OK;
-        }
-        if (!window_shown) {
-            // The window stays hidden until a themed frame has been presented. It has no
-            // redirection bitmap, so until the composition visual holds a frame the
-            // desktop is looking at an empty window; and the theme arrives from a worker
-            // thread, so the earliest frames are drawn against the palette's defaults.
-            // Showing at that point is the flash that used to come before the launcher.
-            // A theme that never arrives is not a reason to stay hidden, so a snapshot
-            // without one shows the window too.
-            const LauncherSnapshot frame = controller.Snapshot();
-            if (frame.theme == nullptr || graphics.theme_version != 0) {
-                window_shown = true;
-                ShowWindow(window, SW_SHOWDEFAULT);
-            }
-        }
-    }
+    spec.draw_settings_footer = [ext_graphics](const abc::launcher_ui::LauncherTabContext& ctx) {
+        g_launcher_dpi_scale = ctx.dpi_scale;
+        EnsureAnomalyExtensionTextures(*ext_graphics, ctx.device, ctx.context);
+        if (ctx.translator == nullptr) return;
+        const auto& tr = *ctx.translator;
+        ImGui::Spacing();
+        ImGui::Separator();
+        ImGui::Spacing();
+        ImGui::TextDisabled("%s", Text(tr, anomaly::MessageId::LauncherSectionSupport));
+        SupportButton(ext_graphics->sponsor, "##support-afdian",
+            Text(tr, anomaly::MessageId::LauncherSupportAfdian), kSponsorUrl);
+        ImGui::SameLine(0.0f, Scale(12.0f));
+        SupportButton(ext_graphics->kofi, "##support-kofi",
+            Text(tr, anomaly::MessageId::LauncherSupportKofi), kKofiUrl);
+    };
 
-    if (frame_timer != nullptr) CloseHandle(frame_timer);
-    anomaly::glass::ShutdownRenderer();
-    ImGui_ImplDX11_Shutdown();
-    ImGui_ImplWin32_Shutdown();
-    ImGui::DestroyContext();
+    spec.extra_launch_modes.push_back({
+        .id = "proxy",
+        .label = std::string(Text(*initial_translator, anomaly::MessageId::LauncherModeProxyInstall)),
+        .draw = [ext_controller, ext_graphics](const abc::launcher_ui::LauncherTabContext& ctx) {
+            g_launcher_dpi_scale = ctx.dpi_scale;
+            EnsureAnomalyExtensionTextures(*ext_graphics, ctx.device, ctx.context);
+            SyncAnomalyExtensionClient(*ext_controller, ctx);
+            ext_controller->FlushSettings();
+            const LauncherSnapshot snap = ext_controller->Snapshot();
+            if (ctx.translator == nullptr) return;
+            DrawProxyMode(*ext_controller, snap, *ctx.translator);
+        },
+    });
+
+    spec.extra_tabs.push_back({
+        .id = "mods",
+        .label = std::string(Text(*initial_translator, anomaly::MessageId::LauncherModeMods)),
+        .draw = {},
+        .draw_with_context = [ext_controller, ext_graphics](const abc::launcher_ui::LauncherTabContext& ctx) {
+            g_launcher_dpi_scale = ctx.dpi_scale;
+            EnsureAnomalyExtensionTextures(*ext_graphics, ctx.device, ctx.context);
+            SyncAnomalyExtensionClient(*ext_controller, ctx);
+            ext_controller->FlushSettings();
+            const LauncherSnapshot snap = ext_controller->Snapshot();
+            if (ctx.translator == nullptr) return;
+            const ImVec2 canvas_min(0.0f, Scale(kLauncherBandTop));
+            const ImVec2 canvas_size(
+                ImGui::GetIO().DisplaySize.x,
+                ImGui::GetIO().DisplaySize.y - Scale(kLauncherBandTop));
+            DrawModMode(ctx.window, *ext_controller, snap, *ctx.translator, canvas_min, canvas_size);
+        },
+    });
+
+    spec.on_window_message = [ext_graphics](HWND, UINT message, WPARAM, LPARAM) -> bool {
+        if (message == WM_DESTROY) {
+            ext_graphics->mod_placeholder.Reset();
+            ext_graphics->sponsor.Reset();
+            ext_graphics->kofi.Reset();
+            ext_graphics->device.Reset();
+            ext_graphics->context.Reset();
+            g_graphics = nullptr;
+        }
+        return false;
+    };
+
+    const int exit_code = abc::launcher_ui::RunLauncherApp(instance, command_line, std::move(spec));
     g_graphics = nullptr;
-    graphics = {};
-    DestroyWindow(window);
-    UnregisterClassW(window_class.lpszClassName, instance);
-    if (SUCCEEDED(com)) CoUninitialize();
-    return 0;
+    ext_graphics->mod_placeholder.Reset();
+    ext_graphics->sponsor.Reset();
+    ext_graphics->kofi.Reset();
+    ext_graphics->device.Reset();
+    ext_graphics->context.Reset();
+    return exit_code;
 }

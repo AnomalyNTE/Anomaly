@@ -785,6 +785,7 @@ target_compile_options(anomaly_core PRIVATE /W4 /permissive- /EHsc /utf-8)
 # function-local static guards. These targets initialize their process-scoped
 # local statics on the lifecycle thread before publishing concurrent services.
 set(ANOMALY_MANUAL_MAP_TLS_FREE_TARGETS
+    abc_core_host
     abc_ui_materials abc_render_shader_bytecode
     anomaly_blake3
     anomaly_core
@@ -798,7 +799,8 @@ foreach(target IN LISTS ANOMALY_MANUAL_MAP_TLS_FREE_TARGETS)
 endforeach()
 target_link_libraries(
     anomaly_core PRIVATE
-    abc_render_common abc_render_dx11 abc_render_dx12
+    abc_core_host
+    abc_render abc_render_dx11 abc_render_dx12
     bcrypt
     anomaly_telemetry
     ue5mem_core anomaly_runtime_kernel anomaly_imgui anomaly_minhook_backend anomaly_ui_service
@@ -873,11 +875,13 @@ add_executable(anomaly_cli apps/cli/main.cpp)
 set_target_properties(anomaly_cli PROPERTIES OUTPUT_NAME "anomaly-cli")
 target_compile_definitions(anomaly_cli PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(anomaly_cli PRIVATE /W4 /permissive- /EHsc)
+target_link_libraries(anomaly_cli PRIVATE abc_cli_tools)
 
 add_executable(anomaly_inspect apps/cli/inspect_main.cpp)
 set_target_properties(anomaly_inspect PROPERTIES OUTPUT_NAME "anomaly-inspect")
 target_compile_definitions(anomaly_inspect PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(anomaly_inspect PRIVATE /W4 /permissive- /EHsc)
+target_link_libraries(anomaly_inspect PRIVATE abc_cli_tools)
 
 add_executable(anomaly-profile apps/profile_tool/main.cpp)
 target_include_directories(anomaly-profile PRIVATE include)
@@ -891,8 +895,7 @@ set_target_properties(anomaly-plugin PROPERTIES OUTPUT_NAME "anomaly-plugin")
 target_include_directories(anomaly-plugin PRIVATE include)
 target_compile_definitions(anomaly-plugin PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(anomaly-plugin PRIVATE /W4 /permissive- /EHsc)
-target_link_libraries(anomaly-plugin PRIVATE
-    anomaly_plugin_manifest anomaly_plugin_package anomaly_artifact_bundle bcrypt)
+target_link_libraries(anomaly-plugin PRIVATE abc_cli_tools anomaly_plugin_manifest)
 
 add_executable(anomaly_abi_snapshot apps/abi_snapshot/main.cpp)
 set_target_properties(anomaly_abi_snapshot PROPERTIES OUTPUT_NAME "anomaly-abi-snapshot")
@@ -906,7 +909,7 @@ set_target_properties(anomaly_injector PROPERTIES OUTPUT_NAME "anomaly-inject")
 target_include_directories(anomaly_injector PRIVATE include)
 target_compile_definitions(anomaly_injector PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(anomaly_injector PRIVATE /W4 /permissive- /EHsc)
-target_link_libraries(anomaly_injector PRIVATE anomaly_manual_map)
+target_link_libraries(anomaly_injector PRIVATE abc_cli_tools)
 
 add_executable(anomaly_test_host apps/test_host/main.cpp)
 set_target_properties(anomaly_test_host PROPERTIES OUTPUT_NAME "anomaly-test-host")
@@ -1078,6 +1081,7 @@ target_compile_definitions(
 target_compile_options(anomaly_launcher PRIVATE /W4 /permissive- /EHsc)
 target_link_options(anomaly_launcher PRIVATE /MANIFESTUAC:NO /DELAYLOAD:dwmapi.dll)
 target_link_libraries(anomaly_launcher PRIVATE
+    abc_launcher_ui
     anomaly_telemetry
     anomaly_config anomaly_imgui anomaly_launcher_configuration anomaly_launcher_proxy
     anomaly_launcher_release anomaly_manual_map
