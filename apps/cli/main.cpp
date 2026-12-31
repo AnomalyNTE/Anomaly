@@ -5,7 +5,7 @@ int wmain(int argc, wchar_t** argv) {
     spec.tool_name = "anomaly-cli";
     spec.brand_name = "Anomaly";
     spec.pipe_prefix = L"Anomaly";
-    spec.game_executable = "HT-Win64-Shipping.exe";
+    spec.game_executable = "HTGame.exe";
     spec.include_ue_commands = true;
     spec.include_pak_commands = true;
     return abc::cli::RunDiagnosticCli(argc, argv, spec);

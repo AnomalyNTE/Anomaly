@@ -2,6 +2,10 @@
 function Get-AnomalySbomDependencies([string]$Component) {
     $all = @(
         [pscustomobject]@{
+            Id = 'SPDXRef-Dependency-abcframework'; Name = 'ABCFramework'; Version = '1.1.1'
+            License = 'AGPL-3.0-only'; Source = 'https://github.com/DetourWorks/ABCFramework'
+        },
+        [pscustomobject]@{
             Id = 'SPDXRef-Dependency-imgui'; Name = 'Dear ImGui'; Version = '1.91.9b'
             License = 'MIT'; Source = 'https://github.com/ocornut/imgui/tree/v1.91.9b'
         },

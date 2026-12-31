@@ -618,7 +618,7 @@ target_link_libraries(anomaly_launcher_release INTERFACE abc_launcher)
 
 add_library(anomaly_plugin_manifest STATIC src/plugin/plugin_service_extension_policy.cpp)
 target_include_directories(anomaly_plugin_manifest PUBLIC include)
-target_link_libraries(anomaly_plugin_manifest PUBLIC abc_engine_ue5 abc_plugin_host PRIVATE abc_tls_free_compile_options)
+target_link_libraries(anomaly_plugin_manifest PUBLIC abc_engine_ue5 abc_plugin_host)
 target_compile_options(anomaly_plugin_manifest PRIVATE /W4 /permissive- /EHsc /utf-8)
 
 add_library(anomaly_plugin_profile INTERFACE)

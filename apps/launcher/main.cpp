@@ -3075,7 +3075,8 @@ void LauncherRefreshMods(
             bool all_disabled = true;
             std::error_code scan;
             for (const auto& file : std::filesystem::recursive_directory_iterator(folder, scan)) {
-                if (!file.is_regular_file(scan)) continue;
+                scan.clear();
+                if (!file.is_regular_file(scan) || scan) continue;
                 const std::string inner = LauncherNarrow(file.path().filename());
                 std::string lower = inner;
                 std::transform(lower.begin(), lower.end(), lower.begin(),
@@ -3083,11 +3084,13 @@ void LauncherRefreshMods(
                 const bool container = lower.ends_with(".anomod") || lower.ends_with(".pak") || lower.ends_with(".utoc") ||
                     lower.ends_with(".ucas");
                 const bool disabled = lower.ends_with(".disabled");
-                if (container || disabled) has_container = has_container || container || disabled;
+                if (container || disabled) has_container = true;
                 if (container) all_disabled = false;
                 LauncherFindModCover(entry, file.path());
                 ++entry.files;
-                entry.bytes += file.file_size(scan);
+                scan.clear();
+                const auto size = file.file_size(scan);
+                if (!scan) entry.bytes += size;
             }
             if (has_container) entry.enabled = entry.enabled && !all_disabled;
         }
@@ -3558,6 +3561,16 @@ public:
         std::scoped_lock lock(mutex_);
         return std::exchange(result_, {});
     }
+    void Shutdown() noexcept {
+        shutting_down_.store(true);
+        {
+            std::scoped_lock lock(mutex_);
+            for (auto& item : pending_) item.on_complete = {};
+        }
+        worker_.request_stop();
+        wake_.notify_all();
+        if (worker_.joinable()) worker_.join();
+    }
 private:
     void Run(std::stop_token stop) {
         for (;;) {
@@ -3600,7 +3613,9 @@ private:
                 result_ = std::move(result);
                 if (pending_.empty()) saving_ = false;
             }
-            if (request.on_complete) request.on_complete();
+            if (!stop.stop_requested() && !shutting_down_.load() && request.on_complete) {
+                request.on_complete();
+            }
         }
     }
     std::mutex mutex_;
@@ -3608,6 +3623,7 @@ private:
     std::deque<Request> pending_;
     std::optional<Result> result_;
     std::atomic<bool> saving_{};
+    std::atomic<bool> shutting_down_{};
     std::jthread worker_{[this](std::stop_token stop) { Run(stop); }};
 };
 
@@ -6206,36 +6222,40 @@ void DrawModsMode(
             catalog, displayed_revision, request_redraw});
         awaiting = true;
     };
-    if (auto result = updates.Take(); result && result->request == revision) {
-        awaiting = false;
-        if (result->directory != directory) {
-            directory = result->directory;
-            page = 0;
-            grid_path.clear();
-            selected_names.clear();
-            pending_bulk_uninstall.clear();
-            group_collapsed.clear();
-            scroll_to_top = true;
+    if (auto result = updates.Take()) {
+        if (result->failed && result->directory == directory) {
+            import_message = Text(translator, anomaly::MessageId::SettingsSaveFailed);
         }
-        if (result->settings.is_object()) {
-            mod_settings = RefreshLauncherModSettings(snapshot, true, &result->settings);
-            displayed_revision = result->catalog_revision;
-            if (result->switches) {
-                for (auto& entry : mods) {
-                    const auto key = anomaly::NormalizePakModKey(LauncherModStateKey(entry));
-                    if (const auto it = result->switches->find(key); it != result->switches->end()) entry.enabled = it->second;
+        if (result->request == revision) {
+            awaiting = false;
+            if (result->directory != directory) {
+                directory = result->directory;
+                page = 0;
+                grid_path.clear();
+                selected_names.clear();
+                pending_bulk_uninstall.clear();
+                group_collapsed.clear();
+                scroll_to_top = true;
+            }
+            if (result->settings.is_object()) {
+                mod_settings = RefreshLauncherModSettings(snapshot, true, &result->settings);
+                displayed_revision = result->catalog_revision;
+                if (result->switches) {
+                    for (auto& entry : mods) {
+                        const auto key = anomaly::NormalizePakModKey(LauncherModStateKey(entry));
+                        if (const auto it = result->switches->find(key); it != result->switches->end()) entry.enabled = it->second;
+                    }
+                    initial_loaded = true;
+                    last_refresh = ImGui::GetTime();
+                } else {
+                    mods = std::move(result->rows);
+                    apply_rows();
                 }
+            } else {
                 initial_loaded = true;
                 last_refresh = ImGui::GetTime();
-            } else {
-                mods = std::move(result->rows);
-                apply_rows();
             }
-        } else {
-            initial_loaded = true;
-            last_refresh = ImGui::GetTime();
         }
-        if (result->failed) import_message = Text(translator, anomaly::MessageId::SettingsSaveFailed);
     }
     const bool refresh_requested = std::exchange(g_mods_refresh_requested, false);
     if (refresh_requested || !refreshed ||
@@ -7302,7 +7322,7 @@ abc::launcher_ui::LauncherClientSpec MakeAnomalyClientSpec(
     abc::launcher_ui::LauncherClientSpec spec;
     spec.key = std::move(key);
     spec.label = std::move(label);
-    spec.game_executable = L"HT-Win64-Shipping.exe";
+    spec.game_executable = L"HTGame.exe";
     spec.launcher_executable = client == anomaly::launcher::NteClient::Global
         ? L"NTEGlobalLauncher.exe" : L"NTELauncher.exe";
     spec.discover_paths = [client, payload_root, launcher_exe = spec.launcher_executable](
@@ -7335,6 +7355,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR command_line, int) {
 
     auto ext_controller = std::make_shared<LauncherController>(payload_root);
     auto ext_graphics = std::make_shared<Graphics>();
+    auto ui_alive = std::make_shared<std::atomic<bool>>(true);
     g_graphics = ext_graphics.get();
 
     const auto initial_translator = g_translator.load();
@@ -7413,7 +7434,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR command_line, int) {
         .id = "mods",
         .label = std::string(Text(*initial_translator, anomaly::MessageId::LauncherModeMods)),
         .draw = {},
-        .draw_with_context = [ext_controller, ext_graphics](const abc::launcher_ui::LauncherTabContext& ctx) {
+        .draw_with_context = [ext_controller, ext_graphics, ui_alive](const abc::launcher_ui::LauncherTabContext& ctx) {
             g_launcher_dpi_scale = ctx.dpi_scale;
             EnsureAnomalyExtensionTextures(*ext_graphics, ctx.device, ctx.context);
             SyncAnomalyExtensionClient(*ext_controller, ctx);
@@ -7424,13 +7445,20 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR command_line, int) {
             const ImVec2 canvas_size(
                 ImGui::GetIO().DisplaySize.x,
                 ImGui::GetIO().DisplaySize.y - Scale(kLauncherBandTop));
+            std::function<void()> safe_redraw;
+            if (ctx.request_redraw) {
+                safe_redraw = [alive = ui_alive, cb = ctx.request_redraw] {
+                    if (alive->load(std::memory_order_acquire)) cb();
+                };
+            }
             DrawModMode(ctx.window, *ext_controller, snap, *ctx.translator, canvas_min, canvas_size,
-                ctx.request_redraw);
+                safe_redraw);
         },
     });
 
-    spec.on_window_message = [ext_graphics](HWND, UINT message, WPARAM, LPARAM) -> bool {
+    spec.on_window_message = [ext_graphics, ui_alive](HWND, UINT message, WPARAM, LPARAM) -> bool {
         if (message == WM_DESTROY) {
+            ui_alive->store(false, std::memory_order_release);
             ext_graphics->mod_placeholder.Reset();
             ext_graphics->sponsor.Reset();
             ext_graphics->kofi.Reset();
@@ -7442,6 +7470,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR command_line, int) {
     };
 
     const int exit_code = abc::launcher_ui::RunLauncherApp(instance, command_line, std::move(spec));
+    ui_alive->store(false, std::memory_order_release);
+    ModUpdates().Shutdown();
     g_graphics = nullptr;
     ext_graphics->mod_placeholder.Reset();
     ext_graphics->sponsor.Reset();

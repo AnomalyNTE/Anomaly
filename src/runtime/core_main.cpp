@@ -56,6 +56,7 @@ struct AnomalyProcessState final {
     std::optional<bool> pak_compatibility_mode;
     std::shared_ptr<anomaly::Ue5PakBinding> pak_binding = std::make_shared<anomaly::Ue5PakBinding>();
     std::vector<HMODULE> host_payloads;
+    std::vector<std::wstring> host_payload_keys;
 };
 
 struct AnomalySessionState final {
@@ -230,7 +231,7 @@ void LoadHostPayloads(const abc::CoreHostContext& context) {
         return;
     }
 
-    std::vector<std::wstring> seen;
+    auto& seen = g_process_state.host_payload_keys;
     for (const auto& candidate : candidates) {
         std::error_code error;
         if (!std::filesystem::is_regular_file(candidate, error)) {
