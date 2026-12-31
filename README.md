@@ -6,6 +6,10 @@
 
 **稳定、灵活、开放的《异环》插件平台**
 
+<p align="center">
+  由 <a href="https://github.com/DetourWorks/ABCFramework"><strong>ABCFramework</strong></a> 强力驱动
+</p>
+
 <a href="https://discord.gg/tfeh8QQ9Vy"><img src="https://img.shields.io/badge/Discord-Join%20the%20community-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="Join the Anomaly Discord" /></a>
 
 <p align="center">
@@ -22,6 +26,7 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/DetourWorks/ABCFramework"><img src="https://img.shields.io/badge/Powered%20by-ABCFramework-7C3AED" alt="Powered by ABCFramework" /></a>
   <img src="https://img.shields.io/badge/platform-Windows%20x64-0078D6?logo=windows" alt="Platform" />
   <img src="https://img.shields.io/badge/C%2B%2B-20-00599C?logo=cplusplus" alt="C++20" />
   <img src="https://img.shields.io/badge/plugin%20ABI-v1-success" alt="Plugin ABI v1" />
@@ -234,6 +239,7 @@
 
 Anomaly 使用了以下优秀的开源项目（完整许可见 [`NOTICE`](NOTICE) 与 `third_party/licenses/`）：
 
+- **核心框架**：[ABCFramework](https://github.com/DetourWorks/ABCFramework) — 跨引擎插件平台核心框架
 - **界面与基础库**：[Dear ImGui](https://github.com/ocornut/imgui)、[MinHook](https://github.com/TsudaKageyu/minhook)（含 HDE32/64）、[nlohmann/json](https://github.com/nlohmann/json)、[JSON schema validator](https://github.com/pboettch/json-schema-validator)、[BLAKE3](https://github.com/BLAKE3-team/BLAKE3)、[miniz](https://github.com/richgel999/miniz)、[Noto Sans CJK](https://github.com/notofonts/noto-cjk)
 - **音频解码与输出**：[miniaudio](https://github.com/mackron/miniaudio)、[RtAudio](https://github.com/thestk/rtaudio)（含 ASIO SDK）、[Monkey's Audio SDK](https://www.monkeysaudio.com/)、[dsd2pcm](https://github.com/GiangLH/dsd2pcm)
 - **压缩包处理**：[libarchive](https://github.com/libarchive/libarchive)、[XZ Utils liblzma](https://github.com/tukaani-project/xz)、[zlib](https://zlib.net/)

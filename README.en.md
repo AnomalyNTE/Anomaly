@@ -6,6 +6,10 @@
 
 **A stable, flexible, and open plugin platform for Neverness to Everness (NTE)**
 
+<p align="center">
+  Powered by <a href="https://github.com/DetourWorks/ABCFramework"><strong>ABCFramework</strong></a>
+</p>
+
 <a href="https://discord.gg/tfeh8QQ9Vy"><img src="https://img.shields.io/badge/Discord-Join%20the%20community-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="Join the Anomaly Discord" /></a>
 
 <p align="center">
@@ -22,6 +26,7 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/DetourWorks/ABCFramework"><img src="https://img.shields.io/badge/Powered%20by-ABCFramework-7C3AED" alt="Powered by ABCFramework" /></a>
   <img src="https://img.shields.io/badge/platform-Windows%20x64-0078D6?logo=windows" alt="Platform" />
   <img src="https://img.shields.io/badge/C%2B%2B-20-00599C?logo=cplusplus" alt="C++20" />
   <img src="https://img.shields.io/badge/plugin%20ABI-v1-success" alt="Plugin ABI v1" />
@@ -234,6 +239,7 @@ If Anomaly helps you out, you can support ongoing development here:
 
 Anomaly builds on these open-source projects (full license texts in [`NOTICE`](NOTICE) and `third_party/licenses/`):
 
+- **Core framework**: [ABCFramework](https://github.com/DetourWorks/ABCFramework) — cross-engine plugin platform core framework
 - **UI & core**: [Dear ImGui](https://github.com/ocornut/imgui), [MinHook](https://github.com/TsudaKageyu/minhook) (with HDE32/64), [nlohmann/json](https://github.com/nlohmann/json), [JSON schema validator](https://github.com/pboettch/json-schema-validator), [BLAKE3](https://github.com/BLAKE3-team/BLAKE3), [miniz](https://github.com/richgel999/miniz), [Noto Sans CJK](https://github.com/notofonts/noto-cjk)
 - **Audio & decoding**: [miniaudio](https://github.com/mackron/miniaudio), [RtAudio](https://github.com/thestk/rtaudio) (with ASIO SDK), [Monkey's Audio SDK](https://www.monkeysaudio.com/), [dsd2pcm](https://github.com/GiangLH/dsd2pcm)
 - **Archives**: [libarchive](https://github.com/libarchive/libarchive), [XZ Utils liblzma](https://github.com/tukaani-project/xz), [zlib](https://zlib.net/)
