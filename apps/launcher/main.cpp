@@ -2560,13 +2560,17 @@ void LoadLauncherModGroupNames() {
 // Decoding an image (WIC) and creating its D3D11 texture happen on the render thread; doing that
 // for a whole page at once stutters. One image per frame keeps the UI smooth.
 int g_decode_budget{1};
+bool g_decode_pending{};
 
 const LauncherModIconCache* LauncherModIcon(const LauncherModEntry& entry) {
     if (g_graphics == nullptr || entry.cover.empty()) return nullptr;
     const auto cached = g_mod_icons.find(entry.cover);
     if (cached != g_mod_icons.end() && cached->second.stamp == entry.cover_stamp)
         return &cached->second;
-    if (g_decode_budget <= 0) return nullptr;
+    if (g_decode_budget <= 0) {
+        g_decode_pending = true;
+        return nullptr;
+    }
     --g_decode_budget;
     auto& value = g_mod_icons[entry.cover];
     value.stamp = entry.cover_stamp;
@@ -3065,8 +3069,8 @@ void LauncherRefreshMods(
         entry.path = folder;
         entry.directory = true;
         entry.enabled = LauncherStripDisabled(entry.name) == entry.name;
+        // Single pass per mod folder: determine disabled state, cover image, file count, and size.
         {
-            // A folder counts as disabled when every container inside carries the marker.
             bool has_container = false;
             bool all_disabled = true;
             std::error_code scan;
@@ -3081,29 +3085,23 @@ void LauncherRefreshMods(
                 const bool disabled = lower.ends_with(".disabled");
                 if (container || disabled) has_container = has_container || container || disabled;
                 if (container) all_disabled = false;
+                LauncherFindModCover(entry, file.path());
+                ++entry.files;
+                entry.bytes += file.file_size(scan);
             }
             if (has_container) entry.enabled = entry.enabled && !all_disabled;
         }
         entry.icon_path = folder;
         LauncherReadModJson(folder, entry);
         LauncherReadModNotes(entry);
-        if (entry.author.empty() || entry.display_name.empty()) {
-            const auto source = LauncherReadModSource(folder);
-            if (entry.author.empty()) entry.author = source.author;
-            if (entry.display_name.empty()) entry.display_name = source.display_name;
-        }
+        const auto source = LauncherReadModSource(folder);
+        if (entry.author.empty()) entry.author = source.author;
+        if (entry.display_name.empty()) entry.display_name = source.display_name;
         if (!entry.custom_name.empty()) entry.display_name = entry.custom_name;
         // Mods installed from the browse page have no mod.json; their source record still knows
         // the GameBanana id, which is enough to offer the "来源" button.
-        const auto source = LauncherReadModSource(folder);
         if (entry.link.empty() && !source.mod_id.empty())
             entry.link = "https://gamebanana.com/mods/" + source.mod_id;
-        for (const auto& file : std::filesystem::recursive_directory_iterator(folder, error)) {
-            if (!file.is_regular_file(error)) continue;
-            LauncherFindModCover(entry, file.path());
-            ++entry.files;
-            entry.bytes += file.file_size(error);
-        }
         mods.push_back(std::move(entry));
     }
     for (const auto& group : loose) {
@@ -3544,6 +3542,7 @@ public:
         std::vector<LauncherModEntry> entries;
         std::shared_ptr<anomaly::PakModCatalogCache> catalog;
         std::uint64_t displayed_revision{};
+        std::function<void()> on_complete;
     };
 
     void Submit(Request request) {
@@ -3595,10 +3594,13 @@ private:
                     result.catalog_revision = cache.Revision();
                 }
             } catch (...) { result.failed = true; }
-            std::scoped_lock lock(mutex_);
-            result.failed |= result_ && result_->failed && result_->directory == result.directory;
-            result_ = std::move(result);
-            if (pending_.empty()) saving_ = false;
+            {
+                std::scoped_lock lock(mutex_);
+                result.failed |= result_ && result_->failed && result_->directory == result.directory;
+                result_ = std::move(result);
+                if (pending_.empty()) saving_ = false;
+            }
+            if (request.on_complete) request.on_complete();
         }
     }
     std::mutex mutex_;
@@ -6082,7 +6084,7 @@ bool BeginLauncherModSettingsPopup(const char* title,
 void DrawModsMode(
     HWND window, LauncherController& controller, const LauncherSnapshot& snapshot,
     const anomaly::Translator& translator, const ImVec2 canvas_min, const ImVec2 canvas_size,
-    const bool by_folder) {
+    const bool by_folder, const std::function<void()>& request_redraw) {
     (void)window;
     static std::vector<LauncherModEntry> mods;
     static bool refreshed{};
@@ -6135,9 +6137,11 @@ void DrawModsMode(
     // One image per frame keeps a list smooth; a grid shows a screen of cards at once, so it
     // decodes a few of them per frame and the covers appear within the first few frames.
     g_decode_budget = view.mods_grid ? 3 : 1;
+    g_decode_pending = false;
     static std::uint64_t revision{}, displayed_revision{};
     static std::shared_ptr<anomaly::PakModCatalogCache> catalog;
     static bool awaiting{};
+    static bool initial_loaded{};
     auto& updates = ModUpdates();
     const auto apply_rows = [&] {
         for (auto& entry : mods) {
@@ -6147,11 +6151,11 @@ void DrawModsMode(
                 entry.remote_version = found->second;
         }
         refreshed = true;
+        initial_loaded = true;
         last_refresh = ImGui::GetTime();
     };
     const auto refresh_mods = [&] {
         ++revision;
-        awaiting = false;
         nlohmann::json settings;
         try {
             settings = LauncherPakSettings(snapshot);
@@ -6163,8 +6167,12 @@ void DrawModsMode(
         }
         const auto next_directory = settings.is_object() ? LauncherModsDirectory(snapshot, &settings)
                                                        : std::filesystem::path{};
-        if (cached_game != snapshot.game_directory || cached_client != snapshot.selected_client ||
-            directory != next_directory) {
+        const bool target_changed =
+            cached_game != snapshot.game_directory || cached_client != snapshot.selected_client ||
+            directory != next_directory;
+        if (target_changed) {
+            mods.clear();
+            initial_loaded = false;
             page = 0;
             grid_path.clear();
             selected_names.clear();
@@ -6177,29 +6185,39 @@ void DrawModsMode(
         cached_game = snapshot.game_directory;
         cached_client = snapshot.selected_client;
         directory = next_directory;
+        refreshed = true;
         if (directory.empty()) {
             mods.clear();
-            refreshed = true;
+            awaiting = false;
+            initial_loaded = true;
             last_refresh = ImGui::GetTime();
             return;
         }
-        // Hand the populated index to the writer. A synchronous view change starts
-        // a fresh cache, so the UI never reads one in use by a background request.
+        // Scan asynchronously on the ModUpdates worker so first tab open never stalls the UI thread.
         catalog = std::make_shared<anomaly::PakModCatalogCache>();
-        LauncherRefreshMods(snapshot, mods, &settings, catalog.get());
-        displayed_revision = catalog->Revision();
-        apply_rows();
+        displayed_revision = 0;
+        updates.Submit({revision, snapshot, directory, mod_settings.compatibility, false, {},
+            catalog, displayed_revision, request_redraw});
+        awaiting = true;
     };
     const auto submit = [&](std::vector<LauncherModEntry> entries, bool enabled) {
         if (!entries.empty()) import_message.clear();
         updates.Submit({++revision, snapshot, directory, mod_settings.compatibility, enabled, std::move(entries),
-            catalog, displayed_revision});
+            catalog, displayed_revision, request_redraw});
         awaiting = true;
     };
     if (auto result = updates.Take(); result && result->request == revision) {
         awaiting = false;
-        if (result->directory != directory || !result->settings.is_object()) refreshed = false;
-        else {
+        if (result->directory != directory) {
+            directory = result->directory;
+            page = 0;
+            grid_path.clear();
+            selected_names.clear();
+            pending_bulk_uninstall.clear();
+            group_collapsed.clear();
+            scroll_to_top = true;
+        }
+        if (result->settings.is_object()) {
             mod_settings = RefreshLauncherModSettings(snapshot, true, &result->settings);
             displayed_revision = result->catalog_revision;
             if (result->switches) {
@@ -6207,11 +6225,15 @@ void DrawModsMode(
                     const auto key = anomaly::NormalizePakModKey(LauncherModStateKey(entry));
                     if (const auto it = result->switches->find(key); it != result->switches->end()) entry.enabled = it->second;
                 }
+                initial_loaded = true;
                 last_refresh = ImGui::GetTime();
             } else {
                 mods = std::move(result->rows);
                 apply_rows();
             }
+        } else {
+            initial_loaded = true;
+            last_refresh = ImGui::GetTime();
         }
         if (result->failed) import_message = Text(translator, anomaly::MessageId::SettingsSaveFailed);
     }
@@ -6365,7 +6387,10 @@ void DrawModsMode(
         scroll_to_top = true;
     }
     if (mods.empty()) {
-        ImGui::TextDisabled("%s", Text(translator, anomaly::MessageId::LauncherModsEmpty));
+        ImGui::TextDisabled("%s", Text(translator,
+            awaiting && !initial_loaded
+                ? anomaly::MessageId::LauncherStatusScanningLocal
+                : anomaly::MessageId::LauncherModsEmpty));
         return;
     }
 
@@ -7039,6 +7064,7 @@ void DrawModsMode(
         notes_groups.DrawReset();
         ImGui::EndPopup();
     }
+    if (g_decode_pending && request_redraw) request_redraw();
 }
 
 // The two controls in this window that leave the machine: they hand the address to the shell, which
@@ -7086,7 +7112,8 @@ bool SupportButton(const ComPtr<ID3D11ShaderResourceView>& texture, const char* 
 
 void DrawModMode(
     HWND window, LauncherController& controller, const LauncherSnapshot& snapshot,
-    const anomaly::Translator& translator, const ImVec2 canvas_min, const ImVec2 canvas_size) {
+    const anomaly::Translator& translator, const ImVec2 canvas_min, const ImVec2 canvas_size,
+    const std::function<void()>& request_redraw) {
     static int mod_mode = 0;
     const std::array<const char*, 2> labels{
         Text(translator, anomaly::MessageId::LauncherModeManage),
@@ -7169,7 +7196,7 @@ void DrawModMode(
     }
     if (!settings_error.empty()) ImGui::TextDisabled("%s", settings_error.c_str());
     if (ImGui::BeginChild(mod_mode == 0 ? "ModManagementContent" : "ModDownloadContent", ImVec2(0.0f, 0.0f))) {
-        if (mod_mode == 0) DrawModsMode(window, controller, snapshot, translator, canvas_min, canvas_size, by_folder);
+        if (mod_mode == 0) DrawModsMode(window, controller, snapshot, translator, canvas_min, canvas_size, by_folder, request_redraw);
         else DrawBrowseMode(window, controller, snapshot, translator);
     }
     ImGui::EndChild();
@@ -7397,7 +7424,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR command_line, int) {
             const ImVec2 canvas_size(
                 ImGui::GetIO().DisplaySize.x,
                 ImGui::GetIO().DisplaySize.y - Scale(kLauncherBandTop));
-            DrawModMode(ctx.window, *ext_controller, snap, *ctx.translator, canvas_min, canvas_size);
+            DrawModMode(ctx.window, *ext_controller, snap, *ctx.translator, canvas_min, canvas_size,
+                ctx.request_redraw);
         },
     });
 
