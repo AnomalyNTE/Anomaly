@@ -1,5 +1,5 @@
-// Status Bar: a liquid glass strip with frame rate, 1% low, clock, CPU load and clock
-// speed, memory load and GPU load.
+// Dual-style Status Bar. Adapted from b1ank's Status Bar 0.3.2 (AGPL-3.0-only).
+// Both renderers share a sampler, frame history and display settings.
 //
 // Threads: a sampler thread reads the system counters once a second, because a PDH
 // collection can take long enough to show up as a hitch on the game or render thread.
@@ -8,12 +8,16 @@
 #include "anomaly/sdk/cpp.hpp"
 #include "anomaly/sdk/localization.hpp"
 
+#include "bar.hpp"
+#include <nlohmann/json.hpp>
+
 #include <Windows.h>
 #include <pdh.h>
 #include <pdhmsg.h>
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -23,6 +27,7 @@
 #include <functional>
 #include <mutex>
 #include <new>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -39,19 +44,7 @@ namespace {
 using anomaly::sdk::StringView;
 using anomaly::sdk::Succeeded;
 
-// Material Symbols Rounded codepoints; assets/MaterialSymbolsStatusBar.ttf carries only these.
-constexpr char32_t kIconFps = 0xE26B;        // bar_chart
-constexpr char32_t kIconClock = 0xEFD6;      // schedule
-constexpr char32_t kIconMemory = 0xF7A3;     // memory_alt
-constexpr char32_t kIconCpu = 0xE322;        // memory (a chip)
-constexpr char32_t kIconFrequency = 0xF190;  // monitoring
-constexpr char32_t kIconGpu = 0xE30C;        // desktop_windows
-constexpr char32_t kIconPower = 0xEA0B;      // bolt
-constexpr char32_t kIconGpuClock = 0xE9E4;   // speed
-constexpr char32_t kIconTemperature = 0xE1FF;  // device_thermostat
-
-constexpr float kIconFontPixels = 18.0F;
-constexpr std::size_t kItemCount = 10;
+constexpr std::size_t kItemCount = 11;
 constexpr auto kSampleInterval = std::chrono::seconds(1);
 constexpr auto kPublishInterval = std::chrono::milliseconds(500);
 constexpr std::string_view kSettingsPath = "settings.txt";
@@ -75,13 +68,45 @@ constexpr std::array<std::string_view, kToggleCount> kToggleKeys{
 constexpr int kMinSpacing = 30;
 constexpr int kMaxSpacing = 200;
 
+constexpr auto kCompact = [] {
+    std::array<bool, kToggleCount> visible{};
+    for (const auto item : {kFps, kLow, kClock, kCpu, kGpu, kLogo}) visible[item] = true;
+    return visible;
+}();
+
+enum class Style { Glass, Classic };
+
 struct Settings final {
-    Position position{Position::TopCenter};
-    std::array<bool, kToggleCount> shown{
-        true, true, true, true, true, true, true, true, true, true, true, true};
+    Style style{Style::Classic};
+    Position position{Position::TopRight};
+    std::array<bool, kToggleCount> shown = kCompact;
+    int classic_dpi{85};
+    int glass_dpi{100};
     int spacing{100};
+    int size{15};
+    int opacity{58};
+    int margin{12};
+    int inset{9};
 
     bool operator==(const Settings&) const = default;
+};
+
+constexpr std::array kDpiPresets{70, 85, 100, 125, 150};
+
+// Preserve previous scale and layout values when saving preset or visibility changes.
+struct NumericSetting {
+    const char* key;
+    int Settings::*member;
+    int min, max;
+};
+constexpr NumericSetting numbers[]{
+    {"classic_dpi", &Settings::classic_dpi, 50, 200},
+    {"glass_dpi", &Settings::glass_dpi, 50, 200},
+    {"spacing", &Settings::spacing, kMinSpacing, kMaxSpacing},
+    {"size", &Settings::size, 10, 26},
+    {"opacity", &Settings::opacity, 0, 100},
+    {"margin", &Settings::margin, 0, 150},
+    {"inset", &Settings::inset, 0, 200}
 };
 
 // System readings; a negative value means the counter is unavailable.
@@ -347,25 +372,26 @@ private:
 struct Texts final {
     std::string window_title;
     std::string help;
+    std::string style, glass, classic, dpi;
+    std::array<std::string, kDpiPresets.size()> presets;
     std::string position;
     std::array<std::string, kPositionCount> positions;
-    std::string items;
-    std::string spacing;
+    std::string items, compact, all;
     std::array<std::string, kToggleCount> toggles;
     std::string overlay_missing;
-    std::string icons_missing;
 };
 
 struct Context final {
     const AnomalyUiServiceV1* ui{};
-    const AnomalyFontServiceV1* font{};
     const AnomalyTextureServiceV1* texture{};
+    const AnomalyFontServiceV1* font{};
+    AnomalyGenerationHandleV1 face{}, icon_font{}, mask{}, menu_highlight{};
     anomaly::sdk::Localizer localizer;
+    const AnomalyConfigServiceV1* config{};
     const AnomalyStorageServiceV1* storage{};
     Texts texts;
 
     // Resources requested in Start and released in Stop.
-    AnomalyGenerationHandleV1 icon_font{};
     AnomalyGenerationHandleV1 logo{};
 
     // Owned by on_draw (Render thread) only.
@@ -386,8 +412,16 @@ struct Context final {
 void BuildTexts(Texts& texts, const anomaly::sdk::Localizer& localizer) {
     texts.window_title = localizer.Label("window.title", "Status Bar", "status-bar");
     texts.help = localizer.Text("help",
-        "Closing this window keeps the status bar on screen; reopen it from the plugin "
+        "The bar stays visible when this window closes. Reopen it from the plugin "
         "list to change the settings.");
+    texts.dpi = localizer.Text("settings.dpi", "DPI scale");
+    for (std::size_t i = 0; i < kDpiPresets.size(); ++i) {
+        const auto percent = std::to_string(kDpiPresets[i]);
+        texts.presets[i] = percent + "%###dpi-" + percent;
+    }
+    texts.style = localizer.Text("settings.style", "Style");
+    texts.glass = localizer.Label("style.glass", "Liquid glass", "style-glass");
+    texts.classic = localizer.Label("style.classic", "Classic strip", "style-classic");
     texts.position = localizer.Text("settings.position", "Position");
     texts.positions[0] = localizer.Label("position.left", "Top left", "position-0");
     texts.positions[1] = localizer.Label("position.center", "Top center", "position-1");
@@ -395,8 +429,9 @@ void BuildTexts(Texts& texts, const anomaly::sdk::Localizer& localizer) {
     texts.positions[3] = localizer.Label("position.bottom_left", "Bottom left", "position-3");
     texts.positions[4] = localizer.Label("position.bottom_center", "Bottom center", "position-4");
     texts.positions[5] = localizer.Label("position.bottom_right", "Bottom right", "position-5");
-    texts.items = localizer.Text("settings.items", "Show");
-    texts.spacing = localizer.Label("settings.spacing", "Spacing (%)", "spacing");
+    texts.items = localizer.Text("settings.items", "Items");
+    texts.compact = localizer.Label("settings.compact", "Compact", "compact");
+    texts.all = localizer.Label("settings.all", "All", "all");
     texts.toggles[kFps] = localizer.Label("item.fps", "Frame rate", "fps");
     texts.toggles[kLow] = localizer.Label("item.low", "1% low", "low");
     texts.toggles[kClock] = localizer.Label("item.clock", "Clock", "clock");
@@ -408,18 +443,23 @@ void BuildTexts(Texts& texts, const anomaly::sdk::Localizer& localizer) {
     texts.toggles[kGpuClock] = localizer.Label("item.gpu_clock", "GPU clock speed", "gpu_clock");
     texts.toggles[kGpuTemperature] = localizer.Label("item.gpu_temperature", "GPU temperature", "gpu_temperature");
     texts.toggles[kGpuPower] = localizer.Label("item.gpu_power", "GPU power", "gpu_power");
-    texts.toggles[kLogo] = localizer.Label("item.logo", "Logo", "logo");
+    texts.toggles[kLogo] = localizer.Label("item.logo", "Anomaly logo", "logo");
     texts.overlay_missing = localizer.Text("status.overlay_missing",
         "This Anomaly runtime has no overlay drawing API: the status bar cannot be shown.");
-    texts.icons_missing = localizer.Text("status.icons_missing",
-        "The icon font did not load: this runtime has no icon glyph range, so only text "
-        "is shown.");
+
 }
 
 // settings.txt holds "key=value" lines: "position=0..5" and one "<toggle>=0|1" per item.
 // Unknown keys and bad values are ignored, so a damaged file falls back to the defaults.
 Settings ParseSettings(const std::string_view document) {
     Settings settings;
+    // Existing 0.3.2 documents have no style field and used liquid glass.
+    if (!document.empty() && !document.starts_with("style=") &&
+        document.find("\nstyle=") == std::string_view::npos) {
+        settings.style = Style::Glass;
+        settings.position = Position::TopCenter;
+        settings.shown.fill(true);
+    }
     std::size_t start = 0;
     while (start < document.size()) {
         std::size_t end = document.find('\n', start);
@@ -431,20 +471,22 @@ Settings ParseSettings(const std::string_view document) {
         if (equals == std::string_view::npos) continue;
         const std::string_view key = line.substr(0, equals);
         const std::string_view text = line.substr(equals + 1);
-        if (key == "spacing") {
-            int spacing = 0;
-            bool digits = !text.empty() && text.size() <= 3;
-            for (const char digit : text) {
-                if (digit < '0' || digit > '9') digits = false;
-                spacing = spacing * 10 + (digit - '0');
-            }
-            if (digits && spacing >= kMinSpacing && spacing <= kMaxSpacing) {
-                settings.spacing = spacing;
-            }
-            continue;
+        for (const auto& field : numbers) {
+            if (key != field.key) continue;
+            int value{};
+            const auto last = text.data() + text.size();
+            const auto [ptr, ec] = std::from_chars(text.data(), last, value);
+            if (ec == std::errc{} && ptr == last && value >= field.min && value <= field.max)
+                settings.*field.member = value;
+            break;
         }
         if (text.size() != 1) continue;
         const char value = text[0];
+        if (key == "style") {
+            if (value == '0') settings.style = Style::Glass;
+            if (value == '1') settings.style = Style::Classic;
+            continue;
+        }
         if (key == "position") {
             if (value >= '0' && value < '0' + kPositionCount) {
                 settings.position = static_cast<Position>(value - '0');
@@ -460,15 +502,74 @@ Settings ParseSettings(const std::string_view document) {
 }
 
 std::string FormatSettings(const Settings& settings) {
-    std::string document = "position=" + std::to_string(static_cast<int>(settings.position)) + "\n";
-    document += "spacing=" + std::to_string(settings.spacing) + "\n";
+    std::string document = settings.style == Style::Glass ? "style=0\n" : "style=1\n";
+    document += "position=" + std::to_string(static_cast<int>(settings.position)) + "\n";
+    for (const auto& field : numbers)
+        document += std::string(field.key) + "=" + std::to_string(settings.*field.member) + "\n";
     for (std::size_t index = 0; index < kToggleCount; ++index) {
         document += std::string(kToggleKeys[index]) + (settings.shown[index] ? "=1\n" : "=0\n");
     }
     return document;
 }
 
-Settings LoadSettings(const AnomalyStorageServiceV1* storage) {
+constexpr std::string_view kConfigId = "settings";
+constexpr std::uint32_t kConfigVersion = 1;
+
+AnomalyByteSpanV1 Bytes(std::string_view text) {
+    return {reinterpret_cast<const std::uint8_t*>(text.data()), text.size()};
+}
+
+std::string SettingsSchema() {
+    using Json = nlohmann::json;
+    auto properties = Json::object();
+    const auto integer = [&](const char* key, int low, int high) {
+        properties[key] = {{"type", "integer"}, {"minimum", low}, {"maximum", high}};
+    };
+    integer("style", 0, 1);
+    integer("position", 0, kPositionCount - 1);
+    for (const auto& field : numbers) integer(field.key, field.min, field.max);
+    for (const auto key : kToggleKeys) properties[key] = {{"type", "boolean"}};
+    auto required = Json::array();
+    for (const auto& [key, value] : properties.items()) required.push_back(key);
+    return Json{{"type", "object"}, {"properties", properties}, {"required", required},
+                {"additionalProperties", false}}.dump();
+}
+
+Settings LoadSettings(const Context& context) {
+    if (const auto* config = context.config) {
+        std::array<std::uint8_t, 4096> bytes{};
+        std::size_t size = bytes.size();
+        std::uint32_t version{};
+        const auto status = config->read(config->user, StringView(kConfigId), &version,
+                                          {bytes.data(), bytes.size()}, &size);
+        if (Succeeded(status) && version == kConfigVersion && size <= bytes.size()) {
+            // The host validates writes, but users can edit the stored document.
+            const auto doc = nlohmann::json::parse(bytes.data(), bytes.data() + size, nullptr, false);
+            Settings settings;
+            if (!doc.is_object()) return settings;
+            const auto integer = [&](const char* key, int low, int high, int fallback) {
+                const auto it = doc.find(key);
+                if (it == doc.end() || !it->is_number_integer()) return fallback;
+                const auto n = it->get<std::int64_t>();
+                return n >= low && n <= high ? static_cast<int>(n) : fallback;
+            };
+            settings.style = static_cast<Style>(integer("style", 0, 1, static_cast<int>(settings.style)));
+            settings.position = static_cast<Position>(integer(
+                "position", 0, kPositionCount - 1, static_cast<int>(settings.position)));
+            for (const auto& field : numbers) {
+                auto& value = settings.*field.member;
+                value = integer(field.key, field.min, field.max, value);
+            }
+            for (std::size_t i = 0; i < kToggleCount; ++i) {
+                const auto it = doc.find(kToggleKeys[i]);
+                if (it != doc.end() && it->is_boolean()) settings.shown[i] = it->get<bool>();
+            }
+            return settings;
+        }
+        if (status.code != ANOMALY_STATUS_V1_NOT_FOUND) return {};
+    }
+    // Import older versions on first use. The first edit saves the new document.
+    const auto* storage = context.storage;
     if (storage == nullptr) return {};
     std::array<std::uint8_t, 1024> buffer{};
     std::size_t size = buffer.size();
@@ -479,9 +580,19 @@ Settings LoadSettings(const AnomalyStorageServiceV1* storage) {
 }
 
 // Runs on the sampler thread or in Stop: the host refuses storage I/O from on_draw.
-void WriteSettings(const AnomalyStorageServiceV1* storage, const Settings& settings) {
-    if (storage == nullptr) return;
+void WriteSettings(const Context& context, const Settings& settings) {
     try {
+        if (const auto* config = context.config) {
+            nlohmann::json doc{{"style", static_cast<int>(settings.style)},
+                               {"position", static_cast<int>(settings.position)}};
+            for (const auto& field : numbers) doc[field.key] = settings.*field.member;
+            for (std::size_t i = 0; i < kToggleCount; ++i) doc[kToggleKeys[i]] = settings.shown[i];
+            static_cast<void>(config->write_atomic(config->user, StringView(kConfigId),
+                                                   kConfigVersion, Bytes(doc.dump())));
+            return;
+        }
+        const auto* storage = context.storage;
+        if (!storage) return;
         const std::string document = FormatSettings(settings);
         static_cast<void>(storage->write_atomic(
             storage->user, StringView(kSettingsPath),
@@ -503,7 +614,7 @@ void QueueSave(Context& context) {
 
 void SamplerLoop(Context* context) {
     SystemCounters counters;
-    const NvidiaSensors nvidia;
+    std::optional<NvidiaSensors> nvidia;
     std::unique_lock lock(context->mutex);
     auto next_sample = std::chrono::steady_clock::now();
     while (!context->stopping) {
@@ -511,14 +622,26 @@ void SamplerLoop(Context* context) {
             const Settings settings = context->pending_save;
             context->save_pending = false;
             lock.unlock();
-            WriteSettings(context->storage, settings);
+            WriteSettings(*context, settings);
             lock.lock();
             continue;
         }
         if (std::chrono::steady_clock::now() >= next_sample) {
+            const auto& shown = context->pending_save.shown;
+            const bool need_driver = shown[kGpuClock] || shown[kGpuTemperature] || shown[kGpuPower];
             lock.unlock();
-            Readings readings = counters.Read();
-            nvidia.Read(readings);
+            Readings readings;
+            try {
+                readings = counters.Read();
+                if (need_driver) {
+                    if (!nvidia) nvidia.emplace();
+                    nvidia->Read(readings);
+                } else {
+                    nvidia.reset();
+                }
+            } catch (...) {
+                // Keep the sampler alive if a temporary counter buffer cannot be allocated.
+            }
             lock.lock();
             context->readings = readings;
             next_sample = std::chrono::steady_clock::now() + kSampleInterval;
@@ -529,12 +652,53 @@ void SamplerLoop(Context* context) {
     }
 }
 
-bool OverlayUsable(const AnomalyUiServiceV1* ui) noexcept {
+bool OverlayUsable(const AnomalyUiServiceV1* ui, Style style) noexcept {
     return STATUS_HAS_FIELD(ui, AnomalyUiServiceV1, overlay_viewport_size) &&
-           STATUS_HAS_FIELD(ui, AnomalyUiServiceV1, overlay_glass) &&
+           (style == Style::Glass ? STATUS_HAS_FIELD(ui, AnomalyUiServiceV1, overlay_glass)
+                                  : STATUS_HAS_FIELD(ui, AnomalyUiServiceV1, overlay_rect_filled)) &&
            STATUS_HAS_FIELD(ui, AnomalyUiServiceV1, overlay_measure_text) &&
            STATUS_HAS_FIELD(ui, AnomalyUiServiceV1, overlay_text);
 }
+
+// The strip separates the main reading from its smaller unit.
+std::string Metric(float value, const char* suffix, int precision = 0) {
+    char number[32] = "--";
+    if (value >= 0 && std::isfinite(value))
+        std::snprintf(number, sizeof(number), "%.*f", precision, value);
+    return std::string(number) + suffix;
+}
+
+// White below 70 C, orange to 85 C, red above.
+std::uint32_t TemperatureColor(const float celsius, const std::uint32_t normal) noexcept {
+    if (celsius < 70.0F) return normal;
+    if (celsius < 85.0F) return ANOMALY_RGBA_V1(255u, 176u, 90u, 255u);
+    return ANOMALY_RGBA_V1(255u, 105u, 105u, 255u);
+}
+
+bool TextureReady(const Context& context, AnomalyGenerationHandleV1 handle) {
+    if (!STATUS_HAS_FIELD(context.texture, AnomalyTextureServiceV1, draw_overlay) ||
+        handle.id == 0) {
+        return false;
+    }
+    AnomalyTextureStateV1 state{sizeof(state)};
+    return Succeeded(context.texture->state(context.texture->user, handle, &state)) &&
+           (state.flags & ANOMALY_TEXTURE_STATE_V1_READY) != 0;
+}
+
+namespace glass {
+// Material Symbols Rounded codepoints; assets/MaterialSymbolsStatusBar.ttf carries only these.
+constexpr char32_t kIconFps = 0xE26B;        // bar_chart
+constexpr char32_t kIconClock = 0xEFD6;      // schedule
+constexpr char32_t kIconMemory = 0xF7A3;     // memory_alt
+constexpr char32_t kIconCpu = 0xE322;        // memory (a chip)
+constexpr char32_t kIconFrequency = 0xF190;  // monitoring
+constexpr char32_t kIconGpu = 0xE30C;        // desktop_windows
+constexpr char32_t kIconPower = 0xEA0B;      // bolt
+constexpr char32_t kIconGpuClock = 0xE9E4;   // speed
+constexpr char32_t kIconTemperature = 0xE1FF;  // device_thermostat
+
+constexpr float kIconFontPixels = 18.0F;
+constexpr std::size_t kItemCount = 10;
 
 std::string Utf8(const char32_t codepoint) {
     std::string text;
@@ -563,12 +727,6 @@ std::string Number(const anomaly::sdk::Localizer& localizer, const float value, 
     return number;
 }
 
-// Green below 70 C, orange to 85 C, red above.
-std::uint32_t TemperatureColor(const float celsius, const std::uint32_t normal) noexcept {
-    if (celsius < 70.0F) return normal;
-    if (celsius < 85.0F) return ANOMALY_RGBA_V1(255u, 176u, 90u, 255u);
-    return ANOMALY_RGBA_V1(255u, 105u, 105u, 255u);
-}
 
 std::string FrameText(const anomaly::sdk::Localizer& localizer, const float fps,
                       const float low, const bool show_fps, const bool show_low) {
@@ -619,15 +777,6 @@ bool FontReady(const Context& context) {
            (state.flags & ANOMALY_FONT_STATE_V1_READY) != 0;
 }
 
-bool LogoReady(const Context& context) {
-    if (!STATUS_HAS_FIELD(context.texture, AnomalyTextureServiceV1, draw_overlay) ||
-        context.logo.id == 0) {
-        return false;
-    }
-    AnomalyTextureStateV1 state{sizeof(state)};
-    return Succeeded(context.texture->state(context.texture->user, context.logo, &state)) &&
-           (state.flags & ANOMALY_TEXTURE_STATE_V1_READY) != 0;
-}
 
 // Runs `body` with the icon font pushed; returns false when it could not be pushed.
 template <typename Body>
@@ -688,7 +837,7 @@ void DrawBar(Context& context, const AnomalyUiServiceV1& ui, const Readings& rea
     if (shown[kGpuPower]) add(kIconPower,
         localizer.Format("bar.gpu_power", "{0} W GPU",
             std::array<std::string_view, 1>{Number(localizer, readings.gpu_watts, "%.0f")}), text);
-    const bool logo = shown[kLogo] && LogoReady(context);
+    const bool logo = shown[kLogo] && TextureReady(context, context.logo);
     if (count == 0 && !logo) return;
 
     // The line height comes from the text font, measured on a fixed sample, so a bar with
@@ -711,11 +860,11 @@ void DrawBar(Context& context, const AnomalyUiServiceV1& ui, const Readings& rea
     // Material Symbols glyph sits in a square with about 2/24 of side bearing, so the
     // icon-to-text gap is small: the bearing already separates them.
     const float scale = static_cast<float>(context.settings.spacing) / 100.0F;
-    const float padding = std::round(line * 0.7F);
-    const float height = std::round(line * 1.55F);
-    const float gap = std::round(line * 0.75F * scale);
-    const float icon_gap = std::round(line * 0.15F);
-    const float logo_size = std::round(line * 1.05F);
+    float padding = std::round(line * 0.7F);
+    float height = std::round(line * 1.55F);
+    float gap = std::round(line * 0.75F * scale);
+    float icon_gap = std::round(line * 0.15F);
+    float logo_size = std::round(line * 1.05F);
     float width = padding * 2.0F + (logo ? logo_size : 0.0F) + (logo && count != 0 ? gap : 0.0F);
     for (std::size_t index = 0; index < count; ++index) {
         const auto& item = items[index];
@@ -729,6 +878,25 @@ void DrawBar(Context& context, const AnomalyUiServiceV1& ui, const Readings& rea
     ui.overlay_viewport_size(ui.user, &viewport_width, &viewport_height);
     if (viewport_width <= 0.0F || viewport_height <= 0.0F) return;
     const float margin = 10.0F;
+    // Preserve the dock point. Apply the user's scale to the measured strip
+    // and limit it to available space without changing the saved percentage.
+    const float dpi = std::min({context.settings.glass_dpi / 100.0F,
+                                (viewport_width - 2 * margin) / width,
+                                (viewport_height - 2 * margin) / height});
+    if (!(dpi > 0)) return;
+    padding *= dpi;
+    height *= dpi;
+    gap *= dpi;
+    icon_gap *= dpi;
+    logo_size *= dpi;
+    width *= dpi;
+    for (std::size_t i = 0; i < count; ++i) {
+        auto& item = items[i];
+        item.text_size.width *= dpi;
+        item.text_size.height *= dpi;
+        item.icon_size.width *= dpi;
+        item.icon_size.height *= dpi;
+    }
     const int position = static_cast<int>(context.settings.position);
     const int column = position % 3;  // 0 left, 1 center, 2 right
     float x = margin;
@@ -764,7 +932,7 @@ void DrawBar(Context& context, const AnomalyUiServiceV1& ui, const Readings& rea
             cursor += item.icon_size.width + icon_gap;
         }
         ui.overlay_text(ui.user, cursor, std::round(middle - item.text_size.height * 0.5F),
-                        StringView(item.text), item.color, 0.0F);
+                        StringView(item.text), item.color, dpi == 1.0F ? 0.0F : item.text_size.height);
         cursor += item.text_size.width;
     }
     if (icons) {
@@ -773,10 +941,303 @@ void DrawBar(Context& context, const AnomalyUiServiceV1& ui, const Readings& rea
                 const auto& item = items[index];
                 ui.overlay_text(ui.user, icon_x[index],
                                 std::round(middle - item.icon_size.height * 0.5F),
-                                StringView(item.icon), item.color, 0.0F);
+                                StringView(item.icon), item.color, dpi == 1.0F ? 0.0F : item.icon_size.height);
             }
         });
     }
+}
+}  // namespace glass
+
+void DrawClassic(Context& context, const AnomalyUiServiceV1& ui, const Readings& readings) {
+    SYSTEMTIME local{};
+    GetLocalTime(&local);
+    char time[12]{};
+    std::snprintf(time, sizeof(time), "%02d:%02d:%02d", local.wHour, local.wMinute, local.wSecond);
+    const auto& s = context.settings;
+    const auto& shown = s.shown;
+    std::array<classic::Item, kItemCount> items{};
+    std::size_t count = 0;
+    auto add = [&](std::string value, std::string_view unit, std::string_view reserve,
+                   std::uint32_t color = classic::kText) {
+        items[count++] = {std::move(value), unit, reserve, color};
+    };
+    if (shown[kLow]) add("1% Low " + Metric(context.frames.low(), ""), "", "1% Low 888");
+    if (shown[kFps]) add(Metric(context.frames.fps(), ""), "FPS", "888", classic::kAccent);
+    if (shown[kMemory]) add("RAM " + Metric(readings.memory_percent, "%"), "", "RAM 888%");
+    if (shown[kCpu]) add("CPU " + Metric(readings.cpu_percent, "%"), "", "CPU 888%");
+    if (shown[kFrequency]) add(Metric(readings.cpu_ghz, "", 2), "GHz", "8.88");
+    if (shown[kCpuPower]) add(Metric(readings.cpu_watts, ""), "W CPU", "888");
+    if (shown[kGpu]) add(Metric(readings.gpu_percent, "%"), "GPU", "888%");
+    if (shown[kGpuClock]) add(Metric(readings.gpu_mhz, ""), "MHz GPU", "8888");
+    if (shown[kGpuTemperature]) add(Metric(readings.gpu_celsius, "°C"), "GPU", "88°C",
+                                     TemperatureColor(readings.gpu_celsius, classic::kText));
+    if (shown[kGpuPower]) add(Metric(readings.gpu_watts, ""), "W GPU", "888");
+    if (shown[kClock]) add(time, "", "");
+    if (!count && !shown[kLogo]) return;
+
+    const bool background = TextureReady(context, context.mask);
+    AnomalyFontStateV1 state{sizeof(state)};
+    const bool pushed = context.face.id && context.font &&
+        Succeeded(context.font->state(context.font->user, context.face, &state)) &&
+        (state.flags & ANOMALY_FONT_STATE_V1_READY) &&
+        Succeeded(context.font->push(context.font->user, context.face));
+    classic::Render(ui, {items.data(), count}, shown[kLogo], background ? context.texture : nullptr,
+                    context.mask, static_cast<int>(s.position), s.size, s.spacing, s.opacity,
+                    s.margin, s.inset, s.classic_dpi);
+    if (pushed) context.font->pop(context.font->user);
+}
+
+// Native vertical menus keep hover, keyboard navigation and edge placement in the host.
+bool HasSettingsMenus(const AnomalyUiServiceV1* ui) {
+    return STATUS_HAS_FIELD(ui, AnomalyUiServiceV1, begin_menu) &&
+           STATUS_HAS_FIELD(ui, AnomalyUiServiceV1, end_menu) &&
+           STATUS_HAS_FIELD(ui, AnomalyUiServiceV1, get_layout_metrics) &&
+           STATUS_HAS_FIELD(ui, AnomalyUiServiceV1, overlay_measure_text);
+}
+
+std::string_view Caption(std::string_view label) {
+    return label.substr(0, label.find("##"));
+}
+
+// Alpha mask for a softly rounded highlight at the menu row's aspect ratio.
+constexpr int kHighlightWidth = 480, kHighlightHeight = 50;
+const auto& MenuHighlight() {
+    static const auto pixels = [] {
+        std::array<std::uint8_t, kHighlightWidth * kHighlightHeight * 4> data{};
+        data.fill(255);
+        constexpr float radius = 13.0F;
+        for (int y = 0; y < kHighlightHeight; ++y) {
+            for (int x = 0; x < kHighlightWidth; ++x) {
+                const float dx = std::max(0.0F, radius - std::min(x, kHighlightWidth - 1 - x) - 0.5F);
+                const float dy = std::max(0.0F, radius - std::min(y, kHighlightHeight - 1 - y) - 0.5F);
+                const float alpha = std::clamp(radius + 0.5F - std::sqrt(dx * dx + dy * dy), 0.0F, 1.0F);
+                data[4 * (y * kHighlightWidth + x) + 3] = static_cast<std::uint8_t>(alpha * 255);
+            }
+        }
+        return data;
+    }();
+    return pixels;
+}
+
+void DrawSettingsMenus(const AnomalyUiServiceV1& ui, const Texts& t, Settings& s,
+                       const AnomalyTextureServiceV1* texture = nullptr,
+                       AnomalyGenerationHandleV1 highlight = {}) {
+    AnomalyUiLayoutMetricsV1 layout{sizeof(layout)};
+    ui.get_layout_metrics(ui.user, &layout);
+    const float em = layout.font_size > 0 ? layout.font_size : 13.0F;
+    const float labelWidth = std::round(em * 16.0F);
+    const auto width = [&](std::string_view text) {
+        float w{}, h{};
+        ui.overlay_measure_text(ui.user, StringView(text), 0, &w, &h);
+        return w;
+    };
+    // The platform merges full-width Segoe MDL2 glyphs. Omit missing icons on
+    // hosts with a reduced font atlas instead of showing a fallback question mark.
+    const auto icon = [&](char32_t code) {
+        auto glyph = glass::Utf8(code);
+        return width(glyph) >= em * 0.9F ? glyph + "   " : std::string{};
+    };
+    const float space = std::max(1.0F, width(" "));
+    // A fixed-width frame clips the arrow column that BeginMenu adds after
+    // the label. Keep the native menu for focus, hover and popup placement.
+    const bool cards = ui.begin_child && ui.end_child && ui.begin_table &&
+        ui.table_next_column && ui.end_table && ui.set_cursor_pos_x;
+    constexpr std::uint32_t frame = (1u << 5) | (1u << 7); // AutoResizeY | FrameStyle
+    const float contentWidth = labelWidth + std::round(em * 1.8F);
+    const float cardWidth = contentWidth + 2 * layout.frame_padding_x;
+    const float inset = std::round(0.55F * em);
+    const auto drawHighlight = [&](float x, float w) {
+        ui.same_line(ui.user, x, 0);
+        texture->draw(texture->user, highlight, w, layout.frame_height,
+                      ANOMALY_RGBA_V1(58, 54, 72, 250));
+    };
+    const auto chevron = icon(0xE76C).empty() ? std::string(">") : glass::Utf8(0xE76C);
+    const bool visible = !cards || ui.begin_child(ui.user, StringView("##status-options"),
+                                                 cardWidth, 0, frame);
+    const bool table = visible && cards && ui.begin_table(ui.user, StringView("##status-rows"), 1,
+        ANOMALY_UI_TABLE_V1_SIZING_STRETCH_PROP, contentWidth, 0);
+    AnomalyUiLayoutMetricsV1 popup{sizeof(popup)};
+    const auto menu = [&](char32_t glyph, const std::string& title, std::string_view value,
+                          std::string_view id, auto drawOptions) {
+        if (!visible || (table && !ui.table_next_column(ui.user))) return;
+        const auto name = icon(glyph) + title;
+        std::string label;
+        if (table) {
+            // A disabled frame establishes the text baseline and the row height.
+            // The native menu owns the full hit target and all popup interaction.
+            const auto base = std::string("##frame-").append(id);
+            ui.set_cursor_pos_x(ui.user, cardWidth);
+            ui.button_enabled(ui.user, StringView(base), 0, 0, 0);
+            ui.same_line(ui.user, layout.frame_padding_x + layout.item_spacing_x / 2, 0);
+            label.assign(static_cast<std::size_t>(std::ceil(cardWidth / space)), ' ');
+        } else {
+            label = "  " + name;
+            const float gap = std::round((labelWidth - width(label) - width(value)) / space);
+            label.append(static_cast<std::size_t>(std::clamp(gap, 2.0F, 128.0F)), ' ');
+            label.append(value);
+        }
+        label.append("###").append(id);
+        const bool active = ui.begin_menu(ui.user, StringView(label), 1) != 0;
+        if (active) {
+            ui.get_layout_metrics(ui.user, &popup);
+            drawOptions();
+            ui.end_menu(ui.user);
+        }
+        if (!table) return;
+        // Paint in the parent after EndMenu so the popup stays above the row.
+        const float x = layout.frame_padding_x;
+        if (active && texture) drawHighlight(x, contentWidth);
+        const float arrowX = x + contentWidth - inset - width(chevron);
+        ui.same_line(ui.user, x + inset, 0);
+        ui.text(ui.user, StringView(name));
+        ui.same_line(ui.user, arrowX - inset - width(value), 0);
+        ui.text(ui.user, StringView(value));
+        ui.same_line(ui.user, arrowX, 0);
+        ui.text(ui.user, StringView(chevron));
+    };
+    const float buttonWidth = std::round(6.2F * em);
+    const bool rowPress = STATUS_HAS_FIELD(&ui, AnomalyUiServiceV1, button_over_last_item);
+    const auto tick = icon(0xE73E).empty() ? std::string("✓") : glass::Utf8(0xE73E);
+    const std::string indent(static_cast<std::size_t>(std::ceil(1.8F * em / space)), ' ');
+    const float itemWidth = 2 * buttonWidth + 6;
+    const float choiceWidth = std::round(8.5F * em);
+    const bool hoverRows = rowPress && texture && ui.frame_state && layout.frame_height > 0;
+    const auto target = [&](float w) {
+        return std::string(static_cast<std::size_t>(std::ceil(w / space)), ' ') + "\n ";
+    };
+    const auto itemTarget = target(itemWidth);
+    const auto choiceTarget = target(choiceWidth);
+    const auto menuRow = [&](const std::string& id, bool selected, bool multi = false,
+                             const std::string& glyph = {}) {
+        bool pressed{};
+        const float rowWidth = multi ? itemWidth : choiceWidth;
+        if (hoverRows) {
+            // Read hover before drawing the label or checkmark changes the last item.
+            ui.text(ui.user, StringView(multi ? itemTarget : choiceTarget));
+            pressed = ui.button_over_last_item(ui.user, StringView(id)) != 0;
+            if (ui.frame_state(ui.user) & ANOMALY_UI_FRAME_V1_ITEM_HOVERED)
+                drawHighlight(popup.cursor_x, rowWidth);
+            // Use the same frame baseline as the parent without adding a visible button.
+            ui.same_line(ui.user, -4 * em, 0);
+            ui.button_enabled(ui.user, StringView("##" + id + "-baseline"), 0, 0, 0);
+            ui.same_line(ui.user, popup.cursor_x + inset + std::round(1.8F * em), 0);
+            ui.text(ui.user, StringView(glyph + std::string(Caption(id))));
+            if (multi && pressed) selected = !selected;
+            if (selected) {
+                ui.same_line(ui.user, popup.cursor_x + inset, 0);
+                ui.text(ui.user, StringView(tick));
+            }
+        } else if (rowPress) {
+            // Reserve a fixed check column and make the entire text row clickable.
+            auto row = indent + glyph;
+            row.append(Caption(id));
+            const float extra = std::max(0.0F, rowWidth - width(row));
+            row.append(static_cast<std::size_t>(std::floor(extra / space)), ' ');
+            row.append("\n ");
+            ui.text(ui.user, StringView(row));
+            pressed = ui.button_over_last_item(ui.user, StringView(id)) != 0;
+            if (multi && pressed) selected = !selected;
+            if (selected) {
+                ui.same_line(ui.user, popup.cursor_x + 1, 0);
+                ui.text(ui.user, StringView(tick));
+            }
+        } else {
+            const auto label = (selected ? tick + "   " : indent) + glyph + id;
+            pressed = ui.button_enabled(ui.user, StringView(label), 0, 0, 1) != 0;
+        }
+        if (pressed && !multi && ui.close_current_popup) ui.close_current_popup(ui.user);
+        return pressed;
+    };
+
+    auto& shown = s.shown;
+    const auto count = std::to_string(std::count(shown.begin(), shown.end(), true)) +
+                       " / " + std::to_string(shown.size());
+    menu(0xE8FD, t.items, count, "menu-items", [&] {
+        if (ui.button_enabled(ui.user, StringView(t.compact), buttonWidth, 0, shown != kCompact))
+            shown = kCompact;
+        ui.same_line(ui.user, 0, 6);
+        if (ui.button_enabled(ui.user, StringView(t.all), buttonWidth, 0,
+                              std::find(shown.begin(), shown.end(), false) != shown.end()))
+            shown.fill(true);
+        ui.separator(ui.user);
+        constexpr std::array<char32_t, kToggleCount> icons{
+            0xE9D9, 0xE74B, 0xE823, 0xE964, 0xE950, 0xE9D2, 0xE945,
+            0xE7F4, 0xE9D2, 0xE9CA, 0xE945, 0xE735};
+        for (std::size_t i = 0; i < shown.size(); ++i) {
+            if (menuRow(t.toggles[i], shown[i], true, icon(icons[i]))) shown[i] = !shown[i];
+        }
+    });
+    menu(0xE7B7, t.position, Caption(t.positions[static_cast<int>(s.position)]), "menu-position", [&] {
+        const auto current = s.position;
+        for (int i = 0; i < kPositionCount; ++i) {
+            const auto position = static_cast<Position>(i);
+            if (menuRow(t.positions[i], current == position)) s.position = position;
+        }
+    });
+    menu(0xE790, t.style, Caption(s.style == Style::Glass ? t.glass : t.classic), "menu-style", [&] {
+        const auto current = s.style;
+        if (menuRow(t.glass, current == Style::Glass)) s.style = Style::Glass;
+        if (menuRow(t.classic, current == Style::Classic)) s.style = Style::Classic;
+    });
+    int& dpi = s.style == Style::Classic ? s.classic_dpi : s.glass_dpi;
+    menu(0xE8A3, t.dpi, std::to_string(dpi) + "%", "menu-dpi", [&] {
+        const int current = dpi;
+        for (std::size_t i = 0; i < kDpiPresets.size(); ++i) {
+            if (menuRow(t.presets[i], current == kDpiPresets[i])) dpi = kDpiPresets[i];
+        }
+    });
+    if (table) ui.end_table(ui.user);
+    if (cards) {
+        ui.end_child(ui.user);
+        if (!ui.begin_child(ui.user, StringView("##status-brand"), cardWidth, 0, frame)) {
+            ui.end_child(ui.user);
+            return;
+        }
+        ui.get_layout_metrics(ui.user, &layout);
+    } else {
+        ui.separator(ui.user);
+    }
+    const auto logo = (cards ? "" : "  ") + icon(0xE735) + std::string(Caption(t.toggles[kLogo]));
+    // Draw the switch first so the label inherits its text baseline.
+    int enabled = shown[kLogo];
+    if (!ui.set_cursor_pos_x) {
+        if (ui.checkbox(ui.user, StringView(t.toggles[kLogo]), &enabled)) shown[kLogo] = enabled != 0;
+        return;
+    }
+    const float switchWidth = std::round(1.66F * std::round(layout.frame_height * 0.96F));
+    ui.set_cursor_pos_x(ui.user, layout.cursor_x + (cards ? contentWidth - inset : labelWidth + em) - switchWidth);
+    if (ui.checkbox(ui.user, StringView("###quick-logo"), &enabled)) shown[kLogo] = enabled != 0;
+    ui.same_line(ui.user, layout.cursor_x + (cards ? inset : 1), 0);
+    ui.text(ui.user, StringView(logo));
+    if (cards) ui.end_child(ui.user);
+}
+
+bool DrawDpiPresets(const AnomalyUiServiceV1& ui, const Texts& texts, int& dpi) {
+    const auto heading = texts.dpi + "  " + std::to_string(dpi) + "%";
+    ui.text(ui.user, StringView(heading));
+    const bool selectedButton = STATUS_HAS_FIELD(&ui, AnomalyUiServiceV1, button_selected);
+    AnomalyUiLayoutMetricsV1 layout{sizeof(layout)};
+    std::size_t columns = 5;
+    float width = 0;
+    if (STATUS_HAS_FIELD(&ui, AnomalyUiServiceV1, get_layout_metrics) &&
+        ui.get_layout_metrics(ui.user, &layout) && layout.available_width > 0 && layout.font_size > 0) {
+        const float minWidth = layout.font_size * 2.9F + 2 * layout.frame_padding_x;
+        if (layout.available_width < 5 * minWidth + 24) columns = 3;
+        if (layout.available_width < 3 * minWidth + 12) columns = 2;
+        width = std::floor((layout.available_width + 6) / static_cast<float>(columns)) - 6;
+        width = std::max(0.0F, width);
+    }
+    const int previous = dpi;
+    for (std::size_t i = 0; i < kDpiPresets.size(); ++i) {
+        if (i % columns) ui.same_line(ui.user, 0, 6);
+        const bool active = previous == kDpiPresets[i];
+        const auto label = StringView(texts.presets[i]);
+        const bool pressed = selectedButton
+            ? ui.button_selected(ui.user, label, width, 0, active, 1) != 0
+            : ui.button_enabled(ui.user, label, width, 0, !active) != 0;
+        if (pressed) dpi = kDpiPresets[i];
+    }
+    return dpi != previous;
 }
 
 void ANOMALY_CALL Draw(void* plugin_context, const AnomalyUiServiceV1* ui) {
@@ -784,27 +1245,52 @@ void ANOMALY_CALL Draw(void* plugin_context, const AnomalyUiServiceV1* ui) {
     if (context == nullptr) return;
     if (ui == nullptr) ui = context->ui;
     context->frames.Tick(std::chrono::steady_clock::now());
-    const bool overlay = OverlayUsable(ui);
+    const bool overlay = OverlayUsable(ui, context->settings.style);
     if (overlay) {
         Readings readings;
         {
             std::scoped_lock lock(context->mutex);
             readings = context->readings;
         }
-        DrawBar(*context, *ui, readings);
+        if (context->settings.style == Style::Glass) glass::DrawBar(*context, *ui, readings);
+        else DrawClassic(*context, *ui, readings);
     }
 
     // With the window closed the host still calls on_draw (the ui-overlay capability) and
     // begin_window returns 0, so the bar above keeps drawing and the body below is skipped.
-    anomaly::sdk::UiWindow window(ui, context->texts.window_title, &context->window_open);
+    const bool menus = HasSettingsMenus(ui);
+    constexpr std::uint32_t alwaysAutoResize = 1u << 6; // ImGuiWindowFlags_AlwaysAutoResize
+    anomaly::sdk::UiWindow window(ui, context->texts.window_title, &context->window_open,
+                                  menus ? alwaysAutoResize : 0);
     if (!window) return;
+    if (menus) {
+        if (!overlay) ui->text(ui->user, StringView(context->texts.overlay_missing));
+        const auto previous = context->settings;
+        DrawSettingsMenus(*ui, context->texts, context->settings,
+                          TextureReady(*context, context->menu_highlight) ? context->texture : nullptr,
+                          context->menu_highlight);
+        if (context->settings != previous) QueueSave(*context);
+        return;
+    }
+    // Older hosts expose only the basic settings widgets.
     ui->text(ui->user, StringView(context->texts.help));
     if (!overlay) ui->text(ui->user, StringView(context->texts.overlay_missing));
-    if (context->font == nullptr || context->icon_font.id == 0) {
-        ui->text(ui->user, StringView(context->texts.icons_missing));
-    }
     ui->separator(ui->user);
     bool changed = false;
+    ui->text(ui->user, StringView(context->texts.style));
+    auto& style = context->settings.style;
+    const auto option = [&](Style mode, const std::string& label) {
+        ui->same_line(ui->user, 0.0F, 8.0F);
+        if (ui->button_enabled(ui->user, StringView(label), 0, 0, style != mode)) {
+            style = mode;
+            changed = true;
+        }
+    };
+    option(Style::Glass, context->texts.glass);
+    option(Style::Classic, context->texts.classic);
+    int& dpi = style == Style::Classic ? context->settings.classic_dpi : context->settings.glass_dpi;
+    changed |= DrawDpiPresets(*ui, context->texts, dpi);
+    ui->separator(ui->user);
     ui->text(ui->user, StringView(context->texts.position));
     // Two rows of three, laid out like the screen corners they stand for.
     for (int index = 0; index < kPositionCount; ++index) {
@@ -820,6 +1306,18 @@ void ANOMALY_CALL Draw(void* plugin_context, const AnomalyUiServiceV1* ui) {
     }
     ui->separator(ui->user);
     ui->text(ui->user, StringView(context->texts.items));
+    ui->same_line(ui->user, 0, 12);
+    auto& visible = context->settings.shown;
+    if (ui->button_enabled(ui->user, StringView(context->texts.compact), 0, 0, visible != kCompact)) {
+        visible = kCompact;
+        changed = true;
+    }
+    ui->same_line(ui->user, 0, 6);
+    if (ui->button_enabled(ui->user, StringView(context->texts.all), 0, 0,
+                           std::find(visible.begin(), visible.end(), false) != visible.end())) {
+        visible.fill(true);
+        changed = true;
+    }
     for (std::size_t index = 0; index < kToggleCount; ++index) {
         if (index % 2 != 0) ui->same_line(ui->user, 180.0F, -1.0F);
         int value = context->settings.shown[index] ? 1 : 0;
@@ -827,13 +1325,6 @@ void ANOMALY_CALL Draw(void* plugin_context, const AnomalyUiServiceV1* ui) {
             context->settings.shown[index] = value != 0;
             changed = true;
         }
-    }
-    ui->separator(ui->user);
-    float spacing = static_cast<float>(context->settings.spacing);
-    if (ui->slider_float(ui->user, StringView(context->texts.spacing), &spacing,
-                         static_cast<float>(kMinSpacing), static_cast<float>(kMaxSpacing)) != 0) {
-        context->settings.spacing = static_cast<int>(std::lround(spacing));
-        changed = true;
     }
     if (changed) QueueSave(*context);
 }
@@ -851,7 +1342,6 @@ bool UiUsable(const AnomalyUiServiceV1* ui) noexcept {
            STATUS_HAS_FIELD(ui, AnomalyUiServiceV1, separator) &&
            STATUS_HAS_FIELD(ui, AnomalyUiServiceV1, button_enabled) &&
            STATUS_HAS_FIELD(ui, AnomalyUiServiceV1, checkbox) &&
-           STATUS_HAS_FIELD(ui, AnomalyUiServiceV1, slider_float) &&
            STATUS_HAS_FIELD(ui, AnomalyUiServiceV1, same_line);
 }
 
@@ -866,25 +1356,37 @@ AnomalyStatusV1 ANOMALY_CALL Load(const AnomalyHostApiV1* host, void** plugin_co
     context->ui = ui;
     const auto* font = Query<AnomalyFontServiceV1>(
         host, ANOMALY_FONT_SERVICE_V1_ID, ANOMALY_FONT_SERVICE_V1_VERSION);
-    context->font = STATUS_HAS_FIELD(font, AnomalyFontServiceV1, pop) &&
-                    font->request != nullptr && font->release != nullptr &&
-                    font->state != nullptr && font->push != nullptr
-        ? font : nullptr;
+    if (STATUS_HAS_FIELD(font, AnomalyFontServiceV1, pop) && font->push &&
+        font->request && font->state && font->release) context->font = font;
     const auto* texture = Query<AnomalyTextureServiceV1>(
         host, ANOMALY_TEXTURE_SERVICE_V1_ID, ANOMALY_TEXTURE_SERVICE_V1_VERSION);
     context->texture = STATUS_HAS_FIELD(texture, AnomalyTextureServiceV1, draw) &&
                        texture->request != nullptr && texture->release != nullptr &&
                        texture->state != nullptr
         ? texture : nullptr;
-    context->localizer = anomaly::sdk::Localizer(host);
     const auto* storage = Query<AnomalyStorageServiceV1>(
         host, ANOMALY_STORAGE_SERVICE_V1_ID, ANOMALY_STORAGE_SERVICE_V1_VERSION);
     context->storage = STATUS_HAS_FIELD(storage, AnomalyStorageServiceV1, write_atomic) &&
                        storage->read != nullptr
         ? storage : nullptr;
     try {
+        context->localizer = anomaly::sdk::Localizer(host);
         BuildTexts(context->texts, context->localizer);
-        context->settings = LoadSettings(context->storage);
+        const auto* config = Query<AnomalyConfigServiceV1>(
+            host, ANOMALY_CONFIG_SERVICE_V1_ID, ANOMALY_CONFIG_SERVICE_V1_VERSION);
+        if (STATUS_HAS_FIELD(config, AnomalyConfigServiceV1, write_atomic) &&
+            config->register_schema && config->read) {
+            const auto schema = SettingsSchema();
+            AnomalyGenerationHandleV1 handle{};
+            const auto result = config->register_schema(config->user, StringView(kConfigId),
+                kConfigVersion, Bytes(schema), &handle);
+            if (!Succeeded(result)) {
+                delete context;
+                return result;
+            }
+            context->config = config;
+        }
+        context->settings = LoadSettings(*context);
     } catch (...) {
         delete context;
         return {ANOMALY_STATUS_V1_FAILED, 0, {}};
@@ -895,8 +1397,20 @@ AnomalyStatusV1 ANOMALY_CALL Load(const AnomalyHostApiV1* host, void** plugin_co
 
 void ReleaseResources(Context& context) noexcept {
     if (context.icon_font.id != 0) {
-        static_cast<void>(context.font->release(context.font->user, context.icon_font));
+        context.font->release(context.font->user, context.icon_font);
         context.icon_font = {};
+    }
+    if (context.face.id != 0) {
+        context.font->release(context.font->user, context.face);
+        context.face = {};
+    }
+    if (context.menu_highlight.id != 0) {
+        context.texture->release(context.texture->user, context.menu_highlight);
+        context.menu_highlight = {};
+    }
+    if (context.mask.id != 0) {
+        context.texture->release(context.texture->user, context.mask);
+        context.mask = {};
     }
     if (context.logo.id != 0) {
         static_cast<void>(context.texture->release(context.texture->user, context.logo));
@@ -908,15 +1422,18 @@ AnomalyStatusV1 ANOMALY_CALL Start(void* plugin_context) {
     auto* context = static_cast<Context*>(plugin_context);
     if (context == nullptr) return {ANOMALY_STATUS_V1_INVALID_ARGUMENT, 0, {}};
     context->window_open = 1;
-    // Both resources are optional: without them the bar shows text only.
-    if (context->font != nullptr) {
-        AnomalyFontRequestV1 request{sizeof(request)};
-        request.relative_path = StringView("assets/MaterialSymbolsStatusBar.ttf");
-        request.size_pixels = kIconFontPixels;
-        request.glyph_range = ANOMALY_GLYPH_RANGE_V1_PRIVATE_USE;
-        if (!Succeeded(context->font->request(context->font->user, &request, &context->icon_font))) {
+    if (context->font) {
+        AnomalyFontRequestV1 req{sizeof(req)};
+        req.relative_path = StringView("assets/AnomalySans.ttf");
+        req.size_pixels = 16.5F;
+        req.glyph_range = ANOMALY_GLYPH_RANGE_V1_LATIN;
+        if (!Succeeded(context->font->request(context->font->user, &req, &context->face)))
+            context->face = {};
+        req.relative_path = StringView("assets/MaterialSymbolsStatusBar.ttf");
+        req.size_pixels = glass::kIconFontPixels;
+        req.glyph_range = ANOMALY_GLYPH_RANGE_V1_PRIVATE_USE;
+        if (!Succeeded(context->font->request(context->font->user, &req, &context->icon_font)))
             context->icon_font = {};
-        }
     }
     if (context->texture != nullptr) {
         AnomalyTextureRequestV1 request{sizeof(request)};
@@ -925,12 +1442,27 @@ AnomalyStatusV1 ANOMALY_CALL Start(void* plugin_context) {
         if (!Succeeded(context->texture->request(context->texture->user, &request, &context->logo))) {
             context->logo = {};
         }
+        const auto& pixels = classic::Backdrop();
+        AnomalyTextureRequestV1 mask{sizeof(mask)};
+        mask.encoded_bytes = {pixels.data(), pixels.size()};
+        mask.format = ANOMALY_TEXTURE_FORMAT_V1_RGBA8;
+        mask.width = classic::kMaskWidth;
+        mask.height = classic::kMaskHeight;
+        if (!Succeeded(context->texture->request(context->texture->user, &mask, &context->mask)))
+            context->mask = {};
+        const auto& highlight = MenuHighlight();
+        mask.encoded_bytes = {highlight.data(), highlight.size()};
+        mask.width = kHighlightWidth;
+        mask.height = kHighlightHeight;
+        if (!Succeeded(context->texture->request(context->texture->user, &mask, &context->menu_highlight)))
+            context->menu_highlight = {};
     }
     try {
         {
             std::scoped_lock lock(context->mutex);
             context->stopping = false;
             context->readings = {};
+            context->pending_save = context->settings;
             context->save_pending = false;
         }
         context->sampler = std::thread(SamplerLoop, context);
@@ -954,7 +1486,7 @@ AnomalyStatusV1 ANOMALY_CALL Stop(void* plugin_context, std::uint32_t) {
     // render thread.
     if (context->save_pending) {
         context->save_pending = false;
-        WriteSettings(context->storage, context->pending_save);
+        WriteSettings(*context, context->pending_save);
     }
     ReleaseResources(*context);
     return anomaly::sdk::Ok();
@@ -974,7 +1506,7 @@ ANOMALY_SDK_EXPORT AnomalyStatusV1 ANOMALY_CALL AnomalyPluginEntryV1(
     *descriptor = {
         sizeof(*descriptor), ANOMALY_PLUGIN_API_V1_MAJOR, ANOMALY_PLUGIN_API_V1_MINOR,
         StringView("b1ank.status-bar"), StringView("Status Bar"),
-        StringView("Local"), StringView("0.3.2"),
+        StringView("b1ank"), StringView("0.3.14"),
         Load, Start, Stop, Unload, nullptr, Draw};
     return anomaly::sdk::Ok();
 }

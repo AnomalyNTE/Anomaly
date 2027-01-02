@@ -119,7 +119,7 @@ int main() {
     fixture::Probe p;
     AnomalyPluginDescriptorV1 descriptor{sizeof(descriptor)};
     Check(Succeeded(AnomalyPluginEntryV1(&descriptor)), "plugin entry failed");
-    Check(fixture::Text(descriptor.id) == "b1ank.status-bar" && fixture::Text(descriptor.version) == "0.3.2",
+    Check(fixture::Text(descriptor.id) == "b1ank.status-bar" && fixture::Text(descriptor.version) == "0.3.14",
           "plugin identity or version differs from its manifest");
     void* loaded{};
     Check(Succeeded(descriptor.on_load(&p.host, &loaded)) && loaded, "load failed without optional font/texture services");
@@ -167,9 +167,9 @@ int main() {
           "English fallback changed the window identity");
     Check(context.texts.toggles[kFps].ends_with("###fps") && fallback.positions[0].ends_with("###position-0"),
           "widget IDs depend on translated text");
-    Check(FrameText(english, 60, 40, true, true) == "60 FPS  40 (1% low)" &&
-          FrameText(english, 60, -1, true, true) == "60 FPS" &&
-          FrameText(english, -1, -1, false, true) == "-- (1% low)",
+    Check(glass::FrameText(english, 60, 40, true, true) == "60 FPS  40 (1% low)" &&
+          glass::FrameText(english, 60, -1, true, true) == "60 FPS" &&
+          glass::FrameText(english, -1, -1, false, true) == "-- (1% low)",
           "frame text lost its English fallback, warmup behavior or unavailable reading");
     const auto parsed = ParseSettings("position=0\nspacing=201\nunknown=1\nfps=0\n");
     Check(parsed.position == Position::TopLeft && parsed.spacing == 100 && !parsed.shown[kFps] &&

@@ -2,10 +2,10 @@
   "schemaVersion": 2,
   "id": "b1ank.status-bar",
   "name": "Status Bar",
-  "description": "A liquid glass status bar with frame rate, 1% low, clock, CPU load, clock speed and power, memory load, and GPU load, clock speed, temperature and power.",
+  "description": "Choose liquid glass or a classic Anomaly strip. Both share the same frame, clock, memory, CPU and GPU settings.",
   "author": "b1ank",
   "license": "AGPL-3.0-only",
-  "version": "0.3.2",
+  "version": "0.3.14",
   "entry": "plugin.dll",
   "api": {
     "major": 1,
@@ -39,6 +39,11 @@
       "minVersion": 1
     },
     {
+      "id": "anomaly.config",
+      "minVersion": 1,
+      "optional": true
+    },
+    {
       "id": "anomaly.storage",
       "minVersion": 1,
       "optional": true
@@ -48,6 +53,7 @@
     "ui",
     "ui-font",
     "ui-texture",
+    "configuration",
     "storage",
     "ui-overlay"
   ]

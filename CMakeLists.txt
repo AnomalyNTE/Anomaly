@@ -2240,10 +2240,10 @@ if(ANOMALY_BUILD_BUILTIN_PLUGINS)
         PACKAGE_NAME StatusBar
         OUTPUT_DIRECTORY "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/builtin-plugins/StatusBar")
     target_compile_options(anomaly_builtin_status_bar PRIVATE /utf-8)
-    target_link_libraries(anomaly_builtin_status_bar PRIVATE pdh)
+    target_link_libraries(anomaly_builtin_status_bar PRIVATE pdh nlohmann_json::nlohmann_json)
     if(ANOMALY_BUILD_TEST_FIXTURES)
         add_executable(anomaly_status_bar_fixture plugins/StatusBar/tests.cpp)
-        target_link_libraries(anomaly_status_bar_fixture PRIVATE Anomaly::sdk pdh)
+        target_link_libraries(anomaly_status_bar_fixture PRIVATE Anomaly::sdk pdh nlohmann_json::nlohmann_json)
         target_compile_definitions(anomaly_status_bar_fixture PRIVATE
             UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
         target_compile_options(anomaly_status_bar_fixture PRIVATE /utf-8 /W4 /EHsc)

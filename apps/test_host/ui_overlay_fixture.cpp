@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <iostream>
 #include <stdexcept>
+#include <string_view>
 
 namespace {
 constexpr auto kPluginId = "b1ank.status-bar";
@@ -16,7 +17,7 @@ void Require(bool value, const char* message) {
 
 struct Probe final {
     bool close{}, collapse{};
-    unsigned begins{}, ends{}, glass{};
+    unsigned begins{}, ends{}, glass{}, strips{};
     AnomalyUiServiceV1 ui{};
 
     Probe() {
@@ -36,7 +37,9 @@ struct Probe final {
         ui.same_line = [](void*, float, float) {};
         ui.set_cursor_pos_x = [](void*, float) {};
         ui.text_link = [](void*, AnomalyStringViewV1, AnomalyStringViewV1) { return 0; };
-        ui.button_enabled = [](void*, AnomalyStringViewV1, float, float, int) { return 0; };
+        ui.button_enabled = [](void*, AnomalyStringViewV1 label, float, float, int enabled) {
+            return enabled && std::string_view(label.data, label.size).ends_with("###style-glass") ? 1 : 0;
+        };
         ui.checkbox = [](void*, AnomalyStringViewV1, int*) { return 0; };
         ui.slider_float = [](void*, AnomalyStringViewV1, float*, float, float) { return 0; };
         ui.begin_tab_bar = [](void*, AnomalyStringViewV1, uint32_t) { return 0; };
@@ -48,7 +51,9 @@ struct Probe final {
         ui.overlay_glass = [](void* user, float, float, float, float, const AnomalyUiGlassStyleV1*) {
             ++static_cast<Probe*>(user)->glass; return 1;
         };
-        ui.overlay_rect_filled = [](void*, float, float, float, float, uint32_t, float) {};
+        ui.overlay_rect_filled = [](void* user, float, float, float, float, uint32_t, float) {
+            ++static_cast<Probe*>(user)->strips;
+        };
         ui.overlay_line = [](void*, float, float, float, float, uint32_t, float) {};
         ui.overlay_circle = [](void*, float, float, float, uint32_t, float) {};
         ui.overlay_ring_sector = [](void*, float, float, float, float, float, float, uint32_t) {};
@@ -88,7 +93,11 @@ void Run(const std::filesystem::path& root, bool legacy) {
                   << " state=" << current.state << " reason=" << current.status_reason << '\n';
     }
     Require(probe.begins == 1 && probe.ends == 1, "initial settings scope was not balanced");
-    Require(probe.glass == (legacy ? 0u : 1u), "overlay publication did not respect the host table size");
+    Require(probe.strips == (legacy ? 0u : 1u) && probe.glass == 0, "initial classic strip missing");
+    // The first settings pass selects glass. On the next frame only that style should draw.
+    manager.Draw(nullptr);
+    Require(probe.strips == (legacy ? 0u : 1u) && probe.glass == (legacy ? 0u : 1u),
+            "overlay publication did not respect the host table size");
 
     probe.close = true;
     manager.Draw(nullptr);
@@ -111,6 +120,13 @@ void Run(const std::filesystem::path& root, bool legacy) {
     const auto stopped_glass = probe.glass;
     manager.Draw(nullptr);
     Require(!View(manager).enabled && probe.glass == stopped_glass, "disabled plugin continued drawing");
+    if (!legacy) {
+        Require(manager.SetEnabled(kPluginId, true), "could not re-enable status bar");
+        manager.GameUpdate(1.0 / 60.0);
+        manager.Draw(nullptr);
+        Require(probe.glass == stopped_glass + 1 && probe.strips == 1,
+                "the selected glass style did not survive reactivation");
+    }
     manager.UnloadAll();
     Require(manager.UiResources().ResourceLeaseCount() == 0 && manager.UiResources().StagingBytesInUse() == 0,
             "UI resource leases or staging survived unload");
