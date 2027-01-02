@@ -78,10 +78,11 @@ FF14-style read-only DPS meter rendered in the bundled standalone overlay (`NteC
 
 `b1ank.status-bar`
 
-Liquid-glass performance bar showing FPS, 1% low FPS, clock, RAM usage, plus supported CPU/GPU load, clocks, power draw, and GPU temperature. Every item can be toggled individually, with six screen dock positions and spacing controls.
+Choose Liquid glass or Classic strip under **Style**. Both styles share the same items and six dock positions. Each remembers its own DPI preset (70%, 85%, 100%, 125%, or 150%). New installations start with the classic strip at 85% in the top right. Existing settings from the glass-only version retain the glass style and spacing.
 
-- Closing the settings window keeps the bar visible (reopen the window from the Plugins page anytime); disabling the plugin stops both the bar and background polling.
-- Sensors update once per second; unsupported metrics show `--` (GPU clocks, temperature, and power currently target NVIDIA GPUs). Settings are stored in `settings.txt` inside the plugin's private state folder.
+- Open **Items** and click rows to toggle the logo, FPS, 1% low, clock, memory usage, CPU and GPU load, clocks, power draw, and GPU temperature. Hover highlights a row and a checkmark indicates selection. **Compact** and **All** change the selection in one click.
+- The bar stays visible when you close settings. Reopen settings from the Plugins page. Disabling the plugin stops both the bar and background polling.
+- Sensors update once per second. Unsupported metrics show `--` (GPU clocks, temperature, and power currently target NVIDIA GPUs). On upgrade, the plugin reads the old `settings.txt` if no `anomaly.config` document exists. Your next edit saves the new document.
 
 ### UI Buttons
 

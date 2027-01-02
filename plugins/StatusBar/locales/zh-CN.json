@@ -2,9 +2,9 @@
   "schemaVersion": 1,
   "locale": "zh-CN",
   "messages": {
-    "plugin.description": "液态玻璃状态条：帧率、1% Low、时间、CPU 占用/频率/功耗、内存占用、GPU 占用/频率/温度/功耗",
+    "plugin.description": "可切换液态玻璃或经典横条，共用帧率、时间、内存、CPU、GPU 和徽标等显示项",
     "window.title": "状态条",
-    "help": "关闭本窗口后状态条会继续显示；要改设置，从插件列表重新打开本窗口",
+    "help": "切换样式会保留显示项，关闭设置窗口后状态条仍然显示",
     "settings.position": "位置",
     "position.left": "左上",
     "position.center": "顶部居中",
@@ -14,7 +14,7 @@
     "position.bottom_left": "左下",
     "position.bottom_center": "底部居中",
     "position.bottom_right": "右下",
-    "settings.items": "显示内容",
+    "settings.items": "项目",
     "item.fps": "帧率",
     "item.low": "1% 低帧率",
     "item.clock": "时间",
@@ -27,7 +27,6 @@
     "item.gpu_clock": "GPU 频率",
     "item.gpu_temperature": "GPU 温度",
     "item.gpu_power": "GPU 功耗",
-    "settings.spacing": "间距（%）",
     "bar.fps": "{0} 帧/秒",
     "bar.low": "{0}（1% 低帧）",
     "bar.frames": "{0}  {1}",
@@ -40,6 +39,12 @@
     "bar.gpu_temperature": "GPU {0}°C",
     "bar.gpu_power": "GPU {0} W",
     "bar.clock": "{0}:{1}",
-    "reading.unavailable": "--"
+    "reading.unavailable": "--",
+    "settings.dpi": "DPI 缩放",
+    "settings.compact": "精简",
+    "settings.all": "全部",
+    "settings.style": "样式",
+    "style.glass": "液态玻璃",
+    "style.classic": "经典横条"
   }
 }
